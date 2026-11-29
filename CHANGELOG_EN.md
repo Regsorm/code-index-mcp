@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Every tool in `tools/list` declares `readOnlyHint: true`: `serve` opens the index read-only. Clients that honour the hint run the calls of one model turn in parallel; in Claude Code four full searches over an "ERP Holding Management" dump (30k modules) take 9 s instead of 23 s. A hint already set on a tool is left unchanged.
+
 ## [1.18.0] - 2026-11-26
 
 ### Added

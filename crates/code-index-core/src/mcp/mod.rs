@@ -15,7 +15,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomRequest,
         CustomResult, ErrorCode, Implementation, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerConfig, Tool,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::{NotificationContext, Peer, RequestContext},
     tool, tool_router, ErrorData, RoleServer, ServerHandler,
@@ -752,6 +752,16 @@ pub struct CodeIndexServer {
 }
 
 impl CodeIndexServer {
+    /// Роутер core-инструментов с пометкой `readOnlyHint` на каждом — см.
+    /// [`mark_read_only`].
+    fn read_only_tool_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        for route in router.map.values_mut() {
+            mark_read_only(&mut route.attr);
+        }
+        router
+    }
+
     /// Создать сервер из уже собранной карты репо. own_ip и clients задаются
     /// дефолтами для legacy-сценария (моно-режим, локальный пул).
     /// Активные языки и extension-tools вычисляются по `RepoEntry.language`
@@ -763,7 +773,7 @@ impl CodeIndexServer {
             repos: Arc::new(ArcSwap::from_pointee(repos)),
             own_ip: Arc::new(LEGACY_OWN_IP.to_string()),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(Vec::new())),
             registry: Arc::new(None),
@@ -795,7 +805,7 @@ impl CodeIndexServer {
             repos: Arc::new(ArcSwap::from_pointee(repos)),
             own_ip: Arc::new(LEGACY_OWN_IP.to_string()),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(extension_tools)),
             registry: Arc::new(Some(registry)),
@@ -844,7 +854,7 @@ impl CodeIndexServer {
             repos: Arc::new(ArcSwap::from_pointee(map)),
             own_ip: Arc::new(own_ip),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(extension_tools)),
             registry: Arc::new(registry),
@@ -3626,7 +3636,21 @@ fn extension_tool_to_rmcp(t: &dyn IndexTool) -> Tool {
     tool.name = Cow::Owned(t.name().to_string());
     tool.description = Some(Cow::Owned(t.description().to_string()));
     tool.input_schema = Arc::new(schema_obj);
+    mark_read_only(&mut tool);
     tool
+}
+
+/// Пометить инструмент `readOnlyHint`. `serve` открывает индекс только на
+/// чтение, и ни один инструмент окружение не меняет. Без подсказки клиент
+/// вправе выполнять вызовы одного ответа модели по очереди (Claude Code так и
+/// делает), с ней — параллельно. Явно заданную подсказку не трогаем.
+fn mark_read_only(tool: &mut Tool) {
+    let annotations = tool
+        .annotations
+        .get_or_insert_with(ToolAnnotations::default);
+    if annotations.read_only_hint.is_none() {
+        annotations.read_only_hint = Some(true);
+    }
 }
 
 /// Обернуть будущее вызова инструмента общим пределом времени. `None` — ждём
@@ -4940,6 +4964,24 @@ mod conditional_registration_tests {
             Some("test"),
             "description должен быть проброшен"
         );
+    }
+
+    #[test]
+    fn extension_tool_to_rmcp_marks_read_only() {
+        let rmcp_tool = extension_tool_to_rmcp(&FakeBslTool);
+        let hint = rmcp_tool.annotations.and_then(|a| a.read_only_hint);
+        assert_eq!(hint, Some(true), "extension-tool должен нести readOnlyHint");
+    }
+
+    #[test]
+    fn core_tools_are_marked_read_only() {
+        let server = CodeIndexServer::with_repos(BTreeMap::new());
+        let tools = server.tool_router.list_all();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+            assert_eq!(hint, Some(true), "'{}' без readOnlyHint", tool.name);
+        }
     }
 
     #[test]
