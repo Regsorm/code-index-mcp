@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `query_call_sites` with only `callee` finds calls of platform methods that are kept out of the call graph (`ЗаписьЖурналаРегистрации`, `Сообщить`, `НачатьТранзакцию` and the rest of the ballast list): when the graph yields no candidates, they are taken from the `calls` table. Previously the answer was `files_candidates: 0` with no results although such calls exist in the code. On an "ERP Holding Management" dump, "`ЗаписьЖурналаРегистрации` inside a loop" now finds 23 call sites in the first 50 modules instead of none.
+- `query_call_sites` reports the full number of candidate modules in `files_candidates` and, when it exceeds the parse limit, `candidates_truncated: true` with a hint to narrow the query. Previously at most 50 candidates were selected, so `files_candidates` never exceeded 50 and the truncation flag and hint never appeared.
+
 ## [1.18.0] - 2026-11-26
 
 ### Added
