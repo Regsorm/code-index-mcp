@@ -125,53 +125,63 @@ fn procedures_of(
     }
 }
 
-/// Файлы-кандидаты по вызываемому: где вообще есть рёбра к этому имени.
-/// Именно здесь запрос сужается — иначе пришлось бы разбирать всю базу.
-///
-/// Путь берём соединением с `files`, а не «отрезанием» ключа вызывателя: у
-/// платформенных слоёв ключ синтетический (`form::…`, `event::…`), и
-/// отрезанная часть — не путь, а мусор. Такой «файл» не прочитался бы и просто
-/// съел бы место в потолке разбора, из-за чего часть настоящих модулей не
-/// проверялась бы.
+/// Модули с вызовом указанного имени по точному индексу `calls.callee`.
+/// Для каждого кандидата инструмент проверяет контекст вызова в исходнике.
 fn files_calling(
     storage: &code_index_core::storage::Storage,
     callee: &str,
     limit: usize,
-) -> Vec<String> {
-    let conn = storage.conn();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT f.path FROM proc_call_graph g \
-         JOIN files f ON f.path = substr(g.caller_proc_key, 1, instr(g.caller_proc_key, '::') - 1) \
-         WHERE g.callee_proc_name = ?1 AND g.caller_proc_key LIKE '%::%' \
-         ORDER BY f.path LIMIT ?2",
-    ) else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map(params![callee, limit as i64], |r| r.get::<_, String>(0));
-    match rows {
-        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
-        Err(_) => Vec::new(),
-    }
+) -> (Vec<String>, usize) {
+    paths_for_name(
+        storage,
+        "SELECT DISTINCT f.path FROM calls c JOIN files f ON f.id = c.file_id \
+         WHERE c.callee = ?1",
+        callee,
+        limit,
+    )
 }
 
-/// Файлы, где определена процедура с этим именем.
+/// Первые `limit` путей (по алфавиту) из запроса `paths_sql` с параметром `?1`
+/// и полное число найденных путей — по нему видно, что кандидатов больше
+/// потолка разбора.
+fn paths_for_name(
+    storage: &code_index_core::storage::Storage,
+    paths_sql: &str,
+    name: &str,
+    limit: usize,
+) -> (Vec<String>, usize) {
+    let sql = format!("SELECT path, COUNT(*) OVER () FROM ({paths_sql}) ORDER BY path LIMIT ?2");
+    let conn = storage.conn();
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return (Vec::new(), 0);
+    };
+    let rows = stmt.query_map(params![name, limit as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+    });
+    let mut paths = Vec::new();
+    let mut total = 0;
+    if let Ok(iter) = rows {
+        for (path, all) in iter.filter_map(|r| r.ok()) {
+            paths.push(path);
+            total = all;
+        }
+    }
+    (paths, total)
+}
+
+/// Файлы, где определена процедура с этим именем, и их полное число.
 fn files_defining(
     storage: &code_index_core::storage::Storage,
     name: &str,
     limit: usize,
-) -> Vec<String> {
-    let conn = storage.conn();
-    let Ok(mut stmt) = conn.prepare(
+) -> (Vec<String>, usize) {
+    paths_for_name(
+        storage,
         "SELECT DISTINCT f.path FROM functions fn JOIN files f ON f.id = fn.file_id \
-         WHERE fn.name = ?1 ORDER BY f.path LIMIT ?2",
-    ) else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map(params![name, limit as i64], |r| r.get::<_, String>(0));
-    match rows {
-        Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
-        Err(_) => Vec::new(),
-    }
+         WHERE fn.name = ?1",
+        name,
+        limit,
+    )
 }
 
 fn block_kind_name(kind: BslBlockKind) -> &'static str {
@@ -211,9 +221,10 @@ impl IndexTool for QueryCallSitesTool {
          СУЖЕНИЕ ОБЯЗАТЕЛЬНО: укажите хотя бы одно из callee (имя вызываемого), \
          caller (имя процедуры) или path (путь модуля) — без него инструмент \
          вернёт ошибку, потому что широкий запрос потребовал бы разобрать всю \
-         конфигурацию. Разбирается не больше 50 модулей за вызов; сколько \
-         разобрано и сколько было кандидатов — в полях files_scanned и \
-         files_limit. Выдача ограничена limit (по умолчанию 50, максимум 500), \
+         конфигурацию. Для запроса с одним callee модули выбираются по индексу \
+         вызовов. files_candidates — всего кандидатов, files_scanned — сколько \
+         разобрано, files_limit — потолок 50 модулей. При превышении потолка \
+         candidates_truncated=true. Выдача ограничена limit (по умолчанию 50, максимум 500), \
          при обрезке — truncated=true. For BSL/1C repositories only."
     }
 
@@ -274,12 +285,13 @@ impl IndexTool for QueryCallSitesTool {
                 Err(e) => return json!({ "error": format!("хранилище недоступно: {e}") }),
             };
 
-            // Кандидаты: файл, процедура-вызыватель или вызываемый.
-            let candidates: Vec<String> = match (path, caller, callee) {
-                (Some(p), _, _) => vec![p.to_string()],
+            // Кандидаты: файл, процедура-вызыватель или вызываемый — первые
+            // MAX_FILES_PER_CALL и полное их число.
+            let (candidates, candidates_total) = match (path, caller, callee) {
+                (Some(p), _, _) => (vec![p.to_string()], 1),
                 (None, Some(c), _) => files_defining(&storage, c, MAX_FILES_PER_CALL),
                 (None, None, Some(callee)) => files_calling(&storage, callee, MAX_FILES_PER_CALL),
-                _ => Vec::new(),
+                _ => (Vec::new(), 0),
             };
 
             let mut rows: Vec<Value> = Vec::new();
@@ -338,7 +350,7 @@ impl IndexTool for QueryCallSitesTool {
             let mut out = json!({
                 "calls": rows,
                 "count": rows.len(),
-                "files_candidates": candidates.len(),
+                "files_candidates": candidates_total,
                 "files_scanned": scanned,
                 "files_limit": MAX_FILES_PER_CALL,
                 "limit": limit,
@@ -346,7 +358,7 @@ impl IndexTool for QueryCallSitesTool {
             if truncated {
                 out["truncated"] = json!(true);
             }
-            if candidates.len() > MAX_FILES_PER_CALL {
+            if candidates_total > MAX_FILES_PER_CALL {
                 out["candidates_truncated"] = json!(true);
                 out["hint"] = json!(
                     "Кандидатов больше потолка разбора: сузьте запрос (например, добавьте path \
@@ -426,7 +438,7 @@ impl IndexTool for GetNodeStructureTool {
 
             let files = match explicit_path {
                 Some(p) => vec![p.to_string()],
-                None => files_defining(&storage, name, MAX_FILES_PER_CALL),
+                None => files_defining(&storage, name, MAX_FILES_PER_CALL).0,
             };
             let mut found: Option<(String, usize, usize, Arc<BslStructure>, &'static str)> = None;
             for file in &files {
@@ -662,16 +674,51 @@ mod tests {
         storage
     }
 
-    /// Сужение по вызываемому не должно подставлять синтетические ключи как пути.
+    /// Кандидаты определяются индексом вызовов исходного кода.
     #[test]
-    fn files_calling_skips_synthetic_keys() {
+    fn files_calling_uses_only_indexed_calls() {
         let tmp = TempDir::new().unwrap();
-        let storage = storage_with_file(&tmp, "base/Documents/X/Ext/ObjectModule.bsl");
-        let files = files_calling(&storage, "Вызываемая", 50);
+        let path = "base/Documents/X/Ext/ObjectModule.bsl";
+        let storage = storage_with_file(&tmp, path);
+        assert_eq!(files_calling(&storage, "Вызываемая", 50), (Vec::new(), 0));
+        storage
+            .conn()
+            .execute(
+                "INSERT INTO calls (file_id, caller, callee, line) \
+                 SELECT id, 'Тест', 'Вызываемая', 2 FROM files WHERE path = ?1",
+                params![path],
+            )
+            .unwrap();
+        let (files, total) = files_calling(&storage, "Вызываемая", 50);
         assert_eq!(
             files,
             vec!["base/Documents/X/Ext/ObjectModule.bsl".to_string()],
             "в кандидаты обязан попасть только настоящий модуль"
+        );
+        assert_eq!(total, 1, "синтетический ключ не считается кандидатом");
+    }
+
+    /// Метода платформы нет в графе (он в `PLATFORM_BALAST`), но вызов записан
+    /// в `calls` — кандидат обязан найтись оттуда.
+    #[test]
+    fn files_calling_finds_platform_method_without_graph_edges() {
+        let tmp = TempDir::new().unwrap();
+        let path = "base/Documents/X/Ext/ObjectModule.bsl";
+        let storage = storage_with_file(&tmp, path);
+        let conn = storage.conn();
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) \
+             SELECT id, 'Тест', 'ЗаписьЖурналаРегистрации', 2 FROM files WHERE path = ?1",
+            params![path],
+        )
+        .unwrap();
+        assert_eq!(
+            files_calling(&storage, "ЗаписьЖурналаРегистрации", 50),
+            (vec![path.to_string()], 1)
+        );
+        assert_eq!(
+            files_calling(&storage, "НетТакогоВызова", 50),
+            (Vec::new(), 0)
         );
     }
 
@@ -680,7 +727,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = "base/Documents/X/Ext/ObjectModule.bsl";
         let storage = storage_with_file(&tmp, path);
-        assert_eq!(files_defining(&storage, "Тест", 50), vec![path.to_string()]);
+        assert_eq!(
+            files_defining(&storage, "Тест", 50),
+            (vec![path.to_string()], 1)
+        );
         assert_eq!(procedure_range(&storage, path, "Тест"), Some((1, 3)));
         assert_eq!(procedure_range(&storage, path, "НетТакой"), None);
     }

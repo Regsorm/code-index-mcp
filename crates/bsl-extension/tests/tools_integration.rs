@@ -19,7 +19,8 @@ use bsl_extension::{
     tools::{
         FindDataPathTool, FindPathBslTool, GetDataLinksTool, GetDcsSchemaTool,
         GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
-        GetObjectStructureTool, GetRegisterWritersTool, PostingMapTool, SearchTermsTool,
+        GetObjectStructureTool, GetRegisterWritersTool, PostingMapTool, QueryCallSitesTool,
+        SearchTermsTool,
     },
 };
 use code_index_core::extension::{IndexTool, ToolContext};
@@ -1485,4 +1486,111 @@ async fn ordinary_procedure_has_no_form_bindings() {
     }
     let s = storage.get().await.unwrap();
     assert!(bsl_extension::form_bindings::form_bindings(&s, "ЗначениеРеквизита").is_empty());
+}
+
+// ── query_call_sites ──────────────────────────────────────────────────────
+
+/// Модули с вызовом метода платформы в цикле. Метод платформы в граф вызовов
+/// не попадает, поэтому рёбер `proc_call_graph` нет — только строки `calls`.
+async fn seed_platform_call_in_loop(storage: &Arc<StoragePool>, modules: usize) {
+    let s = storage.get().await.unwrap();
+    let content = "Процедура Тест()\n    Для Каждого Строка Из Таблица Цикл\n        \
+                   ЗаписьЖурналаРегистрации(\"Событие\");\n    КонецЦикла;\nКонецПроцедуры";
+    for i in 0..modules {
+        let path = format!("CommonModules/Модуль{i:03}/Ext/Module.bsl");
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'bsl')",
+            params![path],
+        )
+        .unwrap();
+        let file_id: i64 = conn
+            .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) \
+             VALUES (?1, 'Тест', 'ЗаписьЖурналаРегистрации', 3)",
+            params![file_id],
+        )
+        .unwrap();
+        s.upsert_file_content(file_id, content, 5 * 1024 * 1024)
+            .unwrap();
+    }
+}
+
+async fn run_query_call_sites(storage: &Arc<StoragePool>, args: Value) -> Value {
+    let ctx = ToolContext {
+        repo: REPO,
+        root_path: None,
+        language: Some("bsl"),
+        storage,
+    };
+    QueryCallSitesTool.execute(args, ctx).await
+}
+
+/// Вызов метода платформы в цикле находится по одному `callee`, без `path`.
+#[tokio::test]
+async fn query_call_sites_finds_platform_method_without_graph_edges() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 1).await;
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "in_loop": true}),
+    )
+    .await;
+    assert_eq!(res["files_candidates"], 1, "{res}");
+    assert_eq!(res["count"], 1, "{res}");
+    assert_eq!(res["calls"][0]["in_loop"], true, "{res}");
+    assert!(res.get("candidates_truncated").is_none(), "{res}");
+}
+
+#[tokio::test]
+async fn query_call_sites_finds_calls_in_modules_missing_from_partial_graph() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 2).await;
+    let first = "CommonModules/Модуль000/Ext/Module.bsl";
+    let second = "CommonModules/Модуль001/Ext/Module.bsl";
+    storage
+        .get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, call_type) \
+             VALUES (?1, ?2, 'ЗаписьЖурналаРегистрации', 'direct')",
+            params![REPO, format!("{first}::Тест")],
+        )
+        .unwrap();
+
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "in_loop": true}),
+    )
+    .await;
+    assert_eq!(res["files_candidates"], 2, "{res}");
+    assert_eq!(res["files_scanned"], 2, "{res}");
+    assert_eq!(res["count"], 2, "{res}");
+    assert_eq!(res["calls"][0]["path"], first, "{res}");
+    assert_eq!(res["calls"][1]["path"], second, "{res}");
+}
+
+/// Кандидатов больше потолка разбора — ответ обязан это сказать.
+#[tokio::test]
+async fn query_call_sites_reports_candidates_over_limit() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 60).await;
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "limit": 500}),
+    )
+    .await;
+    assert_eq!(
+        res["files_candidates"], 60,
+        "полное число кандидатов: {res}"
+    );
+    assert_eq!(res["files_scanned"], 50, "{res}");
+    assert_eq!(res["candidates_truncated"], true, "{res}");
+    assert!(res["hint"].is_string(), "{res}");
 }

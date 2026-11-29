@@ -11,6 +11,11 @@ Versioning — [SemVer](https://semver.org/).
 
 - Every tool in `tools/list` declares `readOnlyHint: true`: `serve` opens the index read-only. Clients that honour the hint run the calls of one model turn in parallel; in Claude Code four full searches over an "ERP Holding Management" dump (30k modules) take 9 s instead of 23 s. A hint already set on a tool is left unchanged.
 
+### Fixed
+
+- `query_call_sites` with only `callee` selects modules from the `calls` index and checks their context in the source code. This finds platform method calls such as `ЗаписьЖурналаРегистрации` and calls from modules omitted by a partial call graph. Reindexing is unnecessary.
+- `query_call_sites` reports the full number of candidate modules in `files_candidates` and, when it exceeds the parse limit, `candidates_truncated: true` with a hint to narrow the query. Previously at most 50 candidates were selected, so `files_candidates` never exceeded 50 and the truncation flag and hint never appeared.
+
 ## [1.18.0] - 2026-11-26
 
 ### Added
