@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A form named `Form` (the usual name in English configurations) no longer loses its module or appears twice. Its metadata file `Forms/Form.xml` was taken for the form description and produced a phantom form `Form.xml`, and the module `Forms/Form/Ext/Form/Module.bsl` found no owner: the search for the form folder stopped at the service folder `Ext/Form`. Without the module the form events were not bound to their handlers, and the handlers looked unused. On 1C:ERP WE ENG 2.5.18.69, 89 form modules are back in the module list and unresolved form event edges drop by 52 %. The index data version is raised to 8; reindexing is required.
+
 ## [1.19.2] - 2026-11-30
 
 ### Fixed
