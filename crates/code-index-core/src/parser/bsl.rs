@@ -62,29 +62,45 @@ fn find_child_by_kind<'a>(
 /// тот же `preprocessor`, но рядом с `annotation` ещё и `string(string_content)`
 /// с именем целевой процедуры. Возвращает (директива, тип_переопределения,
 /// цель_переопределения).
+///
+/// Перед методом может стоять несколько таких соседей: директива компиляции и
+/// аннотация расширения в любом порядке (`&НаКлиенте` + `&Перед("Х")`), а между
+/// ними и после них — комментарии (`&После("Х") // пометка`). Собираются все
+/// подряд идущие соседи-аннотации, комментарии пропускаются; директива — их тексты
+/// через пробел в порядке исходника, переопределение — по первой аннотации
+/// расширения среди них.
 fn extract_directive(
     node: tree_sitter::Node,
     source: &[u8],
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let prev = match node.prev_sibling() {
-        Some(p) if p.kind() == "preprocessor" => p,
-        _ => return (None, None, None),
-    };
+    let mut annotated: Vec<(tree_sitter::Node, tree_sitter::Node)> = Vec::new();
+    let mut cur = node.prev_sibling();
+    while let Some(prev) = cur {
+        match prev.kind() {
+            "line_comment" => {}
+            "preprocessor" => match find_child_by_kind(prev, "annotation") {
+                Some(annotation) => annotated.push((prev, annotation)),
+                None => break,
+            },
+            _ => break,
+        }
+        cur = prev.prev_sibling();
+    }
+    annotated.reverse();
 
-    let annotation = match find_child_by_kind(prev, "annotation") {
-        Some(a) => a,
-        None => return (None, None, None),
-    };
-
-    let directive = node_text(annotation, source).to_string();
-    if directive.is_empty() {
+    let texts: Vec<&str> = annotated
+        .iter()
+        .map(|(_, a)| node_text(*a, source))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if texts.is_empty() {
         return (None, None, None);
     }
+    let directive = texts.join(" ");
 
-    // Имя директивы без & и в нижнем регистре — для сопоставления с
+    // Имя аннотации без & и в нижнем регистре — для сопоставления с
     // русским/английским названием переопределения расширения.
-    let name_lower = directive.trim_start_matches('&').to_lowercase();
-    let override_type = match name_lower.as_str() {
+    let override_of = |text: &str| match text.trim_start_matches('&').to_lowercase().as_str() {
         "перед" | "before" => Some("Перед"),
         "после" | "after" => Some("После"),
         "вместо" | "around" => Some("Вместо"),
@@ -92,17 +108,17 @@ fn extract_directive(
         _ => None,
     };
 
-    match override_type {
-        Some(otype) => {
+    for (prev, annotation) in &annotated {
+        if let Some(otype) = override_of(node_text(*annotation, source)) {
             // Цель переопределения — string_content внутри string, лежащего
             // рядом с annotation в том же preprocessor.
-            let target = find_child_by_kind(prev, "string")
+            let target = find_child_by_kind(*prev, "string")
                 .and_then(|s| find_child_by_kind(s, "string_content"))
                 .map(|sc| node_text(sc, source).to_string());
-            (Some(directive), Some(otype.to_string()), target)
+            return (Some(directive), Some(otype.to_string()), target);
         }
-        None => (Some(directive), None, None),
     }
+    (Some(directive), None, None)
 }
 
 /// Контекст обхода AST BSL
@@ -1009,6 +1025,60 @@ mod tests {
         let f = &result.functions[0];
         assert_eq!(f.override_type.as_deref(), Some("Вместо"));
         assert_eq!(f.override_target.as_deref(), Some("ПолучитьДанные"));
+    }
+
+    #[test]
+    fn test_parse_bsl_adjacent_literals_keep_next_method() {
+        // `Формат(Ч, "" "ЧГ=")` в аргументах вызова: без нормализации процедура
+        // «растягивалась» до конца модуля и следующая пропадала из индекса.
+        let parser = BslParser::new();
+        let source = "&НаКлиенте\r\nПроцедура А()\r\n\tТ = Формат(1, \"\" \"ЧГ=\");\r\nКонецПроцедуры\r\n\r\n&НаКлиенте\r\nПроцедура Б()\r\n\tЛог();\r\nКонецПроцедуры";
+        let result = parser.parse(source, "Module.bsl").unwrap();
+        let spans: Vec<(&str, usize, usize)> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.line_start, f.line_end))
+            .collect();
+        assert_eq!(spans, [("А", 2, 4), ("Б", 7, 9)]);
+    }
+
+    #[test]
+    fn test_parse_bsl_directive_and_annotation_together() {
+        // Директива и аннотация в любом порядке, комментарий после аннотации:
+        // переопределение распознаётся, директива компиляции не теряется.
+        let parser = BslParser::new();
+        let cases = [
+            (
+                "&НаКлиенте\n&Перед(\"ПриОткрытии\")\nПроцедура Расш_ПриОткрытии(Отказ)\nКонецПроцедуры",
+                "Перед",
+                "ПриОткрытии",
+                "&НаКлиенте",
+            ),
+            (
+                "&Вместо(\"ПриЗаписи\")\n&НаСервере\nПроцедура Расш_ПриЗаписи(Отказ)\nКонецПроцедуры",
+                "Вместо",
+                "ПриЗаписи",
+                "&НаСервере",
+            ),
+            (
+                "&After(\"BeforeWrite\") //ET-786\nProcedure etgBeforeWrite(Cancel)\nEndProcedure",
+                "После",
+                "BeforeWrite",
+                "&After",
+            ),
+        ];
+        for (source, otype, target, directive) in cases {
+            let result = parser.parse(source, "test.bsl").unwrap();
+            assert_eq!(result.functions.len(), 1, "{source}");
+            let f = &result.functions[0];
+            assert_eq!(f.override_type.as_deref(), Some(otype), "{source}");
+            assert_eq!(f.override_target.as_deref(), Some(target), "{source}");
+            assert!(
+                f.docstring.as_deref().unwrap_or("").contains(directive),
+                "{source}: {:?}",
+                f.docstring
+            );
+        }
     }
 
     #[test]
