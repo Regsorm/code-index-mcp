@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Handlers the platform calls by name are aligned with the 8.3.24 syntax helper for object, manager, record set, value manager, command and form modules, in both the Russian and the English variant of the language. In an English configuration `get_callers` previously recognised none of them (`Posting`, `BeforeWrite`, `OnCreateAtServer` and others) and reported no callers. In a Russian configuration it missed, among others, `ПриКомпоновкеРезультата` in reports, `ОбработкаПолученияПредставления` and `ОбработкаПолученияПолейПредставления` in managers, and `ПослеЗаписиНаСервере`, `ПослеЗаписи` and `ОбработкаПроверкиЗаполненияНаСервере` in forms. The value manager table listed choice events instead of the constant events (`BeforeWrite`, `OnWrite`, `FillCheckProcessing`). Names absent from the syntax helper are removed — for example `ПослеЗаписи` in an object module and `ОбработкаВыбора` in a manager module — because a procedure with such a name was reported as a platform handler. Reindexing is unnecessary.
+- A command module from a Designer dump (`.../Commands/<command>/Ext/CommandModule.bsl`, `CommonCommands/<command>/Ext/CommandModule.bsl`) is recognised as a command module, and `ОбработкаКоманды` / `CommandProcessing` in it is a platform handler.
+- `posting_map` finds the posting handler of the English language variant (`Posting`) and builds the map from the call graph instead of the heuristic.
+- `#Вставка`/`#Удаление` markers in a `&ИзменениеИКонтроль` body are blanked before the module is parsed, as the `bsl-parse` method scanner already did. When the markers sat between the lines of a multi-line query text, the grammar broke the string literal: the query text turned into calls (`ЗНАЧЕНИЕ`, `ISNULL`), real calls after the string were lost, and in a module under `#Если … Тогда` the whole method disappeared. Code inside `#Удаление` blocks no longer yields calls. Affected extension modules need reindexing (`index --force`).
+
 ## [1.19.0] - 2026-11-29
 
 ### Added

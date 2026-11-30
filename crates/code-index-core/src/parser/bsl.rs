@@ -406,7 +406,11 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     // смещения узлов совпадают с оригиналом — тексты узлов ниже читаем из
     // ОРИГИНАЛЬНОГО source, а не из нормализованной копии. Без этой нормализации
     // имена рвутся (например, «СчётаУчёта» → «Сч») и часть объявлений теряется.
-    let for_parser = bsl_parse::normalize_for_parser(source);
+    // До нормализации затираются маркеры `#Вставка`/`#Удаление` и удаляемые строки
+    // (с сохранением позиций), как в сканере методов `bsl-parse`: грамматика их не
+    // знает, и маркер внутри многострочной строки под `#Если` ронял разбор модуля целиком.
+    let stripped = bsl_parse::strip_extension_directives(source);
+    let for_parser = bsl_parse::normalize_for_parser(&stripped);
 
     let tree = match ts_parser.parse(for_parser.as_ref(), None) {
         Some(t) => t,
@@ -539,7 +543,8 @@ pub fn parse_structure(source: &str) -> BslStructure {
     }
     #[allow(deprecated)]
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
-    let for_parser = bsl_parse::normalize_for_parser(source);
+    let stripped = bsl_parse::strip_extension_directives(source);
+    let for_parser = bsl_parse::normalize_for_parser(&stripped);
     let Some(tree) = ts_parser.parse(for_parser.as_ref(), None) else {
         return BslStructure::default();
     };
@@ -1048,6 +1053,44 @@ mod tests {
             result.functions
         );
         assert_eq!(result.functions[0].name, "СчётаУчёта");
+    }
+
+    #[test]
+    fn test_extension_markers_inside_multiline_string() {
+        // В теле `&ИзменениеИКонтроль` маркеры `#Удаление`/`#Вставка` стоят и между
+        // строками многострочного текста запроса — платформа это допускает. Без
+        // затирания маркеров грамматика рвала строковый литерал: текст запроса шёл
+        // в вызовы (`ЗНАЧЕНИЕ`, `О`), а под `#Если` терялся весь метод.
+        let parser = BslParser::new();
+        let method = [
+            "&ИзменениеИКонтроль(\"ТекстЗапроса\")",
+            "Функция Расш_ТекстЗапроса()",
+            "\tТекст = \"",
+            "\t|ВЫБРАТЬ",
+            "\t#Удаление",
+            "\t|\tЛОЖЬ КАК Флаг,",
+            "\t#КонецУдаления",
+            "\t#Вставка",
+            "\t|\t\tКОГДА Т.Вид = \"\"О\"\"",
+            "\t| \t\t\tИЛИ НЕ(&Элемент = НЕОПРЕДЕЛЕНО ИЛИ &Элемент = ЗНАЧЕНИЕ(Справочник.Элементы.ПустаяСсылка))",
+            "\t#КонецВставки",
+            "\t|\";",
+            "\tПосле();",
+            "\tВозврат Текст;",
+            "КонецФункции",
+        ];
+        let plain = method.join("\r\n");
+        let wrapped = format!("#Если Сервер Тогда\r\n{plain}\r\n#КонецЕсли");
+        for source in [plain.as_str(), wrapped.as_str()] {
+            let result = parser.parse(source, "ManagerModule.bsl").unwrap();
+            assert_eq!(result.functions.len(), 1, "метод потерян: {source}");
+            assert_eq!(
+                result.functions[0].override_type.as_deref(),
+                Some("ИзменениеИКонтроль")
+            );
+            let callees: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+            assert_eq!(callees, ["После"], "текст запроса разобран как код");
+        }
     }
 
     #[test]

@@ -67,7 +67,11 @@ const CAP_CALL_ROWS: i64 = 20_000;
 const DEFAULT_DEPTH: i64 = 3;
 const MAX_DEPTH: i64 = 6;
 /// Имя обработчика проведения, который пробуем как точку входа первым.
-const POSTING_HANDLER: &str = "ОбработкаПроведения";
+/// Обработчик проведения в русском и английском вариантах встроенного языка.
+const POSTING_HANDLERS: &[&str] = &["ОбработкаПроведения", "Posting"];
+
+/// Для текста предупреждений.
+const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting";
 /// Члены вызова, которыми движение записывается в набор (в нижнем регистре:
 /// сравнение регистронезависимое — в BSL регистр не различается).
 const WRITE_MEMBERS: [&str; 2] = ["добавить", "записать"];
@@ -469,8 +473,10 @@ fn resolve_entry_point(
         return Ok(None);
     }
     for (_, path) in &modules {
-        if let Some(name) = find_proc(conn, path, POSTING_HANDLER)? {
-            return Ok(Some(format!("{}::{}", path, name)));
+        for handler in POSTING_HANDLERS {
+            if let Some(name) = find_proc(conn, path, handler)? {
+                return Ok(Some(format!("{}::{}", path, name)));
+            }
         }
     }
     for (module_type, path) in &modules {
@@ -505,7 +511,7 @@ fn find_proc(
 fn find_proc_like(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE fl.path = ?1 AND f.name LIKE '%Проведен%' ORDER BY f.line_start LIMIT 1",
+         WHERE fl.path = ?1 AND (f.name LIKE '%Проведен%' OR f.name LIKE '%Posting%')          ORDER BY f.line_start LIMIT 1",
         params![path],
         |r| r.get::<_, String>(0),
     )
@@ -1227,6 +1233,27 @@ mod tests {
         let mentions = build_mentions(conn, DOC, &reach, true, false, CAP_MENTIONS).unwrap();
         let silent = registers_without_code(&declared, &writes.rows, &mentions.rows);
         assert_eq!(silent, vec![REG_ACC_SILENT.to_string()]);
+    }
+
+    #[test]
+    fn english_posting_handler_is_the_entry_point() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        // Английский вариант встроенного языка: обработчик проведения — `Posting`.
+        conn.execute(
+            "UPDATE functions SET name = 'Posting' WHERE name = 'ОбработкаПроведения'",
+            [],
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let entry = resolve_entry_point(conn, DOC, &mut warnings).unwrap();
+        assert_eq!(
+            entry.as_deref(),
+            Some(format!("{}::Posting", OBJ_MODULE).as_str()),
+            "Posting — точка входа, как ОбработкаПроведения: {:?}",
+            warnings
+        );
     }
 
     #[test]
