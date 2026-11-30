@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_function` and `get_class` with a name in a different case find every definition. The case-insensitive fallback took the first hundred results of a prefix full-text search over all columns and only then compared the name: for a common name the hundred was filled by neighbours with the same beginning and by bodies that call it, and some definitions were silently lost (`отключить` — 7 of 19 on ERP Holding Management 3.3.4.7). Candidates are now searched in the name column only, without a limit.
+- `find_symbol` without an exact match searches functions and classes case-insensitively, as the empty-result hint promises: `messageToUser` finds `MessageToUser`.
+
 ## [1.19.2] - 2026-11-30
 
 ### Fixed
