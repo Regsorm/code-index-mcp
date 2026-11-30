@@ -529,7 +529,7 @@ pub fn run_incremental_extras(
                     dump_info_areas.push(ar);
                 }
             }
-        } else if fname == "Form.xml" {
+        } else if is_form_content_xml(p) {
             form_xmls.push(p);
         } else if ext == "xml"
             && p.parent()

@@ -169,7 +169,7 @@ impl RepoScan {
             }
 
             match name {
-                "Form.xml" => scan.form_xmls.push(path.clone()),
+                "Form.xml" if is_form_content_xml(path) => scan.form_xmls.push(path.clone()),
                 "Rights.xml" => scan.rights_files.push(path.clone()),
                 "Content.xml" if is_exchange_content(path, &scan.sub_root_set) => {
                     scan.exchange_content.push(path.clone())
@@ -221,6 +221,20 @@ impl RepoScan {
         list.iter()
             .filter(move |p| self.sub_root_of(p) == Some(sub_root))
     }
+}
+
+/// Описание управляемой формы: `.../Forms/<Имя>/Ext/Form.xml` или
+/// `CommonForms/<Имя>/Ext/Form.xml`. Форма с именем `Form` (обычное имя в
+/// английских конфигурациях) даёт ещё и файл метаданных `.../Forms/Form.xml`
+/// рядом с папкой формы — это не описание формы.
+pub(crate) fn is_form_content_xml(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("Form.xml")
+        && !matches!(
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Forms" | "CommonForms")
+        )
 }
 
 /// `.../ExchangePlans/<Имя>/Ext/Content.xml` внутри области выгрузки.
