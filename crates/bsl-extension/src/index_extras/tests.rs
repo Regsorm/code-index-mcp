@@ -3227,6 +3227,20 @@ fn resolves_callee_keys_local_unique_export_and_null() {
 }
 
 #[test]
+fn metadata_collections_have_english_pairs() {
+    // Каждой русской коллекции — английская: список делится пополам.
+    let ru = METADATA_COLLECTIONS
+        .iter()
+        .filter(|c| !c.is_ascii())
+        .count();
+    let en = METADATA_COLLECTIONS.iter().filter(|c| c.is_ascii()).count();
+    assert_eq!(ru, en, "у каждой коллекции метаданных две формы");
+    for c in ["FilterCriteria", "DefinedTypes"] {
+        assert!(METADATA_COLLECTIONS.contains(&c), "{c}");
+    }
+}
+
+#[test]
 fn prunes_platform_balast_keeps_real_and_resolved() {
     // Этап 4e-prune: балластное ребро (callee_proc_key NULL) удаляется;
     // реальное локальное ребро остаётся; имя из списка балласта, которое
@@ -6344,6 +6358,125 @@ fn form_call_not_bound_for_common_module_variable() {
         bound_to(st.conn(), &caller, "МодульОбмена.Отправить", &target),
         1,
         "общего модуля «Обмена» нет — привязка остаётся"
+    );
+}
+
+#[test]
+fn form_call_filters_understand_english_variant() {
+    // Английский вариант языка: `&AtClient` и `Module<Имя>` — те же исключения,
+    // что `&НаКлиенте` и `Модуль<Имя>`. `&AtClientAtServerNoContext` привязывается.
+    // `Export` разборщик записывает в `args` как ` Экспорт` — так и в фикстуре.
+    const CM_CLIENT: &str = "CommonModules/MessagesClient/Ext/Module.bsl";
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    {
+        let conn = st.conn();
+        let obj = ensure_file(conn, TEST_OBJ);
+        let form = ensure_file(conn, TEST_FORM);
+        let cm = ensure_file(conn, CM_CLIENT);
+        set_func(conn, obj, "Send", "() Экспорт");
+        set_func(conn, cm, "Send", "() Экспорт");
+        set_func_doc(conn, form, "OnClient", "()", "procedure &AtClient");
+        set_func_doc(
+            conn,
+            form,
+            "Anywhere",
+            "()",
+            "procedure &AtClientAtServerNoContext",
+        );
+        set_calls(
+            conn,
+            form,
+            &[
+                ("OnClient", "ClientContext.Send"),
+                ("Anywhere", "ReportObject.Send"),
+                ("OnCreateAtServer", "ModuleMessagesClient.Send"),
+                ("OnCreateAtServer", "ModuleExchange.Send"),
+            ],
+        );
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+
+    let target = format!("{TEST_OBJ}::Send");
+    let b = |proc_name: &str, callee: &str| -> i64 {
+        bound_to(
+            st.conn(),
+            &format!("{TEST_FORM}::{proc_name}"),
+            callee,
+            &target,
+        )
+    };
+    assert_eq!(
+        b("OnClient", "ClientContext.Send"),
+        0,
+        "вызов из &AtClient не привязан"
+    );
+    assert_eq!(
+        b("Anywhere", "ReportObject.Send"),
+        1,
+        "&AtClientAtServerNoContext привязан"
+    );
+    assert_eq!(
+        b("OnCreateAtServer", "ModuleMessagesClient.Send"),
+        0,
+        "общий модуль в переменной Module<Имя> — не модуль объекта"
+    );
+    assert_eq!(
+        b("OnCreateAtServer", "ModuleExchange.Send"),
+        1,
+        "общего модуля «Exchange» нет — привязка остаётся"
+    );
+}
+
+#[test]
+fn prunes_english_platform_balast_with_the_same_guards() {
+    // Английские пары балласта удаляются так же, как русские, и под теми же
+    // защитами: экспортное в конфигурации имя (`Find`) не трогается. `Export` разборщик
+    // записывает в `args` как ` Экспорт` — так и в фикстуре.
+    let tmp = TempDir::new().unwrap();
+    let st = fresh_storage(&tmp);
+    let conn = st.conn();
+    let p1 = "Documents/Sales/Ext/ObjectModule.bsl";
+    let util = "CommonModules/Util/Ext/Module.bsl";
+    let f1 = ensure_file(conn, p1);
+    let fu = ensure_file(conn, util);
+    set_func(conn, f1, "Posting", "()");
+    set_func(conn, fu, "Find", "() Экспорт");
+    set_calls(
+        conn,
+        f1,
+        &[
+            ("Posting", "Add"),
+            ("Posting", "BeginTransaction"),
+            ("Posting", "CallbackDescription"),
+            ("Posting", "NotifyDescription"),
+            ("Posting", "Find"),
+        ],
+    );
+    build_call_graph(conn).unwrap();
+    let exists = |callee: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM proc_call_graph \
+             WHERE call_type='direct' AND caller_proc_key=?1 AND callee_proc_name=?2",
+            params![format!("{p1}::Posting"), callee],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for balast in [
+        "Add",
+        "BeginTransaction",
+        "CallbackDescription",
+        "NotifyDescription",
+    ] {
+        assert_eq!(exists(balast), 0, "{balast}: балласт удаляется");
+    }
+    assert_eq!(
+        exists("Find"),
+        1,
+        "экспортное в конфигурации имя сохраняется"
     );
 }
 

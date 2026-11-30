@@ -154,6 +154,7 @@ pub fn form_event_to_russian(event: &str) -> &str {
         "ActivationProcessing" => "ОбработкаАктивизации",
         "OnChangeAreaContent" => "ПриИзмененииСодержимогоОбласти",
         "OnPeriodOutput" => "ПриВыводеПериода",
+        "OnIntervalEditEnd" => "ПриОкончанииРедактированияИнтервала",
         "OnActivateDate" => "ПриАктивизацииДаты",
         "OnCurrentParentChange" => "ПриСменеТекущегоРодителя",
         "OnCurrentRepresentationPeriodChange" => "ПриСменеТекущегоПериодаОтображения",

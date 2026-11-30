@@ -110,7 +110,13 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Справочники",
         en_singular: "Catalog",
         en_plural: "Catalogs",
-        reftypes: &["СправочникСсылка", "СправочникОбъект", "СправочникМенеджер"],
+        reftypes: &[
+            "СправочникСсылка",
+            "СправочникОбъект",
+            "СправочникМенеджер",
+            "СправочникСписок",
+            "СправочникВыборка",
+        ],
     },
     MetaForm {
         canonical: "Document",
@@ -118,7 +124,13 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Документы",
         en_singular: "Document",
         en_plural: "Documents",
-        reftypes: &["ДокументСсылка", "ДокументОбъект", "ДокументМенеджер"],
+        reftypes: &[
+            "ДокументСсылка",
+            "ДокументОбъект",
+            "ДокументМенеджер",
+            "ДокументСписок",
+            "ДокументВыборка",
+        ],
     },
     MetaForm {
         canonical: "Enum",
@@ -126,7 +138,11 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Перечисления",
         en_singular: "Enum",
         en_plural: "Enums",
-        reftypes: &["ПеречислениеСсылка", "ПеречислениеМенеджер"],
+        reftypes: &[
+            "ПеречислениеСсылка",
+            "ПеречислениеМенеджер",
+            "ПеречислениеСписок",
+        ],
     },
     MetaForm {
         canonical: "InformationRegister",
@@ -139,6 +155,8 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрСведенийКлючЗаписи",
             "РегистрСведенийМенеджер",
             "РегистрСведенийНаборЗаписей",
+            "РегистрСведенийСписок",
+            "РегистрСведенийВыборка",
         ],
     },
     MetaForm {
@@ -152,6 +170,8 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрНакопленияКлючЗаписи",
             "РегистрНакопленияМенеджер",
             "РегистрНакопленияНаборЗаписей",
+            "РегистрНакопленияСписок",
+            "РегистрНакопленияВыборка",
         ],
     },
     MetaForm {
@@ -165,6 +185,8 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрБухгалтерииКлючЗаписи",
             "РегистрБухгалтерииМенеджер",
             "РегистрБухгалтерииНаборЗаписей",
+            "РегистрБухгалтерииСписок",
+            "РегистрБухгалтерииВыборка",
         ],
     },
     MetaForm {
@@ -178,6 +200,8 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрРасчетаКлючЗаписи",
             "РегистрРасчетаМенеджер",
             "РегистрРасчетаНаборЗаписей",
+            "РегистрРасчетаСписок",
+            "РегистрРасчетаВыборка",
         ],
     },
     MetaForm {
@@ -190,6 +214,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовХарактеристикСсылка",
             "ПланВидовХарактеристикОбъект",
             "ПланВидовХарактеристикМенеджер",
+            "ПланВидовХарактеристикСписок",
+            "ПланВидовХарактеристикВыборка",
         ],
     },
     MetaForm {
@@ -198,7 +224,13 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "ПланыСчетов",
         en_singular: "ChartOfAccounts",
         en_plural: "ChartsOfAccounts",
-        reftypes: &["ПланСчетовСсылка", "ПланСчетовОбъект", "ПланСчетовМенеджер"],
+        reftypes: &[
+            "ПланСчетовСсылка",
+            "ПланСчетовОбъект",
+            "ПланСчетовМенеджер",
+            "ПланСчетовСписок",
+            "ПланСчетовВыборка",
+        ],
     },
     MetaForm {
         canonical: "ChartOfCalculationTypes",
@@ -210,6 +242,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовРасчетаСсылка",
             "ПланВидовРасчетаОбъект",
             "ПланВидовРасчетаМенеджер",
+            "ПланВидовРасчетаСписок",
+            "ПланВидовРасчетаВыборка",
         ],
     },
     MetaForm {
@@ -218,7 +252,13 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "ПланыОбмена",
         en_singular: "ExchangePlan",
         en_plural: "ExchangePlans",
-        reftypes: &["ПланОбменаСсылка", "ПланОбменаОбъект", "ПланОбменаМенеджер"],
+        reftypes: &[
+            "ПланОбменаСсылка",
+            "ПланОбменаОбъект",
+            "ПланОбменаМенеджер",
+            "ПланОбменаСписок",
+            "ПланОбменаВыборка",
+        ],
     },
     MetaForm {
         canonical: "BusinessProcess",
@@ -230,6 +270,8 @@ const META_FORMS: &[MetaForm] = &[
             "БизнесПроцессСсылка",
             "БизнесПроцессОбъект",
             "БизнесПроцессМенеджер",
+            "БизнесПроцессСписок",
+            "БизнесПроцессВыборка",
         ],
     },
     MetaForm {
@@ -238,7 +280,13 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Задачи",
         en_singular: "Task",
         en_plural: "Tasks",
-        reftypes: &["ЗадачаСсылка", "ЗадачаОбъект", "ЗадачаМенеджер"],
+        reftypes: &[
+            "ЗадачаСсылка",
+            "ЗадачаОбъект",
+            "ЗадачаМенеджер",
+            "ЗадачаСписок",
+            "ЗадачаВыборка",
+        ],
     },
     MetaForm {
         canonical: "Report",
@@ -246,7 +294,7 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Отчеты",
         en_singular: "Report",
         en_plural: "Reports",
-        reftypes: &[],
+        reftypes: &["ОтчетОбъект", "ОтчетМенеджер"],
     },
     MetaForm {
         canonical: "DataProcessor",
@@ -254,7 +302,7 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Обработки",
         en_singular: "DataProcessor",
         en_plural: "DataProcessors",
-        reftypes: &[],
+        reftypes: &["ОбработкаОбъект", "ОбработкаМенеджер"],
     },
     MetaForm {
         canonical: "Constant",
@@ -262,7 +310,7 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Константы",
         en_singular: "Constant",
         en_plural: "Constants",
-        reftypes: &[],
+        reftypes: &["КонстантаМенеджер"],
     },
     MetaForm {
         canonical: "DocumentJournal",
@@ -270,7 +318,11 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "ЖурналыДокументов",
         en_singular: "DocumentJournal",
         en_plural: "DocumentJournals",
-        reftypes: &["ЖурналДокументовМенеджер", "ЖурналДокументовСписок"],
+        reftypes: &[
+            "ЖурналДокументовМенеджер",
+            "ЖурналДокументовСписок",
+            "ЖурналДокументовВыборка",
+        ],
     },
     MetaForm {
         canonical: "Sequence",
@@ -1368,6 +1420,37 @@ mod tests {
             r,
             vec![("Catalog.Контрагенты".to_string(), None, "ref_type")]
         );
+    }
+
+    /// Русские типы по синтакс-помощнику: `…Список`, `…Выборка`, объект и менеджер
+    /// отчёта и обработки, менеджер константы — как их английские пары.
+    #[test]
+    fn ref_type_ru_full_set_from_syntax_helper() {
+        for (src, expected) in [
+            (
+                "Т = Тип(\"ОбработкаОбъект.Загрузка\");",
+                "DataProcessor.Загрузка",
+            ),
+            ("Т = Тип(\"ОтчетМенеджер.Продажи\");", "Report.Продажи"),
+            (
+                "Т = Тип(\"КонстантаМенеджер.ВалютаУчета\");",
+                "Constant.ВалютаУчета",
+            ),
+            (
+                "Т = Тип(\"СправочникВыборка.Контрагенты\");",
+                "Catalog.Контрагенты",
+            ),
+            (
+                "Т = Тип(\"РегистрСведенийСписок.Цены\");",
+                "InformationRegister.Цены",
+            ),
+        ] {
+            assert_eq!(
+                kinds(src),
+                vec![(expected.to_string(), None, "ref_type")],
+                "{src}"
+            );
+        }
     }
 
     #[test]

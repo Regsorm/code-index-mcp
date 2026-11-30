@@ -7,6 +7,14 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The call graph ballast (`PLATFORM_BALAST`) knows the English variant of the language: `FillPropertyValues`, `BeginTransaction`, `Add`, `Count`, `Structure` and other counterparts of the Russian names from the 8.3.24 syntax helper; for `ОписаниеОповещения` and `ВыполнитьОбработкуОповещения` both platform spellings. The guards are unchanged: a name exported in the configuration and a resolved edge are not removed. Unresolved edges of an English configuration drop by 91 %. Reindexing is required.
+- The "call from a form → the form's object module" rule does not bind calls from `&AtClient` procedures or through a `Module<Name>` variable of a common module, as it already did not for `&НаКлиенте` and `Модуль<Имя>`.
+- The metadata collection list gains the English `FilterCriteria` and `DefinedTypes`: every Russian collection now has its counterpart.
+- Russian reference types in string literals are completed from the syntax helper: `…Список` and `…Выборка` for catalogs, documents, registers, charts, business processes and tasks, `ОтчетОбъект`, `ОтчетМенеджер`, `ОбработкаОбъект`, `ОбработкаМенеджер`, `КонстантаМенеджер`. The English forms were already recognised.
+- The form event `OnIntervalEditEnd` (Gantt chart field) maps to its Russian name `ПриОкончанииРедактированияИнтервала`.
+
 ## [1.19.1] - 2026-11-30
 
 ### Fixed

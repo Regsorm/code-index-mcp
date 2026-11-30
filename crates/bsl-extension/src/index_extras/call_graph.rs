@@ -1111,6 +1111,82 @@ pub(crate) const PLATFORM_BALAST: &[&str] = &[
     "Соответствие",
     "ТаблицаЗначений",
     "СписокЗначений",
+    // английский вариант языка: пары к именам выше по синтакс-помощнику 8.3.24
+    // (`ОписаниеОповещения` / `ВыполнитьОбработкуОповещения` — оба написания платформы:
+    // `CallbackDescription` / `RunCallback` и прежние `NotifyDescription` /
+    // `ExecuteNotifyProcessing`)
+    "Insert",
+    "Add",
+    "Count",
+    "Find",
+    "Select",
+    "Next",
+    "Get",
+    "Unload",
+    "UnloadColumn",
+    "Write",
+    "FindRows",
+    "Clear",
+    "Delete",
+    "Close",
+    "GetObject",
+    "Read",
+    "Set",
+    "GetItems",
+    "FindByID",
+    "Property",
+    "Metadata",
+    "FullName",
+    "UUID",
+    "EmptyRef",
+    "CreateRecordSet",
+    "ValueIsFilled",
+    "NStr",
+    "Type",
+    "TypeOf",
+    "Execute",
+    "StrReplace",
+    "StrTemplate",
+    "SubstituteParametersToString",
+    "String",
+    "TrimAll",
+    "StrConcat",
+    "StrFind",
+    "StrLen",
+    "Left",
+    "Mid",
+    "Right",
+    "Format",
+    "CurrentSessionDate",
+    "PredefinedValue",
+    "OpenForm",
+    "Message",
+    "SetPrivilegedMode",
+    "GetFunctionalOption",
+    "WriteLogEvent",
+    "BeginTransaction",
+    "CommitTransaction",
+    "RollbackTransaction",
+    "ClearMessages",
+    "ErrorInfo",
+    "DetailErrorDescription",
+    "PutToTempStorage",
+    "GetFromTempStorage",
+    "RunCallback",
+    "ExecuteNotifyProcessing",
+    "CommonModule",
+    "FillPropertyValues",
+    "SetParameter",
+    "CallbackDescription",
+    "NotifyDescription",
+    "TypeDescription",
+    "IsBlankString",
+    "Structure",
+    "Array",
+    "Query",
+    "Map",
+    "ValueTable",
+    "ValueList",
 ];
 
 /// Регистронезависимый резолв адресов — для BSL, где регистр имени не значим.
@@ -1456,6 +1532,8 @@ pub(crate) const METADATA_COLLECTIONS: &[&str] = &[
     "ExchangePlans",
     "Constants",
     "Sequences",
+    "FilterCriteria",
+    "DefinedTypes",
 ];
 
 /// Построить temp-таблицу `tmp_pcg_mmeth` экспортных методов менеджер-модулей:
@@ -1581,8 +1659,8 @@ pub(crate) fn form_owner_object_module_candidates(path: &str) -> Vec<String> {
 /// поэтому одноточечный вызов из модуля формы, чьё имя метода экспортно в
 /// модуле объекта этой формы, привязывается туда. Замер на типовой торговой
 /// конфигурации: 501 такой вызов, 91 % подтверждён по присваиванию переменной.
-/// Не привязываются: вызовы из процедур с директивой `&НаКлиенте` и вызовы через
-/// переменную `Модуль<Имя>`, если общий модуль `<Имя>` существует. Замер на
+/// Не привязываются: вызовы из процедур с директивой `&НаКлиенте` (`&AtClient`) и вызовы
+/// через переменную `Модуль<Имя>` (`Module<Имя>`), если общий модуль `<Имя>` существует. Замер на
 /// бухгалтерии (выгрузки EDT и Конфигуратора): из 2830 связей правила оба
 /// исключения убирают 60 ложных, верных — ни одной.
 /// Правило идёт после (в) и (г), до отсева. Транзакцией не управляет.
@@ -1639,7 +1717,8 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
     // Клиентские процедуры форм области. Из процедуры `&НаКлиенте` модуль объекта
     // недоступен — в переменной там клиентская форма или общий модуль, привязывать
     // такой вызов к модулю объекта нельзя. Директиву разборщик кладёт в
-    // `functions.docstring` («procedure &НаКлиенте export»); пробелы вокруг образца
+    // `functions.docstring` («procedure &НаКлиенте export», в английском варианте —
+    // «procedure &AtClient»); пробелы вокруг образца
     // отсекают `&НаКлиентеНаСервереБезКонтекста`. Собираем только по формам из
     // tmp_pcg_formobj: на точечном обновлении это формы пакета.
     conn.execute_batch(
@@ -1650,7 +1729,8 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
            FROM tmp_pcg_formobj m
            JOIN files f ON f.path = m.form_path
            JOIN functions fn ON fn.file_id = f.id
-           WHERE (' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &НаКлиенте %';",
+           WHERE (' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &НаКлиенте %'
+              OR (' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &AtClient %';",
     )?;
 
     // Квалификатор вызова не должен быть ни именем общего модуля (его резолвит
@@ -1688,7 +1768,7 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
            AND {first} NOT IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL) \
            AND {first} NOT IN ({colls}) \
            AND {edges}.caller_proc_key NOT IN (SELECT k FROM tmp_pcg_formclient) \
-           AND NOT ({first} LIKE 'Модуль%' AND substr({first}, 7) IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL)) \
+           AND NOT (({first} LIKE 'Модуль%' OR {first} LIKE 'Module%') AND substr({first}, 7) IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL)) \
            AND {exists}"
     );
     sql.push_str(scope.clause());
