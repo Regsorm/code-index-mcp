@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-11-30
+
 ### Fixed
 
 - Handlers the platform calls by name are aligned with the 8.3.24 syntax helper for object, manager, record set, value manager, command and form modules, in both the Russian and the English variant of the language. In an English configuration `get_callers` previously recognised none of them (`Posting`, `BeforeWrite`, `OnCreateAtServer` and others) and reported no callers. In a Russian configuration it missed, among others, `ПриКомпоновкеРезультата` in reports, `ОбработкаПолученияПредставления` and `ОбработкаПолученияПолейПредставления` in managers, and `ПослеЗаписиНаСервере`, `ПослеЗаписи` and `ОбработкаПроверкиЗаполненияНаСервере` in forms. The value manager table listed choice events instead of the constant events (`BeforeWrite`, `OnWrite`, `FillCheckProcessing`). Names absent from the syntax helper are removed — for example `ПослеЗаписи` in an object module and `ОбработкаВыбора` in a manager module — because a procedure with such a name was reported as a platform handler. Reindexing is unnecessary.
