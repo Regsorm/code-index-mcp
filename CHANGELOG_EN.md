@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Adjacent string literals (`Формат(Ч, "" "ЧГ=")`) no longer break module parsing. 1C concatenates literals placed next to each other, but the grammar has no rule for it: inside call arguments a procedure "stretched" over the following declarations and they disappeared from the index. Normalisation before parsing replaces the space between the literals with `+`; the text length is unchanged. On ERP Holding Management 3.3.4.7, 9 procedures of one form module are back in the index.
+- A compile directive and an extension annotation before a method are collected together, in any order and across comments. Previously only the nearest sibling counted: with `&НаКлиенте` + `&Перед("…")` the directive was lost, an annotation followed by a directive or by a comment on the same line was not recognised as an override, and a directive above a comment block did not reach the procedure description. Reindexing is required.
+
 ## [1.19.1] - 2026-11-30
 
 ### Fixed
