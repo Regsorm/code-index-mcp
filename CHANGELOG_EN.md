@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.2] - 2026-11-30
+
 ### Fixed
 
 - Adjacent string literals (`Формат(Ч, "" "ЧГ=")`) no longer break module parsing. 1C concatenates literals placed next to each other, but the grammar has no rule for it: inside call arguments a procedure "stretched" over the following declarations and they disappeared from the index. Normalisation before parsing replaces the space between the literals with `+`; the text length is unchanged. On ERP Holding Management 3.3.4.7, 9 procedures of one form module are back in the index.
