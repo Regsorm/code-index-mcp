@@ -2089,6 +2089,37 @@ pub async fn find_symbol(
     };
     match found {
         Ok(mut r) => {
+            // Точное совпадение пусто → регистронезависимый поиск функций и
+            // классов, как у get_function/get_class: подсказка при пустом ответе
+            // обещает, что регистр игнорируется, а точный поиск побайтовый.
+            if r.functions.is_empty()
+                && r.classes.is_empty()
+                && r.variables.is_empty()
+                && r.imports.is_empty()
+            {
+                let in_language = |file_id: i64| {
+                    language.as_deref().is_none_or(|lang| {
+                        storage
+                            .conn()
+                            .query_row(
+                                "SELECT language FROM files WHERE id = ?1",
+                                [file_id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .is_ok_and(|l| l == lang)
+                    })
+                };
+                if let Ok(ci) = storage.get_function_by_name_ci(&name) {
+                    r.functions = ci.into_iter().filter(|f| in_language(f.file_id)).collect();
+                }
+                if let Ok(ci) = storage.get_class_by_name_ci(&name) {
+                    r.classes = ci.into_iter().filter(|c| in_language(c.file_id)).collect();
+                }
+                if let Some(limit) = search_limit {
+                    r.functions.truncate(limit);
+                    r.classes.truncate(limit);
+                }
+            }
             if let Some(ref g) = path_glob {
                 let matcher = match build_path_matcher(g) {
                     Ok(m) => m,
