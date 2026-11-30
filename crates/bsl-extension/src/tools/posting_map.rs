@@ -66,15 +66,22 @@ const CAP_CALL_ROWS: i64 = 20_000;
 /// Глубина обхода графа вызовов по умолчанию и её максимум.
 const DEFAULT_DEPTH: i64 = 3;
 const MAX_DEPTH: i64 = 6;
-/// Имя обработчика проведения, который пробуем как точку входа первым.
 /// Обработчик проведения в русском и английском вариантах встроенного языка.
 const POSTING_HANDLERS: &[&str] = &["ОбработкаПроведения", "Posting"];
 
 /// Для текста предупреждений.
 const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting";
-/// Члены вызова, которыми движение записывается в набор (в нижнем регистре:
-/// сравнение регистронезависимое — в BSL регистр не различается).
-const WRITE_MEMBERS: [&str; 2] = ["добавить", "записать"];
+/// Члены вызова, которыми движение записывается в набор, в русском и английском
+/// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
+/// регистр не различается).
+const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add", "write"];
+/// Коллекция движений документа: `Движения` / `RegisterRecords`.
+const MOVEMENT_HEADS: [&str; 2] = ["движения", "registerrecords"];
+
+/// Запись всего набора — `Движения.Записать` / `RegisterRecords.Write`.
+fn is_whole_set_write(member: &str) -> bool {
+    matches!(member.to_lowercase().as_str(), "записать" | "write")
+}
 
 pub struct PostingMapTool;
 
@@ -131,7 +138,8 @@ impl IndexTool for PostingMapTool {
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
          '.Записать' (level=register), 'Движения.Записать' (запись всего набора, \
-         whole_set=true) и 'Движения.Добавить' (level=collection) с именем \
+         whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
+         языка — 'RegisterRecords.<Register>.Add' / '.Write' и т. д., с именем \
          процедуры, файла и строки; слой 'mentions' — обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
@@ -310,7 +318,7 @@ impl IndexTool for PostingMapTool {
             let whole_set_count = writes
                 .rows
                 .iter()
-                .filter(|r| r.register.is_none() && r.member == "Записать")
+                .filter(|r| r.register.is_none() && is_whole_set_write(&r.member))
                 .count();
             let mentions_count = mentions.rows.len();
 
@@ -326,7 +334,7 @@ impl IndexTool for PostingMapTool {
                     } else {
                         "register"
                     };
-                    let whole_set = r.register.is_none() && r.member == "Записать";
+                    let whole_set = r.register.is_none() && is_whole_set_write(&r.member);
                     json!({
                         "register": r.register,
                         "level": level,
@@ -499,19 +507,20 @@ fn find_proc(
 ) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE fl.path = ?1 AND f.name = ?2 ORDER BY f.line_start LIMIT 1",
+         WHERE fl.path = ?1 AND f.name = ?2 COLLATE NOCASE ORDER BY f.line_start LIMIT 1",
         params![path, name],
         |r| r.get::<_, String>(0),
     )
     .optional()
 }
 
-/// Первая процедура файла, у которой «Проведен» в имени, — только для подсказки
+/// Первая процедура файла с «Проведен» или «Posting» в имени — только для подсказки
 /// в `warnings`, точкой входа она не становится.
 fn find_proc_like(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE fl.path = ?1 AND (f.name LIKE '%Проведен%' OR f.name LIKE '%Posting%')          ORDER BY f.line_start LIMIT 1",
+         WHERE fl.path = ?1 AND (f.name LIKE '%Проведен%' OR f.name LIKE '%Posting%') \
+         ORDER BY f.line_start LIMIT 1",
         params![path],
         |r| r.get::<_, String>(0),
     )
@@ -569,7 +578,7 @@ fn split_proc_key(key: &str) -> (String, String) {
 fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
     let mut parts = callee.split('.');
     let head = parts.next()?;
-    if head.to_lowercase() != "движения" {
+    if !MOVEMENT_HEADS.contains(&head.to_lowercase().as_str()) {
         return None;
     }
     let second = parts.next()?;
@@ -616,7 +625,7 @@ fn collect_writes(
     let mut sql = String::from(
         "SELECT c.file_id, fl.path, c.callee, c.line, c.caller \
            FROM calls c JOIN files fl ON fl.id = c.file_id \
-          WHERE c.callee LIKE 'Движения.%'",
+          WHERE (c.callee LIKE 'Движения.%' OR c.callee LIKE 'RegisterRecords.%')",
     );
     let mut binds: Vec<rusqlite::types::Value> = Vec::new();
     match scope {
@@ -639,7 +648,8 @@ fn collect_writes(
             sql.push_str(
                 " AND fl.path NOT LIKE '%/Forms/%' \
                   AND fl.path NOT LIKE '%/Form/%' \
-                  AND fl.path NOT LIKE '%Переопределяемый%'",
+                  AND fl.path NOT LIKE '%Переопределяемый%' \
+                  AND fl.path NOT LIKE '%Overridable%'",
             );
         }
     }
@@ -816,7 +826,8 @@ fn build_mentions(
         if heuristic {
             sql.push_str(
                 " AND u.file_path NOT LIKE '%/Forms/%' \
-                  AND u.file_path NOT LIKE '%Переопределяемый%'",
+                  AND u.file_path NOT LIKE '%Переопределяемый%' \
+                  AND u.file_path NOT LIKE '%Overridable%'",
             );
         }
     } else {
@@ -1210,6 +1221,87 @@ mod tests {
     }
 
     #[test]
+    fn parse_movement_call_understands_english_variant() {
+        assert_eq!(
+            parse_movement_call("RegisterRecords.РегНакопления.Add"),
+            Some((Some("РегНакопления"), "Add"))
+        );
+        assert_eq!(
+            parse_movement_call("registerrecords.Sales.write"),
+            Some((Some("Sales"), "write"))
+        );
+        assert_eq!(
+            parse_movement_call("RegisterRecords.Write"),
+            Some((None, "Write"))
+        );
+        assert_eq!(parse_movement_call("RegisterRecords.Sales.Find"), None);
+        assert!(is_whole_set_write("Write") && is_whole_set_write("ЗАПИСАТЬ"));
+        assert!(!is_whole_set_write("Add"));
+    }
+
+    /// Английский вариант языка: те же записи, что в срезе, но `RegisterRecords.*`
+    /// с `Add`/`Write`. Модуль `…Overridable` в эвристике отсекается так же, как
+    /// `…Переопределяемый`.
+    #[test]
+    fn english_register_records_are_writes() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        for (ru, en) in [
+            ("Движения.", "RegisterRecords."),
+            (".Добавить", ".Add"),
+            (".Записать", ".Write"),
+        ] {
+            conn.execute(
+                "UPDATE calls SET callee = replace(callee, ?1, ?2)",
+                params![ru, en],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO files (path, content_hash, language, lines_total) \
+             VALUES ('base/CommonModules/PostingOverridable/Ext/Module.bsl', 'h', 'bsl', 10)",
+            [],
+        )
+        .unwrap();
+        let overridable = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) \
+             VALUES (?1, 'OnPosting', 'RegisterRecords.РегНакопления.Add', 3)",
+            params![overridable],
+        )
+        .unwrap();
+
+        let files = reach_set(conn);
+        let declared = declared(conn);
+        let writes =
+            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let hit = writes
+            .rows
+            .iter()
+            .find(|r| r.register.as_deref() == Some(REG_ACC))
+            .expect("запись RegisterRecords.<Регистр>.Add должна быть найдена");
+        assert_eq!(hit.file, COM_MODULE);
+        assert_eq!(hit.member, "Add");
+        assert!(
+            writes
+                .rows
+                .iter()
+                .any(|r| r.register.is_none() && is_whole_set_write(&r.member)),
+            "RegisterRecords.Write — запись всего набора"
+        );
+
+        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms, CAP_WRITES).unwrap();
+        assert!(all
+            .rows
+            .iter()
+            .any(|r| r.register.as_deref() == Some(REG_ACC)));
+        assert!(
+            all.rows.iter().all(|r| !r.file.contains("Overridable")),
+            "модуль …Overridable в эвристике не участвует"
+        );
+    }
+
+    #[test]
     fn form_module_writes_are_outside_call_graph_scope() {
         let (_tmp, storage) = fixture();
         let conn = storage.conn();
@@ -1241,7 +1333,7 @@ mod tests {
         let conn = storage.conn();
         // Английский вариант встроенного языка: обработчик проведения — `Posting`.
         conn.execute(
-            "UPDATE functions SET name = 'Posting' WHERE name = 'ОбработкаПроведения'",
+            "UPDATE functions SET name = 'pOsTiNg' WHERE name = 'ОбработкаПроведения'",
             [],
         )
         .unwrap();
@@ -1250,7 +1342,7 @@ mod tests {
         let entry = resolve_entry_point(conn, DOC, &mut warnings).unwrap();
         assert_eq!(
             entry.as_deref(),
-            Some(format!("{}::Posting", OBJ_MODULE).as_str()),
+            Some(format!("{}::pOsTiNg", OBJ_MODULE).as_str()),
             "Posting — точка входа, как ОбработкаПроведения: {:?}",
             warnings
         );

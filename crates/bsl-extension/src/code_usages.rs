@@ -58,8 +58,7 @@
 // Что НЕ ловит (осознанно): доступ через локальные переменные
 // (`Док = Документы.X; Док.Товары`) — нужен type inference, вне охвата.
 // Также не индексируются формы, перечисленные непокрытыми в описании `bsl_sql`:
-// нелитеральный аргумент (переменная/склейка/второй аргумент), `template_call_english`
-// (`GetTemplate`/`GetCommonTemplate`), `template_call_multiline` (вызов с
+// нелитеральный аргумент (переменная/склейка/второй аргумент), `template_call_multiline` (вызов с
 // переносом строки до литерала), `common_module_via_qualified_or_expression`
 // (`ОбщийМодуль(Выражение)` и метод-форма `ОбщегоНазначения.ОбщийМодуль("X")`),
 // `common_module_calls_via_*`.
@@ -544,7 +543,8 @@ fn is_space(c: char) -> bool {
 }
 
 /// Имена макетов из вызовов `ПолучитьМакет("Имя")` / `ПолучитьОбщийМакет("Имя")`
-/// в РЕАЛЬНОМ коде строки (Требование 2 ТЗ C2):
+/// (в английском варианте языка — `GetTemplate` / `GetCommonTemplate`, приёмники
+/// `ThisObject` / `Object`) в РЕАЛЬНОМ коде строки (Требование 2 ТЗ C2):
 ///   * имя — ОДИН строковый литерал-аргумент: `ПолучитьМакет("X" + Y)`,
 ///     `ПолучитьМакет(Переменная)`, второй аргумент — цели не дают;
 ///   * ГОЛАЯ форма (без приёмника) и приёмник-сам-объект (`ЭтотОбъект`,
@@ -586,8 +586,8 @@ fn template_calls(
         }
         let ident: String = chars[start..i].iter().collect();
         let kind = match ident.to_lowercase().as_str() {
-            "получитьмакет" => "template_call",
-            "получитьобщиймакет" => "common_template_call",
+            "получитьмакет" | "gettemplate" => "template_call",
+            "получитьобщиймакет" | "getcommontemplate" => "common_template_call",
             _ => continue,
         };
         let common = kind == "common_template_call";
@@ -652,7 +652,11 @@ fn template_calls(
         // модуля (`owner_ref`), как и у галой формы.
         let self_receiver = method_form && {
             let chain = receiver_chain(&chars, start - 1);
-            chain.len() == 1 && matches!(chain[0].to_lowercase().as_str(), "этотобъект" | "объект")
+            chain.len() == 1
+                && matches!(
+                    chain[0].to_lowercase().as_str(),
+                    "этотобъект" | "объект" | "thisobject" | "object"
+                )
         };
         let (object_ref, object_ref_key, usage_kind) = if let Some(owner) = manager_owner {
             let key = owner.to_lowercase();
@@ -1623,6 +1627,43 @@ mod tests {
     }
 
     // ── резолв владельца макета при индексации ──────────────────────────────
+
+    /// Английский вариант языка: `GetTemplate` / `GetCommonTemplate` и приёмники
+    /// `ThisObject` / `Object` — те же каналы, что у русских форм.
+    #[test]
+    fn english_template_calls_use_the_same_channels() {
+        let owner = Some("Document.SalesOrder");
+        let r = extract_extra_usages("Template = GetTemplate(\"PF\");", owner);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].object_ref, "Document.SalesOrder.Template.PF");
+        assert_eq!(r[0].usage_kind, "template_call");
+
+        let r = extract_extra_usages("Template = GetCommonTemplate(\"Invoice\");", owner);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].object_ref, "CommonTemplate.Invoice");
+        assert_eq!(r[0].usage_kind, "common_template_call");
+
+        for src in [
+            "Template = ThisObject.GetTemplate(\"PF\");",
+            "Template = Object.gettemplate(\"PF\");",
+        ] {
+            let r = extract_extra_usages(src, owner);
+            let tpl = r
+                .iter()
+                .find(|u| u.usage_kind.starts_with("template"))
+                .unwrap_or_else(|| panic!("вызов макета не найден: {src}"));
+            assert_eq!(tpl.object_ref, "Document.SalesOrder.Template.PF", "{src}");
+            assert_eq!(tpl.usage_kind, "template_call", "{src}");
+        }
+
+        let r = extract_extra_usages("Template = Catalogs.Products.GetTemplate(\"Label\");", None);
+        let tpl = r
+            .iter()
+            .find(|u| u.usage_kind == "template_call_via_manager")
+            .unwrap_or_else(|| panic!("метод-форма через менеджер: {r:?}"));
+        assert_eq!(tpl.object_ref, "Catalog.Products");
+        assert_eq!(tpl.member_path.as_deref(), Some("Label"));
+    }
 
     /// Владелец модуля известен: голая форма пишется РАЗРЕШЁННОЙ ссылкой —
     /// тогда её видят и рецепт `bsl_sql`, и `find_references`, и паспорт объекта.

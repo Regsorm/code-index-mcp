@@ -13,6 +13,10 @@ Versioning — [SemVer](https://semver.org/).
 - A command module from a Designer dump (`.../Commands/<command>/Ext/CommandModule.bsl`, `CommonCommands/<command>/Ext/CommandModule.bsl`) is recognised as a command module, and `ОбработкаКоманды` / `CommandProcessing` in it is a platform handler.
 - `posting_map` finds the posting handler of the English language variant (`Posting`) and builds the map from the call graph instead of the heuristic.
 - `#Вставка`/`#Удаление` markers in a `&ИзменениеИКонтроль` body are blanked before the module is parsed, as the `bsl-parse` method scanner already did. When the markers sat between the lines of a multi-line query text, the grammar broke the string literal: the query text turned into calls (`ЗНАЧЕНИЕ`, `ISNULL`), real calls after the string were lost, and in a module under `#Если … Тогда` the whole method disappeared. Code inside `#Удаление` blocks no longer yields calls. Affected extension modules need reindexing (`index --force`).
+- `posting_map` sees register record writes in the English variant of the language: `RegisterRecords.<Register>.Add` / `.Write`, `RegisterRecords.Write` and `RegisterRecords.Add`. Previously the `writes` layer was empty for an English configuration whatever its code. `…Overridable` modules are excluded from the heuristic alongside `…Переопределяемый`.
+- Template calls `GetTemplate` / `GetCommonTemplate` and the receivers `ThisObject` / `Object` go to the same `metadata_code_usages` channels as `ПолучитьМакет` / `ПолучитьОбщийМакет`. Previously every template of an English configuration looked unused.
+- Every Russian name in the list of platform functions and collections (`platform_globals`) has its English counterpart from the 8.3.24 syntax helper (`NStr`, `ValueIsFilled`, `StrReplace`, `TypeOf` and others). Previously such calls in an English configuration stayed unresolved call-graph edges instead of `call_type = 'platform'`. No names beyond the Russian list were added.
+- Platform call classification and template channels are filled at indexing time: existing indexes of English configurations need reindexing (`index --force`).
 
 ## [1.19.0] - 2026-11-29
 
