@@ -1061,7 +1061,7 @@ mod tests {
                 "&НаСервере",
             ),
             (
-                "&After(\"BeforeWrite\") //ET-786\nProcedure etgBeforeWrite(Cancel)\nEndProcedure",
+                "&After(\"BeforeWrite\") // note\nProcedure Ext_BeforeWrite(Cancel)\nEndProcedure",
                 "После",
                 "BeforeWrite",
                 "&After",
