@@ -224,7 +224,14 @@ impl IndexTool for GetDataLinksTool {
 
                 let total = walk.total();
                 let total_partial = walk.total_is_partial();
-                let mut page = page_by_bytes(walk.edges, offset, share);
+                // Страница — не больше `limit` рёбер после `offset`, дальше её
+                // режет бюджет ответа.
+                let window: Vec<Value> = walk
+                    .edges
+                    .into_iter()
+                    .take(offset + limit as usize)
+                    .collect();
+                let mut page = page_by_bytes(window, offset, share);
                 let shown = page.shown;
                 // Полное число берём у обхода, а не у страницы: страница видит
                 // лишь собранные рёбра и объявила бы конец набора раньше срока.
@@ -251,6 +258,7 @@ impl IndexTool for GetDataLinksTool {
                             ("object", json!(&object)),
                             ("direction", json!(key)),
                             ("depth", json!(depth)),
+                            ("limit", json!(limit)),
                             ("offset", json!(offset + shown)),
                         ],
                     );
