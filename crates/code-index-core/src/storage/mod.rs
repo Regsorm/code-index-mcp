@@ -1482,30 +1482,30 @@ impl Storage {
         let safe_query = build_fts_or_query(query);
         match language {
             Some(lang) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                            f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {}
                      FROM fts_functions ft
                      JOIN functions f ON f.id = ft.rowid
                      JOIN files fi ON fi.id = f.file_id
                      WHERE fts_functions MATCH ?1 AND fi.language = ?2
                      ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?3",
-                )?;
+                    function_columns("f.")
+                ))?;
                 let rows =
                     stmt.query_map(params![safe_query, lang, limit as i64], row_to_function)?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
             None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                            f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {}
                      FROM fts_functions ft
                      JOIN functions f ON f.id = ft.rowid
                      WHERE fts_functions MATCH ?1
                      ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?2",
-                )?;
+                    function_columns("f.")
+                ))?;
                 let rows = stmt.query_map(params![safe_query, limit as i64], row_to_function)?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
@@ -1776,22 +1776,20 @@ impl Storage {
 
     /// Найти функции по точному имени
     pub fn get_function_by_name(&self, name: &str) -> Result<Vec<FunctionRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                    args, return_type, docstring, body, is_async, node_hash
-             FROM functions WHERE name = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM functions WHERE name = ?1",
+            function_columns("")
+        ))?;
         let rows = stmt.query_map(params![name], row_to_function)?;
         let exact: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
         if !exact.is_empty() {
             return Ok(exact);
         }
         let normalized: String = name.nfc().collect();
-        let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                    args, return_type, docstring, body, is_async, node_hash
-             FROM functions WHERE unicode_nfc(name) = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM functions WHERE unicode_nfc(name) = ?1",
+            function_columns("")
+        ))?;
         let rows = stmt.query_map(params![normalized], row_to_function)?;
         rows.map(|r| r.map_err(Into::into)).collect()
     }
@@ -1835,13 +1833,13 @@ impl Storage {
         let Some(phrase) = fts_name_phrase(name) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                    f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {}
              FROM fts_functions ft
              JOIN functions f ON f.id = ft.rowid
              WHERE fts_functions MATCH ?1",
-        )?;
+            function_columns("f.")
+        ))?;
         let rows = stmt.query_map(params![phrase], row_to_function)?;
         let mut found = Vec::new();
         for f in rows {
@@ -2460,22 +2458,21 @@ impl Storage {
         let functions = {
             match language {
                 Some(lang) => {
-                    let mut stmt = self.conn.prepare(
-                        "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                                f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                    let mut stmt = self.conn.prepare(&format!(
+                        "SELECT {}
                          FROM functions f JOIN files fi ON fi.id = f.file_id
                          WHERE (f.name = ?1 OR f.qualified_name = ?1) AND fi.language = ?2",
-                    )?;
+                        function_columns("f.")
+                    ))?;
                     let rows = stmt.query_map(params![name, lang], row_to_function)?;
                     rows.map(|r| r.map_err(Into::into))
                         .collect::<Result<Vec<_>>>()?
                 }
                 None => {
-                    let mut stmt = self.conn.prepare(
-                        "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                                args, return_type, docstring, body, is_async, node_hash
-                         FROM functions WHERE name = ?1 OR qualified_name = ?1",
-                    )?;
+                    let mut stmt = self.conn.prepare(&format!(
+                        "SELECT {} FROM functions WHERE name = ?1 OR qualified_name = ?1",
+                        function_columns("")
+                    ))?;
                     let rows = stmt.query_map(params![name], row_to_function)?;
                     rows.map(|r| r.map_err(Into::into))
                         .collect::<Result<Vec<_>>>()?
@@ -2579,9 +2576,18 @@ impl Storage {
             sql.push_str(&format!(" ORDER BY fi.path, s.id LIMIT ?{}", values.len()));
             (sql, values)
         };
+        // Тело в выдачу локаций не идёт — из базы его не читаем.
+        let columns = FUNCTION_COLUMNS
+            .map(|column| match column {
+                "body" => "'' AS body".to_string(),
+                _ => format!("s.{column}"),
+            })
+            .join(", ");
         let (sql, values) = query(
-            "s.id,s.file_id,s.name,s.qualified_name,s.line_start,s.line_end,s.args,s.return_type,s.docstring,'' AS body,s.is_async,s.node_hash",
-            "functions", "s.name=?1 OR s.qualified_name=?1", limit,
+            &columns,
+            "functions",
+            "s.name=?1 OR s.qualified_name=?1",
+            limit,
         );
         let functions = self
             .conn
@@ -2677,11 +2683,10 @@ impl Storage {
 
         // Функции файла
         let functions = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                        args, return_type, docstring, body, is_async, node_hash
-                 FROM functions WHERE file_id = ?1 ORDER BY line_start",
-            )?;
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {} FROM functions WHERE file_id = ?1 ORDER BY line_start",
+                function_columns("")
+            ))?;
             let rows = stmt.query_map(params![file_id], row_to_function)?;
             rows.map(|r| r.map_err(Into::into))
                 .collect::<Result<Vec<_>>>()?
@@ -4155,6 +4160,35 @@ fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
     })
 }
 
+/// Столбцы `functions` в том порядке, в каком их читает [`row_to_function`].
+/// Список один на все запросы, чтобы SELECT и разбор строки не расходились.
+const FUNCTION_COLUMNS: [&str; 14] = [
+    "id",
+    "file_id",
+    "name",
+    "qualified_name",
+    "line_start",
+    "line_end",
+    "args",
+    "return_type",
+    "docstring",
+    "body",
+    "is_async",
+    "node_hash",
+    "override_type",
+    "override_target",
+];
+
+/// Список столбцов функции для SELECT. `prefix` — псевдоним таблицы
+/// `functions` с точкой (`"f."`) либо пустая строка, если таблица в запросе одна.
+fn function_columns(prefix: &str) -> String {
+    FUNCTION_COLUMNS
+        .iter()
+        .map(|column| format!("{prefix}{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn row_to_function(row: &rusqlite::Row<'_>) -> rusqlite::Result<FunctionRecord> {
     Ok(FunctionRecord {
         id: Some(row.get(0)?),
@@ -4171,10 +4205,8 @@ fn row_to_function(row: &rusqlite::Row<'_>) -> rusqlite::Result<FunctionRecord> 
         body: row.get(9)?,
         is_async: row.get::<_, i32>(10)? != 0,
         node_hash: row.get(11)?,
-        // Колонки 12 и 13 появились в миграции v2 — читаем через try_get,
-        // чтобы не ломаться на старых индексах без этих колонок
-        override_type: row.get(12).ok(),
-        override_target: row.get(13).ok(),
+        override_type: row.get(12)?,
+        override_target: row.get(13)?,
     })
 }
 
@@ -5116,6 +5148,88 @@ mod tests {
         assert_eq!(result.variables.len(), 1, "должна найтись 1 переменная");
         assert!(result.classes.is_empty());
         assert!(result.imports.is_empty());
+    }
+
+    /// Перехват расширения (`&Вместо("…")`) записан в `override_type` и
+    /// `override_target`, и каждый путь чтения функции обязан его вернуть.
+    /// Список столбцов SELECT и разбор строки расходились: запросы отдавали
+    /// двенадцать столбцов, тринадцатый и четырнадцатый читались как «нет».
+    #[test]
+    fn test_function_override_survives_every_read_path() {
+        let storage = Storage::open_in_memory().unwrap();
+        let path = "/Ext/ObjectModule.bsl";
+        let name = "Расш_УстановитьВидимостьПолей";
+        let file_id = storage
+            .upsert_file(&make_file_full(path, "bsl", 10))
+            .unwrap();
+        storage
+            .insert_functions(&[FunctionRecord {
+                override_type: Some("Вместо".to_string()),
+                override_target: Some("УстановитьВидимостьПолей".to_string()),
+                ..make_function(file_id, name)
+            }])
+            .unwrap();
+
+        let check = |read_path: &str, found: Vec<FunctionRecord>| {
+            assert_eq!(found.len(), 1, "{read_path}: функция не найдена");
+            assert_eq!(
+                found[0].override_type.as_deref(),
+                Some("Вместо"),
+                "{read_path}: override_type"
+            );
+            assert_eq!(
+                found[0].override_target.as_deref(),
+                Some("УстановитьВидимостьПолей"),
+                "{read_path}: override_target"
+            );
+        };
+        // «й» двумя знаками (NFD) — точное сравнение не находит имя, работает
+        // запасной запрос с нормализацией.
+        let decomposed: String = name.nfd().collect();
+        assert_ne!(decomposed, name);
+
+        check(
+            "search_functions",
+            storage.search_functions(name, 10, None).unwrap(),
+        );
+        check(
+            "search_functions(language)",
+            storage.search_functions(name, 10, Some("bsl")).unwrap(),
+        );
+        check(
+            "get_function_by_name",
+            storage.get_function_by_name(name).unwrap(),
+        );
+        check(
+            "get_function_by_name(NFD)",
+            storage.get_function_by_name(&decomposed).unwrap(),
+        );
+        check(
+            "get_function_by_name_ci",
+            storage
+                .get_function_by_name_ci(&name.to_lowercase())
+                .unwrap(),
+        );
+        check(
+            "find_symbol",
+            storage.find_symbol(name, None).unwrap().functions,
+        );
+        check(
+            "find_symbol(language)",
+            storage.find_symbol(name, Some("bsl")).unwrap().functions,
+        );
+        // Тело здесь подменено пустой строкой в самом запросе: список столбцов
+        // тот же, из базы не читается только оно.
+        let limited = storage
+            .find_symbol_limited(name, None, None, 10)
+            .unwrap()
+            .functions;
+        assert!(limited.iter().all(|f| f.body.is_empty()));
+        check("find_symbol_limited", limited);
+        check(
+            "get_file_summary",
+            storage.get_file_summary(path).unwrap().unwrap().functions,
+        );
     }
 
     #[test]
