@@ -2092,6 +2092,17 @@ pub async fn find_symbol(
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    find_symbol_with(entry, storage, name, language, path_glob)
+}
+
+/// Sync-ядро find_symbol на уже взятом соединении: тестам не нужен демон.
+fn find_symbol_with(
+    entry: &RepoEntry,
+    storage: crate::storage::PooledStorage,
+    name: String,
+    language: Option<String>,
+    path_glob: Option<String>,
+) -> String {
     let search_limit = crate::storage::search_support::search_limit();
     let bsl = language.as_deref() == Some("bsl")
         || (language.is_none() && entry.language.as_deref() == Some("bsl"));
@@ -2132,6 +2143,20 @@ pub async fn find_symbol(
                             .into_iter()
                             .filter(|c| !exact.contains(&c.id) && in_bsl(c.file_id)),
                     );
+                }
+                // Имена 1С не различают регистр и в метаданных выгрузки
+                // (`xml_1c`: реквизиты, формы), а не только в модулях. Явный
+                // language = "bsl" оставляет из них одни модули.
+                let languages: &[&str] = if language.is_none() {
+                    &["bsl", "xml_1c"]
+                } else {
+                    &["bsl"]
+                };
+                let exact: std::collections::HashSet<_> =
+                    r.variables.iter().map(|v| v.id).collect();
+                if let Ok(matches) = storage.get_variables_by_name_ci(&name, languages) {
+                    r.variables
+                        .extend(matches.into_iter().filter(|v| !exact.contains(&v.id)));
                 }
             }
             if let Some(ref g) = path_glob {
@@ -2225,15 +2250,15 @@ pub async fn find_symbol(
                 .take(location_cap)
                 .map(|cr| class_search_hit(cr, &lookup_path(&storage, cr.file_id)))
                 .collect();
+            // Путь файла — в каждой записи, как у функций и классов: одноимённые
+            // переменные и импорты разных файлов без него неразличимы.
             let variables: Vec<serde_json::Value> = r
                 .variables
                 .iter()
                 .take(location_cap)
                 .map(|record| {
                     let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
-                    if search_limit.is_some() {
-                        value["path"] = serde_json::json!(lookup_path(&storage, record.file_id));
-                    }
+                    value["path"] = serde_json::json!(lookup_path(&storage, record.file_id));
                     value
                 })
                 .collect();
@@ -2243,9 +2268,7 @@ pub async fn find_symbol(
                 .take(location_cap)
                 .map(|record| {
                     let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
-                    if search_limit.is_some() {
-                        value["path"] = serde_json::json!(lookup_path(&storage, record.file_id));
-                    }
+                    value["path"] = serde_json::json!(lookup_path(&storage, record.file_id));
                     value
                 })
                 .collect();
@@ -4834,5 +4857,180 @@ mod tests {
         drop(storage);
         let value = local_stats("test", &entry).await;
         assert_eq!(value["data_version"]["stale"], serde_json::json!(false));
+    }
+
+    /// Репозиторий 1С с одной переменной на файл: `(путь, язык файла, имя)`.
+    fn variables_repo(files: &[(&str, &str, &str)]) -> crate::mcp::RepoEntry {
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, language, name) in files {
+            let file_id = storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: (*path).to_string(),
+                    content_hash: (*path).to_string(),
+                    language: (*language).to_string(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+            storage
+                .insert_variables(&[crate::storage::models::VariableRecord {
+                    id: None,
+                    file_id,
+                    name: (*name).to_string(),
+                    value: None,
+                    line: 1,
+                }])
+                .unwrap();
+        }
+        crate::mcp::RepoEntry {
+            root_path: None,
+            storage: Some(StoragePool::single(storage)),
+            ip: "127.0.0.1".to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: Some("bsl".to_string()),
+            processor: None,
+            git_config: Default::default(),
+        }
+    }
+
+    /// Пути файлов найденных переменных, по алфавиту.
+    async fn variable_paths(
+        entry: &crate::mcp::RepoEntry,
+        name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Vec<String> {
+        record_paths(entry, "variables", name, language, path_glob).await
+    }
+
+    /// Пути файлов из записей раздела ответа (`variables`, `imports`), по алфавиту.
+    async fn record_paths(
+        entry: &crate::mcp::RepoEntry,
+        section: &str,
+        name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Vec<String> {
+        let storage = entry.storage_pool().get().await.unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&find_symbol_with(
+            entry,
+            storage,
+            name.to_string(),
+            language.map(String::from),
+            path_glob.map(String::from),
+        ))
+        .unwrap();
+        let mut paths: Vec<String> = answer["result"][section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap_or("<нет пути>").to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Одноимённые переменные разных модулей различимы только по файлу: без
+    /// пути записи `{line, name, value}` совпадают, и отбор по `path_glob`
+    /// нечем проверить.
+    #[tokio::test]
+    async fn find_symbol_отдаёт_путь_файла_переменной() {
+        let entry = variables_repo(&[
+            ("CommonModules/А/Ext/Module.bsl", "bsl", "КэшЗначений"),
+            ("CommonModules/Б/Ext/Module.bsl", "bsl", "КэшЗначений"),
+        ]);
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, None).await,
+            [
+                "CommonModules/А/Ext/Module.bsl",
+                "CommonModules/Б/Ext/Module.bsl"
+            ]
+        );
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, Some("CommonModules/Б/**")).await,
+            ["CommonModules/Б/Ext/Module.bsl"]
+        );
+    }
+
+    /// Запись импорта получает путь файла так же, как запись переменной.
+    #[tokio::test]
+    async fn find_symbol_отдаёт_путь_файла_импорта() {
+        let entry = variables_repo(&[
+            ("tools/cache.py", "python", "cache"),
+            ("tools/store.py", "python", "store"),
+        ]);
+        {
+            let storage = entry.storage_pool().get().await.unwrap();
+            for path in ["tools/cache.py", "tools/store.py"] {
+                let file_id = storage
+                    .conn()
+                    .query_row("SELECT id FROM files WHERE path = ?1", [path], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                storage
+                    .insert_imports(&[crate::storage::models::ImportRecord {
+                        id: None,
+                        file_id,
+                        module: Some("collections".to_string()),
+                        name: Some("OrderedDict".to_string()),
+                        alias: None,
+                        line: 1,
+                        kind: "from".to_string(),
+                    }])
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            record_paths(&entry, "imports", "OrderedDict", None, None).await,
+            ["tools/cache.py", "tools/store.py"]
+        );
+        assert_eq!(
+            record_paths(&entry, "imports", "OrderedDict", None, Some("**/store.py")).await,
+            ["tools/store.py"]
+        );
+    }
+
+    /// Имена 1С не различают регистр, и подсказка пустого ответа это обещает:
+    /// переменная находится в другом написании в модуле и в метаданных выгрузки.
+    /// Файлы других языков сравниваются точно, а `language = "bsl"` оставляет
+    /// из запасного поиска только модули. Предел многорепозиторного поиска
+    /// действует и на найденное запасным поиском.
+    #[tokio::test]
+    async fn find_symbol_находит_переменную_1с_в_другом_регистре() {
+        use crate::storage::search_support::{search_scope, SearchBudget};
+        let entry = variables_repo(&[
+            ("Catalogs/В.xml", "xml_1c", "КЭШЗНАЧЕНИЙ"),
+            ("Catalogs/В/Ext/ObjectModule.bsl", "bsl", "кэшЗначений"),
+            ("CommonModules/А/Ext/Module.bsl", "bsl", "КэшЗначений"),
+            ("tools/cache.py", "python", "кэшзначений"),
+        ]);
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, None).await,
+            [
+                "Catalogs/В.xml",
+                "Catalogs/В/Ext/ObjectModule.bsl",
+                "CommonModules/А/Ext/Module.bsl"
+            ]
+        );
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", Some("bsl"), None).await,
+            [
+                "Catalogs/В/Ext/ObjectModule.bsl",
+                "CommonModules/А/Ext/Module.bsl"
+            ]
+        );
+        let (bounded, _) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            2,
+            variable_paths(&entry, "КЭШзначений", None, None),
+        )
+        .await;
+        assert_eq!(bounded.len(), 2, "предел поиска: {bounded:?}");
     }
 }

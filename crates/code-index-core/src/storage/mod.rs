@@ -1876,6 +1876,47 @@ impl Storage {
         Ok(found)
     }
 
+    /// Регистронезависимый поиск переменных по имени — как
+    /// [`Self::get_function_by_name_ci`] у функций: возвращает все написания
+    /// имени, включая точное, из файлов перечисленных языков.
+    ///
+    /// Полнотекстового указателя у переменных нет. Написания отбираются
+    /// проходом по именам (его покрывает `idx_variables_name`, строки таблицы
+    /// не читаются), а записи берутся уже по точному имени. Язык файла
+    /// отбирается в том же запросе: имя, частое в файлах другого языка (класс
+    /// HTML — десятки тысяч записей), иначе пришлось бы прочитать целиком.
+    pub fn get_variables_by_name_ci(
+        &self,
+        name: &str,
+        languages: &[&str],
+    ) -> Result<Vec<VariableRecord>> {
+        let want = name.to_lowercase();
+        let mut spellings = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM variables")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let spelling = row.get_ref(0)?.as_str()?;
+            if spelling.to_lowercase() == want {
+                spellings.push(spelling.to_string());
+            }
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT v.id, v.file_id, v.name, v.value, v.line
+             FROM variables v JOIN files fi ON fi.id = v.file_id
+             WHERE v.name = ? AND fi.language IN ({})",
+            vec!["?"; languages.len()].join(", ")
+        ))?;
+        let mut found = Vec::new();
+        for spelling in &spellings {
+            let values = std::iter::once(spelling.as_str()).chain(languages.iter().copied());
+            let rows = stmt.query_map(rusqlite::params_from_iter(values), row_to_variable)?;
+            for row in rows {
+                found.push(row?);
+            }
+        }
+        Ok(found)
+    }
+
     /// Похожие имена функций для `did_you_mean` при пустом get_function
     /// (после точного и ci-поиска). Кандидаты из двух взаимодополняющих
     /// источников: префикс-LIKE по имени (ловит опечатку в середине/хвосте
@@ -5148,6 +5189,52 @@ mod tests {
         assert_eq!(result.variables.len(), 1, "должна найтись 1 переменная");
         assert!(result.classes.is_empty());
         assert!(result.imports.is_empty());
+    }
+
+    /// Запасной поиск переменной без учёта регистра возвращает все написания
+    /// имени, включая точное, не цепляет имена с тем же началом и берёт только
+    /// файлы названных языков.
+    #[test]
+    fn test_get_variables_by_name_ci_returns_every_spelling() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/Module.bsl", "bsl", 3))
+            .unwrap();
+        let variable = |name: &str, line| VariableRecord {
+            id: None,
+            file_id,
+            name: name.to_string(),
+            value: None,
+            line,
+        };
+        let page_id = storage
+            .upsert_file(&make_file_full("/Help/index.html", "html", 4))
+            .unwrap();
+        storage
+            .insert_variables(&[
+                variable("КэшЗначений", 1),
+                variable("кэшзначений", 2),
+                variable("КэшЗначенийФормы", 3),
+                VariableRecord {
+                    file_id: page_id,
+                    ..variable("кэшЗначений", 4)
+                },
+            ])
+            .unwrap();
+
+        let lines = |languages: &[&str]| {
+            let mut lines: Vec<usize> = storage
+                .get_variables_by_name_ci("КЭШЗНАЧЕНИЙ", languages)
+                .unwrap()
+                .iter()
+                .map(|v| v.line)
+                .collect();
+            lines.sort_unstable();
+            lines
+        };
+        assert_eq!(lines(&["bsl", "xml_1c"]), [1, 2]);
+        assert_eq!(lines(&["html"]), [4]);
+        assert!(lines(&[]).is_empty());
     }
 
     /// Перехват расширения (`&Вместо("…")`) записан в `override_type` и
