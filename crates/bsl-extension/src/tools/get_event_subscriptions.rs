@@ -417,6 +417,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                     if exact_only {
                         call.push(("exact_only", json!(true)));
                     }
+                    call.push(("limit", json!(limit)));
                     call.push(("offset", json!(next)));
                     obj.insert(
                         "hint".to_string(),

@@ -1054,6 +1054,38 @@ async fn get_event_subscriptions_rejects_unknown_param() {
     );
 }
 
+#[tokio::test]
+async fn get_event_subscriptions_next_page_hint_keeps_limit() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for i in 0..5 {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, 'ПриЗаписи', 'Аудит', 'Проверить', '[]')",
+                    params![REPO, format!("Sub{i}")],
+                )
+                .unwrap();
+        }
+    }
+    let res = run_tool(
+        &GetEventSubscriptionsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "limit": 2}),
+    )
+    .await;
+    assert_eq!(res["count"].as_u64(), Some(2), "{res}");
+    assert_eq!(res["total"].as_u64(), Some(5), "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=2, offset=2)"),
+        "следующая страница — того же размера: {res}"
+    );
+}
+
 // ── find_path_bsl ───────────────────────────────────────────────────────────
 
 #[tokio::test]
