@@ -1108,14 +1108,14 @@ impl Storage {
                 let bytes =
                     Self::decode_zstd_safe(&blob).context("read_file_content: zstd decode")?;
                 let text =
-                    String::from_utf8(bytes).context("read_file_content: UTF-8 из zstd-blob")?;
+                    text_without_bom(bytes).context("read_file_content: UTF-8 из zstd-blob")?;
                 Some(text)
             }
         };
         Ok(Some((content_opt, oversize)))
     }
 
-    /// Прочитать сырой текст text-файла из `text_contents` (разжать zstd).
+    /// Прочитать текст text-файла из `text_contents` (разжать zstd, без BOM).
     /// `None` — записи нет / blob пустой. Зеркало `read_file_content` для
     /// текстовой стороны, но без oversize-семантики (text хранится целиком).
     pub fn read_text_content(&self, file_id: i64) -> Result<Option<String>> {
@@ -1132,7 +1132,7 @@ impl Storage {
             None | Some(None) => Ok(None),
             Some(Some(b)) => {
                 let bytes = Self::decode_zstd_safe(&b).context("read_text_content: zstd decode")?;
-                let text = String::from_utf8(bytes).context("read_text_content: UTF-8")?;
+                let text = text_without_bom(bytes).context("read_text_content: UTF-8")?;
                 Ok(Some(text))
             }
         }
@@ -1310,7 +1310,7 @@ impl Storage {
                         usage.unreadable += 1;
                         continue;
                     }
-                    let Ok(content) = String::from_utf8(decoded) else {
+                    let Ok(content) = text_without_bom(decoded) else {
                         usage.unreadable += 1;
                         continue;
                     };
@@ -4042,6 +4042,20 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
+/// Текст файла из его байтов: UTF-8 без метки порядка байтов.
+///
+/// Содержимое хранится как в файле, а модули и XML выгрузки 1С начинаются
+/// с U+FEFF. Метка — признак кодировки, а не текст: с ней якорь `^` не
+/// совпадает на первой строке, а читатель файла получает невидимый символ
+/// перед первым. Через эту функцию текст получают и поиск, и чтение.
+fn text_without_bom(bytes: Vec<u8>) -> std::result::Result<String, std::string::FromUtf8Error> {
+    let mut text = String::from_utf8(bytes)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
 /// Слайс контента по диапазону строк (1-based, inclusive) + применение
 /// soft-cap по числу строк / байтам и hard-cap (отказ).
 ///
@@ -6727,6 +6741,63 @@ mod tests {
             .unwrap();
         assert_eq!(m2.len(), 1);
         assert_eq!(m2[0].line, 3);
+    }
+
+    /// Метка порядка байтов в начале файла — не часть текста. Модули и XML
+    /// выгрузки 1С начинаются с U+FEFF; пока метка оставалась первым символом
+    /// первой строки, якорь `^` на этой строке не совпадал, а `read_file`
+    /// отдавал её в начале содержимого. Проверяются оба хранилища: код и текст.
+    #[test]
+    fn test_bom_is_not_part_of_grep_and_read_file_text() {
+        let storage = Storage::open_in_memory().unwrap();
+        let code_id = storage
+            .upsert_file(&make_file_full("/Module.bsl", "bsl", 3))
+            .unwrap();
+        storage
+            .upsert_file_content(
+                code_id,
+                "\u{feff}#Если Сервер Тогда\r\nПроцедура А()\r\nКонецПроцедуры\r\n",
+                4096,
+            )
+            .unwrap();
+        let text_id = storage
+            .upsert_file(&make_file_full("/Rights.xml", "xml", 2))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: text_id,
+                content: "\u{feff}<?xml version=\"1.0\"?>\n<Rights/>\n".to_string(),
+            })
+            .unwrap();
+
+        let (code, _, _) = storage
+            .grep_code_filtered(r"^#Если Сервер", None, None, 100, 1, 1_000_000)
+            .unwrap();
+        assert_eq!(code.len(), 1, "^ обязан совпадать на первой строке с BOM");
+        assert_eq!(code[0].line, 1);
+        assert_eq!(code[0].content, "#Если Сервер Тогда");
+        assert_eq!(code[0].context[0].content, "#Если Сервер Тогда");
+
+        let (text, _, _) = storage
+            .grep_text_filtered(r"^<\?xml", None, None, 100, 0, 1_000_000)
+            .unwrap();
+        assert_eq!(text.len(), 1, "^ обязан совпадать на первой строке с BOM");
+        assert_eq!(text[0].line, 1);
+        assert_eq!(text[0].content, "<?xml version=\"1.0\"?>");
+
+        let read = |path: &str| {
+            storage
+                .read_file_text(
+                    path,
+                    ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, None),
+                )
+                .unwrap()
+                .unwrap()
+                .content
+        };
+        assert!(read("/Module.bsl").starts_with("#Если Сервер Тогда"));
+        assert!(read("/Rights.xml").starts_with("<?xml"));
     }
 
     /// M-10 для grep_body: тела отсеиваются SQL-условием `body REGEXP`, и оно
