@@ -116,49 +116,55 @@ impl FormLocation {
     /// Всё остальное (модуль объекта, общий модуль, модуль команды) — `None`.
     fn from_module_path(path: &str) -> Option<Self> {
         let parts: Vec<&str> = path.split('/').collect();
-
-        // Общая форма: `<...>/CommonForms/<Форма>/Ext/Form/Module.bsl`. Владельца
-        // вида-объекта у неё нет — владелец и есть папка вида, а имя формы
-        // совпадает с именем объекта: ровно так эта форма записана в
-        // `metadata_forms` (`CommonForms.<Имя>` / `<Имя>`). Без этой ветки
-        // обработчики общих форм не находились вовсе.
-        if let Some(at) = parts.iter().position(|p| *p == "CommonForms") {
-            let name = *parts.get(at + 1)?;
-            let tail = parts.get(at + 2..)?;
-            let root = parts[..=at + 1].join("/");
-            let descriptor_path = match tail {
-                ["Ext", "Form", "Module.bsl"] => format!("{}/Ext/Form.xml", root),
-                ["Module.bsl"] => format!("{}/Form.form", root),
-                _ => return None,
-            };
-            return Some(Self {
-                owner_full_name: format!("CommonForms.{}", name),
-                form_name: name.to_string(),
-                descriptor_path,
-            });
-        }
-
-        let forms_at = parts.iter().position(|p| *p == "Forms")?;
-        // Нужны папка вида-объекта и сам объект слева, имя формы справа.
-        if forms_at < 2 || forms_at + 1 >= parts.len() {
-            return None;
-        }
-        let folder = parts[forms_at - 2];
-        let object = parts[forms_at - 1];
-        let form_name = parts[forms_at + 1];
-        let tail = &parts[forms_at + 2..];
-        let form_root = parts[..=forms_at + 1].join("/");
-        let descriptor_path = match tail {
-            ["Ext", "Form", "Module.bsl"] => format!("{}/Ext/Form.xml", form_root),
-            ["Module.bsl"] => format!("{}/Form.form", form_root),
+        let (dir, edt) = form_dir(&parts)?;
+        let root = dir.join("/");
+        let descriptor_path = if edt {
+            format!("{}/Form.form", root)
+        } else {
+            format!("{}/Ext/Form.xml", root)
+        };
+        let (owner_full_name, form_name) = match dir {
+            // Общая форма: владельца вида-объекта у неё нет — владелец и есть
+            // папка вида, а имя формы совпадает с именем объекта: ровно так эта
+            // форма записана в `metadata_forms` (`CommonForms.<Имя>` / `<Имя>`).
+            [.., "CommonForms", name] => (format!("CommonForms.{}", name), *name),
+            // Нужны папка вида-объекта и сам объект слева от `Forms`.
+            [.., folder, object, "Forms", form_name] => {
+                (format!("{}.{}", folder, object), *form_name)
+            }
             _ => return None,
         };
         Some(Self {
-            owner_full_name: format!("{}.{}", folder, object),
+            owner_full_name,
             form_name: form_name.to_string(),
             descriptor_path,
         })
     }
+}
+
+/// Папка формы по сегментам пути её модуля и признак раскладки 1C:EDT.
+///
+/// Разбор идёт с конца пути: имя формы — последний сегмент папки, перед ним
+/// `Forms` (форма объекта) или `CommonForms` (общая форма). Первое вхождение
+/// `Forms` в путь искать нельзя — так называют и объекты, и папки над выгрузкой.
+fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
+    let (dir, edt) = match parts {
+        [dir @ .., "Ext", "Form", "Module.bsl"] => (dir, false),
+        // Модуль объекта в выгрузке Конфигуратора (общий модуль, сервис с именем
+        // `Forms`), а не форма с именем `Ext` в раскладке EDT.
+        [.., "Ext", "Module.bsl"] => return None,
+        [dir @ .., "Module.bsl"] => (dir, true),
+        _ => return None,
+    };
+    matches!(dir, [.., "Forms" | "CommonForms", _]).then_some((dir, edt))
+}
+
+/// Путь — модуль формы объекта или общей формы, в раскладке Конфигуратора или
+/// 1C:EDT. То же правило, по которому форму ищет [`form_bindings`]; владелец
+/// слева от `Forms` здесь не нужен (внешняя обработка в корне репозитория).
+pub(crate) fn is_form_module_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    form_dir(&parts).is_some()
 }
 
 /// Обработчики формы, назначенные на процедуру с этим именем.
@@ -343,5 +349,36 @@ mod tests {
     fn forms_at_root_without_owner_are_rejected() {
         // Без папки вида-объекта и объекта слева владельца не собрать.
         assert!(FormLocation::from_module_path("Forms/Ф/Module.bsl").is_none());
+        // Но модулем формы такой путь остаётся: так лежит форма внешней обработки,
+        // выгруженной в корень репозитория.
+        assert!(is_form_module_path("Forms/Ф/Module.bsl"));
+        assert!(is_form_module_path(
+            "Загрузка/Forms/Форма/Ext/Form/Module.bsl"
+        ));
+    }
+
+    /// `Forms` и `CommonForms` бывают именами объектов: форму определяет хвост
+    /// пути, а не первое вхождение сегмента.
+    #[test]
+    fn object_named_like_forms_folder_is_parsed_by_path_tail() {
+        let loc = FormLocation::from_module_path(
+            "base/Catalogs/Forms/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+        )
+        .expect("форма справочника с именем Forms");
+        assert_eq!(loc.owner_full_name, "Catalogs.Forms");
+        assert_eq!(loc.form_name, "ФормаЭлемента");
+        assert_eq!(
+            loc.descriptor_path,
+            "base/Catalogs/Forms/Forms/ФормаЭлемента/Ext/Form.xml"
+        );
+        let loc =
+            FormLocation::from_module_path("src/Catalogs/CommonForms/Forms/ФормаСписка/Module.bsl")
+                .expect("форма справочника с именем CommonForms");
+        assert_eq!(loc.owner_full_name, "Catalogs.CommonForms");
+        assert_eq!(loc.form_name, "ФормаСписка");
+        // Общий модуль с именем `Forms` — не форма `Ext` в раскладке EDT.
+        assert!(!is_form_module_path(
+            "base/CommonModules/Forms/Ext/Module.bsl"
+        ));
     }
 }

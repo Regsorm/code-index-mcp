@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_callers` names the platform handler in a 1C:EDT export and in a common form too. The module kind was derived from a path tail with `Ext/` (`…/Ext/ObjectModule.bsl`, `…/Forms/<Form>/Ext/Form/Module.bsl`), so in the EDT layout (`Documents/<Name>/ObjectModule.bsl`) `Posting` and the other events of object, manager, record set and form modules were not recognised at all, and in a Designer export the events of common forms (`CommonForms/<Name>/Ext/Form/Module.bsl`) were not recognised. The module kind now comes from the file name, and a form is detected by the same rule as form event bindings. No reindexing is required.
+
 ## [1.19.7] - 2026-12-02
 
 ### Fixed

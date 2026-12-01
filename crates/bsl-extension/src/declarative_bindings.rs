@@ -380,4 +380,39 @@ mod tests {
             "base/Documents/Реализация/Ext/ObjectModule.bsl"
         );
     }
+
+    /// Те же привязки в раскладке 1C:EDT (модуль без `Ext/`) и у общей формы.
+    #[test]
+    fn platform_convention_handler_is_reported_for_edt_and_common_form() {
+        let tmp = TempDir::new().unwrap();
+        let storage = fresh_storage(&tmp);
+        let conn = storage.conn();
+        conn.execute_batch(
+            "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES
+                 (1, 'src/Documents/Реализация/ObjectModule.bsl', 'h1', 'bsl', 3),
+                 (2, 'base/CommonForms/ВыборПериода/Ext/Form/Module.bsl', 'h2', 'bsl', 3);
+             INSERT INTO functions (file_id, name, line_start, line_end) VALUES
+                 (1, 'ОбработкаПроведения', 1, 3),
+                 (2, 'ОбработкаОповещения', 1, 3);",
+        )
+        .unwrap();
+
+        for (name, path) in [
+            (
+                "ОбработкаПроведения",
+                "src/Documents/Реализация/ObjectModule.bsl",
+            ),
+            (
+                "ОбработкаОповещения",
+                "base/CommonForms/ВыборПериода/Ext/Form/Module.bsl",
+            ),
+        ] {
+            let recs = declarative_bindings(&storage, name);
+            let conv = recs
+                .iter()
+                .find(|r| r["kind"] == "platform_convention")
+                .unwrap_or_else(|| panic!("{name}: обработчик платформы не опознан"));
+            assert_eq!(conv["path"], path);
+        }
+    }
 }
