@@ -4093,8 +4093,11 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Vec<String> {
 /// Содержимое хранится как в файле, а модули и XML выгрузки 1С начинаются
 /// с U+FEFF. Метка — признак кодировки, а не текст: с ней якорь `^` не
 /// совпадает на первой строке, а читатель файла получает невидимый символ
-/// перед первым. Через эту функцию текст получают и поиск, и чтение.
-fn text_without_bom(bytes: Vec<u8>) -> std::result::Result<String, std::string::FromUtf8Error> {
+/// перед первым. Через эту функцию текст получают поиск, чтение файла из
+/// индекса и чтение его версии из истории git.
+pub(crate) fn text_without_bom(
+    bytes: Vec<u8>,
+) -> std::result::Result<String, std::string::FromUtf8Error> {
     let mut text = String::from_utf8(bytes)?;
     if text.starts_with('\u{feff}') {
         text.drain(..'\u{feff}'.len_utf8());

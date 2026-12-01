@@ -1738,7 +1738,7 @@ pub async fn git_show_file(entry: &RepoEntry, params: super::GitShowFileParams) 
         .with_path(&params.path)
         .to_json();
     }
-    let content = match String::from_utf8(bytes) {
+    let content = match crate::storage::text_without_bom(bytes) {
         Ok(text) => text,
         Err(_) => {
             return GitError::new(
@@ -2324,6 +2324,47 @@ mod tests {
         assert!(
             zero["error"].as_str().unwrap_or_default().contains(">= 1"),
             "{zero}"
+        );
+    }
+
+    /// Метка порядка байтов в начале файла — не текст: `read_file` отдаёт
+    /// содержимое без неё, и версия файла из истории обязана читаться так же,
+    /// иначе первая строка двух версий одного файла различается невидимым знаком.
+    #[tokio::test]
+    async fn git_show_file_отдаёт_текст_без_метки_bom() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        write_file(
+            &dir.path().join("Module.bsl"),
+            "\u{feff}#Если Сервер Тогда\nПроцедура А()\nКонецПроцедуры\n",
+        );
+        commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
+
+        let show = |start: Option<usize>, end: Option<usize>| GitShowFileParams {
+            repo: "demo".to_string(),
+            path: "Module.bsl".to_string(),
+            rev: None,
+            line_start: start,
+            line_end: end,
+            max_chars: None,
+            tz: None,
+        };
+
+        let whole = parse(&git_show_file(&entry(dir.path(), true), show(None, None)).await);
+        assert_eq!(
+            whole["content"].as_str(),
+            Some("#Если Сервер Тогда\nПроцедура А()\nКонецПроцедуры"),
+            "{whole}"
+        );
+        assert_eq!(whole["lines_total"].as_u64(), Some(3), "{whole}");
+
+        let first = parse(&git_show_file(&entry(dir.path(), true), show(Some(1), Some(1))).await);
+        assert_eq!(
+            first["content"].as_str(),
+            Some("#Если Сервер Тогда"),
+            "{first}"
         );
     }
 
