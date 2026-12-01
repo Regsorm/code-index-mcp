@@ -116,6 +116,8 @@ const META_FORMS: &[MetaForm] = &[
             "СправочникМенеджер",
             "СправочникСписок",
             "СправочникВыборка",
+            "СправочникТабличнаяЧасть",
+            "СправочникТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -130,6 +132,8 @@ const META_FORMS: &[MetaForm] = &[
             "ДокументМенеджер",
             "ДокументСписок",
             "ДокументВыборка",
+            "ДокументТабличнаяЧасть",
+            "ДокументТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -154,6 +158,7 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрСведенийЗапись",
             "РегистрСведенийКлючЗаписи",
             "РегистрСведенийМенеджер",
+            "РегистрСведенийМенеджерЗаписи",
             "РегистрСведенийНаборЗаписей",
             "РегистрСведенийСписок",
             "РегистрСведенийВыборка",
@@ -216,6 +221,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовХарактеристикМенеджер",
             "ПланВидовХарактеристикСписок",
             "ПланВидовХарактеристикВыборка",
+            "ПланВидовХарактеристикТабличнаяЧасть",
+            "ПланВидовХарактеристикТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -230,6 +237,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланСчетовМенеджер",
             "ПланСчетовСписок",
             "ПланСчетовВыборка",
+            "ПланСчетовТабличнаяЧасть",
+            "ПланСчетовТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -244,6 +253,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовРасчетаМенеджер",
             "ПланВидовРасчетаСписок",
             "ПланВидовРасчетаВыборка",
+            "ПланВидовРасчетаТабличнаяЧасть",
+            "ПланВидовРасчетаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -258,6 +269,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланОбменаМенеджер",
             "ПланОбменаСписок",
             "ПланОбменаВыборка",
+            "ПланОбменаТабличнаяЧасть",
+            "ПланОбменаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -272,6 +285,8 @@ const META_FORMS: &[MetaForm] = &[
             "БизнесПроцессМенеджер",
             "БизнесПроцессСписок",
             "БизнесПроцессВыборка",
+            "БизнесПроцессТабличнаяЧасть",
+            "БизнесПроцессТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -286,6 +301,8 @@ const META_FORMS: &[MetaForm] = &[
             "ЗадачаМенеджер",
             "ЗадачаСписок",
             "ЗадачаВыборка",
+            "ЗадачаТабличнаяЧасть",
+            "ЗадачаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -294,7 +311,12 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Отчеты",
         en_singular: "Report",
         en_plural: "Reports",
-        reftypes: &["ОтчетОбъект", "ОтчетМенеджер"],
+        reftypes: &[
+            "ОтчетОбъект",
+            "ОтчетМенеджер",
+            "ОтчетТабличнаяЧасть",
+            "ОтчетТабличнаяЧастьСтрока",
+        ],
     },
     MetaForm {
         canonical: "DataProcessor",
@@ -302,7 +324,12 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Обработки",
         en_singular: "DataProcessor",
         en_plural: "DataProcessors",
-        reftypes: &["ОбработкаОбъект", "ОбработкаМенеджер"],
+        reftypes: &[
+            "ОбработкаОбъект",
+            "ОбработкаМенеджер",
+            "ОбработкаТабличнаяЧасть",
+            "ОбработкаТабличнаяЧастьСтрока",
+        ],
     },
     MetaForm {
         canonical: "Constant",
@@ -310,7 +337,7 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Константы",
         en_singular: "Constant",
         en_plural: "Constants",
-        reftypes: &["КонстантаМенеджер"],
+        reftypes: &["КонстантаМенеджер", "КонстантаМенеджерЗначения"],
     },
     MetaForm {
         canonical: "DocumentJournal",
@@ -373,6 +400,10 @@ const EN_REF_SUFFIXES: &[&str] = &[
     "RecordSet",
     "RecordKey",
     "Record",
+    "RecordManager",
+    "ValueManager",
+    "TabularSection",
+    "TabularSectionRow",
 ];
 
 /// lower(множественная форма) → канонический префикс (только `manager`).
@@ -597,6 +628,29 @@ fn en_reftype_map() -> &'static HashMap<String, &'static str> {
             }
         }
         m
+    })
+}
+
+/// `low` — тип табличной части или её строки (`…ТабличнаяЧасть[Строка]`,
+/// `…TabularSection[Row]`), в нижнем регистре.
+fn is_tabular_section_type(low: &str) -> bool {
+    [
+        "табличнаячасть",
+        "табличнаячастьстрока",
+        "tabularsection",
+        "tabularsectionrow",
+    ]
+    .iter()
+    .any(|suffix| low.ends_with(suffix))
+}
+
+/// В `content` есть `pair` (`Тип.Имя`) отдельным словом, без продолжения через точку.
+fn has_bare_pair(content: &str, pair: &str) -> bool {
+    content.match_indices(pair).any(|(at, _)| {
+        let before = content[..at].chars().next_back();
+        let after = content[at + pair.len()..].chars().next();
+        let joined = |c: Option<char>| matches!(c, Some(c) if is_word(c) || c == '.');
+        !joined(before) && !joined(after)
     })
 }
 
@@ -1157,6 +1211,14 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
             }
             for (g1, g2, g3) in path_triples(content) {
                 let low = g1.to_lowercase();
+                // У типа табличной части за объектом всегда идёт имя табличной
+                // части, хотя бы шаблоном (`…ТабличнаяЧастьСтрока.Объект.%1`).
+                // Пара без продолжения (`ДокументТабличнаяЧасть.Ссылка КАК …`) —
+                // псевдоним таблицы в тексте запроса, и тогда в том же литерале
+                // `…ТабличнаяЧасть.Значение.ПланСчетов` — его поле, а не тип.
+                if is_tabular_section_type(&low) && has_bare_pair(content, &format!("{g1}.{g2}")) {
+                    continue;
+                }
                 if let Some(&canon) = ru_reftype_map().get(&low) {
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                     continue;
@@ -1523,6 +1585,75 @@ mod tests {
                 kinds(src),
                 vec![(expected.to_string(), None, "ref_type")],
                 "{src}"
+            );
+        }
+    }
+
+    /// Менеджер записи регистра сведений, менеджер значения константы и типы
+    /// табличных частей — в русском и английском вариантах. У типа табличной части
+    /// объект — второй сегмент, имя табличной части в ссылку не идёт.
+    #[test]
+    fn ref_type_record_manager_value_manager_and_tabular_sections() {
+        for (src, expected) in [
+            (
+                "Т = Тип(\"РегистрСведенийМенеджерЗаписи.Цены\");",
+                "InformationRegister.Цены",
+            ),
+            (
+                "T = Type(\"InformationRegisterRecordManager.Prices\");",
+                "InformationRegister.Prices",
+            ),
+            (
+                "Т = Тип(\"КонстантаМенеджерЗначения.ВалютаУчета\");",
+                "Constant.ВалютаУчета",
+            ),
+            (
+                "T = Type(\"ConstantValueManager.Currency\");",
+                "Constant.Currency",
+            ),
+            (
+                "Т = Тип(\"ДокументТабличнаяЧастьСтрока.Заказ.Товары\");",
+                "Document.Заказ",
+            ),
+            (
+                "Т = Тип(\"СправочникТабличнаяЧасть.Товары.Штрихкоды\");",
+                "Catalog.Товары",
+            ),
+            (
+                "Т = Тип(\"ОбработкаТабличнаяЧастьСтрока.Загрузка.Строки\");",
+                "DataProcessor.Загрузка",
+            ),
+            (
+                "T = Type(\"CatalogTabularSectionRow.Products.Barcodes\");",
+                "Catalog.Products",
+            ),
+            (
+                "T = Type(\"DocumentTabularSection.Order.Goods\");",
+                "Document.Order",
+            ),
+            (
+                "Шаблон = \"ОбработкаТабличнаяЧастьСтрока.Загрузка.%1\";",
+                "DataProcessor.Загрузка",
+            ),
+        ] {
+            assert_eq!(
+                kinds(src),
+                vec![(expected.to_string(), None, "ref_type")],
+                "{src}"
+            );
+        }
+        // Псевдоним таблицы в тексте запроса, названный как тип табличной
+        // части, и его поле через точку — не обращение к объекту
+        // `Ссылка`/`Ref`/`Value`.
+        for src in [
+            "Т = \"ВЫБРАТЬ\n|\tДокументТабличнаяЧасть.Ссылка КАК Ссылка\";",
+            "Q = \"SELECT\n|\tCatalogTabularSection.Ref AS Item,\n|\tCatalogTabularSectionRow.Value\";",
+            "Q = \"CASE WHEN VALUETYPE(CatalogTabularSection.Value) = &T THEN CatalogTabularSection.Value.Owner END\";",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
             );
         }
     }
