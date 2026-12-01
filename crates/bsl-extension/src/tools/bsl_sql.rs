@@ -62,6 +62,10 @@ impl IndexTool for BslSqlTool {
          + проверка Statement::readonly()). \
          Параметры: repo (alias репо), sql (текст запроса), limit (потолок строк, \
          default 500, max 5000), params (опц. массив скаляров для ?1,?2,…). \
+         Литерал, целиком равный '<РусскийТип>.<Имя>' ('Документ.X', 'Документы.X', \
+         'Документ.Заказ%'), приводится к английскому типу — замены перечислены в \
+         normalized_literals. Значение, которое надо искать как написано (вызов \
+         'Документ.Записать' в calls.callee), передавай через params: они не меняются. \
          ВАЖНО: каждый репо — отдельная БД, колонка repo во всех BSL-таблицах всегда \
          'default' — фильтровать по repo НЕ нужно. \
          Ключевые таблицы: metadata_objects(full_name, meta_type, name, synonym, \
@@ -191,9 +195,12 @@ impl IndexTool for BslSqlTool {
                     }));
                 }
             };
-            // 'Документ.X' → 'Document.X' в строковых литералах: типы в индексе
-            // хранятся только по-английски, иначе литерал с русским префиксом не находит.
-            let sql_norm = crate::code_usages::normalize_sql_object_refs(sql_raw.trim());
+            // 'Документ.X' → 'Document.X' в литералах, целиком равных ссылке на
+            // объект: типы в индексе хранятся только по-английски, иначе литерал с
+            // русским типом не находит. Замены уходят в ответ — молча менять
+            // запрос нельзя.
+            let (sql_norm, normalized_literals) =
+                crate::code_usages::normalize_sql_object_refs(sql_raw.trim());
             let sql = sql_norm.as_str();
 
             // Префикс-guard: только SELECT/WITH (после пропуска ведущих комментариев).
@@ -281,6 +288,12 @@ impl IndexTool for BslSqlTool {
                         "truncated": truncated,
                         "limit": limit,
                     });
+                    if !normalized_literals.is_empty() {
+                        payload["normalized_literals"] = normalized_literals
+                            .iter()
+                            .map(|(from, to)| json!({ "from": from, "to": to }))
+                            .collect();
+                    }
                     // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
                     // `truncated` считается только от лимита инструмента. Если
                     // строк ровно N, предупреждаем: возможно, есть ещё.

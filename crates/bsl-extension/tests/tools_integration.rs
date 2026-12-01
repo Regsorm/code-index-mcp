@@ -17,8 +17,8 @@ use std::sync::Arc;
 use bsl_extension::{
     schema::SCHEMA_EXTENSIONS,
     tools::{
-        FindDataPathTool, FindPathBslTool, FindReferencesTool, GetDataLinksTool, GetDcsSchemaTool,
-        GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
+        BslSqlTool, FindDataPathTool, FindPathBslTool, FindReferencesTool, GetDataLinksTool,
+        GetDcsSchemaTool, GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
         GetObjectStructureTool, GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool,
         QueryCallSitesTool, SearchTermsTool,
     },
@@ -768,6 +768,76 @@ async fn missing_object_is_told_apart_from_no_links() {
     assert_eq!(res["in_total"].as_u64(), Some(1), "{res}");
     assert_eq!(res["found"].as_bool(), Some(false), "{res}");
     assert!(res["hint"].is_null(), "{res}");
+}
+
+// ── bsl_sql: литералы запроса ─────────────────────────────────────────────
+//
+// Русский тип в литерале приводится к английскому, только когда литерал
+// целиком — ссылка на объект. Раньше замена шла по всему тексту запроса и
+// переписывала шаблоны поиска по коду: тот же шаблон через `params` находил
+// строки, а литералом — ноль.
+
+#[tokio::test]
+async fn bsl_sql_keeps_code_patterns_and_reports_rewritten_refs() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "UPDATE metadata_objects SET synonym = ?1 WHERE full_name = 'Catalog.Организации'",
+                params!["ОткрытьФорму(\"Справочник.Организации.ФормаСписка\")"],
+            )
+            .unwrap();
+    }
+    let count = |res: &Value| res["rows"][0][0].as_i64();
+
+    let by_literal = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM metadata_objects WHERE synonym LIKE '%(\"Справочник.%'"
+        }),
+    )
+    .await;
+    let by_param = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM metadata_objects WHERE synonym LIKE ?1",
+            "params": ["%(\"Справочник.%"]
+        }),
+    )
+    .await;
+    assert_eq!(count(&by_param), Some(1), "{by_param}");
+    assert_eq!(
+        count(&by_literal),
+        count(&by_param),
+        "литерал и параметр — один шаблон, ответ один: {by_literal}"
+    );
+    assert!(by_literal["normalized_literals"].is_null(), "{by_literal}");
+
+    // Ссылка на объект по-прежнему находит строку, и замена названа в ответе.
+    let by_ref = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM data_links WHERE to_object = 'Справочник.Организации'"
+        }),
+    )
+    .await;
+    assert_eq!(count(&by_ref), Some(1), "{by_ref}");
+    assert_eq!(
+        by_ref["normalized_literals"],
+        serde_json::json!([{
+            "from": "'Справочник.Организации'",
+            "to": "'Catalog.Организации'"
+        }]),
+        "{by_ref}"
+    );
 }
 
 #[tokio::test]

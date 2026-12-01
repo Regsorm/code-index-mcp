@@ -482,31 +482,93 @@ pub(crate) fn normalize_object_ref(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Нормализует русские типы-префиксы внутри строковых литералов произвольного SQL
-/// (для `bsl_sql`): `'Документ.X'` → `'Document.X'`, `'Документы.X'` → `'Documents.X'`
+/// Нормализует русский тип в строковых литералах произвольного SQL (для
+/// `bsl_sql`): `'Документ.X'` → `'Document.X'`, `'Документы.X'` → `'Documents.X'`
 /// (singular и plural, обе формы кавычек). В индексе типы только английские, поэтому
-/// литерал с русским префиксом ничего не находит. Замена консервативная — только по
-/// паттерну `<кавычка><РусскийТип>.`, что отсекает совпадения вне ссылок на объект.
-pub(crate) fn normalize_sql_object_refs(sql: &str) -> String {
-    static PAIRS: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let pairs = PAIRS.get_or_init(|| {
-        let mut v = Vec::new();
+/// литерал с русским типом ничего не находит.
+///
+/// Заменяется только литерал, который ЦЕЛИКОМ является ссылкой на объект:
+/// `<РусскийТип>.<Имя>`, где имя — идентификатор, возможно с шаблоном `%` для
+/// `LIKE` (`'Документ.Заказ%'`). Всё остальное остаётся как написано:
+///
+///   * текст внутри другого литерала — `body LIKE '%ОткрытьФорму("Документ.%'`
+///     ищет русский тип в коде, и замена превращала такой поиск в ноль;
+///   * значение длиннее двух сегментов — `callee = 'Документы.X.Метод'`: вызовы
+///     хранятся так, как записаны в модуле;
+///   * комментарии SQL и имена в `[…]` и обратных кавычках.
+///
+/// Возвращает текст запроса и сделанные замены `(было, стало)` вместе с
+/// кавычками: вызывающий показывает их в ответе, потому что по виду литерала
+/// нельзя отличить ссылку на объект от вызова метода переменной
+/// (`callee = 'Документ.Записать'`).
+pub(crate) fn normalize_sql_object_refs(sql: &str) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(sql.len());
+    let mut replaced = Vec::new();
+    let mut rest = sql;
+    while let Some(ch) = rest.chars().next() {
+        let len = match ch {
+            '-' if rest.starts_with("--") => rest.find('\n').map_or(rest.len(), |i| i + 1),
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |i| i + 4),
+            '\'' | '"' => {
+                let len = sql_quoted_len(rest, ch);
+                if let Some(normalized) = normalized_ref_literal(&rest[..len], ch) {
+                    replaced.push((rest[..len].to_string(), normalized.clone()));
+                    out.push_str(&normalized);
+                    rest = &rest[len..];
+                    continue;
+                }
+                len
+            }
+            '`' => sql_quoted_len(rest, '`'),
+            '[' => rest.find(']').map_or(rest.len(), |i| i + 1),
+            other => other.len_utf8(),
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    (out, replaced)
+}
+
+/// Длина в байтах токена SQL в кавычках `quote`, с которого начинается `text`.
+/// Удвоенная кавычка внутри — экранирование, токен на ней не кончается.
+/// Незакрытый токен тянется до конца текста.
+fn sql_quoted_len(text: &str, quote: char) -> usize {
+    let mut chars = text.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        if c != quote {
+            continue;
+        }
+        match chars.peek() {
+            Some(&(_, next)) if next == quote => {
+                chars.next();
+            }
+            _ => return i + quote.len_utf8(),
+        }
+    }
+    text.len()
+}
+
+/// Литерал SQL (с кавычками `quote`), целиком равный `<РусскийТип>.<Имя>`, —
+/// с типом, заменённым на английский. `None` — литерал не ссылка на объект.
+fn normalized_ref_literal(token: &str, quote: char) -> Option<String> {
+    static TYPES: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    let types = TYPES.get_or_init(|| {
+        let mut m = HashMap::new();
         for f in META_FORMS {
             if f.ru_singular != f.en_singular {
-                v.push((f.ru_singular.to_string(), f.en_singular.to_string()));
+                m.insert(f.ru_singular, f.en_singular);
             }
             if f.ru_plural != f.en_plural {
-                v.push((f.ru_plural.to_string(), f.en_plural.to_string()));
+                m.insert(f.ru_plural, f.en_plural);
             }
         }
-        v
+        m
     });
-    let mut out = sql.to_string();
-    for (ru, en) in pairs {
-        out = out.replace(&format!("'{}.", ru), &format!("'{}.", en));
-        out = out.replace(&format!("\"{}.", ru), &format!("\"{}.", en));
-    }
-    out
+    let content = token.strip_prefix(quote)?.strip_suffix(quote)?;
+    let (ru, name) = content.split_once('.')?;
+    let en = types.get(ru)?;
+    let is_name = !name.is_empty() && name.chars().all(|c| is_word(c) || c == '%');
+    is_name.then(|| format!("{quote}{en}.{name}{quote}"))
 }
 
 /// lower(RU-форма тип-ссылки без точки) → канонический префикс (`ref_type`).
@@ -1549,6 +1611,88 @@ mod tests {
         ] {
             assert_eq!(normalize_object_ref(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn sql_literal_equal_to_object_ref_gets_english_type() {
+        for (sql, expected, from, to) in [
+            (
+                "SELECT 1 FROM metadata_code_usages WHERE object_ref = 'Документ.ЗаказКлиента'",
+                "SELECT 1 FROM metadata_code_usages WHERE object_ref = 'Document.ЗаказКлиента'",
+                "'Документ.ЗаказКлиента'",
+                "'Document.ЗаказКлиента'",
+            ),
+            // Формы и модули хранят папку выгрузки — множественное число.
+            (
+                "SELECT 1 FROM metadata_forms WHERE owner_full_name='Документы.ЗаказКлиента'",
+                "SELECT 1 FROM metadata_forms WHERE owner_full_name='Documents.ЗаказКлиента'",
+                "'Документы.ЗаказКлиента'",
+                "'Documents.ЗаказКлиента'",
+            ),
+            // Шаблон LIKE по ссылке целиком — тоже ссылка на объект.
+            (
+                "SELECT 1 FROM data_links WHERE to_object LIKE 'Справочник.Заказ%'",
+                "SELECT 1 FROM data_links WHERE to_object LIKE 'Catalog.Заказ%'",
+                "'Справочник.Заказ%'",
+                "'Catalog.Заказ%'",
+            ),
+            // Двойные кавычки SQLite читает как строку, если такого имени нет.
+            (
+                "SELECT 1 FROM data_links WHERE to_object = \"РегистрСведений.Цены\"",
+                "SELECT 1 FROM data_links WHERE to_object = \"InformationRegister.Цены\"",
+                "\"РегистрСведений.Цены\"",
+                "\"InformationRegister.Цены\"",
+            ),
+        ] {
+            let (normalized, replaced) = normalize_sql_object_refs(sql);
+            assert_eq!(normalized, expected);
+            assert_eq!(replaced, vec![(from.to_string(), to.to_string())]);
+        }
+    }
+
+    #[test]
+    fn sql_literal_with_other_text_is_left_as_written() {
+        for sql in [
+            // Русский тип в коде модуля: замена внутри шаблона обнуляла поиск.
+            "SELECT count(*) FROM functions WHERE body LIKE '%ОткрытьФорму(\"Документ.%'",
+            "SELECT count(*) FROM functions WHERE body LIKE '%= \"Справочник.%'",
+            "SELECT count(*) FROM functions WHERE body LIKE \"%Тип('Документ.%\"",
+            // Экранированная кавычка внутри литерала литерал не закрывает.
+            "SELECT count(*) FROM functions WHERE body LIKE '%''Документ.%'",
+            // Вызовы хранятся так, как записаны в модуле.
+            "SELECT count(*) FROM calls WHERE callee = 'Документы.ЗаказКлиента.СоздатьНаОсновании'",
+            "SELECT count(*) FROM calls WHERE callee LIKE 'Справочники.Номенклатура.%'",
+            // Комментарии и имена в скобках и обратных кавычках — не литералы.
+            "SELECT 1 -- 'Документ.ЗаказКлиента'\nFROM files",
+            "SELECT 1 /* 'Документ.ЗаказКлиента' */ FROM files",
+            "SELECT 1 AS ['Документ.X'], 2 AS `'Документ.X'` FROM files",
+            // Незнакомый тип и английский тип.
+            "SELECT 1 FROM data_links WHERE to_object = 'Заказ.Клиента'",
+            "SELECT 1 FROM data_links WHERE to_object = 'Document.ЗаказКлиента'",
+            // Незакрытый литерал — запрос уйдёт в SQLite как есть и вернёт ошибку.
+            "SELECT 1 FROM data_links WHERE to_object = 'Документ.ЗаказКлиента",
+        ] {
+            let (normalized, replaced) = normalize_sql_object_refs(sql);
+            assert_eq!(normalized, sql);
+            assert!(replaced.is_empty(), "{sql}: {replaced:?}");
+        }
+    }
+
+    #[test]
+    fn sql_normalization_touches_only_whole_ref_literals() {
+        // В одном запросе: ссылка на объект заменяется, шаблон по коду — нет.
+        let (normalized, replaced) = normalize_sql_object_refs(
+            "SELECT 1 FROM metadata_code_usages u JOIN functions f ON f.id = u.id \
+             WHERE u.object_ref IN ('Документ.Заказ', 'Справочник.Валюты') \
+             AND f.body LIKE '%\"Документ.Заказ\"%'",
+        );
+        assert_eq!(
+            normalized,
+            "SELECT 1 FROM metadata_code_usages u JOIN functions f ON f.id = u.id \
+             WHERE u.object_ref IN ('Document.Заказ', 'Catalog.Валюты') \
+             AND f.body LIKE '%\"Документ.Заказ\"%'"
+        );
+        assert_eq!(replaced.len(), 2);
     }
 
     #[test]
