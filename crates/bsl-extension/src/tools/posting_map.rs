@@ -8,7 +8,7 @@
 //   2. `path`     — файлы и процедуры, достижимые из обработчика проведения по
 //      графу вызовов (`proc_call_graph`) вглубь на `depth`;
 //   3. `writes`   — ФАКТИЧЕСКИЕ записи движений: вызовы
-//      `Движения.<Регистр>.Добавить` / `.Записать` (действие по конкретному
+//      `Движения.<Регистр>.Добавить` / `.Записать` / `.Загрузить` (действие по конкретному
 //      регистру, `level = "register"`), а также `Движения.Записать` (запись всего
 //      набора) и `Движения.Добавить` (добавление набора в коллекцию по имени —
 //      у обоих `level = "collection"`), атрибутированные процедуре по диапазону
@@ -75,6 +75,10 @@ const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting"
 /// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
 /// регистр не различается).
 const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add", "write"];
+/// Члены набора записей, которые заполняют его целиком из таблицы значений:
+/// `Движения.<Регистр>.Загрузить(Таблица)` / `RegisterRecords.<Register>.Load(Table)`.
+/// Запись только по конкретному регистру: у коллекции движений такого метода нет.
+const LOAD_MEMBERS: [&str; 2] = ["загрузить", "load"];
 /// Коллекция движений документа: `Движения` / `RegisterRecords`.
 const MOVEMENT_HEADS: [&str; 2] = ["движения", "registerrecords"];
 
@@ -137,9 +141,9 @@ impl IndexTool for PostingMapTool {
          (recorder-рёбра), какой код достижим от обработчика проведения по графу \
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
-         '.Записать' (level=register), 'Движения.Записать' (запись всего набора, \
+         '.Записать' / '.Загрузить' (level=register), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
-         языка — 'RegisterRecords.<Register>.Add' / '.Write' и т. д., с именем \
+         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load' и т. д., с именем \
          процедуры, файла и строки; слой 'mentions' — обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
@@ -584,7 +588,9 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
     let second = parts.next()?;
     let third = parts.next();
     let member = third.unwrap_or(second);
-    if !WRITE_MEMBERS.contains(&member.to_lowercase().as_str()) {
+    let member_lc = member.to_lowercase();
+    let is_load = LOAD_MEMBERS.contains(&member_lc.as_str());
+    if !WRITE_MEMBERS.contains(&member_lc.as_str()) && !(is_load && third.is_some()) {
         return None;
     }
     // Глубже двух сегментов после `Движения` — это свойство набора
@@ -1105,6 +1111,17 @@ mod tests {
             parse_movement_call("Движения.Добавить"),
             Some((None, "Добавить"))
         );
+        // Загрузка набора из таблицы значений — запись по регистру; у самой
+        // коллекции движений метода загрузки нет.
+        assert_eq!(
+            parse_movement_call("Движения.РегНакопления.Загрузить"),
+            Some((Some("РегНакопления"), "Загрузить"))
+        );
+        assert_eq!(
+            parse_movement_call("RegisterRecords.Answers.Load"),
+            Some((Some("Answers"), "Load"))
+        );
+        assert_eq!(parse_movement_call("Движения.Загрузить"), None);
         // Чтение, поиск и свойства набора записью не считаются.
         assert_eq!(parse_movement_call("Движения.РегНакопления.Найти"), None);
         assert_eq!(
