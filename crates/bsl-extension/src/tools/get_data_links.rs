@@ -235,7 +235,7 @@ impl IndexTool for GetDataLinksTool {
                 let window: Vec<Value> = walk
                     .edges
                     .into_iter()
-                    .take(offset + limit as usize)
+                    .take(offset.saturating_add(limit as usize))
                     .collect();
                 let mut page = page_by_bytes(window, offset, share);
                 let shown = page.shown;
@@ -370,7 +370,10 @@ impl Walk {
 /// страницы дальше приходили пустыми, а подсказка звала за следующей.
 fn walk_cap(limit: i64, offset: usize) -> usize {
     let limit = limit.max(1) as usize;
-    (offset + limit).max(limit * 10).min(MAX_WALK_EDGES)
+    offset
+        .saturating_add(limit)
+        .max(limit * 10)
+        .min(MAX_WALK_EDGES)
 }
 
 /// Обойти окрестность объекта поиском в ширину, разворачивая каждый узел ровно
@@ -628,6 +631,8 @@ mod tests {
         assert_eq!(walk_cap(100, 1_500), 1_600);
         assert_eq!(walk_cap(1, 30), 31);
         assert_eq!(walk_cap(1_000, 50_000), MAX_WALK_EDGES);
+        // Смещение у границы целого не переполняет расчёт.
+        assert_eq!(walk_cap(100, usize::MAX), MAX_WALK_EDGES);
 
         let conn = mem();
         for i in 0..50 {

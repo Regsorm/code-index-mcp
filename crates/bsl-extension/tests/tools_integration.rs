@@ -610,6 +610,23 @@ async fn data_links_empty_page_does_not_promise_another() {
 }
 
 #[tokio::test]
+async fn data_links_offset_at_the_integer_limit_is_an_empty_page() {
+    let (_tmp, storage) = fresh_storage();
+    seed_incoming_links(&storage, "Catalog.Центр", 3).await;
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO, "object": "Catalog.Центр", "direction": "in", "offset": u64::MAX
+        }),
+    )
+    .await;
+    assert_eq!(res["in"].as_array().map(|a| a.len()), Some(0), "{res}");
+    assert_eq!(res["in_total"].as_u64(), Some(3), "{res}");
+    assert_eq!(res["in_has_more"].as_bool(), Some(false), "{res}");
+}
+
+#[tokio::test]
 async fn register_writers_found_despite_name_case() {
     let (_tmp, storage) = fresh_storage();
     seed_case_fixture(&storage).await;
