@@ -73,6 +73,8 @@ const POSTING_HANDLERS: &[&str] = &["ОбработкаПроведения", "P
 
 /// Для текста предупреждений.
 const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting";
+/// Предупреждение на время отложенной сборки полнотекста (`fts_build_pending`).
+const FTS_PENDING_WARNING: &str = "полнотекстовый индекс ещё собирается после массовой индексации, а флаги 'Движения.<Регистр>.Записывать = Истина' отбираются по нему: слой writes может быть неполон, и регистр, у которого в коде есть только флаг, может оказаться в registers_without_code — повторите вызов позже";
 /// Члены вызова, которыми движение записывается в набор, в русском и английском
 /// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
 /// регистр не различается).
@@ -293,6 +295,13 @@ impl IndexTool for PostingMapTool {
             } else {
                 WriteScope::Files(&reach_set)
             };
+
+            // Флаги `Записывать = Истина` отбираются полнотекстовым индексом. Пока
+            // демон досчитывает его после массовой загрузки, слой записей неполон:
+            // говорим об этом, а не отдаём регистр в `registers_without_code` молча.
+            if storage.fts_build_pending() {
+                warnings.push(FTS_PENDING_WARNING.to_string());
+            }
 
             let writes = match collect_writes(conn, &declared, scope, CAP_WRITES) {
                 Ok(v) => v,
@@ -1423,6 +1432,39 @@ mod tests {
             of_register(REG_ACC_SILENT),
             vec![("Записывать = Истина", 22)]
         );
+    }
+
+    /// Пока полнотекст не собран, флаги находятся не все — ответ говорит об этом.
+    #[test]
+    fn pending_fulltext_is_reported_in_warnings() {
+        let warnings_of = |pending: bool| -> Vec<String> {
+            let (_tmp, storage) = fixture();
+            storage.set_fts_build_pending(pending).unwrap();
+            let pool = code_index_core::storage::StoragePool::single(storage);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = runtime.block_on(PostingMapTool.execute(
+                json!({ "repo": "default", "object": DOC }),
+                ToolContext {
+                    repo: "default",
+                    root_path: None,
+                    language: Some("bsl"),
+                    storage: &pool,
+                },
+            ));
+            out["result"]["warnings"]
+                .as_array()
+                .expect("warnings — массив")
+                .iter()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(warnings_of(true)
+            .iter()
+            .any(|w| w.as_str() == FTS_PENDING_WARNING));
+        assert!(warnings_of(false).is_empty());
     }
 
     #[test]
