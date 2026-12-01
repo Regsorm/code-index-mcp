@@ -7,6 +7,16 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.4] - 2026-12-01
+
+### Fixed
+
+- At depths greater than one, `get_data_links` checks for an edge beyond the end of the page. A partial walk reports another page when it can confirm that another edge exists.
+
+- `posting_map` recognises two more ways of writing register records. The first is `RegisterRecords.<Register>.Load(Table)` / `Движения.<Регистр>.Загрузить(Таблица)`, which fills a record set from a value table; the call was already indexed but was not counted as a write. The second is the flag `RegisterRecords.<Register>.Write = True` / `Движения.<Регистр>.Записывать = Истина`: the platform writes such a set after posting, and the set is often filled by a shared mechanism that takes the register name as a parameter. The flag is an assignment and is absent from the call graph, so it is looked up in procedure bodies within the same scope (`member` = `Write = True`). Previously such registers ended up in `registers_without_code`. On ERP Holding Management 3.3.4.7 the `writes` layer gained 260 registers in 157 of 897 documents, on the standard 1C:ERP WE ENG 2.5.18.69 33 registers in 13 documents. No reindexing required.
+- `get_data_links` pages through objects with thousands of links to the end. The walk collected at most `limit × 10` edges and ignored `offset`: on ERP Holding Management 3.3.4.7, `Catalog.Организации` (2,676 incoming links) returned an empty page at `offset` 1000, and the hint pointed to the same `offset` again, so an agent went round in circles. The walk now collects edges up to the end of the requested page (the overall cap of 20,000 is unchanged), an empty page no longer promises another one, and the truncation hint names the actual cap instead of 20,000.
+- `limit` in `get_data_links` bounds the page, as the parameter description says: previously `limit: 10` returned 100 edges, as many as fitted into the response budget. The next-page hint passes `limit` on.
+
 ## [1.19.3] - 2026-12-01
 
 ### Fixed
