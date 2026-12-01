@@ -320,8 +320,9 @@ const FORM_HANDLERS: &[(&str, &str)] = &[
     ("externalevent", "внешнее событие"),
     ("выборзначения", "выбор значения"),
     ("valuechoice", "выбор значения"),
+    // У события два русских имени: `ОбработкаАктивизации` у формы и
+    // `ОбработкаАктивации` у расширений формы задачи и бизнес-процесса.
     ("обработкаактивации", "активизация формы"),
-    ("activationprocessing", "активизация формы"),
     ("обработкаактивизации", "активизация формы"),
     ("activationprocessing", "активизация формы"),
     (
@@ -486,9 +487,7 @@ pub(crate) fn convention(rel_path: &str, proc_name: &str) -> Option<&'static str
         _ => return None,
     };
     let low = proc_name.to_lowercase();
-    list.iter()
-        .find(|(n, _)| n.to_lowercase() == low)
-        .map(|(_, d)| *d)
+    list.iter().find(|(n, _)| *n == low).map(|(_, d)| *d)
 }
 
 #[cfg(test)]
@@ -673,6 +672,26 @@ mod tests {
             "ОбработкаКоманды"
         )
         .is_some());
+    }
+
+    /// Имя в таблице записано в нижнем регистре (с ним сравнивается имя процедуры)
+    /// и встречается в ней один раз.
+    #[test]
+    fn table_names_are_lowercase_and_unique() {
+        for (kind, table) in [
+            ("object", OBJECT_HANDLERS),
+            ("manager", MANAGER_HANDLERS),
+            ("recordset", RECORDSET_HANDLERS),
+            ("valuemanager", VALUE_MANAGER_HANDLERS),
+            ("command", COMMAND_HANDLERS),
+            ("form", FORM_HANDLERS),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for (name, _) in table {
+                assert_eq!(*name, name.to_lowercase(), "{kind}: {name}");
+                assert!(seen.insert(*name), "{kind}: повтор {name}");
+            }
+        }
     }
 
     #[test]
