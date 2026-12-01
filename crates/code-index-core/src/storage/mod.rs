@@ -1838,15 +1838,15 @@ impl Storage {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
-    /// Регистронезависимый поиск функций по имени — FALLBACK для
-    /// [`get_function_by_name`] при пустом точном совпадении. Точное сравнение
+    /// Регистронезависимый поиск функций по имени — дополнение к
+    /// [`get_function_by_name`]: отдаёт все написания имени без учёта регистра,
+    /// включая точное; когда его звать, решает вызывающий. Точное сравнение
     /// (`WHERE name = ?1`, idx_functions_name) в SQLite побайтовое — регистр
     /// кириллицы НЕ фолдится, поэтому `ЗаполнитьЖурнал` ≠ `заполнитьжурнал`.
     /// FTS5-токенайзер unicode61 регистр кириллицы фолдит, поэтому кандидатов
-    /// берём через `search_functions` (имя — самый весомый столбец bm25),
+    /// берём запросом FTS по столбцу имени ([`fts_name_phrase`]), без предела,
     /// затем оставляем строгое ci-равенство имени в Rust (FTS матчит токенами,
-    /// фильтр отсекает лишние совпадения по телу/подстроке). Дорогой путь
-    /// оправдан: исполняется лишь когда точный поиск уже вернул 0.
+    /// фильтр отсекает имена, где искомое — только часть).
     pub fn get_function_by_name_ci(&self, name: &str) -> Result<Vec<FunctionRecord>> {
         let want = name.to_lowercase();
         // Кандидаты — только по столбцу имени и без предела: при поиске по всем
@@ -1874,7 +1874,8 @@ impl Storage {
     }
 
     /// Регистронезависимый поиск классов по имени — зеркало
-    /// [`get_function_by_name_ci`]. Fallback для [`get_class_by_name`].
+    /// [`get_function_by_name_ci`]: все написания имени без учёта регистра,
+    /// включая точное; когда звать, решает вызывающий.
     pub fn get_class_by_name_ci(&self, name: &str) -> Result<Vec<ClassRecord>> {
         let want = name.to_lowercase();
         let Some(phrase) = fts_name_phrase(name) else {
@@ -3983,6 +3984,17 @@ fn sanitize_fts_query(query: &str) -> String {
     }
 }
 
+/// FTS5-запрос «имя целиком» по столбцу `name`: токены имени фразой, в том же
+/// разбиении, что у токенайзера (`_` и прочие знаки — разделители). `None`, если
+/// в имени нет ни одной буквы или цифры.
+fn fts_name_phrase(name: &str) -> Option<String> {
+    let tokens: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!tokens.is_empty()).then(|| format!("name : \"{}\"", tokens.join(" ")))
+}
+
 /// Построить FTS5-запрос для нечёткого ПОИСКА (search_function/search_class/
 /// search_text). В отличие от точного `get_*`, это нечёткий поиск по словам.
 ///
@@ -4001,17 +4013,6 @@ fn sanitize_fts_query(query: &str) -> String {
 /// Токены без алфанумерик-символов (например, одиночный `_`) отбрасываются —
 /// они дают пустой phrase и ломают FTS-парсер. Если значимых токенов не
 /// осталось — откатываемся на [`sanitize_fts_query`] (старое поведение).
-/// FTS5-запрос «имя целиком» по столбцу `name`: токены имени фразой, в том же
-/// разбиении, что у токенайзера (`_` и прочие знаки — разделители). `None`, если
-/// в имени нет ни одной буквы или цифры.
-fn fts_name_phrase(name: &str) -> Option<String> {
-    let tokens: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    (!tokens.is_empty()).then(|| format!("name : \"{}\"", tokens.join(" ")))
-}
-
 fn build_fts_or_query(query: &str) -> String {
     let tokens: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
