@@ -9,7 +9,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
-- A form named `Form` (the usual name in English configurations) no longer loses its module or appears twice. Its metadata file `Forms/Form.xml` was taken for the form description and produced a phantom form `Form.xml`, and the module `Forms/Form/Ext/Form/Module.bsl` found no owner: the search for the form folder stopped at the service folder `Ext/Form`. Without the module the form events were not bound to their handlers, and the handlers looked unused. On 1C:ERP WE ENG 2.5.18.69, 89 form modules are back in the module list and unresolved form event edges drop by 52 %. The index data version is raised to 8; reindexing is required.
+- `get_role_rights` recognises Russian names for common commands, common forms and other objects, including nested subsystems. Index data version 8 adds explicit denials, RLS markers and default role settings for Designer and EDT dumps.
+- `read_file` and `stat_file` accept backslash paths and report `indexed_at` as RFC 3339 UTC. `list_files` accepts `glob` as an alias for `pattern`. `grep_code` and `grep_text` explain when their filters select no files.
+- The `grep_text` hint distinguishes 1C object XML descriptors from `Ext/Form.xml` text markup.
+- A form named `Form` appears once in the index, with its module assigned to the correct owner. The call graph connects common-form events to their handlers. Index data version 8 requires reindexing.
+
+- `get_function` and `get_class` with a name in a different case find every definition. The case-insensitive fallback took the first hundred results of a prefix full-text search over all columns and only then compared the name: for a common name the hundred was filled by neighbours with the same beginning and by bodies that call it, and some definitions were silently lost (`отключить` — 7 of 19 on ERP Holding Management 3.3.4.7). Candidates are now searched in the name column only, without a limit.
+- BSL function and class lookup includes alternate casing when an exact name exists. `find_symbol` applies its limit after filtering by path.
 
 ## [1.19.2] - 2026-11-30
 

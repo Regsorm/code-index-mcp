@@ -1821,22 +1821,53 @@ impl Storage {
     /// оправдан: исполняется лишь когда точный поиск уже вернул 0.
     pub fn get_function_by_name_ci(&self, name: &str) -> Result<Vec<FunctionRecord>> {
         let want = name.to_lowercase();
-        let cands = self.search_functions(name, 100, None)?;
-        Ok(cands
-            .into_iter()
-            .filter(|f| f.name.to_lowercase() == want)
-            .collect())
+        // Кандидаты — только по столбцу имени и без предела: при поиске по всем
+        // столбцам частое имя набирает первые места телами, где оно вызывается,
+        // и определения за пределами первой сотни молча терялись.
+        let Some(phrase) = fts_name_phrase(name) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
+                    f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+             FROM fts_functions ft
+             JOIN functions f ON f.id = ft.rowid
+             WHERE fts_functions MATCH ?1",
+        )?;
+        let rows = stmt.query_map(params![phrase], row_to_function)?;
+        let mut found = Vec::new();
+        for f in rows {
+            let f = f?;
+            if f.name.to_lowercase() == want {
+                found.push(f);
+            }
+        }
+        Ok(found)
     }
 
     /// Регистронезависимый поиск классов по имени — зеркало
     /// [`get_function_by_name_ci`]. Fallback для [`get_class_by_name`].
     pub fn get_class_by_name_ci(&self, name: &str) -> Result<Vec<ClassRecord>> {
         let want = name.to_lowercase();
-        let cands = self.search_classes(name, 100, None)?;
-        Ok(cands
-            .into_iter()
-            .filter(|c| c.name.to_lowercase() == want)
-            .collect())
+        let Some(phrase) = fts_name_phrase(name) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.file_id, c.name, c.line_start, c.line_end,
+                    c.bases, c.docstring, c.body, c.node_hash
+             FROM fts_classes ft
+             JOIN classes c ON c.id = ft.rowid
+             WHERE fts_classes MATCH ?1",
+        )?;
+        let rows = stmt.query_map(params![phrase], row_to_class)?;
+        let mut found = Vec::new();
+        for c in rows {
+            let c = c?;
+            if c.name.to_lowercase() == want {
+                found.push(c);
+            }
+        }
+        Ok(found)
     }
 
     /// Похожие имена функций для `did_you_mean` при пустом get_function
@@ -3869,6 +3900,17 @@ fn sanitize_fts_query(query: &str) -> String {
 /// Токены без алфанумерик-символов (например, одиночный `_`) отбрасываются —
 /// они дают пустой phrase и ломают FTS-парсер. Если значимых токенов не
 /// осталось — откатываемся на [`sanitize_fts_query`] (старое поведение).
+/// FTS5-запрос «имя целиком» по столбцу `name`: токены имени фразой, в том же
+/// разбиении, что у токенайзера (`_` и прочие знаки — разделители). `None`, если
+/// в имени нет ни одной буквы или цифры.
+fn fts_name_phrase(name: &str) -> Option<String> {
+    let tokens: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!tokens.is_empty()).then(|| format!("name : \"{}\"", tokens.join(" ")))
+}
+
 fn build_fts_or_query(query: &str) -> String {
     let tokens: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -4788,6 +4830,41 @@ mod tests {
                 .is_empty(),
             "ci-fallback не должен возвращать посторонние функции",
         );
+    }
+
+    #[test]
+    fn test_get_function_ci_fallback_finds_every_definition() {
+        // Частое имя: кандидаты брались первой сотней полнотекстового поиска по
+        // всем столбцам с префиксом, и её занимали `Отключить…`-соседи, а часть
+        // определений самого `Отключить` молча терялась.
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/Соседи{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, &format!("ОтключитьОбработчик{i}"));
+            f.body =
+                format!("Процедура ОтключитьОбработчик{i}()\n    Отключить();\nКонецПроцедуры");
+            functions.push(f);
+        }
+        for i in 0..5 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/Модуль{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, "Отключить");
+            f.body = "Процедура Отключить() Экспорт\nКонецПроцедуры".to_string();
+            functions.push(f);
+        }
+        storage.insert_functions(&functions).unwrap();
+
+        let ci = storage.get_function_by_name_ci("отключить").unwrap();
+        assert_eq!(
+            ci.len(),
+            5,
+            "все определения, а не те, что попали в первую сотню"
+        );
+        assert!(ci.iter().all(|f| f.name == "Отключить"));
     }
 
     #[test]
