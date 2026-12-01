@@ -2729,7 +2729,14 @@ impl CodeIndexServer {
         let Some(arguments) = arguments else {
             return ParamDiagnostics::default();
         };
-        if !self.tool_router.has_route(name) && !multi_repo::supports_multi_repo(name) {
+        if !self.tool_router.has_route(name)
+            && !multi_repo::supports_multi_repo(name)
+            && !self
+                .extension_tools
+                .load()
+                .iter()
+                .any(|tool| tool.name() == name && tool.has_complete_input_schema())
+        {
             return ParamDiagnostics::default();
         }
         let Some(tool) = self.get_tool(name) else {

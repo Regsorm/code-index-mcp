@@ -34,6 +34,12 @@ pub trait IndexTool: Send + Sync {
     /// руками — без принудительной привязки к конкретной библиотеке.
     fn input_schema(&self) -> Value;
 
+    /// Includes every accepted parameter, including aliases. A tool with a
+    /// complete schema opts into the server's unknown-parameter diagnostics.
+    fn has_complete_input_schema(&self) -> bool {
+        false
+    }
+
     /// Какие языки поддерживает инструмент.
     /// `None` — универсальный (применим к любому репо).
     /// `Some(&["bsl"])` — только для BSL-репо.
