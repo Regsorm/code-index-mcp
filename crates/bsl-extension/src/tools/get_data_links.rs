@@ -224,6 +224,12 @@ impl IndexTool for GetDataLinksTool {
 
                 let total = walk.total();
                 let total_partial = walk.total_is_partial();
+                // Глубже первого уровня `total` — лишь собранное обходом, и
+                // страница, дошедшая до его потолка, выглядела бы последней.
+                // Потолок ниже общего растёт вместе с `offset` (см.
+                // [`walk_cap`]): следующий вызов соберёт рёбра дальше.
+                let walk_resumes =
+                    walk.exact_total.is_none() && walk.edges_capped && cap < MAX_WALK_EDGES;
                 // Страница — не больше `limit` рёбер после `offset`, дальше её
                 // режет бюджет ответа.
                 let window: Vec<Value> = walk
@@ -236,9 +242,10 @@ impl IndexTool for GetDataLinksTool {
                 // Полное число берём у обхода, а не у страницы: страница видит
                 // лишь собранные рёбра и объявила бы конец набора раньше срока.
                 page.total = total;
-                // Пустая страница внутри набора бывает только за общим потолком
-                // обхода: звать за ней снова с тем же смещением бессмысленно.
-                page.has_more = shown > 0 && offset + shown < total;
+                // Пустая страница внутри набора значит, что обход до неё не
+                // дошёл — упёрся в общий потолок или во время: звать за ней
+                // снова с тем же смещением бессмысленно.
+                page.has_more = shown > 0 && (offset + shown < total || walk_resumes);
                 let items = std::mem::take(&mut page.items);
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert(key.to_string(), Value::Array(items));

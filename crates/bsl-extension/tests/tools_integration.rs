@@ -564,6 +564,27 @@ async fn data_links_pages_reach_the_end_past_the_walk_reserve() {
 }
 
 #[tokio::test]
+async fn data_links_deeper_pages_reach_the_end_past_the_walk_reserve() {
+    let (_tmp, storage) = fresh_storage();
+    // Корень → 3 узла → по 20 листьев: 63 ребра на глубине 2. Полного числа
+    // обход здесь не знает, и страница, дошедшая до его потолка (limit=5 → 50),
+    // не должна выглядеть последней.
+    let mut links = Vec::new();
+    for i in 0..3 {
+        let mid = format!("Catalog.Узел{i}");
+        links.push(("Catalog.Корень".to_string(), format!("Р{i}"), mid.clone()));
+        for j in 0..20 {
+            links.push((mid.clone(), format!("П{j}"), format!("Catalog.Лист{i}_{j}")));
+        }
+    }
+    seed_links(&storage, &links).await;
+    let seen = page_through_links(&storage, "Catalog.Корень", "out", 2, 5).await;
+    assert_eq!(seen.len(), 63, "весь набор собран");
+    let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), 63, "повторов нет");
+}
+
+#[tokio::test]
 async fn data_links_empty_page_does_not_promise_another() {
     let (_tmp, storage) = fresh_storage();
     // Рёбер больше общего потолка обхода (20 000): страница за ним пуста, и
