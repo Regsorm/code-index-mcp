@@ -242,6 +242,74 @@ pub(crate) fn backfill_role_right_keys(conn: &rusqlite::Connection) -> rusqlite:
     Ok(())
 }
 
+/// Удалить сведения о правах одной роли или всей конфигурации в транзакции вызывающего.
+pub(crate) fn clear_role_rights(
+    conn: &rusqlite::Connection,
+    role: Option<&str>,
+) -> rusqlite::Result<()> {
+    for table in ["role_rights", "role_rights_flags", "role_rights_details"] {
+        if let Some(role) = role {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE repo = ?1 AND role_name = ?2"),
+                params![REPO_DEFAULT, role],
+            )?;
+        } else {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE repo = ?1"),
+                [REPO_DEFAULT],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Записать явные разрешения в прежнюю таблицу, а флаги, RLS и запреты — отдельно.
+pub(crate) fn insert_role_access(
+    conn: &rusqlite::Connection,
+    role: &str,
+    access: crate::xml::metadata_refs::RoleAccess,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO role_rights_flags VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (repo, role_name) DO UPDATE SET
+           set_for_new_objects = max(role_rights_flags.set_for_new_objects, excluded.set_for_new_objects),
+           set_for_attributes_by_default = max(role_rights_flags.set_for_attributes_by_default, excluded.set_for_attributes_by_default),
+           independent_rights_of_child_objects = max(role_rights_flags.independent_rights_of_child_objects, excluded.independent_rights_of_child_objects)",
+        params![REPO_DEFAULT, role, access.set_for_new_objects,
+            access.set_for_attributes_by_default, access.independent_rights_of_child_objects],
+    )?;
+    let mut granted = conn.prepare_cached(
+        "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut detail = conn.prepare_cached(
+        "INSERT OR IGNORE INTO role_rights_details
+         (repo, role_name, object_name, right_name, granted, object_name_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut count = 0;
+    for right in access.rights {
+        if right.granted {
+            count += granted.execute(params![
+                REPO_DEFAULT,
+                role,
+                right.object_name,
+                right.right_name
+            ])?;
+        }
+        if right.restricted || !right.granted {
+            detail.execute(params![
+                REPO_DEFAULT,
+                role,
+                right.object_name,
+                right.right_name,
+                right.granted,
+                right.object_name.to_lowercase()
+            ])?;
+        }
+    }
+    Ok(count)
+}
+
 /// Путь модуля относительно корня репо в формате `files.path`
 /// (forward slash). Совпадает с конвенцией direct_edge_files/code_path.
 pub(crate) fn rel_path(repo_root: &Path, abs: &Path) -> String {

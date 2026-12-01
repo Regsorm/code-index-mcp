@@ -508,6 +508,7 @@ async fn handle_list_files(
         Ok(e) => e,
         Err(r) => return *r,
     };
+    let p = p.normalize_pattern_alias();
     ok_json(tools::list_files(&entry, p.pattern, p.path_prefix, p.language, p.limit).await)
 }
 

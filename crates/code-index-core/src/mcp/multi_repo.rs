@@ -439,8 +439,8 @@ impl CodeIndexServer {
                 }
             }
             "list_files" => {
-                let p: ListFilesParams = match parse(args.clone()) {
-                    Ok(p) => p,
+                let p = match parse::<ListFilesParams>(args.clone()) {
+                    Ok(p) => p.normalize_pattern_alias(),
                     Err(e) => return e,
                 };
                 if entry.is_local {
@@ -449,6 +449,8 @@ impl CodeIndexServer {
                             .await,
                     );
                 }
+                args["pattern"] = json!(p.pattern);
+                args.as_object_mut().unwrap().remove("glob");
             }
             "find_symbol" => {
                 let p: NameParams = match parse::<NameParams>(args.clone()) {

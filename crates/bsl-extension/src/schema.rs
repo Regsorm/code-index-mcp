@@ -551,6 +551,24 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_rr_object_key ON role_rights(repo, object_name_key);",
     // idx_rr_role — «что разрешает роль X».
     "CREATE INDEX IF NOT EXISTS idx_rr_role ON role_rights(repo, role_name);",
+    "CREATE TABLE IF NOT EXISTS role_rights_flags (
+        repo TEXT NOT NULL,
+        role_name TEXT NOT NULL,
+        set_for_new_objects INTEGER NOT NULL,
+        set_for_attributes_by_default INTEGER NOT NULL,
+        independent_rights_of_child_objects INTEGER NOT NULL,
+        PRIMARY KEY (repo, role_name)
+    );",
+    "CREATE TABLE IF NOT EXISTS role_rights_details (
+        repo TEXT NOT NULL,
+        role_name TEXT NOT NULL,
+        object_name TEXT NOT NULL,
+        object_name_key TEXT NOT NULL,
+        right_name TEXT NOT NULL,
+        granted INTEGER NOT NULL,
+        PRIMARY KEY (repo, role_name, object_name, right_name, granted)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_rrd_object ON role_rights_details(repo, object_name_key);",
 
     // ── metadata_code_usages ──────────────────────────────────────────────
     // Обратный индекс использований объектов метаданных В КОДЕ (.bsl). Одна

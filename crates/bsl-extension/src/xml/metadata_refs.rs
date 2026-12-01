@@ -319,7 +319,7 @@ pub fn parse_functional_option_location_xml(content: &str) -> Result<Option<(Str
 
 // ── Права ролей: <object><name>…</name><right><name>…</name><value>true ─────
 
-/// Одно granted-право роли на объект.
+/// Явная запись о праве роли на объект.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleRight {
     /// Полное имя объекта (`Document.X`, `Configuration.Y`, `Catalog.Z`).
@@ -328,23 +328,38 @@ pub struct RoleRight {
     pub right_name: String,
 }
 
-/// Распарсить Rights.xml роли → список granted-прав (только `<value>true</value>`).
-/// Структура: `<object><name>Obj</name><right><name>R</name><value>true</value>…`.
-/// `<name>` под `<object>` (вне `<right>`) — имя объекта; `<name>` под `<right>` —
-/// имя права.
-pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
+#[derive(Debug)]
+pub(crate) struct IndexedRoleRight {
+    pub object_name: String,
+    pub right_name: String,
+    pub granted: bool,
+    pub restricted: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RoleAccess {
+    pub set_for_new_objects: bool,
+    pub set_for_attributes_by_default: bool,
+    pub independent_rights_of_child_objects: bool,
+    pub rights: Vec<IndexedRoleRight>,
+}
+
+/// Прочитать настройки роли и явные права, сохраняя только признак RLS.
+fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-    let mut out: Vec<RoleRight> = Vec::new();
+    let mut out = RoleAccess::default();
 
-    let mut in_object = false;
-    let mut in_right = false;
+    let mut depth = 0;
+    let mut in_object = None;
+    let mut in_right = None;
     let mut cur_object: Option<String> = None;
     let mut cur_right: Option<String> = None;
     let mut cur_value: Option<String> = None;
+    let mut restricted = false;
 
     // Куда направить ближайший текстовый узел.
     #[derive(PartialEq)]
@@ -353,50 +368,61 @@ pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
         ObjName,
         RightName,
         Value,
+        ForNewObjects,
+        ForAttributes,
+        IndependentRights,
     }
     let mut tt = T::None;
+    let mut text_depth = 0;
     let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
-                match local.as_str() {
-                    "object" => {
-                        in_object = true;
+                let top_level = depth == 2;
+                let object_child = in_object == Some(depth - 1);
+                let right_child = in_right == Some(depth - 1);
+                let field = match local.as_str() {
+                    "setForNewObjects" if top_level => T::ForNewObjects,
+                    "setForAttributesByDefault" if top_level => T::ForAttributes,
+                    "independentRightsOfChildObjects" if top_level => T::IndependentRights,
+                    "object" if top_level => {
+                        in_object = Some(depth);
                         cur_object = None;
+                        T::None
                     }
-                    "right" if in_object => {
-                        in_right = true;
+                    "right" if object_child => {
+                        in_right = Some(depth);
                         cur_right = None;
                         cur_value = None;
+                        restricted = false;
+                        T::None
                     }
-                    "name" => {
-                        if in_right {
-                            tt = T::RightName;
-                        } else if in_object {
-                            tt = T::ObjName;
-                        }
+                    "name" if right_child => T::RightName,
+                    "name" if object_child => T::ObjName,
+                    "value" if right_child => T::Value,
+                    "restrictionByCondition" if right_child => {
+                        restricted = true;
+                        T::None
                     }
-                    "value" if in_right => {
-                        tt = T::Value;
-                    }
-                    _ => {}
+                    _ => T::None,
+                };
+                if field != T::None {
+                    tt = field;
+                    text_depth = depth;
                 }
             }
-            Ok(Event::Text(t)) => {
-                if tt != T::None {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    acc.push_str(&txt);
-                }
+            Ok(Event::Text(t)) if tt != T::None && depth == text_depth => {
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
             }
-            Ok(Event::GeneralRef(r)) => {
-                if tt != T::None {
-                    acc.push_str(&general_ref_text(&r));
-                }
+            Ok(Event::GeneralRef(r)) if tt != T::None && depth == text_depth => {
+                acc.push_str(&general_ref_text(&r));
             }
-            Ok(Event::End(e)) => {
-                if tt != T::None {
+            Ok(Event::End(_)) => {
+                if tt != T::None && depth == text_depth {
                     let txt = std::mem::take(&mut acc).trim().to_string();
                     match tt {
                         T::ObjName => {
@@ -410,37 +436,42 @@ pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
                             }
                         }
                         T::Value => cur_value = Some(txt),
+                        T::ForNewObjects => out.set_for_new_objects = txt == "true" || txt == "1",
+                        T::ForAttributes => {
+                            out.set_for_attributes_by_default = txt == "true" || txt == "1"
+                        }
+                        T::IndependentRights => {
+                            out.independent_rights_of_child_objects = txt == "true" || txt == "1"
+                        }
                         T::None => {}
                     }
                     tt = T::None;
                 }
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
-                match local.as_str() {
-                    "right" => {
-                        if cur_value.as_deref() == Some("true") {
-                            if let (Some(obj), Some(right)) =
-                                (cur_object.as_ref(), cur_right.as_ref())
-                            {
-                                out.push(RoleRight {
-                                    object_name: obj.clone(),
-                                    right_name: right.clone(),
-                                });
-                            }
-                        }
-                        in_right = false;
-                        cur_right = None;
-                        cur_value = None;
+                if in_right == Some(depth) {
+                    if let (
+                        Some(object),
+                        Some(right),
+                        Some(value @ ("true" | "1" | "false" | "0")),
+                    ) = (&cur_object, &cur_right, cur_value.as_deref())
+                    {
+                        out.rights.push(IndexedRoleRight {
+                            object_name: object.clone(),
+                            right_name: right.clone(),
+                            granted: matches!(value, "true" | "1"),
+                            restricted,
+                        });
                     }
-                    "object" => {
-                        in_object = false;
-                        cur_object = None;
-                    }
-                    _ => {}
+                    in_right = None;
                 }
+                if in_object == Some(depth) {
+                    in_object = None;
+                    cur_object = None;
+                }
+                depth -= 1;
             }
-            Ok(Event::Empty(_)) => {
-                tt = T::None;
-                acc.clear();
+            Ok(Event::Empty(e)) if in_right == Some(depth) => {
+                restricted |= local_name(&String::from_utf8_lossy(e.name().as_ref()))
+                    == "restrictionByCondition";
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -562,9 +593,29 @@ pub fn parse_functional_option_content_file(path: &Path) -> Result<Vec<String>> 
     }
 }
 
+pub(crate) fn parse_role_access_file(path: &Path) -> Result<Option<RoleAccess>> {
+    match read_to_string_opt(path)? {
+        Some(c) => parse_role_access_xml(&c).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Явно выданные права без настроек и условий, совместимо с прежним API.
+pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
+    Ok(parse_role_access_xml(content)?
+        .rights
+        .into_iter()
+        .filter(|right| right.granted)
+        .map(|right| RoleRight {
+            object_name: right.object_name,
+            right_name: right.right_name,
+        })
+        .collect())
+}
+
 pub fn parse_role_rights_file(path: &Path) -> Result<Vec<RoleRight>> {
     match read_to_string_opt(path)? {
-        Some(c) => parse_role_rights_xml(&c),
+        Some(content) => parse_role_rights_xml(&content),
         None => Ok(Vec::new()),
     }
 }

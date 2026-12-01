@@ -10,7 +10,7 @@ use crate::xml::forms::parse_form_file;
 use crate::xml::metadata_refs::{
     parse_defined_type_targets_file, parse_exchange_plan_content_file,
     parse_functional_option_content_file, parse_functional_option_location_file,
-    parse_role_rights_file, parse_subsystem_content_file,
+    parse_role_access_file, parse_subsystem_content_file,
 };
 use crate::xml::object_attributes::{
     parse_object_belonging, parse_object_header_xml, parse_template_type, ObjectStructure,
@@ -573,14 +573,7 @@ pub(crate) fn index_role_rights(scan: &RepoScan, conn: &rusqlite::Connection) ->
 
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM role_rights WHERE repo = ?",
-        params![REPO_DEFAULT],
-    )?;
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) \
-         VALUES (?, ?, ?, ?)",
-    )?;
+    clear_role_rights(conn, None)?;
 
     let mut total: usize = 0;
     let mut roles: usize = 0;
@@ -604,24 +597,16 @@ pub(crate) fn index_role_rights(scan: &RepoScan, conn: &rusqlite::Connection) ->
                 Some(n) => n,
                 None => continue,
             };
-            match parse_role_rights_file(path) {
-                Ok(rights) => {
+            match parse_role_access_file(path) {
+                Ok(Some(access)) => {
                     roles += 1;
-                    for r in rights {
-                        stmt.execute(params![
-                            REPO_DEFAULT,
-                            role_name,
-                            &r.object_name,
-                            &r.right_name
-                        ])?;
-                        total += 1;
-                    }
+                    total += insert_role_access(conn, role_name, access)?;
                 }
+                Ok(None) => {}
                 Err(e) => tracing::warn!("role_rights {}: {}", path.display(), e),
             }
         }
     }
-    drop(stmt);
     backfill_role_right_keys(conn)?;
     conn.execute("COMMIT", [])?;
 

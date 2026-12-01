@@ -349,12 +349,23 @@ pub struct ListFilesParams {
     pub repo: String,
     /// Glob по path (`**/*.py`, `Documents/**/*.bsl`). Опционально.
     pub pattern: Option<String>,
+    /// Синоним pattern. Если заданы оба параметра, используется pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
     /// Префикс по path (`src/auth/`). Опционально.
     pub path_prefix: Option<String>,
     pub language: Option<String>,
     /// Максимум файлов в ответе. Default 500. При обрезке в ответе —
     /// {truncated, total, shown, limit}.
     pub limit: Option<usize>,
+}
+
+impl ListFilesParams {
+    pub(crate) fn normalize_pattern_alias(mut self) -> Self {
+        let glob = self.glob.take();
+        self.pattern = self.pattern.or(glob);
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1597,8 +1608,9 @@ impl CodeIndexServer {
             let pool = entry.storage_pool().clone();
             let root = entry.local_root().to_owned();
             let glob = p.path_glob.clone();
+            let bsl = entry.language.as_deref() == Some("bsl");
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_function_with(st, &root, nm, glob.clone())
+                tools::get_function_with(st, &root, nm, glob.clone(), bsl)
             })
             .await;
             return mass_rows_to_results(rows);
@@ -1641,8 +1653,9 @@ impl CodeIndexServer {
             }
             let pool = entry.storage_pool().clone();
             let glob = p.path_glob.clone();
+            let bsl = entry.language.as_deref() == Some("bsl");
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_class_with(st, nm, glob.clone())
+                tools::get_class_with(st, nm, glob.clone(), bsl)
             })
             .await;
             return mass_rows_to_results(rows);
@@ -1934,6 +1947,7 @@ impl CodeIndexServer {
         description = "Список файлов в индексе с фильтрами. pattern — glob по пути (`**/*.py`; альтернативы `{a,b}`: `**/*.{rs,toml}`), path_prefix — префикс (`src/auth/`), language — язык. Возвращает JSON-массив строк \"<path> | <lang> | <N> lines | <size>\" (mtime — в _meta.file_mtimes). limit — максимум файлов в ответе (default 500); если подходящих файлов больше, ответ несёт {truncated, total, shown, limit}, где total — сколько их всего."
     )]
     async fn list_files(&self, Parameters(p): Parameters<ListFilesParams>) -> String {
+        let p = p.normalize_pattern_alias();
         let entry = match self.resolve_repo(&p.repo) {
             Ok(e) => e,
             Err(j) => return j,

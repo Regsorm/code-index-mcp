@@ -154,9 +154,8 @@ regex с гибким пробелом, напр. Объект\\s*\\.\\s*Пол�
 pub(crate) const HINT_GREP_TEXT_EMPTY: &str =
     "0 совпадений в text-файлах (md/yaml/json/toml и прочий текст). \
 Для кода .bsl/.py/.rs и т.п. — grep_code(regex=…) или grep_body. Проверьте path_glob=/language=. \
-▸ XML ОБЪЕКТОВ 1С (справочники, документы, регистры, роли, определяемые типы, формы) с 0.51.0 \
-разбирается как КОД — по ним ищет grep_code(regex=…). Здесь же остаются оглавление конфигурации \
-(Configuration.xml) и прочие XML без объекта метаданных.";
+▸ XML-дескрипторы объектов 1С (например, Catalogs/Имя.xml и Forms/Имя.xml) ищет grep_code. \
+Разметку формы (Ext/Form.xml), Configuration.xml и другие текстовые XML ищет grep_text.";
 /// search_text вернул 0 совпадений.
 pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str =
     "0 совпадений в text-файлах. Это нечёткий FTS-поиск по словам. \
@@ -1099,7 +1098,13 @@ fn cap_record_body(
 pub async fn get_function(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_function_with(&storage, entry.local_root(), name, path_glob)
+    get_function_with(
+        &storage,
+        entry.local_root(),
+        name,
+        path_glob,
+        entry.language.as_deref() == Some("bsl"),
+    )
 }
 
 /// Метаданные индексной записи и проверка соответствующего файла на диске.
@@ -1109,7 +1114,10 @@ pub fn file_freshness(
     file: &FileRecord,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
-    out.insert("indexed_at".into(), serde_json::json!(file.indexed_at));
+    out.insert(
+        "indexed_at".into(),
+        serde_json::json!(indexed_at_utc(&file.indexed_at)),
+    );
     if let Some(mtime) = file.mtime {
         out.insert("mtime".into(), serde_json::json!(mtime));
     }
@@ -1147,6 +1155,7 @@ pub fn get_function_with(
     root: &Path,
     name: String,
     path_glob: Option<String>,
+    bsl: bool,
 ) -> String {
     // Тело функции и метаданные файла должны относиться к одному снимку SQLite.
     let _snapshot = match storage.conn().unchecked_transaction() {
@@ -1163,12 +1172,10 @@ pub fn get_function_with(
     };
     match storage.get_function_by_name(&name) {
         Ok(mut r) => {
-            // Точное совпадение пусто → регистронезависимый fallback (кириллица:
-            // точный поиск побайтовый, регистр не фолдит). Частый класс ошибок
-            // на BSL-репо: lowercase-имя из памяти модели. См. get_function_by_name_ci.
-            if r.is_empty() {
+            if bsl || r.is_empty() {
                 if let Ok(ci) = storage.get_function_by_name_ci(&name) {
-                    r = ci;
+                    let exact: std::collections::HashSet<_> = r.iter().map(|f| f.id).collect();
+                    r.extend(ci.into_iter().filter(|f| !exact.contains(&f.id)));
                 }
             }
             if let Some(ref g) = path_glob {
@@ -1240,7 +1247,12 @@ pub fn get_function_with(
 pub async fn get_class(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_class_with(&storage, name, path_glob)
+    get_class_with(
+        &storage,
+        name,
+        path_glob,
+        entry.language.as_deref() == Some("bsl"),
+    )
 }
 
 /// Sync-ядро get_class — зеркало [`get_function_with`].
@@ -1248,14 +1260,14 @@ pub fn get_class_with(
     storage: &crate::storage::Storage,
     name: String,
     path_glob: Option<String>,
+    bsl: bool,
 ) -> String {
     match storage.get_class_by_name(&name) {
         Ok(mut r) => {
-            // Точное совпадение пусто → регистронезависимый fallback (зеркало
-            // get_function_with). См. get_class_by_name_ci.
-            if r.is_empty() {
+            if bsl || r.is_empty() {
                 if let Ok(ci) = storage.get_class_by_name_ci(&name) {
-                    r = ci;
+                    let exact: std::collections::HashSet<_> = r.iter().map(|c| c.id).collect();
+                    r.extend(ci.into_iter().filter(|c| !exact.contains(&c.id)));
                 }
             }
             if let Some(ref g) = path_glob {
@@ -2081,6 +2093,8 @@ pub async fn find_symbol(
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     let search_limit = crate::storage::search_support::search_limit();
+    let bsl = language.as_deref() == Some("bsl")
+        || (language.is_none() && entry.language.as_deref() == Some("bsl"));
     let found = match search_limit {
         Some(limit) => {
             storage.find_symbol_limited(&name, language.as_deref(), path_glob.as_deref(), limit)
@@ -2089,35 +2103,35 @@ pub async fn find_symbol(
     };
     match found {
         Ok(mut r) => {
-            // Точное совпадение пусто → регистронезависимый поиск функций и
-            // классов, как у get_function/get_class: подсказка при пустом ответе
-            // обещает, что регистр игнорируется, а точный поиск побайтовый.
-            if r.functions.is_empty()
-                && r.classes.is_empty()
-                && r.variables.is_empty()
-                && r.imports.is_empty()
-            {
-                let in_language = |file_id: i64| {
-                    language.as_deref().is_none_or(|lang| {
-                        storage
-                            .conn()
-                            .query_row(
-                                "SELECT language FROM files WHERE id = ?1",
-                                [file_id],
-                                |row| row.get::<_, String>(0),
-                            )
-                            .is_ok_and(|l| l == lang)
-                    })
+            // Определения BSL могут отличаться регистром даже при наличии
+            // точного совпадения. Оставить также точные qualified_name.
+            if bsl {
+                let in_bsl = |id| {
+                    storage
+                        .conn()
+                        .query_row(
+                            "SELECT language = 'bsl' FROM files WHERE id = ?1",
+                            [id],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
                 };
-                if let Ok(ci) = storage.get_function_by_name_ci(&name) {
-                    r.functions = ci.into_iter().filter(|f| in_language(f.file_id)).collect();
+                let exact: std::collections::HashSet<_> =
+                    r.functions.iter().map(|f| f.id).collect();
+                if let Ok(matches) = storage.get_function_by_name_ci(&name) {
+                    r.functions.extend(
+                        matches
+                            .into_iter()
+                            .filter(|f| !exact.contains(&f.id) && in_bsl(f.file_id)),
+                    );
                 }
-                if let Ok(ci) = storage.get_class_by_name_ci(&name) {
-                    r.classes = ci.into_iter().filter(|c| in_language(c.file_id)).collect();
-                }
-                if let Some(limit) = search_limit {
-                    r.functions.truncate(limit);
-                    r.classes.truncate(limit);
+                let exact: std::collections::HashSet<_> = r.classes.iter().map(|c| c.id).collect();
+                if let Ok(matches) = storage.get_class_by_name_ci(&name) {
+                    r.classes.extend(
+                        matches
+                            .into_iter()
+                            .filter(|c| !exact.contains(&c.id) && in_bsl(c.file_id)),
+                    );
                 }
             }
             if let Some(ref g) = path_glob {
@@ -2133,6 +2147,15 @@ pub async fn find_symbol(
                     .retain(|vr| matches_with(&matcher, &lookup_path(&storage, vr.file_id)));
                 r.imports
                     .retain(|ir| matches_with(&matcher, &lookup_path(&storage, ir.file_id)));
+            }
+            if let Some(limit) = search_limit {
+                r.functions.truncate(limit);
+                r.classes.truncate(limit.saturating_sub(r.functions.len()));
+                r.variables
+                    .truncate(limit.saturating_sub(r.functions.len() + r.classes.len()));
+                r.imports.truncate(
+                    limit.saturating_sub(r.functions.len() + r.classes.len() + r.variables.len()),
+                );
             }
             let location_cap = search_limit.unwrap_or(LOCATION_CAP);
             let mut annotation_paths = collect_paths_via(
@@ -2982,8 +3005,11 @@ pub async fn stat_file(entry: &RepoEntry, path: String) -> String {
     // тонких операциях типа `oversize` после реиндексации). Прокси даже не
     // увидит этот ответ в кэше.
     match storage.stat_file_meta(&path) {
-        Ok(r) => to_json(&r),
-        Err(e) => format!("{{\"error\": \"stat_file: {}\"}}", e),
+        Ok(mut r) => {
+            r.indexed_at = r.indexed_at.as_deref().map(indexed_at_utc);
+            to_json(&r)
+        }
+        Err(e) => serde_json::json!({"error": format!("stat_file: {e}")}).to_string(),
     }
 }
 
@@ -3122,7 +3148,7 @@ pub async fn read_file(
     let path = match storage.resolve_user_path(&path) {
         Ok(Some(path)) => path,
         Ok(None) => path,
-        Err(e) => return format!("{{\"error\": \"read_file: {}\"}}", e),
+        Err(e) => return serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
     };
     match storage.read_file_text(
         &path,
@@ -3136,10 +3162,45 @@ pub async fn read_file(
             None,
         ),
     ) {
-        Ok(Some(r)) => wrap_with_meta(&storage, &r, vec![path.clone()]),
-        Ok(None) => format!("{{\"error\": \"Файл '{}' не найден в индексе\"}}", path),
-        Err(e) => format!("{{\"error\": \"read_file: {}\"}}", e),
+        Ok(Some(mut r)) => {
+            r.indexed_at = indexed_at_utc(&r.indexed_at);
+            wrap_with_meta(&storage, &r, vec![path])
+        }
+        Ok(None) => {
+            serde_json::json!({"error": format!("Файл '{path}' не найден в индексе")}).to_string()
+        }
+        Err(e) => serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
     }
+}
+
+/// Старые и новые записи SQLite используют UTC без суффикса зоны.
+fn indexed_at_utc(value: &str) -> String {
+    if let Some((date, time)) = value.split_once(' ') {
+        let timestamp = format!("{date}T{time}Z");
+        if timestamp.parse::<jiff::Timestamp>().is_ok() {
+            return timestamp;
+        }
+    }
+    value.to_owned()
+}
+
+fn grep_path_hint(
+    hint: &mut Option<String>,
+    glob: Option<&str>,
+    category: &str,
+    usage: &crate::storage::search_support::SearchUsage,
+) {
+    if glob.is_none() || usage.files != 0 || !usage.complete() {
+        return;
+    }
+    let message = format!(
+        "Фильтры path_glob/language не отобрали файлов категории {category}. \
+         Пути считаются от корня индекса. Проверьте их через list_files и используйте * или ** как wildcard; % обозначает буквальный знак."
+    );
+    *hint = Some(match hint.take() {
+        Some(hint) => format!("{message} {hint}"),
+        None => message,
+    });
 }
 
 pub async fn grep_text(
@@ -3214,6 +3275,7 @@ pub async fn grep_text(
                     other = Some(probe);
                 }
             }
+            grep_path_hint(&mut hint, path_glob.as_deref(), "text", &usage);
             let mut extra = serde_json::Map::new();
             if let Some(h) = hint {
                 extra.insert("hint".to_string(), serde_json::json!(h));
@@ -3224,7 +3286,7 @@ pub async fn grep_text(
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"grep_text: {}\"}}", e),
+        Err(e) => serde_json::json!({"error": format!("grep_text: {e}")}).to_string(),
     }
 }
 
@@ -3412,6 +3474,7 @@ pub async fn grep_code(
                     other = Some(probe);
                 }
             }
+            grep_path_hint(&mut hint, path_glob.as_deref(), "code", &usage);
             let mut extra = serde_json::Map::new();
             if let Some(h) = hint {
                 extra.insert("hint".to_string(), serde_json::json!(h));
@@ -3422,7 +3485,7 @@ pub async fn grep_code(
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"grep_code: {}\"}}", e),
+        Err(e) => serde_json::json!({"error": format!("grep_code: {e}")}).to_string(),
     }
 }
 

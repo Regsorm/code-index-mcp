@@ -739,25 +739,18 @@ fn run_edt_metadata_layer(
 /// Конфигуратора. Хранятся только выданные права (`<value>true</value>`).
 fn run_edt_role_rights(src_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
     let roles_dir = src_root.join("Roles");
-    if !roles_dir.is_dir() {
-        return Ok(());
-    }
-
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM role_rights WHERE repo = ?",
-        params![REPO_DEFAULT],
-    )?;
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) \
-         VALUES (?, ?, ?, ?)",
-    )?;
+    clear_role_rights(conn, None)?;
 
     let mut total = 0usize;
     let mut roles = 0usize;
     let entries = match std::fs::read_dir(&roles_dir) {
         Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            conn.execute("COMMIT", [])?;
+            return Ok(());
+        }
         Err(e) => {
             tracing::warn!("edt role_rights read_dir({}): {}", roles_dir.display(), e);
             conn.execute("COMMIT", [])?;
@@ -777,23 +770,15 @@ fn run_edt_role_rights(src_root: &Path, conn: &rusqlite::Connection) -> Result<(
         if !rights_file.is_file() {
             continue;
         }
-        match crate::xml::metadata_refs::parse_role_rights_file(&rights_file) {
-            Ok(rights) => {
+        match crate::xml::metadata_refs::parse_role_access_file(&rights_file) {
+            Ok(Some(access)) => {
                 roles += 1;
-                for r in rights {
-                    stmt.execute(params![
-                        REPO_DEFAULT,
-                        &role_name,
-                        &r.object_name,
-                        &r.right_name
-                    ])?;
-                    total += 1;
-                }
+                total += insert_role_access(conn, &role_name, access)?;
             }
+            Ok(None) => {}
             Err(e) => tracing::warn!("edt role_rights {}: {}", rights_file.display(), e),
         }
     }
-    drop(stmt);
     backfill_role_right_keys(conn)?;
     conn.execute("COMMIT", [])?;
 

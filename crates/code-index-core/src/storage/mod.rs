@@ -235,6 +235,14 @@ impl Storage {
     /// Resolve a user-supplied path without changing stored or on-disk names.
     /// Exact paths take precedence; ambiguous canonical equivalents are rejected.
     pub fn resolve_user_path(&self, path: &str) -> Result<Option<String>> {
+        let matched = self.resolve_indexed_path(path)?;
+        if matched.is_some() || !path.contains('\\') {
+            return Ok(matched);
+        }
+        self.resolve_indexed_path(&path.replace('\\', "/"))
+    }
+
+    fn resolve_indexed_path(&self, path: &str) -> Result<Option<String>> {
         let exact: Option<String> = self
             .conn
             .query_row(

@@ -245,7 +245,7 @@ pub(crate) fn rebuild_call_graph_extension_override(conn: &rusqlite::Connection)
 ///
 /// Синтетический `callee_proc_name` этого слоя — `<владелец>::<форма>::<обработчик>`,
 /// а модуль формы лежит в `metadata_modules` под `object_name =
-/// '<владелец>.Form.<форма>'`. Карта строится один раз во временной таблице:
+/// '<владелец>.Form.<форма>'` или `'CommonForms.<форма>'`. Карта строится один раз:
 /// поштучный разбор строки на три части в SQL был бы и нечитаем, и дорог.
 ///
 /// Правило «пустой адрес лучше ложного»: если имени в файле соответствует
@@ -257,14 +257,17 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
         DROP TABLE IF EXISTS tmp_nd_form;
         CREATE TEMP TABLE tmp_nd_form AS
         SELECT callee_name, MIN(callee_key) AS callee_key FROM (
-            SELECT substr(mm.object_name, 1, instr(mm.object_name, '.Form.') - 1) || '::' ||
-                   substr(mm.object_name, instr(mm.object_name, '.Form.') + 6) || '::' || fn.name AS callee_name,
+            SELECT CASE WHEN mm.object_name GLOB 'CommonForms.*'
+                        THEN mm.object_name || '::' || substr(mm.object_name, length('CommonForms.') + 1)
+                        ELSE substr(mm.object_name, 1, instr(mm.object_name, '.Form.') - 1) || '::' ||
+                             substr(mm.object_name, instr(mm.object_name, '.Form.') + 6)
+                   END || '::' || fn.name AS callee_name,
                    fl.path || '::' || fn.name AS callee_key
             FROM metadata_modules mm
             JOIN files fl ON fl.path = mm.code_path
             JOIN functions fn ON fn.file_id = fl.id
             WHERE mm.module_type = 'FormModule'
-              AND instr(mm.object_name, '.Form.') > 0
+              AND (instr(mm.object_name, '.Form.') > 0 OR mm.object_name GLOB 'CommonForms.*')
               AND fn.name IS NOT NULL AND fn.name != ''
         ) GROUP BY callee_name HAVING COUNT(DISTINCT callee_key) = 1;
         CREATE INDEX IF NOT EXISTS tmp_nd_form_idx ON tmp_nd_form(callee_name);

@@ -1522,10 +1522,7 @@ fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) 
         )?;
     }
     if meta_type == "Role" {
-        conn.execute(
-            "DELETE FROM role_rights WHERE repo = ? AND role_name = ?",
-            params![REPO_DEFAULT, obj_name],
-        )?;
+        clear_role_rights(conn, Some(obj_name))?;
     }
     conn.execute("COMMIT", [])?;
     Ok(())
@@ -1565,28 +1562,13 @@ fn update_edt_role_rights(conn: &rusqlite::Connection, rights_path: &Path) -> Re
     };
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM role_rights WHERE repo = ? AND role_name = ?",
-        params![REPO_DEFAULT, &role_name],
-    )?;
-    if rights_path.is_file() {
-        match crate::xml::metadata_refs::parse_role_rights_file(rights_path) {
-            Ok(rights) => {
-                let mut stmt = conn.prepare(
-                    "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) \
-                     VALUES (?, ?, ?, ?)",
-                )?;
-                for r in rights {
-                    stmt.execute(params![
-                        REPO_DEFAULT,
-                        &role_name,
-                        &r.object_name,
-                        &r.right_name
-                    ])?;
-                }
-            }
-            Err(e) => tracing::warn!("edt role_rights {}: {}", rights_path.display(), e),
+    clear_role_rights(conn, Some(&role_name))?;
+    match crate::xml::metadata_refs::parse_role_access_file(rights_path) {
+        Ok(Some(access)) => {
+            insert_role_access(conn, &role_name, access)?;
         }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("edt role_rights {}: {}", rights_path.display(), e),
     }
     backfill_role_right_keys(conn)?;
     conn.execute("COMMIT", [])?;
