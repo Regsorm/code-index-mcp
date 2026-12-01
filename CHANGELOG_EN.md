@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `grep_code`, `grep_text`, `read_file` and `git_show_file` no longer treat the byte order mark (BOM) as part of the text. Modules and XML files of a 1C dump start with U+FEFF, and the mark stayed as the first character of the first line: the `^` anchor did not match on that line, and `read_file` and `git_show_file` returned the mark at the start of the content. On ERP Holding Management 3.3.4.7, `grep_code` with `^#Если Сервер` over manager modules found 1,760 of 5,476 files while reporting `complete: true`, and `grep_text` with `^<\?xml` over `Roles/**` found none of 2,121. No reindexing required.
+- `override_type` and `override_target` are filled in `get_function`, `search_function`, `find_symbol` and `get_file_summary`. The function queries did not select these two columns, so extension methods with `&Before`, `&After`, `&Around` and `&ChangeAndValidate` came back without the interception mark although the index holds it. In an extension of a configuration based on 1C:ERP WE ENG 2.5.18.69, all 303 such methods now carry it. No reindexing required.
+- `find_symbol` returns the file path in variable and import records: it used to be present only in multi-repository search, so same-named variables from different modules came back as identical records. 1C variables — in modules and in dump metadata — are also found in a different case, as functions and classes already were.
+
 ## [1.19.6] - 2026-12-02
 
 ### Fixed
