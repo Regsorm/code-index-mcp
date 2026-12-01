@@ -4745,6 +4745,71 @@ fn command_named_like_its_object_finds_owner() {
 }
 
 #[test]
+fn form_named_form_is_not_doubled_and_finds_owner() {
+    // Форма с именем `Form` — обычное имя в английских конфигурациях. Файл её
+    // метаданных `Forms/Form.xml` совпадает по имени с описанием формы
+    // `Forms/Form/Ext/Form.xml` и попадал в формы как фантом `Form.xml`, а подъём
+    // от модуля `Forms/Form/Ext/Form/Module.bsl` до папки с именем формы
+    // останавливался на служебной `Ext/Form`, и модуль формы терял владельца.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let forms = repo
+        .join("DataProcessors")
+        .join("CashForecast")
+        .join("Forms");
+    write(
+        &forms.join("Form.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns:xr="x" xmlns:xsi="y">
+  <Form uuid="form-uuid">
+    <Properties><Name>Form</Name><FormType>Managed</FormType></Properties>
+  </Form>
+</MetaDataObject>"#,
+    );
+    write(
+        &forms.join("Form").join("Ext").join("Form.xml"),
+        r#"<?xml version="1.0"?>
+<Form><Events>
+  <Event name="OnOpen">OnOpen</Event>
+</Events></Form>"#,
+    );
+    let module = forms
+        .join("Form")
+        .join("Ext")
+        .join("Form")
+        .join("Module.bsl");
+    write(
+        &module,
+        "&AtClient\nProcedure OnOpen(Cancel)\nEndProcedure\n",
+    );
+
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let names: Vec<String> = storage
+        .conn()
+        .prepare("SELECT form_name FROM metadata_forms ORDER BY form_name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        names,
+        vec!["Form".to_string()],
+        "файл метаданных формы не описание формы"
+    );
+
+    let (owner_xml, full_name) =
+        find_form_owner(&module).expect("владелец модуля формы `Form` обязан находиться");
+    assert_eq!(full_name, "DataProcessors.CashForecast.Form.Form");
+    assert_eq!(
+        owner_xml,
+        forms.join("Form.xml"),
+        "владелец — файл метаданных формы, а не её описание `Ext/Form.xml`"
+    );
+}
+
+#[test]
 fn common_form_indexed_in_both_dump_formats() {
     // У общей формы нет каталога `Forms` — она сама объект: в формате
     // Конфигуратора `CommonForms/<Имя>/Ext/Form.xml`, в EDT

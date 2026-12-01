@@ -662,7 +662,7 @@ pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, St
             _ => None,
         })
         .collect();
-    let (form_name, owner_full) = if let Some(idx) = segments.iter().rposition(|s| *s == "Forms") {
+    let (form_idx, owner_full) = if let Some(idx) = segments.iter().rposition(|s| *s == "Forms") {
         if idx + 1 >= segments.len() || idx < 2 {
             return None;
         }
@@ -670,7 +670,7 @@ pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, St
         let owner_name = segments[idx - 1];
         let meta_type = segments[idx - 2];
         (
-            form_name,
+            idx + 1,
             format!("{}.{}.Form.{}", meta_type, owner_name, form_name),
         )
     } else {
@@ -678,22 +678,16 @@ pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, St
         if idx + 1 >= segments.len() {
             return None;
         }
-        let form_name = segments[idx + 1];
-        (form_name, format!("CommonForms.{}", form_name))
+        (idx + 1, format!("CommonForms.{}", segments[idx + 1]))
     };
-    // Поднимаемся до папки с именем формы.
-    let mut form_dir = bsl_path.to_path_buf();
-    while let Some(parent) = form_dir.parent() {
-        form_dir = parent.to_path_buf();
-        if form_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s == form_name)
-            .unwrap_or(false)
-        {
-            break;
-        }
-    }
+    let form_name = segments[form_idx];
+    // Папка формы — сегмент сразу после `Forms`/`CommonForms`. Подъём до первой
+    // папки с именем формы здесь не годится: у формы `Form` модуль лежит в
+    // `Form/Ext/Form/Module.bsl`, и первой нашлась бы служебная `Ext/Form`.
+    let form_dir = bsl_path
+        .ancestors()
+        .nth(segments.len() - 1 - form_idx)?
+        .to_path_buf();
     // Кандидаты владельца по приоритету (см. doc-комментарий).
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Some(forms_dir) = form_dir.parent() {
