@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `posting_map` no longer repeats a write with its flag. In v1.19.4 the flag `RegisterRecords.<Register>.Write = True` produced a `writes` row even where the same procedure already writes the register with `Add` / `Write` / `Load` — nine flags out of ten on ERP Holding Management 3.3.4.7. The extra rows pushed calls beyond the 200-row cap and the response size budget: across 897 documents 224 registers appeared in the visible response and 244 disappeared. A flag now produces a row only when its procedure has no direct write of that register: 228 registers appear and 58 disappear, in responses that no longer fit the budget with the new rows. The flag's `member` is spelled the same whatever the letter case in the code (`Write = True`).
+- `posting_map` reports in `warnings` that the `writes` layer may be incomplete while the full-text index is still being built after bulk indexing: flags are selected through it.
+- `posting_map` selects procedure bodies for the flag search by two words — the register records collection and the flag name — and runs no write queries for a document without declared registers. A pass over 897 documents of ERP Holding Management 3.3.4.7 is 45% shorter than in v1.19.3; in v1.19.4 it was 24% longer.
+
 ## [1.19.5] - 2026-12-01
 
 ### Fixed
