@@ -8,7 +8,8 @@
 //   2. `path`     — файлы и процедуры, достижимые из обработчика проведения по
 //      графу вызовов (`proc_call_graph`) вглубь на `depth`;
 //   3. `writes`   — ФАКТИЧЕСКИЕ записи движений: вызовы
-//      `Движения.<Регистр>.Добавить` / `.Записать` (действие по конкретному
+//      `Движения.<Регистр>.Добавить` / `.Записать` / `.Загрузить` и флаг
+//      `Движения.<Регистр>.Записывать = Истина` из тела процедуры (действие по конкретному
 //      регистру, `level = "register"`), а также `Движения.Записать` (запись всего
 //      набора) и `Движения.Добавить` (добавление набора в коллекцию по имени —
 //      у обоих `level = "collection"`), атрибутированные процедуре по диапазону
@@ -75,6 +76,10 @@ const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting"
 /// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
 /// регистр не различается).
 const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add", "write"];
+/// Члены набора записей, которые заполняют его целиком из таблицы значений:
+/// `Движения.<Регистр>.Загрузить(Таблица)` / `RegisterRecords.<Register>.Load(Table)`.
+/// Запись только по конкретному регистру: у коллекции движений такого метода нет.
+const LOAD_MEMBERS: [&str; 2] = ["загрузить", "load"];
 /// Коллекция движений документа: `Движения` / `RegisterRecords`.
 const MOVEMENT_HEADS: [&str; 2] = ["движения", "registerrecords"];
 
@@ -137,9 +142,9 @@ impl IndexTool for PostingMapTool {
          (recorder-рёбра), какой код достижим от обработчика проведения по графу \
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
-         '.Записать' (level=register), 'Движения.Записать' (запись всего набора, \
+         '.Записать' / '.Загрузить' и флаг '.Записывать = Истина' (level=register, member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
-         языка — 'RegisterRecords.<Register>.Add' / '.Write' и т. д., с именем \
+         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load' и т. д., с именем \
          процедуры, файла и строки; слой 'mentions' — обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
@@ -584,7 +589,10 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
     let second = parts.next()?;
     let third = parts.next();
     let member = third.unwrap_or(second);
-    if !WRITE_MEMBERS.contains(&member.to_lowercase().as_str()) {
+    let member_lc = member.to_lowercase();
+    // Загрузка — запись только по конкретному регистру, у коллекции её нет.
+    let is_load = third.is_some() && LOAD_MEMBERS.contains(&member_lc.as_str());
+    if !(is_load || WRITE_MEMBERS.contains(&member_lc.as_str())) {
         return None;
     }
     // Глубже двух сегментов после `Движения` — это свойство набора
@@ -596,6 +604,92 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
         Some(_) => (Some(second), member),
         None => (None, member),
     })
+}
+
+/// Отбор файлов области записей: SQL-условие по `fl.path` и его параметры —
+/// общий для вызовов (`calls`) и тел процедур (`functions`).
+#[derive(Default)]
+struct ScopeFilter {
+    sql: String,
+    binds: Vec<rusqlite::types::Value>,
+}
+
+/// Флаг `Движения.<Регистр>.Записывать = Истина`, найденный в теле процедуры.
+struct WriteFlag {
+    file_id: i64,
+    path: String,
+    procedure: String,
+    register: String,
+    member: String,
+    line: i64,
+}
+
+/// Флаг записи набора в начале строки: `Движения.<Регистр>.Записывать = Истина`
+/// / `RegisterRecords.<Register>.Write = True`, без учёта регистра букв.
+fn write_flag_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        // After the literal, require the statement to end. A Boolean expression
+        // can continue on the next line, including after an inline comment.
+        regex::Regex::new(concat!(
+            r"(?im)^[ \t]*(?:Движения|RegisterRecords)\.([\p{L}\p{N}_]+)",
+            r"\.(Записывать|Write)[ \t]*=[ \t]*(?:Истина|True)\b",
+            r"(?:[ \t\r\n]|//[^\r\n]*)*(?:;|(?:КонецПроцедуры|EndProcedure|КонецФункции|EndFunction",
+            r"|КонецЕсли|EndIf|ИначеЕсли|ElsIf|Иначе|Else|КонецЦикла|EndDo|КонецПопытки|EndTry|Исключение|Except)\b)",
+        ))
+        .expect("write flag regex")
+    })
+}
+
+/// Флаги `Записывать = Истина` в телах процедур области записей. Тела
+/// отбираются полнотекстовым индексом по слову, точная проверка — регулярным
+/// выражением. Перебор тел через `LIKE` без точки входа шёл по всем процедурам
+/// конфигурации: на ERP УХ — секунды на вызов против сотых долей.
+fn collect_write_flags(
+    conn: &rusqlite::Connection,
+    scope: &ScopeFilter,
+) -> rusqlite::Result<Vec<WriteFlag>> {
+    // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы.
+    let sql = format!(
+        "SELECT f.file_id, fl.path, f.name, f.line_start, f.body \
+           FROM fts_functions ft \
+           JOIN functions f ON f.id = ft.rowid \
+           JOIN files fl ON fl.id = f.file_id \
+          WHERE fts_functions MATCH 'body : (Записывать OR Write)'{}",
+        scope.sql
+    );
+    let re = write_flag_regex();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(scope.binds.iter()), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (file_id, path, procedure, line_start, body) = row?;
+        for caps in re.captures_iter(&body) {
+            let start = caps.get(0).map_or(0, |m| m.start());
+            let value = if caps[2].is_ascii() {
+                "True"
+            } else {
+                "Истина"
+            };
+            out.push(WriteFlag {
+                file_id,
+                path: path.clone(),
+                procedure: procedure.clone(),
+                register: caps[1].to_string(),
+                member: format!("{} = {}", &caps[2], value),
+                line: line_start + body[..start].matches('\n').count() as i64,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Фактические записи движений по объявленным регистрам документа.
@@ -627,7 +721,7 @@ fn collect_writes(
            FROM calls c JOIN files fl ON fl.id = c.file_id \
           WHERE (c.callee LIKE 'Движения.%' OR c.callee LIKE 'RegisterRecords.%')",
     );
-    let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+    let mut scope_filter = ScopeFilter::default();
     match scope {
         WriteScope::Files(files) => {
             if files.is_empty() {
@@ -637,22 +731,25 @@ fn collect_writes(
                 });
             }
             let placeholders = vec!["?"; files.len()].join(",");
-            sql.push_str(&format!(" AND fl.path IN ({})", placeholders));
+            scope_filter.sql = format!(" AND fl.path IN ({})", placeholders);
             let mut sorted: Vec<&String> = files.iter().collect();
             sorted.sort();
             for path in sorted {
-                binds.push(rusqlite::types::Value::Text(path.clone()));
+                scope_filter
+                    .binds
+                    .push(rusqlite::types::Value::Text(path.clone()));
             }
         }
         WriteScope::AllExceptForms => {
-            sql.push_str(
-                " AND fl.path NOT LIKE '%/Forms/%' \
+            scope_filter.sql = " AND fl.path NOT LIKE '%/Forms/%' \
                   AND fl.path NOT LIKE '%/Form/%' \
                   AND fl.path NOT LIKE '%Переопределяемый%' \
-                  AND fl.path NOT LIKE '%Overridable%'",
-            );
+                  AND fl.path NOT LIKE '%Overridable%'"
+                .to_string();
         }
     }
+    sql.push_str(&scope_filter.sql);
+    let mut binds = scope_filter.binds.clone();
     sql.push_str(" LIMIT ?");
     binds.push(rusqlite::types::Value::Integer(CAP_CALL_ROWS));
 
@@ -706,6 +803,24 @@ fn collect_writes(
                 }),
             }
         }
+    }
+
+    // Флаг записи набора `Движения.<Регистр>.Записывать = Истина` — присваивание,
+    // а не вызов, в `calls` его нет: ищем в телах процедур той же области. Набор
+    // с этим флагом платформа записывает после проведения; типовой код так
+    // готовит регистры, которые затем заполняет общий механизм по имени.
+    for flag in collect_write_flags(conn, &scope_filter)? {
+        let Some(full) = declared_by_name.get(&flag.register.to_lowercase()) else {
+            continue;
+        };
+        pending.push(Pending {
+            file_id: flag.file_id,
+            path: flag.path,
+            register: Some(full.clone()),
+            member: flag.member,
+            line: flag.line,
+            caller: flag.procedure,
+        });
     }
 
     // «Движения.Записать» оставляем только там, где пишутся регистры этого
@@ -1105,6 +1220,17 @@ mod tests {
             parse_movement_call("Движения.Добавить"),
             Some((None, "Добавить"))
         );
+        // Загрузка набора из таблицы значений — запись по регистру; у самой
+        // коллекции движений метода загрузки нет.
+        assert_eq!(
+            parse_movement_call("Движения.РегНакопления.Загрузить"),
+            Some((Some("РегНакопления"), "Загрузить"))
+        );
+        assert_eq!(
+            parse_movement_call("RegisterRecords.Answers.Load"),
+            Some((Some("Answers"), "Load"))
+        );
+        assert_eq!(parse_movement_call("Движения.Загрузить"), None);
         // Чтение, поиск и свойства набора записью не считаются.
         assert_eq!(parse_movement_call("Движения.РегНакопления.Найти"), None);
         assert_eq!(
@@ -1137,6 +1263,83 @@ mod tests {
         assert_eq!(hit.line, 25);
         assert_eq!(hit.member, "Добавить");
         assert_eq!(hit.hits, 1);
+    }
+
+    #[test]
+    fn write_flag_in_body_is_a_register_write() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        // Регистр без вызовов в `calls`: набор готовит флаг, заполняет общий
+        // механизм по имени. Закомментированный флаг, флаг чужого регистра и
+        // `Ложь` записью не считаются.
+        conn.execute(
+            "UPDATE functions SET body = ?1 WHERE name = 'СформироватьДвижения'",
+            params![
+                "Процедура СформироватьДвижения()\r\n\
+                 \tДвижения.РегБезКода.Записывать = Истина;\r\n\
+                 \t// Движения.РегНакопления.Записывать = Истина;\r\n\
+                 \tДвижения.ЧужойРегистр.Записывать = Истина;\r\n\
+                 \tДвижения.РегНакопления.Записывать = Ложь;\r\n\
+                 \tregisterrecords.РегБухгалтерии.WRITE=true;\r\n\
+                 КонецПроцедуры"
+            ],
+        )
+        .unwrap();
+
+        let files = reach_set(conn);
+        let declared = declared(conn);
+        let writes =
+            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let flags: Vec<(&str, &str, i64)> = writes
+            .rows
+            .iter()
+            .filter(|r| r.member.contains('='))
+            .map(|r| {
+                (
+                    r.register.as_deref().unwrap_or(""),
+                    r.member.as_str(),
+                    r.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (REG_BUH, "WRITE = True", 25),
+                (REG_ACC_SILENT, "Записывать = Истина", 21),
+            ]
+        );
+        let silent = writes
+            .rows
+            .iter()
+            .find(|r| r.register.as_deref() == Some(REG_ACC_SILENT))
+            .unwrap();
+        assert_eq!(silent.procedure, "СформироватьДвижения");
+        assert_eq!(silent.file, COM_MODULE);
+
+        // Без точки входа (эвристика) флаг тоже виден.
+        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms, CAP_WRITES).unwrap();
+        assert!(all
+            .rows
+            .iter()
+            .any(|r| r.register.as_deref() == Some(REG_ACC_SILENT)));
+    }
+
+    #[test]
+    fn write_flag_requires_a_standalone_true_literal() {
+        let body = concat!(
+            "Движения.Рег.Записывать = Истина И Ложь;\n",
+            "RegisterRecords.Reg.Write = True // the expression continues\n",
+            "    And False;\n",
+            "Движения.Рег.Записывать = Истина; // literal\n",
+            "RegisterRecords.Last.Write = True\n",
+            "EndProcedure",
+        );
+        let registers: Vec<_> = write_flag_regex()
+            .captures_iter(body)
+            .map(|capture| capture.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(registers, ["Рег", "Last"]);
     }
 
     #[test]
