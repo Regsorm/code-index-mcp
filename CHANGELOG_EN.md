@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.3] - 2026-12-01
+
 ### Fixed
 
 - `get_role_rights` recognises Russian names for common commands, common forms and other objects, including nested subsystems. Index data version 8 adds explicit denials, RLS markers and default role settings for Designer and EDT dumps.
