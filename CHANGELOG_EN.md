@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.5] - 2026-12-01
+
+### Fixed
+
+- `get_role_rights` reports unrecognized arguments in `unknown_params`. Queries by `role` support `limit` and `offset`. Grants, row-level restrictions and explicit denials for an object stay on the same page (#54).
+
 ## [1.19.4] - 2026-12-01
 
 ### Fixed
