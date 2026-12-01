@@ -9,7 +9,8 @@
 //      графу вызовов (`proc_call_graph`) вглубь на `depth`;
 //   3. `writes`   — ФАКТИЧЕСКИЕ записи движений: вызовы
 //      `Движения.<Регистр>.Добавить` / `.Записать` / `.Загрузить` и флаг
-//      `Движения.<Регистр>.Записывать = Истина` из тела процедуры (действие по конкретному
+//      `Движения.<Регистр>.Записывать = Истина` из тела процедуры, если прямой
+//      записи этого регистра в ней нет (действие по конкретному
 //      регистру, `level = "register"`), а также `Движения.Записать` (запись всего
 //      набора) и `Движения.Добавить` (добавление набора в коллекцию по имени —
 //      у обоих `level = "collection"`), атрибутированные процедуре по диапазону
@@ -149,10 +150,13 @@ impl IndexTool for PostingMapTool {
          (recorder-рёбра), какой код достижим от обработчика проведения по графу \
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
-         '.Записать' / '.Загрузить' и флаг '.Записывать = Истина' (level=register, member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
+         '.Записать' / '.Загрузить' (level=register), флаг '.Записывать = Истина' там, \
+         где в процедуре нет прямой записи этого регистра (level=register, \
+         member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
-         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load' и т. д., с именем \
-         процедуры, файла и строки; слой 'mentions' — обращения к регистрам из metadata_code_usages, \
+         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load', флаг \
+         '.Write = True' и т. д., с именем процедуры, файла и строки; слой 'mentions' — \
+         обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
          обработчика проведения в модулях объекта и менеджера нет, возвращает \
@@ -790,6 +794,8 @@ fn collect_writes(
         member: String,
         line: i64,
         caller: String,
+        /// Флаг `Записывать = Истина`, а не вызов.
+        flag: bool,
     }
 
     let mut pending: Vec<Pending> = Vec::new();
@@ -818,6 +824,7 @@ fn collect_writes(
                         member: member.to_string(),
                         line,
                         caller,
+                        flag: false,
                     }),
                     // Регистр, которого нет в объявленном составе этого документа.
                     None => continue,
@@ -829,6 +836,7 @@ fn collect_writes(
                     member: member.to_string(),
                     line,
                     caller,
+                    flag: false,
                 }),
             }
         }
@@ -849,6 +857,7 @@ fn collect_writes(
             member: flag.member,
             line: flag.line,
             caller: flag.procedure,
+            flag: true,
         });
     }
 
@@ -888,22 +897,46 @@ fn collect_writes(
         }
     }
 
+    let resolved: Vec<(Pending, String)> = pending
+        .into_iter()
+        .map(|p| {
+            let procedure = by_file
+                .get(&p.file_id)
+                .and_then(|fns| {
+                    fns.iter()
+                        .filter(|(start, end, _)| *start <= p.line && p.line <= *end)
+                        .max_by_key(|(start, _, _)| *start)
+                        .map(|(_, _, name)| name.clone())
+                })
+                .unwrap_or_else(|| p.caller.clone());
+            (p, procedure)
+        })
+        .collect();
+
+    // Флаг рядом с прямой записью того же регистра в той же процедуре нового
+    // места не называет, а строку занимает: на документах с сотнями записей
+    // такие дубли вытесняют настоящие вызовы за `CAP_WRITES` и за бюджет размера
+    // ответа. Строку даёт только флаг, у которого в процедуре прямой записи нет.
+    let direct: HashSet<(&str, &str, &str)> = resolved
+        .iter()
+        .filter(|(p, _)| !p.flag)
+        .filter_map(|(p, procedure)| {
+            let register = p.register.as_deref()?;
+            Some((register, procedure.as_str(), p.path.as_str()))
+        })
+        .collect();
+
     // Агрегат: (регистр, член, процедура, файл) → (число вхождений, первая строка).
     let mut agg: BTreeMap<(String, String, String, String), (i64, i64)> = BTreeMap::new();
-    for p in pending {
-        let procedure = by_file
-            .get(&p.file_id)
-            .and_then(|fns| {
-                fns.iter()
-                    .filter(|(start, end, _)| *start <= p.line && p.line <= *end)
-                    .max_by_key(|(start, _, _)| *start)
-                    .map(|(_, _, name)| name.clone())
-            })
-            .unwrap_or_else(|| p.caller.clone());
+    for (p, procedure) in &resolved {
+        let register = p.register.as_deref().unwrap_or_default();
+        if p.flag && direct.contains(&(register, procedure.as_str(), p.path.as_str())) {
+            continue;
+        }
         let key = (
-            p.register.clone().unwrap_or_default(),
+            register.to_string(),
             p.member.clone(),
-            procedure,
+            procedure.clone(),
             p.path.clone(),
         );
         let entry = agg.entry(key).or_insert((0, p.line));
@@ -1352,6 +1385,44 @@ mod tests {
             .rows
             .iter()
             .any(|r| r.register.as_deref() == Some(REG_ACC_SILENT)));
+    }
+
+    /// Флаг рядом с прямой записью того же регистра в той же процедуре строки
+    /// не даёт: место записи уже названо вызовом. Флаг регистра без вызовов
+    /// остаётся — в любом регистре букв, кириллица в том числе.
+    #[test]
+    fn write_flag_next_to_direct_write_adds_no_row() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        // В `calls` у этой процедуры уже есть `Движения.РегНакопления.Добавить`.
+        conn.execute(
+            "UPDATE functions SET body = ?1 WHERE name = 'СформироватьДвижения'",
+            params![
+                "Процедура СформироватьДвижения()\r\n\
+                 \tДвижения.РегНакопления.Записывать = Истина;\r\n\
+                 \tДВИЖЕНИЯ.РЕГБЕЗКОДА.ЗАПИСЫВАТЬ = ИСТИНА;\r\n\
+                 КонецПроцедуры"
+            ],
+        )
+        .unwrap();
+
+        let files = reach_set(conn);
+        let declared = declared(conn);
+        let writes =
+            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let of_register = |register: &str| -> Vec<(&str, i64)> {
+            writes
+                .rows
+                .iter()
+                .filter(|r| r.register.as_deref() == Some(register))
+                .map(|r| (r.member.as_str(), r.line))
+                .collect()
+        };
+        assert_eq!(of_register(REG_ACC), vec![("Добавить", 25)]);
+        assert_eq!(
+            of_register(REG_ACC_SILENT),
+            vec![("Записывать = Истина", 22)]
+        );
     }
 
     #[test]
