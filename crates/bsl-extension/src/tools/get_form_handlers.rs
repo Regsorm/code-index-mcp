@@ -109,6 +109,10 @@ impl IndexTool for GetFormHandlersTool {
             };
             let conn = storage.conn();
 
+            // Имя владельца приводим к записи из конфигурации: формы хранятся
+            // под точным именем, и иной регистр давал «form not found».
+            let owner = crate::tools::canonical_object_name(conn, &owner);
+
             // В БД owner_full_name хранится в формате папки выгрузки
             // ('Documents.X', plural). Принимаем оба формата: сначала точный
             // матч как есть, при промахе — повтор с конвертацией
@@ -147,18 +151,20 @@ impl IndexTool for GetFormHandlersTool {
                 return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
             };
 
-            let mut found: Option<(String, Option<String>)> = None;
+            // Имя формы сравнивается без учёта регистра, в ответ идёт имя из базы.
+            let form_key = crate::tools::name_key(&form_name);
+            let mut found: Option<(String, String, Option<String>)> = None;
             for key in &owner_keys {
                 let row = conn.query_row(
-                    "SELECT handlers_json \
+                    "SELECT form_name, handlers_json \
                      FROM metadata_forms \
-                     WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
-                    params!["default", key, &form_name],
-                    |r| r.get::<_, Option<String>>(0),
+                     WHERE repo = ? AND owner_full_name = ? AND lower(form_name) = ?",
+                    params!["default", key, &form_key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                 );
                 match row {
-                    Ok(handlers_json) => {
-                        found = Some((key.clone(), handlers_json));
+                    Ok((stored_name, handlers_json)) => {
+                        found = Some((key.clone(), stored_name, handlers_json));
                         break;
                     }
                     Err(rusqlite::Error::QueryReturnedNoRows) => continue,
@@ -171,7 +177,7 @@ impl IndexTool for GetFormHandlersTool {
             }
 
             let result_value = match found {
-                Some((matched_owner, handlers_json)) => {
+                Some((matched_owner, form_name, handlers_json)) => {
                     let handlers = handlers_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -334,12 +340,18 @@ fn one_form_response(
 ) -> Value {
     let total = len_of(&handlers);
     let handlers = match (element_filter, handlers) {
-        (Some(filter), Value::Array(items)) => Value::Array(
-            items
-                .into_iter()
-                .filter(|h| h.get("element").and_then(|v| v.as_str()).unwrap_or("") == filter)
-                .collect(),
-        ),
+        (Some(filter), Value::Array(items)) => {
+            let filter = crate::tools::name_key(filter);
+            Value::Array(
+                items
+                    .into_iter()
+                    .filter(|h| {
+                        let element = h.get("element").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::tools::name_key(element) == filter
+                    })
+                    .collect(),
+            )
+        }
         (_, other) => other,
     };
     let shown = len_of(&handlers);

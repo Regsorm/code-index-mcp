@@ -1097,6 +1097,121 @@ async fn role_rights_accept_role_in_any_case_and_russian_prefix() {
 }
 
 #[tokio::test]
+async fn form_handlers_ignore_case_of_owner_form_and_element() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    let handlers_json = serde_json::json!([
+        {"event": "ПриОткрытии", "handler": "ПриОткрытии"},
+        {"event": "ПриИзменении", "handler": "ТоварыПриИзменении", "element": "Товары"},
+        {"event": "Выбор", "handler": "ТоварыВыбор", "element": "Товары"}
+    ])
+    .to_string();
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
+                 VALUES (?, 'Documents.РеализацияТоваров', 'ФормаДокумента', ?)",
+                params![REPO, handlers_json],
+            )
+            .unwrap();
+    }
+    for (owner, form) in [
+        ("Document.РеализацияТоваров", "ФормаДокумента"),
+        ("document.реализациятоваров", "ФормаДокумента"),
+        ("Document.РеализацияТоваров", "формадокумента"),
+        ("Документ.РЕАЛИЗАЦИЯТОВАРОВ", "ФОРМАДОКУМЕНТА"),
+    ] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "owner_full_name": owner, "form_name": form}),
+        )
+        .await;
+        assert_eq!(
+            res["handlers_total"].as_u64(),
+            Some(3),
+            "{owner}/{form}: {res}"
+        );
+        // Имена в ответе — из базы: их копируют в следующий вызов.
+        assert_eq!(res["form_name"].as_str(), Some("ФормаДокумента"), "{res}");
+        assert_eq!(
+            res["owner_full_name"].as_str(),
+            Some("Documents.РеализацияТоваров"),
+            "{res}"
+        );
+    }
+    // Все формы объекта — владелец в другом регистре.
+    let res = run_tool(
+        &GetFormHandlersTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "owner_full_name": "document.реализациятоваров"}),
+    )
+    .await;
+    assert_eq!(res["forms_total"].as_u64(), Some(1), "{res}");
+    // Фильтр по элементу формы.
+    for element in ["Товары", "товары", "ТОВАРЫ"] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({
+                "repo": REPO,
+                "owner_full_name": "Document.РеализацияТоваров",
+                "form_name": "ФормаДокумента",
+                "element": element
+            }),
+        )
+        .await;
+        assert_eq!(res["handlers_shown"].as_u64(), Some(2), "{element}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filters_ignore_case() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for (name, event, module) in [
+            ("ЗаписьАудита", "ПриЗаписи", "CommonModule.АудитСобытия"),
+            (
+                "ПроверкаОбмена",
+                "ПередЗаписью",
+                "CommonModule.ОбменДанными",
+            ),
+        ] {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions \
+                     (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, ?, ?, 'Обработать', '[]')",
+                    params![REPO, name, event, module],
+                )
+                .unwrap();
+        }
+    }
+    for filter in [
+        serde_json::json!({"event": "ПриЗаписи"}),
+        serde_json::json!({"event": "призаписи"}),
+        serde_json::json!({"event": "OnWrite"}),
+        serde_json::json!({"event": "onwrite"}),
+        serde_json::json!({"handler_module": "АудитСобытия"}),
+        serde_json::json!({"handler_module": "аудитсобытия"}),
+        serde_json::json!({"handler_module": "CommonModule.АудитСобытия"}),
+        serde_json::json!({"handler_module": "commonmodule.АУДИТСОБЫТИЯ"}),
+    ] {
+        let mut args = filter.clone();
+        args["repo"] = serde_json::json!(REPO);
+        let res = run_tool(&GetEventSubscriptionsTool, &storage, args).await;
+        assert_eq!(res["total"].as_u64(), Some(1), "{filter}: {res}");
+        assert_eq!(
+            res["subscriptions"][0]["name"].as_str(),
+            Some("ЗаписьАудита"),
+            "{filter}: {res}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_event_subscriptions_rejects_unknown_param() {
     let (_tmp, storage) = fresh_storage();
     let res = run_tool(

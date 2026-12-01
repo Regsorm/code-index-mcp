@@ -158,9 +158,12 @@ impl IndexTool for GetEventSubscriptionsTool {
                 .get("handler_module")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            // Имена модулей и событий сравниваются без учёта регистра: ключи
+            // фильтров сворачиваются здесь, колонки — `lower()` в запросе.
+            let module_key = handler_module.as_deref().map(crate::tools::name_key);
             // D1: фильтр матчит и полное имя (`CommonModule.X`), и короткое
             // (`X`) — через суффиксный LIKE `%.X`. Строка владеющая, для ToSql.
-            let like_module = handler_module.as_ref().map(|m| format!("%.{}", m));
+            let like_module = module_key.as_ref().map(|m| format!("%.{}", m));
             // Фильтр по событию — двусторонний: в БД событие хранится в русском
             // виде (`ПриЗаписи`), поэтому вход нормализуем тем же маппингом
             // (англ. `OnWrite` → рус., рус./неизвестное — без изменений), чтобы
@@ -168,7 +171,8 @@ impl IndexTool for GetEventSubscriptionsTool {
             let event = args
                 .get("event")
                 .and_then(|v| v.as_str())
-                .map(|s| crate::xml::event_subscriptions::event_to_russian(s).to_string());
+                .map(|s| crate::xml::event_subscriptions::event_filter_to_russian(s).to_string());
+            let event_key = event.as_deref().map(crate::tools::name_key);
             // Фильтр по объекту-источнику: применяется в Rust после выборки
             // (sources_json — JSON-массив, SQL LIKE по нему ловит ложные
             // подстроки; подписок в репо сотни, полный проход дёшев).
@@ -226,10 +230,10 @@ impl IndexTool for GetEventSubscriptionsTool {
             // Динамический WHERE для опциональных фильтров.
             let mut where_parts: Vec<&str> = vec!["repo = ?"];
             if handler_module.is_some() {
-                where_parts.push("(handler_module = ? OR handler_module LIKE ?)");
+                where_parts.push("(lower(handler_module) = ? OR lower(handler_module) LIKE ?)");
             }
             if event.is_some() {
-                where_parts.push("event = ?");
+                where_parts.push("lower(event) = ?");
             }
             let where_sql = where_parts.join(" AND ");
 
@@ -238,13 +242,13 @@ impl IndexTool for GetEventSubscriptionsTool {
             // владеющие строки, которые живут до конца блока.
             let base_params = || -> Vec<&dyn rusqlite::ToSql> {
                 let mut v: Vec<&dyn rusqlite::ToSql> = vec![&"default" as &dyn rusqlite::ToSql];
-                if let Some(ref m) = handler_module {
+                if let Some(ref m) = module_key {
                     v.push(m as &dyn rusqlite::ToSql);
                 }
                 if let Some(ref lm) = like_module {
                     v.push(lm as &dyn rusqlite::ToSql);
                 }
-                if let Some(ref e) = event {
+                if let Some(ref e) = event_key {
                     v.push(e as &dyn rusqlite::ToSql);
                 }
                 v

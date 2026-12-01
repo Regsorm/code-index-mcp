@@ -136,6 +136,42 @@ pub fn parse_source_types(content: &str, container: &str) -> Result<SourceTypes>
     Ok(out)
 }
 
+/// Английские идентификаторы событий подписок и их русские имена.
+const EVENT_NAMES: &[(&str, &str)] = &[
+    ("BeforeWrite", "ПередЗаписью"),
+    ("OnWrite", "ПриЗаписи"),
+    ("AfterWrite", "ПослеЗаписи"),
+    ("BeforeDelete", "ПередУдалением"),
+    ("OnCopy", "ПриКопировании"),
+    ("Filling", "ОбработкаЗаполнения"),
+    ("FillCheckProcessing", "ОбработкаПроверкиЗаполнения"),
+    ("Posting", "ОбработкаПроведения"),
+    ("UndoPosting", "ОбработкаУдаленияПроведения"),
+    ("OnSetNewNumber", "ПриУстановкеНовогоНомера"),
+    ("OnSetNewCode", "ПриУстановкеНовогоКода"),
+    // Получение формы и представлений — встречаются в типовых конфигурациях
+    // (в УТ это самая частая англоязычная подписка).
+    ("FormGetProcessing", "ОбработкаПолученияФормы"),
+    (
+        "PresentationGetProcessing",
+        "ОбработкаПолученияПредставления",
+    ),
+    (
+        "PresentationFieldsGetProcessing",
+        "ОбработкаПолученияПолейПредставления",
+    ),
+    // Обмен данными между узлами планов обмена.
+    ("OnSendDataToMaster", "ПриОтправкеДанныхГлавному"),
+    ("OnSendDataToSlave", "ПриОтправкеДанныхПодчиненному"),
+    ("OnSendNodeDataToSlave", "ПриОтправкеДанныхУзлаПодчиненному"),
+    ("OnReceiveDataFromMaster", "ПриПолученииДанныхОтГлавного"),
+    ("OnReceiveDataFromSlave", "ПриПолученииДанныхОтПодчиненного"),
+    // Прочие события объектов, встречающиеся в подписках.
+    ("BeforeDeleteAtServer", "ПередУдалениемНаСервере"),
+    ("ChoiceDataGetProcessing", "ОбработкаПолученияДанныхВыбора"),
+    ("OnCopyAtServer", "ПриКопированииНаСервере"),
+];
+
 /// Нормализует имя события подписки к русскому виду (как в конфигураторе 1С).
 ///
 /// В XML-выгрузке `<Event>` может хранить английский идентификатор платформы
@@ -144,35 +180,20 @@ pub fn parse_source_types(content: &str, container: &str) -> Result<SourceTypes>
 /// русские названия, известные английские значения переводим, а неизвестные
 /// или уже-русские — возвращаем без изменений (ничего не теряем).
 pub fn event_to_russian(event: &str) -> &str {
-    match event {
-        "BeforeWrite" => "ПередЗаписью",
-        "OnWrite" => "ПриЗаписи",
-        "AfterWrite" => "ПослеЗаписи",
-        "BeforeDelete" => "ПередУдалением",
-        "OnCopy" => "ПриКопировании",
-        "Filling" => "ОбработкаЗаполнения",
-        "FillCheckProcessing" => "ОбработкаПроверкиЗаполнения",
-        "Posting" => "ОбработкаПроведения",
-        "UndoPosting" => "ОбработкаУдаленияПроведения",
-        "OnSetNewNumber" => "ПриУстановкеНовогоНомера",
-        "OnSetNewCode" => "ПриУстановкеНовогоКода",
-        // Получение формы и представлений — встречаются в типовых конфигурациях
-        // (в УТ это самая частая англоязычная подписка).
-        "FormGetProcessing" => "ОбработкаПолученияФормы",
-        "PresentationGetProcessing" => "ОбработкаПолученияПредставления",
-        "PresentationFieldsGetProcessing" => "ОбработкаПолученияПолейПредставления",
-        // Обмен данными между узлами планов обмена.
-        "OnSendDataToMaster" => "ПриОтправкеДанныхГлавному",
-        "OnSendDataToSlave" => "ПриОтправкеДанныхПодчиненному",
-        "OnSendNodeDataToSlave" => "ПриОтправкеДанныхУзлаПодчиненному",
-        "OnReceiveDataFromMaster" => "ПриПолученииДанныхОтГлавного",
-        "OnReceiveDataFromSlave" => "ПриПолученииДанныхОтПодчиненного",
-        // Прочие события объектов, встречающиеся в подписках.
-        "BeforeDeleteAtServer" => "ПередУдалениемНаСервере",
-        "ChoiceDataGetProcessing" => "ОбработкаПолученияДанныхВыбора",
-        "OnCopyAtServer" => "ПриКопированииНаСервере",
-        other => other,
-    }
+    EVENT_NAMES
+        .iter()
+        .find(|(english, _)| *english == event)
+        .map_or(event, |&(_, russian)| russian)
+}
+
+/// То же соответствие для фильтра инструмента: английское имя события
+/// опознаётся в любом регистре (`onwrite` → `ПриЗаписи`). Разбор выгрузки
+/// идёт через [`event_to_russian`] и от регистра по-прежнему зависит.
+pub fn event_filter_to_russian(event: &str) -> &str {
+    EVENT_NAMES
+        .iter()
+        .find(|(english, _)| english.eq_ignore_ascii_case(event))
+        .map_or(event, |&(_, russian)| russian)
 }
 
 /// Распарсить XML-описание подписки.
@@ -439,6 +460,15 @@ mod tests {
             event_to_russian("СовсемДругоеСобытие"),
             "СовсемДругоеСобытие"
         );
+    }
+
+    #[test]
+    fn event_filter_ignores_case_and_parsing_does_not() {
+        assert_eq!(event_filter_to_russian("onwrite"), "ПриЗаписи");
+        assert_eq!(event_filter_to_russian("POSTING"), "ОбработкаПроведения");
+        assert_eq!(event_filter_to_russian("ПриЗаписи"), "ПриЗаписи");
+        // Разбор выгрузки прежний: значение в ином регистре не переводится.
+        assert_eq!(event_to_russian("onwrite"), "onwrite");
     }
 
     /// События, которые раньше оставались английскими на живых конфигурациях:

@@ -442,6 +442,14 @@ pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> O
     .flatten()
 }
 
+/// Ключ сравнения имён 1С без учёта регистра: NFC и нижний регистр по Unicode —
+/// то же правило, что у колонок `*_key` и у `lower()` в запросах к индексу.
+/// Имена в 1С регистронезависимы, а SQLite и побайтное сравнение — нет.
+pub(crate) fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
+}
+
 /// Имя объекта для запроса: канон из перечня, а если объекта там нет — как
 /// передали. Обёртка над [`resolve_object_name`] для мест, где нужна строка,
 /// а не признак «нашёлся ли объект».
