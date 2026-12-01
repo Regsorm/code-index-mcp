@@ -72,8 +72,8 @@ fn find_child_by_kind<'a>(
 /// аннотация расширения в любом порядке (`&НаКлиенте` + `&Перед("Х")`), а между
 /// ними и после них — комментарии (`&После("Х") // пометка`). Собираются все
 /// подряд идущие соседи-аннотации, комментарии пропускаются; директива — их тексты
-/// через пробел в порядке исходника, переопределение — по первой аннотации
-/// расширения среди них.
+/// через пробел в порядке исходника (повтор одной и той же — один раз),
+/// переопределение — по первой аннотации расширения среди них.
 fn extract_directive(
     node: tree_sitter::Node,
     source: &[u8],
@@ -93,11 +93,18 @@ fn extract_directive(
     }
     annotated.reverse();
 
-    let texts: Vec<&str> = annotated
-        .iter()
-        .map(|(_, a)| node_text(*a, source))
-        .filter(|t| !t.is_empty())
-        .collect();
+    // Одна и та же директива, повторённая подряд (`&НаКлиенте` дважды — платформа
+    // это принимает), идёт в текст один раз; регистр букв не различается.
+    let mut texts: Vec<&str> = Vec::new();
+    for (_, annotation) in &annotated {
+        let text = node_text(*annotation, source);
+        let repeated = texts
+            .iter()
+            .any(|seen| seen.to_lowercase() == text.to_lowercase());
+        if !(text.is_empty() || repeated) {
+            texts.push(text);
+        }
+    }
     if texts.is_empty() {
         return (None, None, None);
     }
@@ -1206,6 +1213,36 @@ mod tests {
                 f.docstring.as_deref().unwrap_or("").contains(directive),
                 "{source}: {:?}",
                 f.docstring
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_bsl_repeated_directive_is_written_once() {
+        // Одна и та же директива дважды подряд (в том числе через пустую строку,
+        // комментарий и в другом регистре) — платформа такое принимает. В описании
+        // метода она нужна один раз; разные директивы сохраняются обе.
+        let parser = BslParser::new();
+        for (source, docstring) in [
+            (
+                "&НаКлиенте\r\n&НаКлиенте\r\nПроцедура А()\r\nКонецПроцедуры",
+                "procedure &НаКлиенте",
+            ),
+            (
+                "&AtServer\n\n// note\n&ATSERVER\nProcedure A() Export\nEndProcedure",
+                "procedure &AtServer export",
+            ),
+            (
+                "&НаКлиенте\n&Перед(\"ПриОткрытии\")\nПроцедура А()\nКонецПроцедуры",
+                "procedure &НаКлиенте &Перед override:Перед(ПриОткрытии)",
+            ),
+        ] {
+            let result = parser.parse(source, "Module.bsl").unwrap();
+            assert_eq!(result.functions.len(), 1, "{source}");
+            assert_eq!(
+                result.functions[0].docstring.as_deref(),
+                Some(docstring),
+                "{source}"
             );
         }
     }
