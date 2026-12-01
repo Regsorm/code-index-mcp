@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `posting_map` recognises two more ways of writing register records. The first is `RegisterRecords.<Register>.Load(Table)` / `Движения.<Регистр>.Загрузить(Таблица)`, which fills a record set from a value table; the call was already indexed but was not counted as a write. The second is the flag `RegisterRecords.<Register>.Write = True` / `Движения.<Регистр>.Записывать = Истина`: the platform writes such a set after posting, and the set is often filled by a shared mechanism that takes the register name as a parameter. The flag is an assignment and is absent from the call graph, so it is looked up in procedure bodies within the same scope (`member` = `Write = True`). Previously such registers ended up in `registers_without_code`. On ERP Holding Management 3.3.4.7 the `writes` layer gained 260 registers in 157 of 897 documents, on the standard 1C:ERP WE ENG 2.5.18.69 33 registers in 13 documents. No reindexing required.
+
 ## [1.19.3] - 2026-12-01
 
 ### Fixed
