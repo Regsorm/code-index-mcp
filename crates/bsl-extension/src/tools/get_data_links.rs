@@ -203,13 +203,14 @@ impl IndexTool for GetDataLinksTool {
             let mut hints: Vec<String> = Vec::new();
             let mut stopped_by_time = false;
             let mut edges_capped = false;
+            let cap = walk_cap(limit, offset);
 
             for dir in [Direction::Out, Direction::In] {
                 let key = dir.key();
                 if !(both || direction == key) {
                     continue;
                 }
-                let walk = match walk_links(conn, &object, depth, &dir, limit, deadline) {
+                let walk = match walk_links(conn, &object, depth, &dir, cap, deadline) {
                     Ok(w) => w,
                     Err(e) => {
                         timer.abort();
@@ -228,7 +229,9 @@ impl IndexTool for GetDataLinksTool {
                 // Полное число берём у обхода, а не у страницы: страница видит
                 // лишь собранные рёбра и объявила бы конец набора раньше срока.
                 page.total = total;
-                page.has_more = offset + shown < total;
+                // Пустая страница внутри набора бывает только за общим потолком
+                // обхода: звать за ней снова с тем же смещением бессмысленно.
+                page.has_more = shown > 0 && offset + shown < total;
                 let items = std::mem::take(&mut page.items);
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert(key.to_string(), Value::Array(items));
@@ -274,7 +277,7 @@ impl IndexTool for GetDataLinksTool {
                     hints.push(format!(
                         "Обход остановлен на {} рёбрах — столько в один ответ всё равно не уходит. \
                          Уменьшите depth или разбирайте по видам связи.",
-                        MAX_WALK_EDGES
+                        cap
                     ));
                 }
                 if !hints.is_empty() {
@@ -346,19 +349,27 @@ impl Walk {
     }
 }
 
+/// Сколько рёбер собрать обходом для страницы `offset..offset + limit`: вся
+/// страница плюс запас до `limit × 10` на счётчики по видам связи, но не больше
+/// общего потолка. Без `offset` в расчёте листание упиралось в `limit × 10`:
+/// страницы дальше приходили пустыми, а подсказка звала за следующей.
+fn walk_cap(limit: i64, offset: usize) -> usize {
+    let limit = limit.max(1) as usize;
+    (offset + limit).max(limit * 10).min(MAX_WALK_EDGES)
+}
+
 /// Обойти окрестность объекта поиском в ширину, разворачивая каждый узел ровно
 /// один раз. Прежний рекурсивный запрос шёл по путям, а не по узлам, и на
 /// плотном графе не заканчивался за разумное время.
 ///
-/// `limit` ограничивает число рёбер, которое собирается на одном уровне
-/// сверх необходимого: обход всё равно останавливается по времени, по потолку
-/// рёбер или по исчерпании графа.
+/// Обход останавливается по времени, на `cap` собранных рёбрах (см.
+/// [`walk_cap`]) или по исчерпании графа.
 fn walk_links(
     conn: &rusqlite::Connection,
     object: &str,
     depth: i64,
     dir: &Direction,
-    limit: i64,
+    cap: usize,
     deadline: Instant,
 ) -> rusqlite::Result<Walk> {
     let mut stmt = conn.prepare(dir.sql())?;
@@ -372,9 +383,7 @@ fn walk_links(
     visited.insert(object.to_string());
     queue.push_back((object.to_string(), 0));
 
-    // Потолок числа рёбер: запрошенный limit — нижняя граница (страница не
-    // должна оказаться короче запрошенного), общий потолок — верхняя.
-    let cap = (limit.max(1) as usize * 10).clamp(limit.max(1) as usize, MAX_WALK_EDGES);
+    let cap = cap.max(1);
 
     while let Some((node, node_depth)) = queue.pop_front() {
         if node_depth >= depth {
@@ -585,7 +594,7 @@ mod tests {
             "Catalog.Центр",
             1,
             &Direction::Out,
-            1,
+            walk_cap(1, 0),
             far_deadline(),
         )
         .unwrap();
@@ -595,6 +604,42 @@ mod tests {
         // считается: собрали 10, а в графе 50 — и это видно читателю.
         assert_eq!(w.total(), 50);
         assert!(!w.total_is_partial());
+    }
+
+    #[test]
+    fn walk_cap_covers_the_requested_page() {
+        assert_eq!(walk_cap(100, 0), 1_000);
+        // Страница за пределами limit × 10 — обход собирает рёбра до её конца.
+        assert_eq!(walk_cap(100, 1_500), 1_600);
+        assert_eq!(walk_cap(1, 30), 31);
+        assert_eq!(walk_cap(1_000, 50_000), MAX_WALK_EDGES);
+
+        let conn = mem();
+        for i in 0..50 {
+            link(
+                &conn,
+                "Catalog.Центр",
+                &format!("Реквизит{}", i),
+                &format!("Catalog.Ц{}", i),
+                "attr",
+                false,
+            );
+        }
+        let w = walk_links(
+            &conn,
+            "Catalog.Центр",
+            1,
+            &Direction::Out,
+            walk_cap(2, 40),
+            far_deadline(),
+        )
+        .unwrap();
+        // Прежний потолок limit × 10 = 20 оставил бы страницу 40..42 пустой.
+        assert_eq!(
+            w.edges.len(),
+            42,
+            "рёбра страницы offset=40, limit=2 собраны"
+        );
     }
 
     #[test]
