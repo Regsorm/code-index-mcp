@@ -80,6 +80,13 @@ const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add",
 /// `Движения.<Регистр>.Загрузить(Таблица)` / `RegisterRecords.<Register>.Load(Table)`.
 /// Запись только по конкретному регистру: у коллекции движений такого метода нет.
 const LOAD_MEMBERS: [&str; 2] = ["загрузить", "load"];
+/// Флаг записи набора `Движения.<Регистр>.Записывать = Истина` /
+/// `RegisterRecords.<Register>.Write = True`: имя свойства в нижнем регистре и
+/// вид, в котором флаг попадает в `member`.
+const WRITE_FLAGS: [(&str, &str); 2] = [
+    ("записывать", "Записывать = Истина"),
+    ("write", "Write = True"),
+];
 /// Коллекция движений документа: `Движения` / `RegisterRecords`.
 const MOVEMENT_HEADS: [&str; 2] = ["движения", "registerrecords"];
 
@@ -624,6 +631,13 @@ struct WriteFlag {
     line: i64,
 }
 
+/// Имена свойства-флага из [`WRITE_FLAGS`] через разделитель — для регулярного
+/// выражения и для полнотекстового запроса.
+fn write_flag_names(separator: &str) -> String {
+    let names: Vec<&str> = WRITE_FLAGS.iter().map(|(name, _)| *name).collect();
+    names.join(separator)
+}
+
 /// Флаг записи набора в начале строки: `Движения.<Регистр>.Записывать = Истина`
 /// / `RegisterRecords.<Register>.Write = True`, без учёта регистра букв.
 fn write_flag_regex() -> &'static regex::Regex {
@@ -631,31 +645,39 @@ fn write_flag_regex() -> &'static regex::Regex {
     RE.get_or_init(|| {
         // After the literal, require the statement to end. A Boolean expression
         // can continue on the next line, including after an inline comment.
-        regex::Regex::new(concat!(
-            r"(?im)^[ \t]*(?:Движения|RegisterRecords)\.([\p{L}\p{N}_]+)",
-            r"\.(Записывать|Write)[ \t]*=[ \t]*(?:Истина|True)\b",
-            r"(?:[ \t\r\n]|//[^\r\n]*)*(?:;|(?:КонецПроцедуры|EndProcedure|КонецФункции|EndFunction",
-            r"|КонецЕсли|EndIf|ИначеЕсли|ElsIf|Иначе|Else|КонецЦикла|EndDo|КонецПопытки|EndTry|Исключение|Except)\b)",
+        regex::Regex::new(&format!(
+            concat!(
+                r"(?im)^[ \t]*(?:{heads})\.([\p{{L}}\p{{N}}_]+)",
+                r"\.({flags})[ \t]*=[ \t]*(?:Истина|True)\b",
+                r"(?:[ \t\r\n]|//[^\r\n]*)*(?:;|(?:КонецПроцедуры|EndProcedure|КонецФункции|EndFunction",
+                r"|КонецЕсли|EndIf|ИначеЕсли|ElsIf|Иначе|Else|КонецЦикла|EndDo|КонецПопытки|EndTry|Исключение|Except)\b)",
+            ),
+            heads = MOVEMENT_HEADS.join("|"),
+            flags = write_flag_names("|"),
         ))
         .expect("write flag regex")
     })
 }
 
 /// Флаги `Записывать = Истина` в телах процедур области записей. Тела
-/// отбираются полнотекстовым индексом по слову, точная проверка — регулярным
-/// выражением. Перебор тел через `LIKE` без точки входа шёл по всем процедурам
-/// конфигурации: на ERP УХ — секунды на вызов против сотых долей.
+/// отбираются полнотекстовым индексом — в теле есть и коллекция движений, и имя
+/// флага, — точная проверка — регулярным выражением. Отбор через `LIKE` без
+/// точки входа перебирает все процедуры конфигурации: на ERP УХ это секунды на
+/// вызов против сотых долей.
 fn collect_write_flags(
     conn: &rusqlite::Connection,
     scope: &ScopeFilter,
 ) -> rusqlite::Result<Vec<WriteFlag>> {
-    // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы.
+    // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы, а точка
+    // для него разделитель: `Движения.<Регистр>.Записывать` даёт оба слова.
     let sql = format!(
         "SELECT f.file_id, fl.path, f.name, f.line_start, f.body \
            FROM fts_functions ft \
            JOIN functions f ON f.id = ft.rowid \
            JOIN files fl ON fl.id = f.file_id \
-          WHERE fts_functions MATCH 'body : (Записывать OR Write)'{}",
+          WHERE fts_functions MATCH 'body : (({}) AND ({}))'{}",
+        MOVEMENT_HEADS.join(" OR "),
+        write_flag_names(" OR "),
         scope.sql
     );
     let re = write_flag_regex();
@@ -674,17 +696,16 @@ fn collect_write_flags(
         let (file_id, path, procedure, line_start, body) = row?;
         for caps in re.captures_iter(&body) {
             let start = caps.get(0).map_or(0, |m| m.start());
-            let value = if caps[2].is_ascii() {
-                "True"
-            } else {
-                "Истина"
+            let name = caps[2].to_lowercase();
+            let Some((_, member)) = WRITE_FLAGS.iter().find(|(flag, _)| *flag == name) else {
+                continue;
             };
             out.push(WriteFlag {
                 file_id,
                 path: path.clone(),
                 procedure: procedure.clone(),
                 register: caps[1].to_string(),
-                member: format!("{} = {}", &caps[2], value),
+                member: (*member).to_string(),
                 line: line_start + body[..start].matches('\n').count() as i64,
             });
         }
@@ -714,6 +735,14 @@ fn collect_writes(
         if let Some((_, name)) = full.split_once('.') {
             declared_by_name.insert(name.to_lowercase(), full.clone());
         }
+    }
+    // Без объявленных регистров запись привязать не к чему: строки по регистру
+    // отсеются все, а вызовы по коллекции остаются только рядом с ними.
+    if declared_by_name.is_empty() {
+        return Ok(Writes {
+            rows: Vec::new(),
+            truncated: false,
+        });
     }
 
     let mut sql = String::from(
@@ -1305,7 +1334,7 @@ mod tests {
         assert_eq!(
             flags,
             vec![
-                (REG_BUH, "WRITE = True", 25),
+                (REG_BUH, "Write = True", 25),
                 (REG_ACC_SILENT, "Записывать = Истина", 21),
             ]
         );
