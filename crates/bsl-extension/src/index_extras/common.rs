@@ -191,6 +191,16 @@ pub(crate) fn plural_folder(meta_type: &str) -> Option<&'static str> {
         .map(|(folder, _mt)| *folder)
 }
 
+/// Обратное к [`plural_folder`]: singular meta_type по имени папки выгрузки,
+/// `CommonModules` → `CommonModule`. Имя папки приходит от пользователя
+/// инструмента, поэтому регистр латиницы не учитывается.
+pub(crate) fn meta_type_by_folder(folder: &str) -> Option<&'static str> {
+    ALL_OBJECT_FOLDERS
+        .iter()
+        .find(|(f, _mt)| f.eq_ignore_ascii_case(folder))
+        .map(|(_f, mt)| *mt)
+}
+
 /// Экранировать спецсимволы LIKE (`\`, `%`, `_`) для поиска по префиксу имени —
 /// в именах 1С встречается `_` (например `ent_ВводНачислений`), без экранирования
 /// он схлопнулся бы в «любой символ».

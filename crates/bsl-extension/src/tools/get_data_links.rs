@@ -70,6 +70,9 @@ impl IndexTool for GetDataLinksTool {
          не 'both'); часто вместо перебора страниц дешевле сузить запрос по виду \
          связи, глядя на счётчики. Обход прерывается по времени: при этом в \
          ответе walk_stopped_by_time, а собранное отдаётся. \
+         found=false — объекта нет в перечне метаданных: ноль рёбер тогда, скорее \
+         всего, означает неверное имя, а не отсутствие связей (похожие имена — в \
+         did_you_mean). \
          For BSL/1C repositories only."
     }
 
@@ -177,7 +180,7 @@ impl IndexTool for GetDataLinksTool {
             // точное сравнение промахивалось молча, и ответ «на объект никто не
             // ссылается» выглядел содержательным выводом. Дальше обход идёт по
             // каноническим значениям из самой базы, поэтому резолв нужен один раз.
-            let object = crate::tools::canonical_object_name(conn, &object);
+            let (object, found) = crate::tools::resolve_object(conn, &object);
 
             // Прерывание по времени: обход сам смотрит на часы между шагами, а
             // прерыватель страхует от одиночного долгого запроса внутри шага.
@@ -206,6 +209,7 @@ impl IndexTool for GetDataLinksTool {
             let mut hints: Vec<String> = Vec::new();
             let mut stopped_by_time = false;
             let mut edges_capped = false;
+            let mut edges_total = 0;
             let cap = walk_cap(limit, offset, depth);
 
             for dir in [Direction::Out, Direction::In] {
@@ -226,6 +230,7 @@ impl IndexTool for GetDataLinksTool {
                 edges_capped |= walk.edges_capped;
 
                 let total = walk.total();
+                edges_total += total;
                 let total_partial = walk.total_is_partial();
                 // Страница — не больше `limit` рёбер после `offset`, дальше её
                 // режет бюджет ответа.
@@ -270,6 +275,15 @@ impl IndexTool for GetDataLinksTool {
             }
             timer.abort();
 
+            // Ноль рёбер у объекта, которого нет в перечне, — не «связей нет», а
+            // неверное имя: отличаем одно от другого.
+            hints.extend(crate::tools::mark_object_found(
+                conn,
+                &mut result,
+                &object,
+                found,
+                edges_total == 0,
+            ));
             if let Some(obj) = result.as_object_mut() {
                 if stopped_by_time {
                     obj.insert("walk_stopped_by_time".to_string(), json!(true));

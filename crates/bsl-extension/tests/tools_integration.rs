@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bsl_extension::{
     schema::SCHEMA_EXTENSIONS,
     tools::{
-        FindDataPathTool, FindPathBslTool, GetDataLinksTool, GetDcsSchemaTool,
+        FindDataPathTool, FindPathBslTool, FindReferencesTool, GetDataLinksTool, GetDcsSchemaTool,
         GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
         GetObjectStructureTool, GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool,
         QueryCallSitesTool, SearchTermsTool,
@@ -605,6 +605,169 @@ async fn register_writers_found_despite_name_case() {
         "иной регистр давал writers: [] — «у регистра нет регистраторов»: {res}"
     );
     assert_eq!(writers[0].as_str(), Some("Document.РеализацияТоваров"));
+}
+
+// ── Множественная форма типа и объект, которого нет ───────────────────────
+//
+// Формы и модули хранят владельца в виде папки выгрузки (`Documents.X`), а
+// связи, обращения и права — в единственном числе (`Document.X`). Имя, взятое
+// из одной таблицы, давало по другим ноль без единого признака, что объект
+// не опознан.
+
+#[tokio::test]
+async fn plural_type_form_resolves_like_singular() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    for name in [
+        "Documents.РеализацияТоваров",
+        "Документы.РеализацияТоваров",
+        "documents.реализациятоваров",
+    ] {
+        let res = run_tool(
+            &GetRegisterWritersTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": name}),
+        )
+        .await;
+        assert_eq!(res["writes_to_count"].as_u64(), Some(1), "{name}: {res}");
+        assert_eq!(res["object"].as_str(), Some("Document.РеализацияТоваров"));
+        assert_eq!(res["found"].as_bool(), Some(true), "{name}: {res}");
+
+        let res = run_tool(
+            &GetDataLinksTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": name, "direction": "out"}),
+        )
+        .await;
+        assert_eq!(res["out_total"].as_u64(), Some(2), "{name}: {res}");
+
+        let res = run_tool(
+            &GetObjectProfileTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "full_name": name}),
+        )
+        .await;
+        assert_eq!(res["found"].as_bool(), Some(true), "{name}: {res}");
+    }
+    let res = run_tool(
+        &FindReferencesTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Справочники.Организации"}),
+    )
+    .await;
+    assert_eq!(res["data_refs"]["total"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["found"].as_bool(), Some(true), "{res}");
+}
+
+#[tokio::test]
+async fn subordinate_object_with_rights_only_is_not_called_misnamed() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    // Подчинённого объекта в перечне нет, ссылки на него — только в правах
+    // ролей. Имя верное: пустая секция страницы — не повод советовать другое.
+    let object = "Catalog.Организации.Attribute.ИНН";
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO role_rights (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES (?, 'БазовыеПрава', ?, 'View', ?)",
+                params![REPO, object, object.to_lowercase()],
+            )
+            .unwrap();
+    }
+    for args in [
+        serde_json::json!({"repo": REPO, "object": object}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "role_rights"}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "data_refs"}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "code_usages"}),
+    ] {
+        let res = run_tool(&FindReferencesTool, &storage, args.clone()).await;
+        assert_eq!(res["found"].as_bool(), Some(false), "{args}: {res}");
+        assert!(res["hint"].is_null(), "{args}: {res}");
+        assert!(res["did_you_mean"].is_null(), "{args}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn missing_object_is_told_apart_from_no_links() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    // Объекта нет в перечне: ноль — это неверное имя, а не «связей нет».
+    for (tool, args) in [
+        (
+            &GetRegisterWritersTool as &dyn IndexTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+        (
+            &FindReferencesTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+        (
+            &FindReferencesTool,
+            serde_json::json!({
+                "repo": REPO, "object": "Catalog.Организациии", "section": "data_refs"
+            }),
+        ),
+        (
+            &GetDataLinksTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+    ] {
+        let res = run_tool(tool, &storage, args).await;
+        assert_eq!(
+            res["found"].as_bool(),
+            Some(false),
+            "{}: {res}",
+            tool.name()
+        );
+        assert!(
+            res["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("нет в перечне")),
+            "{}: {res}",
+            tool.name()
+        );
+        assert_eq!(
+            res["did_you_mean"][0].as_str(),
+            Some("Catalog.Организации"),
+            "{}: {res}",
+            tool.name()
+        );
+    }
+    // Объект есть, связей такого вида у него нет: это уже ответ, а не ошибка имени.
+    let res = run_tool(
+        &GetRegisterWritersTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Catalog.Организации"}),
+    )
+    .await;
+    assert_eq!(res["found"].as_bool(), Some(true), "{res}");
+    assert_eq!(res["writers_count"].as_u64(), Some(0), "{res}");
+    assert!(res["hint"].is_null(), "{res}");
+    assert!(res["did_you_mean"].is_null(), "{res}");
+    // Узел, которого нет в перечне, но связи по нему есть: подсказка не нужна.
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO data_links \
+                 (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+                 VALUES (?, 'Catalog.Организации', 'Сумма', '*DefinedType.Сумма', 'attr', \
+                 '*definedtype.сумма')",
+                params![REPO],
+            )
+            .unwrap();
+    }
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "*DefinedType.Сумма", "direction": "in"}),
+    )
+    .await;
+    assert_eq!(res["in_total"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["found"].as_bool(), Some(false), "{res}");
+    assert!(res["hint"].is_null(), "{res}");
 }
 
 #[tokio::test]
