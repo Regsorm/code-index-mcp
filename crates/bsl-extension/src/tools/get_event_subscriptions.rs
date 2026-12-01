@@ -378,7 +378,8 @@ impl IndexTool for GetEventSubscriptionsTool {
             // Страница набора: окно [offset, offset+limit) разрезается по бюджету
             // ответа. `total` и `has_more` считаются по ПОЛНОМУ набору, а не по
             // окну — иначе страница объявила бы конец набора раньше срока.
-            let mut page = subscription_page(out, offset, limit, budget.applied);
+            let mut page =
+                code_index_core::mcp::cap::page_window(out, offset, limit as usize, budget.applied);
             let shown = page.shown;
             let next_offset = page.next_offset();
             let items = std::mem::take(&mut page.items);
@@ -439,34 +440,10 @@ impl IndexTool for GetEventSubscriptionsTool {
     }
 }
 
-/// Одна страница подписок: окно `[offset, offset+limit)` набора, разрезанное по
-/// бюджету байт. `total` и `has_more` считаются по ПОЛНОМУ набору — страница
-/// видит только своё окно и иначе объявила бы конец набора раньше срока.
-/// Первый элемент окна берётся всегда (`page_by_bytes`): пустая страница не
-/// сдвинула бы `offset`, и обход зациклился бы на одном вызове.
-fn subscription_page(
-    out: Vec<Value>,
-    offset: usize,
-    limit: i64,
-    budget: usize,
-) -> code_index_core::mcp::cap::Page {
-    let total = out.len();
-    let offset = offset.min(total);
-    let window: Vec<Value> = out
-        .into_iter()
-        .skip(offset)
-        .take(limit.max(1) as usize)
-        .collect();
-    let mut page = code_index_core::mcp::cap::page_by_bytes(window, 0, budget);
-    page.offset = offset;
-    page.total = total;
-    page.has_more = offset + page.shown < total;
-    page
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{source_matches, subscription_page};
+    use super::source_matches;
+    use code_index_core::mcp::cap::page_window;
     use serde_json::{json, Value};
 
     /// Запись подписки без source-фильтра: те же поля, что отдаёт инструмент.
@@ -495,7 +472,7 @@ mod tests {
         loop {
             pages += 1;
             assert!(pages < 20, "обход обязан завершиться");
-            let page = subscription_page(items.clone(), offset, 50, 6_000);
+            let page = page_window(items.clone(), offset, 50, 6_000);
             assert!(
                 page.shown > 0,
                 "пустая страница на offset={offset} — обход зациклится"
@@ -521,7 +498,7 @@ mod tests {
     /// говорить правду (97 в total, has_more=true, next=limit).
     #[test]
     fn limit_caps_rows_and_markers_stay_honest() {
-        let page = subscription_page(subs(97), 0, 10, 1_000_000);
+        let page = page_window(subs(97), 0, 10, 1_000_000);
         assert_eq!(page.shown, 10, "limit — потолок строк на страницу");
         assert_eq!(page.total, 97, "total — размер всего набора");
         assert!(page.has_more);
@@ -532,7 +509,7 @@ mod tests {
     /// ответ клиента (прежнее поведение: 48 записей из 97 без пути к остатку).
     #[test]
     fn budget_shrinks_the_page_below_limit() {
-        let page = subscription_page(subs(97), 0, 2_000, 4_000);
+        let page = page_window(subs(97), 0, 2_000, 4_000);
         assert!(
             page.shown > 0 && page.shown < 97,
             "страница по бюджету: {}",
@@ -546,7 +523,7 @@ mod tests {
     /// и без ложного has_more.
     #[test]
     fn offset_past_the_end_is_empty_and_terminal() {
-        let page = subscription_page(subs(5), 99, 50, 48_000);
+        let page = page_window(subs(5), 99, 50, 48_000);
         assert_eq!(page.shown, 0);
         assert_eq!(page.offset, 5);
         assert!(!page.has_more);
