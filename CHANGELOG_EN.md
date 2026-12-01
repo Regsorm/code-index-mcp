@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_event_subscriptions` passes `limit` on in the next-page hint: previously the second page fell back to the default size.
+- The page window `offset..offset + limit` taken before splitting by the response budget is a shared `page_window` in `cap.rs`, used by `get_data_links` and `get_event_subscriptions`. Behaviour is unchanged.
+
 ## [1.19.5] - 2026-12-01
 
 ### Fixed
