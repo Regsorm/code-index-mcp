@@ -9,8 +9,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
-- `get_data_links` pages through objects with thousands of links to the end. The walk collected at most `limit × 10` edges and ignored `offset`: on ERP Holding Management 3.3.4.7, `Catalog.Организации` (2,676 incoming links) returned an empty page at `offset` 1000, and the hint pointed to the same `offset` again, so an agent went round in circles. The walk now collects edges up to the end of the requested page (the overall cap of 20,000 is unchanged), an empty page no longer promises another one, and the truncation hint names the actual cap instead of 20,000.
-- `limit` in `get_data_links` bounds the page, as the parameter description says: previously `limit: 10` returned 100 edges, as many as fitted into the response budget. The next-page hint passes `limit` on.
+- `get_data_links` pages through objects with thousands of links to the end. The walk collected at most `limit × 10` edges and ignored `offset`: on ERP Holding Management 3.3.4.7, `Catalog.Организации` (2,676 incoming links) returned an empty page at `offset` 1000, and the hint pointed to the same `offset` again, so an agent went round in circles. The walk now collects edges up to the end of the requested page (the overall cap of 20,000 is unchanged), an empty page no longer promises another one, and the truncation hint names the actual cap instead of 20,000. Deeper than 1, where the walk does not know the full edge count, a page that ends at the walk cap no longer looks like the last one: it used to come with `has_more: false` although a call with the next `offset` returned further edges.
+- `limit` in `get_data_links` bounds the page, as the parameter description says: previously `limit: 10` returned 100 edges — the whole `limit × 10` walk reserve, as long as it fitted into the response budget. The next-page hint passes `limit` on, in `get_event_subscriptions` as well.
 
 ## [1.19.3] - 2026-12-01
 
