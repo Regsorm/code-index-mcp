@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_role_rights` finds a role in any letter case and with the Russian prefix: `базовыеправабсп` and `Роль.БазовыеПраваБСП` answered "the role has no permissions" for a role with 296 objects. The Russian kind of a child object is mapped to the spelling used in `Rights.xml`: `Справочник.X.Реквизит.Y`, `…ТабличнаяЧасть.Y.Реквизит.Z`, `…Измерение.Y`, `…Ресурс.Y`, `…Команда.Y`, `WebСервис.X.Операция.Y`, `HTTPСервис.X.ШаблонURL.Y.Метод.Z`.
+- `get_form_handlers` compares the owner, the form and the form element case-insensitively: `document.заказклиента` and `формадокумента` returned "form not found", and the filter `element: 'товары'` returned 0 handlers out of 8. Names in the response are spelled as in the configuration.
+- The `event` and `handler_module` filters of `get_event_subscriptions` are case-insensitive, and an English event name is recognised in any letter case (`onwrite`): `призаписи` used to return an empty list where 243 subscriptions exist.
+- No reindexing is required for these fixes.
+
 ## [1.19.6] - 2026-12-02
 
 ### Fixed
