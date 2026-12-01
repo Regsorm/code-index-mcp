@@ -36,6 +36,8 @@ const ROLE_OBJECT_TYPES: &[(&str, &str)] = &[
     ("ПараметрСеанса", "SessionParameter"),
     ("HTTPСервис", "HTTPService"),
     ("ВебСервис", "WebService"),
+    // Так тип называет платформа: `WebСервис.<Имя>.Операция.<Имя>`.
+    ("WebСервис", "WebService"),
     ("ОбщийМодуль", "CommonModule"),
     ("ОпределяемыйТип", "DefinedType"),
     ("Роль", "Role"),
@@ -43,13 +45,36 @@ const ROLE_OBJECT_TYPES: &[(&str, &str)] = &[
     ("Команда", "Command"),
 ];
 
-fn role_object_prefix(prefix: &str) -> Option<&'static str> {
-    let folded = prefix.to_lowercase();
-    crate::code_usages::canonical_meta_type(prefix).or_else(|| {
-        ROLE_OBJECT_TYPES.iter().find_map(|&(ru, en)| {
-            (ru.to_lowercase() == folded || en.eq_ignore_ascii_case(prefix)).then_some(en)
-        })
+/// Виды подчинённых объектов в именах прав (`Catalog.X.Attribute.Y`,
+/// `Catalog.X.TabularSection.Y.Attribute.Z`): русское имя → как в `Rights.xml`.
+/// `Команда` и `Подсистема` уже есть в [`ROLE_OBJECT_TYPES`].
+const ROLE_CHILD_KINDS: &[(&str, &str)] = &[
+    ("Реквизит", "Attribute"),
+    ("СтандартныйРеквизит", "StandardAttribute"),
+    ("ТабличнаяЧасть", "TabularSection"),
+    ("Измерение", "Dimension"),
+    ("Ресурс", "Resource"),
+    ("Операция", "Operation"),
+    ("ШаблонURL", "URLTemplate"),
+    ("Метод", "Method"),
+];
+
+/// Английское имя по русскому или английскому в любом регистре.
+fn english_name(table: &'static [(&str, &str)], word: &str) -> Option<&'static str> {
+    let folded = word.to_lowercase();
+    table.iter().find_map(|&(ru, en)| {
+        (ru.to_lowercase() == folded || en.eq_ignore_ascii_case(word)).then_some(en)
     })
+}
+
+fn role_object_prefix(prefix: &str) -> Option<&'static str> {
+    crate::code_usages::canonical_meta_type(prefix)
+        .or_else(|| english_name(ROLE_OBJECT_TYPES, prefix))
+}
+
+/// Вид подчинённого объекта: `Реквизит` → `Attribute`, `Команда` → `Command`.
+fn role_child_kind(kind: &str) -> Option<&'static str> {
+    english_name(ROLE_CHILD_KINDS, kind).or_else(|| role_object_prefix(kind))
 }
 
 pub struct GetRoleRightsTool;
@@ -78,7 +103,7 @@ impl IndexTool for GetRoleRightsTool {
             "repo": { "type": "string", "description": "Алиас репозитория" },
             "role": {
                 "type": "string",
-                "description": "Имя роли: 'ПолныеПрава' или 'Role.ПолныеПрава'"
+                "description": "Имя роли: 'ПолныеПрава', 'Role.ПолныеПрава' или 'Роль.ПолныеПрава'; регистр не важен"
             },
             "limit": {
                 "type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE,
@@ -91,7 +116,7 @@ impl IndexTool for GetRoleRightsTool {
         });
         properties[OBJECT_KEYS[0]] = json!({
             "type": "string",
-            "description": "Объект конфигурации: 'Catalog.Организации', 'Document.ЗаказКлиента', 'AccumulationRegister.ТоварыНаСкладах'"
+            "description": "Объект конфигурации: 'Catalog.Организации', 'Document.ЗаказКлиента', 'AccumulationRegister.ТоварыНаСкладах'; подчинённый объект — 'Catalog.Организации.Attribute.ИНН' или 'Справочник.Организации.Реквизит.ИНН'"
         });
         for alias in &OBJECT_KEYS[1..] {
             properties[*alias] = json!({"type": "string", "description": "Синоним object"});
@@ -223,6 +248,7 @@ impl IndexTool for GetRoleRightsTool {
             }
 
             if let Some(role_name) = role {
+                let role_name = canonical_role_name(conn, &role_name);
                 let summary = match role_object_rights(conn, &role_name, detail_index, page) {
                     Ok(summary) => summary,
                     Err(e) => {
@@ -302,25 +328,41 @@ fn object_arg(args: &Value) -> Option<String> {
             let mut parts: Vec<_> = name.split('.').collect();
             if let Some(prefix) = role_object_prefix(parts[0]) {
                 parts[0] = prefix;
-                if prefix == "Subsystem" {
-                    for part in parts.iter_mut().skip(2).step_by(2) {
-                        if role_object_prefix(part) == Some("Subsystem") {
-                            *part = "Subsystem";
-                        }
-                    }
+            }
+            // Дальше имена чередуются с видами подчинённых объектов:
+            // `Справочник.X.ТабличнаяЧасть.Y.Реквизит.Z`, вложенные подсистемы.
+            for part in parts.iter_mut().skip(2).step_by(2) {
+                if let Some(kind) = role_child_kind(part) {
+                    *part = kind;
                 }
             }
             parts.join(".")
         })
 }
 
-/// Имя роли; префикс `Role.` необязателен.
+/// Имя роли; префикс `Role.` / `Роль.` необязателен, регистр префикса не важен.
 fn role_arg(args: &Value) -> Option<String> {
     args.get("role")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim_start_matches("Role.").to_string())
+        .map(|s| match s.split_once('.') {
+            Some((prefix, name)) if role_object_prefix(prefix) == Some("Role") => name,
+            _ => s,
+        })
+        .map(str::to_string)
+}
+
+/// Имя роли так, как оно записано в конфигурации: `базовыеправабсп` →
+/// `БазовыеПраваБСП`. Права хранятся под именем роли без ключа в нижнем
+/// регистре, а SQLite кириллицу не сворачивает: с иным регистром запрос
+/// отвечал «у роли нет разрешений». Роль — объект перечня метаданных, поэтому
+/// канон берётся там же, где у остальных объектов; роль, которой в перечне
+/// нет, ищется как передана.
+fn canonical_role_name(conn: &Connection, role: &str) -> String {
+    crate::tools::resolve_object_name(conn, &format!("Role.{role}"))
+        .and_then(|full_name| full_name.strip_prefix("Role.").map(str::to_string))
+        .unwrap_or_else(|| role.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -682,5 +724,71 @@ mod tests {
         let unpaged = role_object_rights(&conn, "Clerk", true, None).unwrap();
         assert_eq!(unpaged.objects, [first.objects, last.objects].concat());
         assert_eq!(unpaged.denied, [first.denied, second.denied].concat());
+    }
+
+    #[test]
+    fn префикс_роли_русский_и_в_любом_регистре() {
+        for role in ["Роль.ПолныеПрава", "роль.ПолныеПрава", "ROLE.ПолныеПрава"]
+        {
+            assert_eq!(
+                role_arg(&json!({ "role": role })).as_deref(),
+                Some("ПолныеПрава"),
+                "{role}"
+            );
+        }
+        // Чужой префикс к имени роли не относится — остаётся как передан.
+        assert_eq!(
+            role_arg(&json!({ "role": "Справочник.Организации" })).as_deref(),
+            Some("Справочник.Организации")
+        );
+    }
+
+    #[test]
+    fn русский_вид_подчинённого_объекта_приводится_к_английскому() {
+        for (input, expected) in [
+            (
+                "Справочник.Организации.Реквизит.ИНН",
+                "Catalog.Организации.Attribute.ИНН",
+            ),
+            (
+                "Справочник.Номенклатура.ТабличнаяЧасть.Цены.Реквизит.Цена",
+                "Catalog.Номенклатура.TabularSection.Цены.Attribute.Цена",
+            ),
+            (
+                "РегистрСведений.КурсыВалют.Измерение.Валюта",
+                "InformationRegister.КурсыВалют.Dimension.Валюта",
+            ),
+            (
+                "РегистрСведений.КурсыВалют.Ресурс.Курс",
+                "InformationRegister.КурсыВалют.Resource.Курс",
+            ),
+            (
+                "Документ.ЗаказКлиента.Команда.Печать",
+                "Document.ЗаказКлиента.Command.Печать",
+            ),
+            (
+                "WebСервис.Обмен.Операция.Получить",
+                "WebService.Обмен.Operation.Получить",
+            ),
+            (
+                "HTTPСервис.Обмен.ШаблонURL.Данные.Метод.Получить",
+                "HTTPService.Обмен.URLTemplate.Данные.Method.Получить",
+            ),
+            (
+                "Подсистема.Продажи.Подсистема.Опт",
+                "Subsystem.Продажи.Subsystem.Опт",
+            ),
+            // Имя, совпавшее с названием вида, остаётся именем.
+            (
+                "Справочник.Реквизит.Реквизит.Команда",
+                "Catalog.Реквизит.Attribute.Команда",
+            ),
+        ] {
+            assert_eq!(
+                object_arg(&json!({ "object": input })).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
     }
 }

@@ -19,8 +19,8 @@ use bsl_extension::{
     tools::{
         FindDataPathTool, FindPathBslTool, GetDataLinksTool, GetDcsSchemaTool,
         GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
-        GetObjectStructureTool, GetRegisterWritersTool, PostingMapTool, QueryCallSitesTool,
-        SearchTermsTool,
+        GetObjectStructureTool, GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool,
+        QueryCallSitesTool, SearchTermsTool,
     },
 };
 use code_index_core::extension::{IndexTool, ToolContext};
@@ -1031,6 +1031,69 @@ async fn get_event_subscriptions_filters_by_source() {
     )
     .await;
     assert_eq!(res3["count"].as_u64(), Some(0));
+}
+
+// ── Регистр и русские имена в фильтрах ────────────────────────────────────
+//
+// Имена в 1С регистронезависимы, а сравнение шло побайтно: роль, форма,
+// элемент формы, событие и модуль подписки в другом регистре давали пустой
+// ответ или «not found».
+
+#[tokio::test]
+async fn role_rights_accept_role_in_any_case_and_russian_prefix() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    {
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+             VALUES (?, 'Role.БазовыеПрава', 'Role', 'БазовыеПрава')",
+            params![REPO],
+        )
+        .unwrap();
+        bsl_extension::schema::backfill_metadata_object_keys(conn).unwrap();
+        for object in ["Catalog.Организации", "Catalog.Организации.Attribute.ИНН"]
+        {
+            conn.execute(
+                "INSERT INTO role_rights (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES (?, 'БазовыеПрава', ?, 'Read', ?)",
+                params![REPO, object, object.to_lowercase()],
+            )
+            .unwrap();
+        }
+    }
+    for role in [
+        "БазовыеПрава",
+        "базовыеправа",
+        "Role.БАЗОВЫЕПРАВА",
+        "Роль.БазовыеПрава",
+        "роль.базовыеправа",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "role": role}),
+        )
+        .await;
+        assert_eq!(res["objects_count"].as_u64(), Some(2), "{role}: {res}");
+        // В ответе роль названа так, как записана в конфигурации.
+        assert_eq!(res["role"].as_str(), Some("БазовыеПрава"), "{role}: {res}");
+    }
+    // Подчинённый объект: русский вид и иной регистр имени.
+    for object in [
+        "Catalog.Организации.Attribute.ИНН",
+        "Справочник.Организации.Реквизит.ИНН",
+        "справочник.организации.реквизит.инн",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": object}),
+        )
+        .await;
+        assert_eq!(res["roles_count"].as_u64(), Some(1), "{object}: {res}");
+    }
 }
 
 #[tokio::test]
