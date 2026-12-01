@@ -590,8 +590,9 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
     let third = parts.next();
     let member = third.unwrap_or(second);
     let member_lc = member.to_lowercase();
-    let is_load = LOAD_MEMBERS.contains(&member_lc.as_str());
-    if !WRITE_MEMBERS.contains(&member_lc.as_str()) && !(is_load && third.is_some()) {
+    // Загрузка — запись только по конкретному регистру, у коллекции её нет.
+    let is_load = third.is_some() && LOAD_MEMBERS.contains(&member_lc.as_str());
+    if !(is_load || WRITE_MEMBERS.contains(&member_lc.as_str())) {
         return None;
     }
     // Глубже двух сегментов после `Движения` — это свойство набора
