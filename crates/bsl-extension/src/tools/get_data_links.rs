@@ -30,7 +30,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use code_index_core::extension::{IndexTool, ToolContext};
-use code_index_core::mcp::cap::{next_call_hint, page_by_bytes, resolve_request_budget};
+use code_index_core::mcp::cap::{next_call_hint, page_window, resolve_request_budget};
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
@@ -229,12 +229,7 @@ impl IndexTool for GetDataLinksTool {
                 let total_partial = walk.total_is_partial();
                 // Страница — не больше `limit` рёбер после `offset`, дальше её
                 // режет бюджет ответа.
-                let window: Vec<Value> = walk
-                    .edges
-                    .into_iter()
-                    .take(offset.saturating_add(limit as usize))
-                    .collect();
-                let mut page = page_by_bytes(window, offset, share);
+                let mut page = page_window(walk.edges, offset, limit as usize, share);
                 let shown = page.shown;
                 // Полное число берём у обхода, а не у страницы: страница видит
                 // лишь собранные рёбра и объявила бы конец набора раньше срока.
