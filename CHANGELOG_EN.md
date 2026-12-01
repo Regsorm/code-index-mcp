@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Object tools accept the plural form of a metadata type: `Documents.ЗаказКлиента` and `Документы.ЗаказКлиента` resolve to `Document.ЗаказКлиента`, as `Документ.ЗаказКлиента` already did. The plural form is how `metadata_forms.owner_full_name` and `metadata_modules.object_name` name an object (the dump folder), while links, usages and rights are stored in the singular, so a name taken from one table returned zero in the others. On ERP Управление холдингом 3.3.4.7 `get_register_writers('Documents.ЗаказКлиента')` returned 0 registers instead of 12, `find_references` 0 code usages instead of 1,676, `get_data_links`, `posting_map`, `find_data_path` and the `source` filter of `get_event_subscriptions` came back empty, and `get_object_profile` and `get_object_structure` reported the object as not found. The forms come from the collection manager table and the dump folders, so `CommonModules.X`, `Roles.X` and `РегистрыСведений.X` work too.
+- `get_register_writers`, `find_references` and `get_data_links` return `found` — whether the object is in the metadata list, as `get_object_profile` does. An object that does not exist used to return the same zeros as an object without links. With `found: false` and an empty answer the response also carries `did_you_mean` with similar names and a hint.
+- `bsl_sql` no longer rewrites text inside literals. A Russian type was replaced with the English one after a quote anywhere in the query, so a code search pattern reached SQLite altered: on ERP Управление холдингом 3.3.4.7 `body LIKE '%ОткрытьФорму("Документ.%'` found 0 procedures while the same pattern passed through `params` found 1,767; `callee = 'Документы.РегламентированныйОтчет.ПустаяСсылка'` found 0 calls instead of 439. Now only a literal that is entirely `'<RussianType>.<Name>'` is replaced (the name is an identifier, `%` is allowed for `LIKE`), and the replacements are listed in the response as `normalized_literals`. A value that must be searched as written (the call `Документ.Записать` in `calls.callee`) goes through `params`. A literal longer than two segments with a Russian type (`'Отчет.X.Template.Y'`) is no longer changed — write its type in English.
+- No reindexing is required for these fixes.
+
 ## [1.19.7] - 2026-12-02
 
 ### Fixed
