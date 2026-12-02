@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.8] - 2026-12-02
+
 ### Fixed
 
 - Object tools accept the plural form of a metadata type: `Documents.ЗаказКлиента` and `Документы.ЗаказКлиента` resolve to `Document.ЗаказКлиента`, as `Документ.ЗаказКлиента` already did. The plural form is how `metadata_forms.owner_full_name` and `metadata_modules.object_name` name an object (the dump folder), while links, usages and rights are stored in the singular, so a name taken from one table returned zero in the others. On ERP Управление холдингом 3.3.4.7 `get_register_writers('Documents.ЗаказКлиента')` returned 0 registers instead of 12, `find_references` 0 code usages instead of 1,676, `get_data_links`, `posting_map`, `find_data_path` and the `source` filter of `get_event_subscriptions` came back empty, and `get_object_profile` and `get_object_structure` reported the object as not found. The forms come from the collection manager table and the dump folders, so `CommonModules.X`, `Roles.X` and `РегистрыСведений.X` work too.
