@@ -91,7 +91,9 @@ impl IndexTool for FindReferencesTool {
          limit). Объект задаётся канонически: 'Document.РеализацияТоваровУслуг', \
          'Catalog.Контрагенты', 'AccumulationRegister.ТоварыНаСкладах'. Реверс \
          data_links здесь — это direction=in у get_data_links плюс ещё code_usages и \
-         role_rights в одном ответе. For BSL/1C repositories only."
+         role_rights в одном ответе. found показывает наличие имени в перечне \
+         метаданных. У подчинённых объектов вне перечня тоже бывают ссылки. Если \
+         имя отсутствует и все секции пусты, см. did_you_mean. For BSL/1C repositories only."
     }
 
     fn input_schema(&self) -> Value {
@@ -167,7 +169,7 @@ impl IndexTool for FindReferencesTool {
             // Данные ищутся по ключу в нижнем регистре и от написания не зависят,
             // но в ответе показываем имя так, как оно записано в конфигурации:
             // модель копирует его в следующий вызов, и там регистр уже важен.
-            let object = crate::tools::canonical_object_name(conn, &object);
+            let (object, found) = crate::tools::resolve_object(conn, &object);
 
             // interrupt-таймаут против runaway COUNT/GROUP BY на больших
             // data_links / metadata_code_usages (центральные объекты — десятки
@@ -198,6 +200,18 @@ impl IndexTool for FindReferencesTool {
                             "section": section,
                             "items": items,
                         });
+                        // Пустая секция ещё не значит, что имя неверное: у
+                        // подчинённого объекта (`Catalog.X.Attribute.Y`) ссылки
+                        // бывают только в правах ролей. Как и в общем режиме,
+                        // подсказка нужна, когда пусты все три секции.
+                        let empty = page.total == 0
+                            && !found
+                            && matches!(has_any_reference(conn, &object_key), Ok(false));
+                        if let Some(hint) =
+                            crate::tools::mark_object_found(conn, &mut out, &object, found, empty)
+                        {
+                            out["hint"] = json!(hint);
+                        }
                         if let Some(obj) = out.as_object_mut() {
                             page.annotate(obj, "items");
                             if let Some(next) = next {
@@ -260,16 +274,23 @@ impl IndexTool for FindReferencesTool {
             };
             timer.abort();
 
-            crate::tools::wrap_with_meta(
-                "find_references",
-                json!({
-                    "object": object,
-                    "data_refs": data_refs,
-                    "code_usages": code_usages,
-                    "role_rights": role_rights,
-                }),
-                Vec::new(),
-            )
+            // Три нуля у объекта, которого нет в перечне, — не «ссылок нет», а
+            // неверное имя: отличаем одно от другого.
+            let empty = [&data_refs, &code_usages, &role_rights]
+                .iter()
+                .all(|section| section["total"].as_i64() == Some(0));
+            let mut result = json!({
+                "object": object,
+                "data_refs": data_refs,
+                "code_usages": code_usages,
+                "role_rights": role_rights,
+            });
+            if let Some(hint) =
+                crate::tools::mark_object_found(conn, &mut result, &object, found, empty)
+            {
+                result["hint"] = json!(hint);
+            }
+            crate::tools::wrap_with_meta("find_references", result, Vec::new())
         })
     }
 }
@@ -417,6 +438,19 @@ fn query_code_usages_section(
         page,
         next,
     })
+}
+
+/// Есть ли на объект хоть одна ссылка любого вида — те же три набора, что
+/// считает общий режим. Поиск по индексированным ключам, до первой строки.
+fn has_any_reference(conn: &rusqlite::Connection, object_key: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM data_links WHERE repo = ?1 AND to_object_key = ?2) \
+             OR EXISTS(SELECT 1 FROM metadata_code_usages \
+                       WHERE repo = ?1 AND object_ref_key = ?2) \
+             OR EXISTS(SELECT 1 FROM role_rights WHERE repo = ?1 AND object_name_key = ?2)",
+        params!["default", object_key],
+        |r| r.get(0),
+    )
 }
 
 /// Итог страницы секции: элементы, аннотация страницы и смещение следующего

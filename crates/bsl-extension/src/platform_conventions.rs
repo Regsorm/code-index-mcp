@@ -10,41 +10,42 @@
 //! (`EventSubscriptions/*.xml`, `Form.xml`), и адрес берётся оттуда. Здесь
 //! записи нет вовсе — привязка держится на имени процедуры и виде модуля.
 //!
-//! Список сверен с синтакс-помощником платформы 8.3.24: события каждого вида
-//! модуля в русском и английском вариантах. Имя в отрыве от вида модуля ничего не
-//! значит (`ПередЗаписью` есть и в модуле объекта, и в наборе записей, и в
-//! форме), поэтому решение принимается по пути файла.
+//! Список сверен с синтакс-помощником платформы 8.3.24: события модулей объекта,
+//! менеджера, набора записей, менеджера значения, команды и формы в русском и
+//! английском вариантах. Модули приложения, сеанса и внешнего соединения сюда не
+//! входят. Имя в отрыве от вида модуля ничего не значит (`ПередЗаписью` есть и в
+//! модуле объекта, и в наборе записей, и в форме), поэтому решение принимается по
+//! пути файла.
 
 /// Вид модуля по пути выгрузки. `None` — вид неизвестен, соглашения не
 /// применяются: у общего модуля обработчиков платформы нет.
+///
+/// Вид даёт имя файла — оно одно и то же в выгрузке Конфигуратора
+/// (`Documents/<Имя>/Ext/ObjectModule.bsl`) и 1C:EDT (`Documents/<Имя>/ObjectModule.bsl`).
+/// `Module.bsl` носят и форма, и общий модуль, и сервисы; их различает путь.
 fn module_kind(rel_path: &str) -> Option<&'static str> {
     let p = rel_path.replace('\\', "/");
-    if p.ends_with("/Ext/ObjectModule.bsl") {
-        return Some("object");
+    let file = p.rsplit('/').next()?;
+    match crate::module_constants::module_type_by_filename(file)? {
+        "ObjectModule" => Some("object"),
+        "ManagerModule" => Some("manager"),
+        "RecordSetModule" => Some("recordset"),
+        "ValueManagerModule" => Some("valuemanager"),
+        // `.../Commands/<команда>/[Ext/]CommandModule.bsl`, общая команда —
+        // `CommonCommands/<команда>/[Ext/]CommandModule.bsl`.
+        "CommandModule" => Some("command"),
+        // Модуль команды: у объекта (`.../Ext/Command/Module.bsl`) и у формы
+        // (`.../Forms/<форма>/Ext/Form/Command/Module.bsl`).
+        "Module"
+            if p.ends_with("/Ext/Command/Module.bsl")
+                || p.ends_with("/Form/Command/Module.bsl") =>
+        {
+            Some("command")
+        }
+        // Форма объекта и общая форма, в обеих раскладках.
+        "Module" if crate::form_bindings::is_form_module_path(&p) => Some("form"),
+        _ => None,
     }
-    if p.ends_with("/Ext/ManagerModule.bsl") {
-        return Some("manager");
-    }
-    if p.ends_with("/Ext/RecordSetModule.bsl") {
-        return Some("recordset");
-    }
-    if p.ends_with("/Ext/ValueManagerModule.bsl") {
-        return Some("valuemanager");
-    }
-    // Модуль команды: у объекта (`.../Ext/Command/Module.bsl`) и у формы
-    // (`.../Forms/<форма>/Ext/Form/Command/Module.bsl`).
-    // Выгрузка Конфигуратора кладёт модуль команды в `.../Commands/<команда>/Ext/CommandModule.bsl`,
-    // общей команды — в `CommonCommands/<команда>/Ext/CommandModule.bsl`.
-    if p.ends_with("/CommandModule.bsl")
-        || p.ends_with("/Ext/Command/Module.bsl")
-        || p.ends_with("/Form/Command/Module.bsl")
-    {
-        return Some("command");
-    }
-    if p.contains("/Forms/") && p.ends_with("/Ext/Form/Module.bsl") {
-        return Some("form");
-    }
-    None
 }
 
 /// Модуль объекта: жизненный цикл объекта и проведение документа.
@@ -319,8 +320,9 @@ const FORM_HANDLERS: &[(&str, &str)] = &[
     ("externalevent", "внешнее событие"),
     ("выборзначения", "выбор значения"),
     ("valuechoice", "выбор значения"),
+    // У события два русских имени: `ОбработкаАктивизации` у формы и
+    // `ОбработкаАктивации` у расширений формы задачи и бизнес-процесса.
     ("обработкаактивации", "активизация формы"),
-    ("activationprocessing", "активизация формы"),
     ("обработкаактивизации", "активизация формы"),
     ("activationprocessing", "активизация формы"),
     (
@@ -485,9 +487,7 @@ pub(crate) fn convention(rel_path: &str, proc_name: &str) -> Option<&'static str
         _ => return None,
     };
     let low = proc_name.to_lowercase();
-    list.iter()
-        .find(|(n, _)| n.to_lowercase() == low)
-        .map(|(_, d)| *d)
+    list.iter().find(|(n, _)| *n == low).map(|(_, d)| *d)
 }
 
 #[cfg(test)]
@@ -561,6 +561,79 @@ mod tests {
         }
     }
 
+    /// Выгрузка 1C:EDT кладёт модуль прямо в папку объекта, без `Ext`:
+    /// `Documents/<Имя>/ObjectModule.bsl`, `…/Forms/<Форма>/Module.bsl`.
+    #[test]
+    fn edt_layout_modules_are_recognized() {
+        for (path, name) in [
+            (
+                "src/Documents/Реализация/ObjectModule.bsl",
+                "ОбработкаПроведения",
+            ),
+            (
+                "src/Catalogs/Products/ManagerModule.bsl",
+                "FormGetProcessing",
+            ),
+            (
+                "src/InformationRegisters/Цены/RecordSetModule.bsl",
+                "ПередЗаписью",
+            ),
+            ("src/Constants/UseVAT/ValueManagerModule.bsl", "OnWrite"),
+            (
+                "src/Documents/Заказ/Commands/Печать/CommandModule.bsl",
+                "ОбработкаКоманды",
+            ),
+            (
+                "src/Documents/Заказ/Forms/ФормаДокумента/Module.bsl",
+                "ПриСозданииНаСервере",
+            ),
+            ("src/CommonForms/ВыборПериода/Module.bsl", "OnOpen"),
+            ("src/Catalogs/Products/Forms/Ext/Module.bsl", "OnOpen"),
+            ("src/CommonForms/Ext/Module.bsl", "OnOpen"),
+        ] {
+            assert!(convention(path, name).is_some(), "{path}");
+        }
+        // Общий модуль и модуль сервиса в EDT тоже `Module.bsl` — это не форма.
+        for path in [
+            "src/CommonModules/Обмен/Module.bsl",
+            "src/HTTPServices/Обмен/Module.bsl",
+        ] {
+            assert_eq!(convention(path, "ПередЗаписью"), None, "{path}");
+        }
+    }
+
+    /// Общая форма — тоже форма: `CommonForms/<Имя>/Ext/Form/Module.bsl`.
+    #[test]
+    fn common_form_module_is_recognized() {
+        let form = "base/CommonForms/ВыборПериода/Ext/Form/Module.bsl";
+        assert!(convention(form, "ПриСозданииНаСервере").is_some());
+        assert!(convention(form, "NotificationProcessing").is_some());
+        assert_eq!(convention(form, "ЗаполнитьПериод"), None);
+    }
+
+    /// Форму определяет хвост пути, а не первый сегмент `Forms`: слева от него
+    /// может не быть папки вида (выгрузка внешней обработки в корне репозитория),
+    /// а `Forms` и `CommonForms` бывают именами объектов.
+    #[test]
+    fn form_module_is_recognized_by_path_tail() {
+        for path in [
+            "Загрузка/Forms/Форма/Ext/Form/Module.bsl",
+            "base/Catalogs/Forms/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+            "base/Catalogs/CommonForms/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+            "src/Catalogs/Forms/Forms/ФормаЭлемента/Module.bsl",
+        ] {
+            assert!(convention(path, "ПриОткрытии").is_some(), "{path}");
+        }
+        // Общий модуль и сервис с именем `Forms` формой не становятся.
+        for path in [
+            "base/CommonModules/Forms/Ext/Module.bsl",
+            "base/HTTPServices/Forms/Ext/Module.bsl",
+            "src/CommonModules/Forms/Module.bsl",
+        ] {
+            assert_eq!(convention(path, "ПриОткрытии"), None, "{path}");
+        }
+    }
+
     #[test]
     fn misspelled_russian_names_are_matched_by_their_real_spelling() {
         let object = "base/Documents/Реализация/Ext/ObjectModule.bsl";
@@ -601,6 +674,26 @@ mod tests {
             "ОбработкаКоманды"
         )
         .is_some());
+    }
+
+    /// Имя в таблице записано в нижнем регистре (с ним сравнивается имя процедуры)
+    /// и встречается в ней один раз.
+    #[test]
+    fn table_names_are_lowercase_and_unique() {
+        for (kind, table) in [
+            ("object", OBJECT_HANDLERS),
+            ("manager", MANAGER_HANDLERS),
+            ("recordset", RECORDSET_HANDLERS),
+            ("valuemanager", VALUE_MANAGER_HANDLERS),
+            ("command", COMMAND_HANDLERS),
+            ("form", FORM_HANDLERS),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for (name, _) in table {
+                assert_eq!(*name, name.to_lowercase(), "{kind}: {name}");
+                assert!(seen.insert(*name), "{kind}: повтор {name}");
+            }
+        }
     }
 
     #[test]

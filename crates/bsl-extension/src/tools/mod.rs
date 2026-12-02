@@ -448,12 +448,108 @@ pub(crate) fn name_key(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
+/// Имя объекта для запроса и признак «объект есть в перечне»: канон из
+/// перечня, а если объекта там нет — как передали.
+pub(crate) fn resolve_object(conn: &rusqlite::Connection, input: &str) -> (String, bool) {
+    use unicode_normalization::UnicodeNormalization;
+    match resolve_object_name(conn, input) {
+        Some(name) => (name, true),
+        None => (input.nfc().collect(), false),
+    }
+}
+
 /// Имя объекта для запроса: канон из перечня, а если объекта там нет — как
-/// передали. Обёртка над [`resolve_object_name`] для мест, где нужна строка,
+/// передали. Обёртка над [`resolve_object`] для мест, где нужна строка,
 /// а не признак «нашёлся ли объект».
 pub(crate) fn canonical_object_name(conn: &rusqlite::Connection, input: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    resolve_object_name(conn, input).unwrap_or_else(|| input.nfc().collect())
+    resolve_object(conn, input).0
+}
+
+/// Похожие имена из перечня для объекта, которого в нём нет: сначала тот же
+/// тип и начало имени, затем подстрока имени без оглядки на тип. Не больше
+/// восьми. Ловит опечатки в середине слова, напр.
+/// 'Document.РеализацияТоваровИУслуг' → 'РеализацияТоваровУслуг'
+/// (префикс 'Реализ' совпадает). Слабое место #5 прогона УТ-11.
+pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str) -> Vec<String> {
+    let (mtype, short) = match full_name.split_once('.') {
+        Some((t, n)) => (Some(t.to_string()), n.to_string()),
+        None => (None, full_name.to_string()),
+    };
+    // Сравнение по образцу идёт по ключу `full_name_key` (нижний регистр):
+    // SQLite кириллицу не сворачивает, и на различии ТОЛЬКО в регистре
+    // прежний подбор по `name LIKE` не давал ни одной подсказки — при том
+    // что объект отличается одной буквой.
+    let prefix: String = short.chars().take(6).collect::<String>().to_lowercase();
+    let like_prefix = format!("%.{}%", prefix);
+    let mut suggestions: Vec<String> = Vec::new();
+    // 1) тот же meta_type + префикс имени
+    if let Some(ref t) = mtype {
+        if let Ok(mut s) = conn.prepare(
+            "SELECT full_name FROM metadata_objects \
+             WHERE repo = 'default' AND meta_type = ?1 AND full_name_key LIKE ?2 \
+             ORDER BY name LIMIT 8",
+        ) {
+            if let Ok(rows) =
+                s.query_map(rusqlite::params![t, like_prefix], |r| r.get::<_, String>(0))
+            {
+                suggestions.extend(rows.flatten());
+            }
+        }
+    }
+    // 2) добор по подстроке имени без учёта meta_type
+    if suggestions.len() < 8 {
+        let sub: String = short.chars().take(8).collect::<String>().to_lowercase();
+        let like_sub = format!("%{}%", sub);
+        if let Ok(mut s) = conn.prepare(
+            "SELECT full_name FROM metadata_objects \
+             WHERE repo = 'default' AND full_name_key LIKE ?1 \
+             ORDER BY name LIMIT 8",
+        ) {
+            if let Ok(rows) = s.query_map(rusqlite::params![like_sub], |r| r.get::<_, String>(0)) {
+                for fqn in rows.flatten() {
+                    if !suggestions.contains(&fqn) {
+                        suggestions.push(fqn);
+                    }
+                }
+            }
+        }
+    }
+    suggestions.truncate(8);
+    suggestions
+}
+
+/// Сообщить в ответе инструмента связей, есть ли объект в перечне метаданных.
+///
+/// `found` — тот же признак, что у `get_object_profile`: строка объекта в
+/// `metadata_objects`. Когда объекта в перечне нет и ответ пуст, ноль ничего не
+/// говорит о связях — скорее всего, имя написано иначе: рядом кладутся похожие
+/// имена, а вызывающий получает текст подсказки. Непустой ответ без записи в
+/// перечне подсказкой не сопровождается: так адресуются подчинённые объекты
+/// (`Catalog.X.Command.Y` в правах ролей) и обобщённые узлы связей
+/// (`*DefinedType.X`).
+pub(crate) fn mark_object_found(
+    conn: &rusqlite::Connection,
+    result: &mut Value,
+    object: &str,
+    found: bool,
+    empty: bool,
+) -> Option<String> {
+    result["found"] = json!(found);
+    if found || !empty {
+        return None;
+    }
+    let similar = similar_object_names(conn, object);
+    let advice = if similar.is_empty() {
+        "Похожих имён в перечне нет."
+    } else {
+        "Похожие имена — в did_you_mean."
+    };
+    result["did_you_mean"] = json!(similar);
+    Some(format!(
+        "Объекта '{object}' нет в перечне метаданных индекса, поэтому пустой ответ \
+         не означает, что связей нет: проверьте тип и имя. Формат — '<Тип>.<Имя>', \
+         например 'Document.X' ('Документ.X' и 'Documents.X' приводятся к нему). {advice}"
+    ))
 }
 
 #[cfg(test)]
@@ -520,6 +616,26 @@ mod tests {
             canonical_object_name(&conn, "*DefinedType.ЛюбаяСумма"),
             "*DefinedType.ЛюбаяСумма"
         );
+    }
+
+    #[test]
+    fn dump_folder_survives_the_trip_through_singular_type() {
+        // Формы и модули хранятся под папкой выгрузки (`FilterCriteria.X`).
+        // Имя в таком виде на входе приводится к типу (`FilterCriterion.X`), а
+        // для запроса к формам — обратно к папке, и это две разные таблицы:
+        // разойдись они, владелец, названный как в индексе, перестал бы находиться.
+        for (folder, meta_type) in crate::index_extras::ALL_OBJECT_FOLDERS {
+            assert_eq!(
+                crate::code_usages::canonical_meta_type(folder),
+                Some(*meta_type),
+                "{folder}"
+            );
+            assert_eq!(
+                meta_type_to_folder(meta_type).as_deref(),
+                Some(*folder),
+                "{meta_type}"
+            );
+        }
     }
 
     #[test]

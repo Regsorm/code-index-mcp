@@ -62,6 +62,10 @@ impl IndexTool for BslSqlTool {
          + проверка Statement::readonly()). \
          Параметры: repo (alias репо), sql (текст запроса), limit (потолок строк, \
          default 500, max 5000), params (опц. массив скаляров для ?1,?2,…). \
+         Русский тип в начале литерала ('Документ.X', 'Документы.X') приводится к \
+         английскому. Замены перечислены в normalized_literals. Для сравнения с \
+         текстом как он записан в коде (например calls.callee) передавай значение \
+         через params или задай normalize_object_literals=false для всего запроса. \
          ВАЖНО: каждый репо — отдельная БД, колонка repo во всех BSL-таблицах всегда \
          'default' — фильтровать по repo НЕ нужно. \
          Ключевые таблицы: metadata_objects(full_name, meta_type, name, synonym, \
@@ -166,6 +170,11 @@ impl IndexTool for BslSqlTool {
                     "type": "array",
                     "description": "Опциональные позиционные параметры для ?1, ?2, … Только скаляры: null/bool/number/string.",
                     "items": {}
+                },
+                "normalize_object_literals": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Приводить русские типы в начале SQL-литералов к английским. false сохраняет SQL как введён. Параметры params сохраняются в обоих режимах."
                 }
             },
             "required": ["repo", "sql"]
@@ -191,10 +200,18 @@ impl IndexTool for BslSqlTool {
                     }));
                 }
             };
-            // 'Документ.X' → 'Document.X' в строковых литералах: типы в индексе
-            // хранятся только по-английски, иначе литерал с русским префиксом не находит.
-            let sql_norm = crate::code_usages::normalize_sql_object_refs(sql_raw.trim());
-            let sql = sql_norm.as_str();
+            let normalize = args
+                .get("normalize_object_literals")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let sql_raw = sql_raw.trim();
+            let (sql_normalized, normalized_literals) = if normalize {
+                let (sql, literals) = crate::code_usages::normalize_sql_object_refs(sql_raw);
+                (Some(sql), literals)
+            } else {
+                (None, Vec::new())
+            };
+            let sql = sql_normalized.as_deref().unwrap_or(sql_raw);
 
             // Префикс-guard: только SELECT/WITH (после пропуска ведущих комментариев).
             if !starts_with_select_or_with(sql) {
@@ -281,6 +298,12 @@ impl IndexTool for BslSqlTool {
                         "truncated": truncated,
                         "limit": limit,
                     });
+                    if !normalized_literals.is_empty() {
+                        payload["normalized_literals"] = normalized_literals
+                            .iter()
+                            .map(|(from, to)| json!({ "from": from, "to": to }))
+                            .collect();
+                    }
                     // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
                     // `truncated` считается только от лимита инструмента. Если
                     // строк ровно N, предупреждаем: возможно, есть ещё.
