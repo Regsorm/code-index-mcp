@@ -27,6 +27,7 @@ use quick_xml::Reader;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use super::event_subscriptions::EventSubscription;
 use super::forms::FormHandler;
 use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
 
@@ -1125,14 +1126,13 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
 }
 
 /// Разобрать `.mdo` подписки на событие (EventSubscriptions/<Имя>/<Имя>.mdo).
-/// Возвращает `(name, event_ru, handler_module, handler_proc, sources)`:
 /// `event` нормализуется к русскому виду (как у формата Конфигуратора),
 /// `handler` (`CommonModule.Модуль.Процедура`) режется по последней точке на
 /// модуль и процедуру, `sources` — типы источников (`DocumentObject.X`).
-/// Возвращает `None`, если нет name/event/handler.
-pub fn parse_mdo_event_subscription(
-    content: &str,
-) -> Option<(String, String, String, String, Vec<String>)> {
+/// Возвращает `None`, если нет name, а у своей подписки — ещё и event/handler.
+/// Подписка, заимствованная расширением (`<objectBelonging>Adopted`), их не
+/// несёт — как и в формате Конфигуратора, они остаются пустыми.
+pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> {
     use super::event_subscriptions::event_to_russian;
 
     let mut reader = Reader::from_str(content);
@@ -1146,8 +1146,9 @@ pub fn parse_mdo_event_subscription(
     let mut event: Option<String> = None;
     let mut handler: Option<String> = None;
     let mut sources: Vec<String> = Vec::new();
+    let mut belonging: Option<String> = None;
     let mut in_source = false;
-    // 0 нет; 1 name; 2 event; 3 handler; 4 types(source).
+    // 0 нет; 1 name; 2 event; 3 handler; 4 types(source); 5 objectBelonging.
     let mut tt = 0u8;
     let mut acc = String::new();
 
@@ -1161,6 +1162,7 @@ pub fn parse_mdo_event_subscription(
                         "name" if name.is_none() => tt = 1,
                         "event" => tt = 2,
                         "handler" => tt = 3,
+                        "objectBelonging" => tt = 5,
                         "source" => in_source = true,
                         _ => {}
                     }
@@ -1188,6 +1190,7 @@ pub fn parse_mdo_event_subscription(
                             2 => event = Some(txt),
                             3 => handler = Some(txt),
                             4 => sources.push(txt),
+                            5 => belonging = Some(txt),
                             _ => {}
                         }
                     }
@@ -1210,12 +1213,27 @@ pub fn parse_mdo_event_subscription(
         buf.clear();
     }
 
-    let (n, ev, h) = (name?, event?, handler?);
+    let name = name?;
+    let adopted = belonging.as_deref() == Some("Adopted");
+    let (ev, h) = match (event, handler) {
+        (Some(ev), Some(h)) => (ev, h),
+        (ev, h) if adopted => (ev.unwrap_or_default(), h.unwrap_or_default()),
+        _ => return None,
+    };
     let (module, proc_) = match h.rfind('.') {
         Some(i) => (h[..i].to_string(), h[i + 1..].to_string()),
         None => (String::new(), h),
     };
-    Some((n, event_to_russian(&ev).to_string(), module, proc_, sources))
+    Some(EventSubscription {
+        name,
+        event: event_to_russian(&ev).to_string(),
+        handler_module: module,
+        handler_proc: proc_,
+        sources,
+        type_sets: Vec::new(),
+        source_warnings: Vec::new(),
+        adopted,
+    })
 }
 
 /// Определить, является ли репо проектом 1C:EDT, и вернуть корень с папками
@@ -1976,13 +1994,35 @@ mod tests {
   <event>Posting</event>
   <handler>CommonModule.УчетЗарплаты.ПриПроведении</handler>
 </mdclass:EventSubscription>"#;
-        let (name, event, module, proc_, sources) = parse_mdo_event_subscription(mdo).unwrap();
-        assert_eq!(name, "ПодписьПриПроведении");
+        let sub = parse_mdo_event_subscription(mdo).unwrap();
+        assert_eq!(sub.name, "ПодписьПриПроведении");
         // Posting → русское событие (как у формата Конфигуратора).
-        assert_eq!(event, "ОбработкаПроведения");
-        assert_eq!(module, "CommonModule.УчетЗарплаты");
-        assert_eq!(proc_, "ПриПроведении");
-        assert_eq!(sources, vec!["DocumentObject.АвансовыйОтчет"]);
+        assert_eq!(sub.event, "ОбработкаПроведения");
+        assert_eq!(sub.handler_module, "CommonModule.УчетЗарплаты");
+        assert_eq!(sub.handler_proc, "ПриПроведении");
+        assert_eq!(sub.sources, vec!["DocumentObject.АвансовыйОтчет"]);
+        assert!(!sub.adopted);
+    }
+
+    /// Подписка, заимствованная расширением, в раскладке EDT: признак
+    /// `objectBelonging` записан так же, как у заимствованных объектов EDT,
+    /// события и обработчика нет — только источники, добавленные расширением.
+    #[test]
+    fn adopted_event_subscription_parsed() {
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="x" extendedConfigurationObject="y">
+  <name>ПриЗаписиДокумента</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <source><types>DocumentObject.Расш1Документ</types></source>
+</mdclass:EventSubscription>"#;
+        let sub = parse_mdo_event_subscription(mdo).unwrap();
+        assert!(sub.adopted);
+        assert_eq!(sub.name, "ПриЗаписиДокумента");
+        assert_eq!(sub.sources, vec!["DocumentObject.Расш1Документ"]);
+        assert_eq!(sub.event, "");
+        assert_eq!(sub.handler_proc, "");
+        // Своя подписка без события и обработчика по-прежнему не берётся.
+        assert!(parse_mdo_event_subscription(&mdo.replace("Adopted", "Native")).is_none());
     }
     #[test]
     fn config_refs_cover_four_kinds() {

@@ -24,6 +24,10 @@ pub const EVENT_SUBSCRIPTIONS_DDL: &str = "
         source_path TEXT NOT NULL DEFAULT '',
         type_sets_json TEXT NOT NULL DEFAULT '[]',
         warnings_json TEXT NOT NULL DEFAULT '[]',
+        -- 1 — подписка основной конфигурации, заимствованная расширением
+        -- (ObjectBelonging=Adopted): строка несёт добавленные расширением
+        -- источники, событие и обработчик пусты — их задаёт основная конфигурация.
+        adopted INTEGER NOT NULL DEFAULT 0,
         UNIQUE(repo, owner, name)
     );";
 
@@ -756,6 +760,13 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
 /// Безопасно на свежей БД (таблиц ещё нет — ALTER пропускается) и при повторе.
 pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     migrate_event_subscriptions(conn)?;
+    // Признак подписки, заимствованной расширением.
+    ensure_column(
+        conn,
+        "event_subscriptions",
+        "adopted",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(
         conn,
         "metadata_forms",
@@ -1420,6 +1431,36 @@ mod tests {
             rusqlite::params!["ut", "Catalog.Контрагенты", "Catalog", "Контрагенты"],
         );
         assert!(dup.is_err(), "UNIQUE-ограничение должно сработать");
+    }
+
+    /// Таблица подписок прежней версии (с владельцем, без признака
+    /// заимствования) получает колонку `adopted`, строки остаются на месте.
+    #[test]
+    fn subscription_migration_adds_adopted_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE event_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, name TEXT NOT NULL,
+            event TEXT NOT NULL, handler_module TEXT NOT NULL, handler_proc TEXT NOT NULL,
+            sources_json TEXT, owner TEXT NOT NULL DEFAULT '',
+            source_path TEXT NOT NULL DEFAULT '', type_sets_json TEXT NOT NULL DEFAULT '[]',
+            warnings_json TEXT NOT NULL DEFAULT '[]', UNIQUE(repo, owner, name));
+            INSERT INTO event_subscriptions(repo,name,event,handler_module,handler_proc)
+            VALUES('default','Подписка','ПриЗаписи','Модуль','Обработчик');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "event_subscriptions", "adopted"));
+        super::migrate_extensions(&conn).unwrap();
+        super::migrate_extensions(&conn).unwrap();
+        assert!(column_exists(&conn, "event_subscriptions", "adopted"));
+        let adopted: i64 = conn
+            .query_row(
+                "SELECT adopted FROM event_subscriptions WHERE name='Подписка'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(adopted, 0);
     }
 
     #[test]

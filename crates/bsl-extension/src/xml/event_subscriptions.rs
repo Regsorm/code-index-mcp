@@ -52,6 +52,11 @@ pub struct EventSubscription {
     pub type_sets: Vec<String>,
     /// Неизвестные элементы описания источника: не скрывать неполноту.
     pub source_warnings: Vec<String>,
+    /// Подписка основной конфигурации, заимствованная расширением
+    /// (`<ObjectBelonging>Adopted</ObjectBelonging>`). Такая подписка в выгрузке
+    /// расширения несёт только добавленные расширением источники: событие и
+    /// обработчик задаёт основная конфигурация, и `event`/`handler_*` пусты.
+    pub adopted: bool,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -281,8 +286,17 @@ pub fn parse_event_subscription_xml(content: &str) -> Result<Option<EventSubscri
         buf.clear();
     }
 
-    let (Some(name), Some(event), Some(handler)) = (name, event_value, handler_value) else {
+    let Some(name) = name else {
         return Ok(None);
+    };
+    let adopted =
+        super::object_attributes::parse_object_belonging(content).as_deref() == Some("Adopted");
+    // У заимствованной подписки события и обработчика в выгрузке расширения нет:
+    // их задаёт основная конфигурация. Своя подписка без них некорректна.
+    let (event, handler) = match (event_value, handler_value) {
+        (Some(event), Some(handler)) => (event, handler),
+        (event, handler) if adopted => (event.unwrap_or_default(), handler.unwrap_or_default()),
+        _ => return Ok(None),
     };
 
     // Handler разбиваем по последней точке. Если точки нет — handler_module
@@ -303,6 +317,7 @@ pub fn parse_event_subscription_xml(content: &str) -> Result<Option<EventSubscri
         sources: source_types.sources,
         type_sets: source_types.type_sets,
         source_warnings: source_types.warnings,
+        adopted,
     }))
 }
 
@@ -401,6 +416,35 @@ mod tests {
         </Properties></EventSubscription></MetaDataObject>"#;
         let sub = parse_event_subscription_xml(xml).unwrap().unwrap();
         assert_eq!(sub.name, "Обновление & Среза");
+    }
+
+    /// Подписка, заимствованная расширением: в выгрузке расширения у неё нет
+    /// события и обработчика, только добавленные источники. Раньше такая
+    /// подписка отбрасывалась целиком вместе с этими источниками.
+    #[test]
+    fn adopted_subscription_without_event_and_handler_is_kept() {
+        let xml = r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="1"><InternalInfo/><Properties>
+          <ObjectBelonging>Adopted</ObjectBelonging>
+          <Name>ПриЗаписиДокумента</Name><Comment/>
+          <ExtendedConfigurationObject>2</ExtendedConfigurationObject>
+          <Source><v8:Type>cfg:DocumentObject.Расш1Документ</v8:Type></Source>
+        </Properties></EventSubscription></MetaDataObject>"#;
+        let sub = parse_event_subscription_xml(xml).unwrap().unwrap();
+        assert!(sub.adopted);
+        assert_eq!(sub.name, "ПриЗаписиДокумента");
+        assert_eq!(sub.sources, ["cfg:DocumentObject.Расш1Документ"]);
+        assert_eq!((sub.event.as_str(), sub.handler_module.as_str()), ("", ""));
+        assert_eq!(sub.handler_proc, "");
+        // Своя подписка без события и обработчика по-прежнему не берётся.
+        let own = xml.replace("Adopted", "Native");
+        assert!(parse_event_subscription_xml(&own).unwrap().is_none());
+        // Обычная подписка заимствованной не считается.
+        assert!(
+            !parse_event_subscription_xml(SAMPLE)
+                .unwrap()
+                .unwrap()
+                .adopted
+        );
     }
 
     #[test]

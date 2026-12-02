@@ -1570,15 +1570,21 @@ fn upsert_edt_object(
             "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
             params![REPO_DEFAULT, obj_name],
         )?;
-        if let Some((nm, ev, module, proc_, sources)) =
-            edt_mdo::parse_mdo_event_subscription(&content)
-        {
-            let sources_json = serde_json::to_string(&sources)?;
+        if let Some(sub) = edt_mdo::parse_mdo_event_subscription(&content) {
+            let sources_json = serde_json::to_string(&sub.sources)?;
             conn.execute(
                 "INSERT OR IGNORE INTO event_subscriptions \
-                 (repo, name, event, handler_module, handler_proc, sources_json) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![REPO_DEFAULT, &nm, &ev, &module, &proc_, &sources_json],
+                 (repo, name, event, handler_module, handler_proc, sources_json, adopted) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    REPO_DEFAULT,
+                    &sub.name,
+                    &sub.event,
+                    &sub.handler_module,
+                    &sub.handler_proc,
+                    &sources_json,
+                    sub.adopted
+                ],
             )?;
         }
     }
