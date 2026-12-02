@@ -679,6 +679,23 @@ pub fn page_by_bytes(items: Vec<Value>, offset: usize, budget: usize) -> Page {
     }
 }
 
+/// Набрать страницу из окна `offset..offset + limit` набора: `limit` — потолок
+/// числа элементов, дальше окно режет `budget` (см. [`page_by_bytes`]). `total`
+/// и `has_more` считаются по ПОЛНОМУ набору — страница видит только своё окно
+/// и иначе объявила бы конец набора раньше срока. Первый элемент окна берётся
+/// всегда: пустая страница не сдвинула бы `offset`, и обход зациклился бы на
+/// одном вызове.
+pub fn page_window(items: Vec<Value>, offset: usize, limit: usize, budget: usize) -> Page {
+    let total = items.len();
+    let offset = offset.min(total);
+    let window: Vec<Value> = items.into_iter().skip(offset).take(limit.max(1)).collect();
+    let mut page = page_by_bytes(window, 0, budget);
+    page.offset = offset;
+    page.total = total;
+    page.has_more = offset + page.shown < total;
+    page
+}
+
 /// Собрать готовую строку следующего вызова для подсказки:
 /// `get_data_links(repo='ut', object='Catalog.Пользователи', offset=100)`.
 ///

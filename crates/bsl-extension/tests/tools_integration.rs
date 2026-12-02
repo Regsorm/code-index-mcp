@@ -447,6 +447,147 @@ async fn data_links_out_found_despite_name_case() {
     assert_eq!(res["out_total"].as_u64(), Some(2), "{res}");
 }
 
+// ── get_data_links: страницы ──────────────────────────────────────────────
+
+/// Записать рёбра `(источник, путь, цель)` одной транзакцией.
+async fn seed_links(storage: &Arc<StoragePool>, links: &[(String, String, String)]) {
+    let s = storage.get().await.unwrap();
+    let tx = s.conn().unchecked_transaction().unwrap();
+    for (from, path, to) in links {
+        tx.execute(
+            "INSERT INTO data_links \
+             (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+             VALUES (?, ?, ?, ?, 'attr', ?)",
+            params![REPO, from, path, to, to.to_lowercase()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// `n` документов, ссылающихся на `target` одним реквизитом.
+async fn seed_incoming_links(storage: &Arc<StoragePool>, target: &str, n: usize) {
+    let links: Vec<_> = (0..n)
+        .map(|i| {
+            (
+                format!("Document.Д{i}"),
+                "Ссылка".to_string(),
+                target.to_string(),
+            )
+        })
+        .collect();
+    seed_links(storage, &links).await;
+}
+
+/// Пройти направление по страницам так, как это делает клиент: следующий
+/// вызов — со смещением и `limit` из подсказки. Возвращает рёбра всех страниц.
+async fn page_through_links(
+    storage: &Arc<StoragePool>,
+    object: &str,
+    direction: &str,
+    depth: i64,
+    limit: usize,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut offset = 0usize;
+    for _ in 0..200 {
+        let res = run_tool(
+            &GetDataLinksTool,
+            storage,
+            serde_json::json!({
+                "repo": REPO, "object": object, "direction": direction,
+                "depth": depth, "limit": limit, "offset": offset
+            }),
+        )
+        .await;
+        let edges = res[direction].as_array().expect("рёбра — массив");
+        assert!(
+            edges.len() <= limit,
+            "страница не длиннее limit={limit}: {}",
+            edges.len()
+        );
+        for e in edges {
+            seen.push(format!(
+                "{}|{}|{}",
+                e["from_object"], e["from_path"], e["to_object"]
+            ));
+        }
+        if res[format!("{direction}_has_more")].as_bool() != Some(true) {
+            return seen;
+        }
+        assert!(!edges.is_empty(), "пустая страница зовёт за собой: {res}");
+        offset += edges.len();
+        let hint = res["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains(&format!("limit={limit}, offset={offset})")),
+            "подсказка ведёт на следующую страницу того же размера: {res}"
+        );
+    }
+    panic!("листание {object} не закончилось за 200 страниц");
+}
+
+#[tokio::test]
+async fn data_links_limit_bounds_the_page() {
+    let (_tmp, storage) = fresh_storage();
+    seed_incoming_links(&storage, "Catalog.Центр", 30).await;
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Catalog.Центр", "direction": "in", "limit": 10}),
+    )
+    .await;
+    assert_eq!(
+        res["in"].as_array().map(|a| a.len()),
+        Some(10),
+        "limit — потолок рёбер страницы, а не только обхода: {res}"
+    );
+    assert_eq!(res["in_total"].as_u64(), Some(30), "{res}");
+    assert_eq!(res["in_has_more"].as_bool(), Some(true), "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=10, offset=10)"),
+        "следующая страница — того же размера: {res}"
+    );
+}
+
+#[tokio::test]
+async fn data_links_pages_reach_the_end_past_the_walk_reserve() {
+    let (_tmp, storage) = fresh_storage();
+    // limit=3 → запас обхода 30 рёбер; страницы за ним обязаны приходить.
+    seed_incoming_links(&storage, "Catalog.Центр", 35).await;
+    let seen = page_through_links(&storage, "Catalog.Центр", "in", 1, 3).await;
+    assert_eq!(seen.len(), 35, "весь набор собран");
+    let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), 35, "повторов нет");
+}
+
+#[tokio::test]
+async fn data_links_empty_page_does_not_promise_another() {
+    let (_tmp, storage) = fresh_storage();
+    // Рёбер больше общего потолка обхода (20 000): страница за ним пуста, и
+    // звать за ней снова с тем же смещением нельзя — клиент пошёл бы по кругу.
+    seed_incoming_links(&storage, "Catalog.Центр", 20_001).await;
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO, "object": "Catalog.Центр", "direction": "in",
+            "limit": 10, "offset": 20_000
+        }),
+    )
+    .await;
+    assert_eq!(res["in"].as_array().map(|a| a.len()), Some(0), "{res}");
+    assert_eq!(res["in_total"].as_u64(), Some(20_001), "{res}");
+    assert_eq!(res["in_has_more"].as_bool(), Some(false), "{res}");
+    assert_eq!(res["walk_edges_capped"].as_bool(), Some(true), "{res}");
+    assert!(
+        !res["hint"].as_str().unwrap_or_default().contains("offset="),
+        "готового вызова за пустой страницей быть не должно: {res}"
+    );
+}
+
 #[tokio::test]
 async fn register_writers_found_despite_name_case() {
     let (_tmp, storage) = fresh_storage();
@@ -910,6 +1051,51 @@ async fn get_event_subscriptions_rejects_unknown_param() {
     assert!(
         res["hint"].as_str().unwrap_or("").contains("source"),
         "hint перечисляет допустимые фильтры"
+    );
+}
+
+#[tokio::test]
+async fn get_event_subscriptions_next_page_hint_keeps_limit() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for i in 0..5 {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, 'ПриЗаписи', 'Аудит', 'Проверить', '[]')",
+                    params![REPO, format!("Sub{i}")],
+                )
+                .unwrap();
+        }
+    }
+    let res = run_tool(
+        &GetEventSubscriptionsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "limit": 2}),
+    )
+    .await;
+    assert_eq!(res["count"].as_u64(), Some(2), "{res}");
+    assert_eq!(res["total"].as_u64(), Some(5), "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=2, offset=2)"),
+        "следующая страница — того же размера: {res}"
+    );
+    let bounded = run_tool(
+        &GetEventSubscriptionsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "limit": 2, "max_response_bytes": 2048}),
+    )
+    .await;
+    assert!(
+        bounded["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=2, max_response_bytes=2048, offset="),
+        "следующая страница сохраняет предел строк и бюджет ответа: {bounded}"
     );
 }
 

@@ -9,7 +9,8 @@
 //      графу вызовов (`proc_call_graph`) вглубь на `depth`;
 //   3. `writes`   — ФАКТИЧЕСКИЕ записи движений: вызовы
 //      `Движения.<Регистр>.Добавить` / `.Записать` / `.Загрузить` и флаг
-//      `Движения.<Регистр>.Записывать = Истина` из тела процедуры (действие по конкретному
+//      `Движения.<Регистр>.Записывать = Истина` из тела процедуры, если прямой
+//      записи этого регистра в ней нет (действие по конкретному
 //      регистру, `level = "register"`), а также `Движения.Записать` (запись всего
 //      набора) и `Движения.Добавить` (добавление набора в коллекцию по имени —
 //      у обоих `level = "collection"`), атрибутированные процедуре по диапазону
@@ -49,6 +50,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::mcp::cap::{next_call_hint, page_by_bytes, resolve_request_budget};
 use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -72,6 +74,8 @@ const POSTING_HANDLERS: &[&str] = &["ОбработкаПроведения", "P
 
 /// Для текста предупреждений.
 const POSTING_HANDLER: &str = "ОбработкаПроведения / Posting";
+/// Предупреждение на время отложенной сборки полнотекста (`fts_build_pending`).
+const FTS_PENDING_WARNING: &str = "полнотекстовый индекс ещё собирается после массовой индексации, а флаги 'Движения.<Регистр>.Записывать = Истина' отбираются по нему: слой writes может быть неполон, и регистр, у которого в коде есть только флаг, может оказаться в registers_without_code — повторите вызов позже";
 /// Члены вызова, которыми движение записывается в набор, в русском и английском
 /// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
 /// регистр не различается).
@@ -80,6 +84,13 @@ const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add",
 /// `Движения.<Регистр>.Загрузить(Таблица)` / `RegisterRecords.<Register>.Load(Table)`.
 /// Запись только по конкретному регистру: у коллекции движений такого метода нет.
 const LOAD_MEMBERS: [&str; 2] = ["загрузить", "load"];
+/// Флаг записи набора `Движения.<Регистр>.Записывать = Истина` /
+/// `RegisterRecords.<Register>.Write = True`: имя свойства в нижнем регистре и
+/// вид, в котором флаг попадает в `member`.
+const WRITE_FLAGS: [(&str, &str); 2] = [
+    ("записывать", "Записывать = Истина"),
+    ("write", "Write = True"),
+];
 /// Коллекция движений документа: `Движения` / `RegisterRecords`.
 const MOVEMENT_HEADS: [&str; 2] = ["движения", "registerrecords"];
 
@@ -115,13 +126,14 @@ struct MentionRow {
 /// Результат слоя фактических записей.
 struct Writes {
     rows: Vec<WriteRow>,
-    truncated: bool,
+    scan_limited: bool,
 }
 
 /// Результат слоя упоминаний.
 struct Mentions {
     rows: Vec<MentionRow>,
     truncated: bool,
+    registers: HashSet<String>,
 }
 
 /// Область поиска фактических записей.
@@ -142,16 +154,22 @@ impl IndexTool for PostingMapTool {
          (recorder-рёбра), какой код достижим от обработчика проведения по графу \
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
-         '.Записать' / '.Загрузить' и флаг '.Записывать = Истина' (level=register, member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
+         '.Записать' / '.Загрузить' (level=register), флаг '.Записывать = Истина' там, \
+         где в процедуре нет прямой записи этого регистра (level=register, \
+         member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
-         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load' и т. д., с именем \
-         процедуры, файла и строки; слой 'mentions' — обращения к регистрам из metadata_code_usages, \
+         языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load', флаг \
+         '.Write = True' и т. д., с именем процедуры, файла и строки; слой 'mentions' — \
+         обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
          обработчика проведения в модулях объекта и менеджера нет, возвращает \
          heuristic=true и строит карту без ограничения по графу (записи видны и без \
-         него). Регистры без обращений в коде попадают в registers_without_code: \
-         движения формирует универсальный механизм по имени из метаданных. \
+          него). Если writes.has_more=true, передайте writes.next_offset как writes_offset \
+          с теми же object и depth. В этом режиме возвращается только страница writes. \
+          writes_offset=0 запрашивает её с начала, max_response_bytes задаёт бюджет страницы. \
+          registers_without_code учитывает обращения за пределами видимых строк. \
+          registers_without_code_complete=false означает неполное покрытие исходных данных. \
          For BSL/1C repositories only."
     }
 
@@ -175,6 +193,16 @@ impl IndexTool for PostingMapTool {
                 "limit": {
                     "type": "integer",
                     "description": "Потолок строк mentions (по умолчанию 200, максимум 200)"
+                },
+                "writes_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Смещение страницы записей. При указании возвращается только writes. Начало — 0, продолжение — writes.next_offset"
+                },
+                "max_response_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Байтовый бюджет страницы writes при указанном writes_offset"
                 }
             },
             "required": ["repo", "object"]
@@ -215,6 +243,10 @@ impl IndexTool for PostingMapTool {
                 .filter(|n| *n > 0)
                 .unwrap_or(CAP_MENTIONS)
                 .min(CAP_MENTIONS);
+            let writes_offset = args
+                .get("writes_offset")
+                .and_then(Value::as_u64)
+                .map(|offset| usize::try_from(offset).unwrap_or(usize::MAX));
 
             let storage = match ctx.storage.get().await {
                 Ok(s) => s,
@@ -283,7 +315,15 @@ impl IndexTool for PostingMapTool {
                 WriteScope::Files(&reach_set)
             };
 
-            let writes = match collect_writes(conn, &declared, scope, CAP_WRITES) {
+            // Флаги `Записывать = Истина` отбираются полнотекстовым индексом. Пока
+            // демон досчитывает его после массовой загрузки, слой записей неполон:
+            // говорим об этом, а не отдаём регистр в `registers_without_code` молча.
+            let fts_pending = !declared.is_empty() && storage.fts_build_pending();
+            if fts_pending {
+                warnings.push(FTS_PENDING_WARNING.to_string());
+            }
+
+            let writes = match collect_writes(conn, &declared, scope) {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(json!({
@@ -291,6 +331,27 @@ impl IndexTool for PostingMapTool {
                     }))
                 }
             };
+            if writes.scan_limited {
+                warnings.push(format!(
+                    "поиск записей ограничен {CAP_CALL_ROWS} вызовами; набор writes может быть неполон"
+                ));
+            }
+            let writes_complete = !declared_truncated && !fts_pending && !writes.scan_limited;
+            if let Some(offset) = writes_offset {
+                let requested = args
+                    .get("max_response_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                return write_page(
+                    &object,
+                    ctx.repo,
+                    depth,
+                    writes.rows,
+                    offset,
+                    writes_complete,
+                    requested,
+                );
+            }
 
             let mentions = match build_mentions(
                 conn,
@@ -310,7 +371,7 @@ impl IndexTool for PostingMapTool {
 
             // Регистры без обращений в коде — содержательный ответ: движения
             // формирует универсальный механизм по имени регистра из метаданных.
-            let untouched = registers_without_code(&declared, &writes.rows, &mentions.rows);
+            let untouched = registers_without_code(&declared, &writes.rows, &mentions.registers);
 
             // Счётчики считаем ДО перемещения векторов в json! — модель цитирует
             // готовое число, а не пересчитывает массив.
@@ -319,38 +380,14 @@ impl IndexTool for PostingMapTool {
             let procs_count = reach_procs.len();
             let files_truncated = files_count > CAP_PATH;
             let procs_truncated = procs_count > CAP_PATH;
-            let writes_count = writes.rows.len();
-            let whole_set_count = writes
-                .rows
-                .iter()
-                .filter(|r| r.register.is_none() && is_whole_set_write(&r.member))
-                .count();
+            let writes_total = writes.rows.len();
             let mentions_count = mentions.rows.len();
 
-            let writes_json: Vec<Value> = writes
+            let writes_json = writes
                 .rows
                 .into_iter()
-                .map(|r| {
-                    // Уровень действия: по конкретному регистру (`Движения.Рег.Добавить`)
-                    // или по всей коллекции (`Движения.Записать` — запись всего набора,
-                    // `Движения.Добавить` — добавление набора в коллекцию по имени).
-                    let level = if r.register.is_none() {
-                        "collection"
-                    } else {
-                        "register"
-                    };
-                    let whole_set = r.register.is_none() && is_whole_set_write(&r.member);
-                    json!({
-                        "register": r.register,
-                        "level": level,
-                        "whole_set": whole_set,
-                        "member": r.member,
-                        "procedure": r.procedure,
-                        "file": r.file,
-                        "line": r.line,
-                        "hits": r.hits,
-                    })
-                })
+                .take(CAP_WRITES)
+                .map(write_json)
                 .collect();
             let mentions_json: Vec<Value> = mentions
                 .rows
@@ -366,7 +403,7 @@ impl IndexTool for PostingMapTool {
                 })
                 .collect();
 
-            crate::tools::wrap_with_meta(
+            let mut response = crate::tools::wrap_with_meta(
                 "posting_map",
                 json!({
                     "object": object,
@@ -387,24 +424,110 @@ impl IndexTool for PostingMapTool {
                         "procedures_count": procs_count,
                         "procedures_truncated": procs_truncated,
                     },
-                    "writes": {
-                        "rows": writes_json,
-                        "count": writes_count,
-                        "whole_set_count": whole_set_count,
-                        "truncated": writes.truncated,
-                    },
+                    "writes": writes_response(writes_json, 0, writes_total, writes_complete),
                     "mentions": {
                         "rows": mentions_json,
                         "count": mentions_count,
                         "truncated": mentions.truncated,
                     },
                     "registers_without_code": untouched,
+                    "registers_without_code_complete": writes_complete,
                     "warnings": warnings,
                 }),
                 Vec::new(),
-            )
+            );
+            // Общий байтовый страж может дополнительно укоротить видимый префикс.
+            set_write_cursor(&mut response["result"]["writes"], 0, writes_total);
+            response
         })
     }
+}
+
+fn write_json(row: WriteRow) -> Value {
+    let level = if row.register.is_some() {
+        "register"
+    } else {
+        "collection"
+    };
+    let whole_set = row.register.is_none() && is_whole_set_write(&row.member);
+    json!({
+        "register": row.register,
+        "level": level,
+        "whole_set": whole_set,
+        "member": row.member,
+        "procedure": row.procedure,
+        "file": row.file,
+        "line": row.line,
+        "hits": row.hits,
+    })
+}
+
+fn set_write_cursor(payload: &mut Value, offset: usize, total: usize) {
+    let rows = payload["rows"]
+        .as_array()
+        .expect("writes contains a rows array");
+    let shown = rows.len();
+    let whole_set = rows.iter().filter(|row| row["whole_set"] == true).count();
+    let next = offset + shown;
+    let has_more = next < total;
+    payload["count"] = json!(shown);
+    payload["whole_set_count"] = json!(whole_set);
+    payload["truncated"] = json!(has_more);
+    payload["has_more"] = json!(has_more);
+    payload["next_offset"] = json!(has_more.then_some(next));
+}
+
+fn writes_response(rows: Vec<Value>, offset: usize, total: usize, complete: bool) -> Value {
+    let mut payload = json!({"rows": rows, "offset": offset, "total": total, "complete": complete});
+    set_write_cursor(&mut payload, offset, total);
+    payload
+}
+
+fn write_page(
+    object: &str,
+    repo: &str,
+    depth: i64,
+    rows: Vec<WriteRow>,
+    offset: usize,
+    complete: bool,
+    requested: Option<usize>,
+) -> Value {
+    let total = rows.len();
+    let offset = offset.min(total);
+    let budget = resolve_request_budget(requested);
+    let window = rows
+        .into_iter()
+        .skip(offset)
+        .take(CAP_WRITES)
+        .map(write_json)
+        .collect();
+    let page = page_by_bytes(window, 0, budget.applied);
+    let mut result = json!({
+        "object": object,
+        "depth": depth,
+        "writes": writes_response(page.items, offset, total, complete),
+        "response_budget_applied": budget.applied,
+    });
+    if let Some(next) = result["writes"]["next_offset"].as_u64() {
+        let mut args = vec![
+            ("repo", json!(repo)),
+            ("object", json!(object)),
+            ("depth", json!(depth)),
+            ("writes_offset", json!(next)),
+        ];
+        if let Some(requested) = budget.requested {
+            args.push(("max_response_bytes", json!(requested)));
+        }
+        result["hint"] = json!(next_call_hint("posting_map", &args));
+    }
+    let response = crate::tools::wrap_with_meta_structural(result, Vec::new(), false);
+    if budget.applied != 0 && response.to_string().len() > budget.applied {
+        return crate::tools::wrap_error(json!({
+            "error": "страница writes превышает бюджет ответа",
+            "hint": "Увеличьте max_response_bytes и повторите запрос с тем же writes_offset."
+        }));
+    }
+    response
 }
 
 /// Регистры декларативного состава движений документа (recorder-рёбра).
@@ -624,6 +747,13 @@ struct WriteFlag {
     line: i64,
 }
 
+/// Имена свойства-флага из [`WRITE_FLAGS`] через разделитель — для регулярного
+/// выражения и для полнотекстового запроса.
+fn write_flag_names(separator: &str) -> String {
+    let names: Vec<&str> = WRITE_FLAGS.iter().map(|(name, _)| *name).collect();
+    names.join(separator)
+}
+
 /// Флаг записи набора в начале строки: `Движения.<Регистр>.Записывать = Истина`
 /// / `RegisterRecords.<Register>.Write = True`, без учёта регистра букв.
 fn write_flag_regex() -> &'static regex::Regex {
@@ -631,31 +761,39 @@ fn write_flag_regex() -> &'static regex::Regex {
     RE.get_or_init(|| {
         // After the literal, require the statement to end. A Boolean expression
         // can continue on the next line, including after an inline comment.
-        regex::Regex::new(concat!(
-            r"(?im)^[ \t]*(?:Движения|RegisterRecords)\.([\p{L}\p{N}_]+)",
-            r"\.(Записывать|Write)[ \t]*=[ \t]*(?:Истина|True)\b",
-            r"(?:[ \t\r\n]|//[^\r\n]*)*(?:;|(?:КонецПроцедуры|EndProcedure|КонецФункции|EndFunction",
-            r"|КонецЕсли|EndIf|ИначеЕсли|ElsIf|Иначе|Else|КонецЦикла|EndDo|КонецПопытки|EndTry|Исключение|Except)\b)",
+        regex::Regex::new(&format!(
+            concat!(
+                r"(?im)^[ \t]*(?:{heads})\.([\p{{L}}\p{{N}}_]+)",
+                r"\.({flags})[ \t]*=[ \t]*(?:Истина|True)\b",
+                r"(?:[ \t\r\n]|//[^\r\n]*)*(?:;|(?:КонецПроцедуры|EndProcedure|КонецФункции|EndFunction",
+                r"|КонецЕсли|EndIf|ИначеЕсли|ElsIf|Иначе|Else|КонецЦикла|EndDo|КонецПопытки|EndTry|Исключение|Except)\b)",
+            ),
+            heads = MOVEMENT_HEADS.join("|"),
+            flags = write_flag_names("|"),
         ))
         .expect("write flag regex")
     })
 }
 
 /// Флаги `Записывать = Истина` в телах процедур области записей. Тела
-/// отбираются полнотекстовым индексом по слову, точная проверка — регулярным
-/// выражением. Перебор тел через `LIKE` без точки входа шёл по всем процедурам
-/// конфигурации: на ERP УХ — секунды на вызов против сотых долей.
+/// отбираются полнотекстовым индексом — в теле есть и коллекция движений, и имя
+/// флага, — точная проверка — регулярным выражением. Отбор через `LIKE` без
+/// точки входа перебирает все процедуры конфигурации: на ERP УХ это секунды на
+/// вызов против сотых долей.
 fn collect_write_flags(
     conn: &rusqlite::Connection,
     scope: &ScopeFilter,
 ) -> rusqlite::Result<Vec<WriteFlag>> {
-    // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы.
+    // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы, а точка
+    // для него разделитель: `Движения.<Регистр>.Записывать` даёт оба слова.
     let sql = format!(
         "SELECT f.file_id, fl.path, f.name, f.line_start, f.body \
            FROM fts_functions ft \
            JOIN functions f ON f.id = ft.rowid \
            JOIN files fl ON fl.id = f.file_id \
-          WHERE fts_functions MATCH 'body : (Записывать OR Write)'{}",
+          WHERE fts_functions MATCH 'body : (({}) AND ({}))'{}",
+        MOVEMENT_HEADS.join(" OR "),
+        write_flag_names(" OR "),
         scope.sql
     );
     let re = write_flag_regex();
@@ -674,17 +812,16 @@ fn collect_write_flags(
         let (file_id, path, procedure, line_start, body) = row?;
         for caps in re.captures_iter(&body) {
             let start = caps.get(0).map_or(0, |m| m.start());
-            let value = if caps[2].is_ascii() {
-                "True"
-            } else {
-                "Истина"
+            let name = caps[2].to_lowercase();
+            let Some((_, member)) = WRITE_FLAGS.iter().find(|(flag, _)| *flag == name) else {
+                continue;
             };
             out.push(WriteFlag {
                 file_id,
                 path: path.clone(),
                 procedure: procedure.clone(),
                 register: caps[1].to_string(),
-                member: format!("{} = {}", &caps[2], value),
+                member: (*member).to_string(),
                 line: line_start + body[..start].matches('\n').count() as i64,
             });
         }
@@ -707,13 +844,20 @@ fn collect_writes(
     conn: &rusqlite::Connection,
     declared: &[String],
     scope: WriteScope<'_>,
-    limit: usize,
 ) -> rusqlite::Result<Writes> {
     let mut declared_by_name: HashMap<String, String> = HashMap::new();
     for full in declared {
         if let Some((_, name)) = full.split_once('.') {
             declared_by_name.insert(name.to_lowercase(), full.clone());
         }
+    }
+    // Без объявленных регистров запись привязать не к чему: строки по регистру
+    // отсеются все, а вызовы по коллекции остаются только рядом с ними.
+    if declared_by_name.is_empty() {
+        return Ok(Writes {
+            rows: Vec::new(),
+            scan_limited: false,
+        });
     }
 
     let mut sql = String::from(
@@ -727,7 +871,7 @@ fn collect_writes(
             if files.is_empty() {
                 return Ok(Writes {
                     rows: Vec::new(),
-                    truncated: false,
+                    scan_limited: false,
                 });
             }
             let placeholders = vec!["?"; files.len()].join(",");
@@ -751,7 +895,7 @@ fn collect_writes(
     sql.push_str(&scope_filter.sql);
     let mut binds = scope_filter.binds.clone();
     sql.push_str(" LIMIT ?");
-    binds.push(rusqlite::types::Value::Integer(CAP_CALL_ROWS));
+    binds.push(rusqlite::types::Value::Integer(CAP_CALL_ROWS + 1));
 
     /// Одна найденная запись до агрегации.
     struct Pending {
@@ -761,9 +905,12 @@ fn collect_writes(
         member: String,
         line: i64,
         caller: String,
+        /// Флаг `Записывать = Истина`, а не вызов.
+        flag: bool,
     }
 
     let mut pending: Vec<Pending> = Vec::new();
+    let mut scan_limited = false;
     {
         let mut stmt = conn.prepare(&sql)?;
         let raw = stmt.query_map(params_from_iter(binds.iter()), |r| {
@@ -775,8 +922,12 @@ fn collect_writes(
                 r.get::<_, String>(4)?,
             ))
         })?;
-        for row in raw {
+        for (index, row) in raw.enumerate() {
             let (file_id, path, callee, line, caller) = row?;
+            if index == CAP_CALL_ROWS as usize {
+                scan_limited = true;
+                break;
+            }
             let Some((register, member)) = parse_movement_call(&callee) else {
                 continue;
             };
@@ -789,6 +940,7 @@ fn collect_writes(
                         member: member.to_string(),
                         line,
                         caller,
+                        flag: false,
                     }),
                     // Регистр, которого нет в объявленном составе этого документа.
                     None => continue,
@@ -800,6 +952,7 @@ fn collect_writes(
                     member: member.to_string(),
                     line,
                     caller,
+                    flag: false,
                 }),
             }
         }
@@ -820,6 +973,7 @@ fn collect_writes(
             member: flag.member,
             line: flag.line,
             caller: flag.procedure,
+            flag: true,
         });
     }
 
@@ -859,22 +1013,46 @@ fn collect_writes(
         }
     }
 
+    let resolved: Vec<(Pending, String)> = pending
+        .into_iter()
+        .map(|p| {
+            let procedure = by_file
+                .get(&p.file_id)
+                .and_then(|fns| {
+                    fns.iter()
+                        .filter(|(start, end, _)| *start <= p.line && p.line <= *end)
+                        .max_by_key(|(start, _, _)| *start)
+                        .map(|(_, _, name)| name.clone())
+                })
+                .unwrap_or_else(|| p.caller.clone());
+            (p, procedure)
+        })
+        .collect();
+
+    // Флаг рядом с прямой записью того же регистра в той же процедуре нового
+    // места не называет, а строку занимает: на документах с сотнями записей
+    // такие дубли вытесняют настоящие вызовы за `CAP_WRITES` и за бюджет размера
+    // ответа. Строку даёт только флаг, у которого в процедуре прямой записи нет.
+    let direct: HashSet<(&str, &str, &str)> = resolved
+        .iter()
+        .filter(|(p, _)| !p.flag)
+        .filter_map(|(p, procedure)| {
+            let register = p.register.as_deref()?;
+            Some((register, procedure.as_str(), p.path.as_str()))
+        })
+        .collect();
+
     // Агрегат: (регистр, член, процедура, файл) → (число вхождений, первая строка).
     let mut agg: BTreeMap<(String, String, String, String), (i64, i64)> = BTreeMap::new();
-    for p in pending {
-        let procedure = by_file
-            .get(&p.file_id)
-            .and_then(|fns| {
-                fns.iter()
-                    .filter(|(start, end, _)| *start <= p.line && p.line <= *end)
-                    .max_by_key(|(start, _, _)| *start)
-                    .map(|(_, _, name)| name.clone())
-            })
-            .unwrap_or_else(|| p.caller.clone());
+    for (p, procedure) in &resolved {
+        let register = p.register.as_deref().unwrap_or_default();
+        if p.flag && direct.contains(&(register, procedure.as_str(), p.path.as_str())) {
+            continue;
+        }
         let key = (
-            p.register.clone().unwrap_or_default(),
+            register.to_string(),
             p.member.clone(),
-            procedure,
+            procedure.clone(),
             p.path.clone(),
         );
         let entry = agg.entry(key).or_insert((0, p.line));
@@ -908,9 +1086,7 @@ fn collect_writes(
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
-    let truncated = rows.len() > limit;
-    rows.truncate(limit);
-    Ok(Writes { rows, truncated })
+    Ok(Writes { rows, scan_limited })
 }
 
 /// Карта «регистр → процедура → файл» по обращениям к регистрам в коде. Без
@@ -926,9 +1102,8 @@ fn build_mentions(
     heuristic: bool,
     limit: i64,
 ) -> rusqlite::Result<Mentions> {
-    let mut sql = String::from(
-        "SELECT u.object_ref, f.name, u.file_path, COUNT(*) AS hits, MIN(u.line) AS first_line \
-           FROM metadata_code_usages u \
+    let mut scope = String::from(
+        "FROM metadata_code_usages u \
            JOIN data_links d ON d.repo = u.repo AND d.to_object = u.object_ref \
                             AND d.link_kind = 'recorder' AND d.from_object = ?1 \
            JOIN files fl ON fl.path = u.file_path \
@@ -939,7 +1114,7 @@ fn build_mentions(
 
     if reach_files.is_empty() {
         if heuristic {
-            sql.push_str(
+            scope.push_str(
                 " AND u.file_path NOT LIKE '%/Forms/%' \
                   AND u.file_path NOT LIKE '%Переопределяемый%' \
                   AND u.file_path NOT LIKE '%Overridable%'",
@@ -947,40 +1122,54 @@ fn build_mentions(
         }
     } else {
         let placeholders = vec!["?"; reach_files.len()].join(",");
-        sql.push_str(&format!(" AND u.file_path IN ({})", placeholders));
+        scope.push_str(&format!(" AND u.file_path IN ({})", placeholders));
         binds.extend(reach_files.iter().cloned());
     }
     if !include_manager_module {
-        sql.push_str(" AND u.file_path NOT LIKE '%/Ext/ManagerModule.bsl'");
+        scope.push_str(" AND u.file_path NOT LIKE '%/Ext/ManagerModule.bsl'");
     }
-    // limit — проверенное целое (clamp выше), подстановка литералом безопасна.
-    sql.push_str(&format!(
-        " GROUP BY u.object_ref, f.name, u.file_path \
-          ORDER BY hits DESC, u.object_ref, f.name LIMIT {}",
-        limit + 1
-    ));
+    // Both the examples and coverage come from one grouping of the same usage
+    // rows. Repeating the joins for coverage makes large documents much slower.
+    let sql = format!(
+        "WITH grouped AS MATERIALIZED (
+             SELECT u.object_ref AS register, f.name AS procedure, u.file_path AS file,
+                    COUNT(*) AS hits, MIN(u.line) AS first_line
+             {scope} GROUP BY u.object_ref, f.name, u.file_path
+         ), sample AS (
+             SELECT * FROM grouped ORDER BY hits DESC, register, procedure, file LIMIT ?
+         )
+         SELECT register, procedure, file, hits, first_line, 0 AS coverage FROM sample
+         UNION ALL
+         SELECT register, NULL, NULL, 0, 0, 1 FROM grouped GROUP BY register
+         ORDER BY coverage, hits DESC, register, procedure, file"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(binds), |r| {
-        Ok(MentionRow {
-            register: r.get(0)?,
-            procedure: r.get(1)?,
-            file: r.get(2)?,
-            hits: r.get(3)?,
-            first_line: r.get(4)?,
-        })
-    })?;
+    let mut args: Vec<rusqlite::types::Value> = binds.into_iter().map(Into::into).collect();
+    args.push((limit + 1).into());
+    let mut rows = stmt.query(params_from_iter(args))?;
     let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+    let mut registers = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let register = row.get(0)?;
+        if row.get::<_, bool>(5)? {
+            registers.insert(register);
+        } else {
+            out.push(MentionRow {
+                register,
+                procedure: row.get(1)?,
+                file: row.get(2)?,
+                hits: row.get(3)?,
+                first_line: row.get(4)?,
+            });
+        }
     }
     let truncated = out.len() as i64 > limit;
-    if truncated {
-        out.truncate(limit as usize);
-    }
+    out.truncate(limit as usize);
     Ok(Mentions {
         rows: out,
         truncated,
+        registers,
     })
 }
 
@@ -988,7 +1177,7 @@ fn build_mentions(
 fn registers_without_code(
     declared: &[String],
     writes: &[WriteRow],
-    mentions: &[MentionRow],
+    mentions: &HashSet<String>,
 ) -> Vec<String> {
     let mut touched: HashSet<&str> = HashSet::new();
     for w in writes {
@@ -996,12 +1185,9 @@ fn registers_without_code(
             touched.insert(r.as_str());
         }
     }
-    for m in mentions {
-        touched.insert(m.register.as_str());
-    }
     declared
         .iter()
-        .filter(|r| !touched.contains(r.as_str()))
+        .filter(|r| !touched.contains(r.as_str()) && !mentions.contains(*r))
         .cloned()
         .collect()
 }
@@ -1251,8 +1437,7 @@ mod tests {
         let conn = storage.conn();
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let hit = writes
             .rows
             .iter()
@@ -1288,8 +1473,7 @@ mod tests {
 
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let flags: Vec<(&str, &str, i64)> = writes
             .rows
             .iter()
@@ -1305,7 +1489,7 @@ mod tests {
         assert_eq!(
             flags,
             vec![
-                (REG_BUH, "WRITE = True", 25),
+                (REG_BUH, "Write = True", 25),
                 (REG_ACC_SILENT, "Записывать = Истина", 21),
             ]
         );
@@ -1318,11 +1502,81 @@ mod tests {
         assert_eq!(silent.file, COM_MODULE);
 
         // Без точки входа (эвристика) флаг тоже виден.
-        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms, CAP_WRITES).unwrap();
+        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms).unwrap();
         assert!(all
             .rows
             .iter()
             .any(|r| r.register.as_deref() == Some(REG_ACC_SILENT)));
+    }
+
+    /// Флаг рядом с прямой записью того же регистра в той же процедуре строки
+    /// не даёт: место записи уже названо вызовом. Флаг регистра без вызовов
+    /// остаётся — в любом регистре букв, кириллица в том числе.
+    #[test]
+    fn write_flag_next_to_direct_write_adds_no_row() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        // В `calls` у этой процедуры уже есть `Движения.РегНакопления.Добавить`.
+        conn.execute(
+            "UPDATE functions SET body = ?1 WHERE name = 'СформироватьДвижения'",
+            params![
+                "Процедура СформироватьДвижения()\r\n\
+                 \tДвижения.РегНакопления.Записывать = Истина;\r\n\
+                 \tДВИЖЕНИЯ.РЕГБЕЗКОДА.ЗАПИСЫВАТЬ = ИСТИНА;\r\n\
+                 КонецПроцедуры"
+            ],
+        )
+        .unwrap();
+
+        let files = reach_set(conn);
+        let declared = declared(conn);
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
+        let of_register = |register: &str| -> Vec<(&str, i64)> {
+            writes
+                .rows
+                .iter()
+                .filter(|r| r.register.as_deref() == Some(register))
+                .map(|r| (r.member.as_str(), r.line))
+                .collect()
+        };
+        assert_eq!(of_register(REG_ACC), vec![("Добавить", 25)]);
+        assert_eq!(
+            of_register(REG_ACC_SILENT),
+            vec![("Записывать = Истина", 22)]
+        );
+    }
+
+    /// Пока полнотекст не собран, флаги находятся не все — ответ говорит об этом.
+    #[test]
+    fn pending_fulltext_is_reported_in_warnings() {
+        let warnings_of = |pending: bool| -> Vec<String> {
+            let (_tmp, storage) = fixture();
+            storage.set_fts_build_pending(pending).unwrap();
+            let pool = code_index_core::storage::StoragePool::single(storage);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let out = runtime.block_on(PostingMapTool.execute(
+                json!({ "repo": "default", "object": DOC }),
+                ToolContext {
+                    repo: "default",
+                    root_path: None,
+                    language: Some("bsl"),
+                    storage: &pool,
+                },
+            ));
+            out["result"]["warnings"]
+                .as_array()
+                .expect("warnings — массив")
+                .iter()
+                .filter_map(|w| w.as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(warnings_of(true)
+            .iter()
+            .any(|w| w.as_str() == FTS_PENDING_WARNING));
+        assert!(warnings_of(false).is_empty());
     }
 
     #[test]
@@ -1348,8 +1602,7 @@ mod tests {
         let conn = storage.conn();
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         // Чужой регистр — не состав движений этого документа.
         assert!(!writes
             .rows
@@ -1371,8 +1624,7 @@ mod tests {
         let files = reach_set(conn);
         let declared = declared(conn);
 
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let mgr_write = writes
             .rows
             .iter()
@@ -1398,8 +1650,7 @@ mod tests {
         let conn = storage.conn();
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let whole: Vec<&WriteRow> = writes
             .rows
             .iter()
@@ -1476,8 +1727,7 @@ mod tests {
 
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let hit = writes
             .rows
             .iter()
@@ -1493,7 +1743,7 @@ mod tests {
             "RegisterRecords.Write — запись всего набора"
         );
 
-        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms, CAP_WRITES).unwrap();
+        let all = collect_writes(conn, &declared, WriteScope::AllExceptForms).unwrap();
         assert!(all
             .rows
             .iter()
@@ -1510,10 +1760,113 @@ mod tests {
         let conn = storage.conn();
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         // Форма не достижима от обработчика проведения — её записи в карту не идут.
         assert!(writes.rows.iter().all(|r| r.file != FORM_MODULE));
+    }
+
+    #[test]
+    fn write_pages_preserve_all_rows_across_both_caps() {
+        let rows = || {
+            (0..CAP_WRITES + 5)
+                .map(|line| WriteRow {
+                    register: Some(REG_ACC.to_string()),
+                    member: "Добавить".to_string(),
+                    procedure: "ОбработкаПроведения".to_string(),
+                    file: OBJ_MODULE.to_string(),
+                    line: line as i64,
+                    hits: 1,
+                })
+                .collect()
+        };
+        let response = write_page(
+            DOC,
+            "default",
+            DEFAULT_DEPTH,
+            rows(),
+            0,
+            true,
+            Some(100_000),
+        );
+        assert_eq!(response["result"]["writes"]["count"], CAP_WRITES);
+        assert_eq!(response["result"]["writes"]["next_offset"], CAP_WRITES);
+
+        let mut delivered = Vec::new();
+        let mut offset = 0;
+        loop {
+            let response = write_page(
+                DOC,
+                "default",
+                DEFAULT_DEPTH,
+                rows(),
+                offset,
+                true,
+                Some(4_096),
+            );
+            assert!(response.to_string().len() <= 4_096);
+            let page = &response["result"]["writes"];
+            let items = page["rows"].as_array().unwrap();
+            assert!(!items.is_empty() && items.len() < CAP_WRITES);
+            delivered.extend(items.iter().map(|row| row["line"].as_u64().unwrap()));
+            let Some(next) = page["next_offset"].as_u64() else {
+                assert_eq!(page["has_more"], false);
+                break;
+            };
+            assert_eq!(next as usize, offset + items.len());
+            assert!(response["result"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("max_response_bytes=4096"));
+            offset = next as usize;
+        }
+        assert_eq!(delivered, (0..(CAP_WRITES + 5) as u64).collect::<Vec<_>>());
+        let after_end = write_page(
+            DOC,
+            "default",
+            DEFAULT_DEPTH,
+            rows(),
+            usize::MAX,
+            true,
+            None,
+        );
+        assert_eq!(after_end["result"]["writes"]["count"], 0);
+        assert_eq!(after_end["result"]["writes"]["has_more"], false);
+        let tiny = write_page(DOC, "default", DEFAULT_DEPTH, rows(), 0, true, Some(64));
+        assert!(tiny["result"]["error"].as_str().unwrap().contains("бюджет"));
+    }
+
+    #[test]
+    fn summary_write_cursor_follows_rows_delivered_after_generic_cap() {
+        let rows = (0..CAP_WRITES)
+            .map(|line| {
+                json!({"line": line, "whole_set": false,
+                                                        "file": "x".repeat(220)})
+            })
+            .collect();
+        let payload = json!({"writes": writes_response(rows, 0, CAP_WRITES + 5, true)});
+        let (mut output, capped) = code_index_core::mcp::cap::cap_response(payload, 8_000);
+        assert!(capped);
+        set_write_cursor(&mut output["writes"], 0, CAP_WRITES + 5);
+        let delivered = output["writes"]["rows"].as_array().unwrap().len();
+        assert!(delivered > 0 && delivered < CAP_WRITES);
+        assert_eq!(output["writes"]["next_offset"], delivered);
+        assert_eq!(output["writes"]["count"], delivered);
+        assert_eq!(output["writes"]["total"], CAP_WRITES + 5);
+    }
+
+    #[test]
+    fn mentions_beyond_the_row_limit_still_count_as_code() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        let files = reach_set(conn);
+        let reach: Vec<_> = files.into_iter().collect();
+        let mentions = build_mentions(conn, DOC, &reach, true, false, 1).unwrap();
+        assert!(mentions.truncated);
+        assert_eq!(mentions.rows.len(), 1);
+        assert!(mentions.registers.contains(REG_ACC));
+        assert!(mentions.registers.contains(REG_BUH));
+        let silent = registers_without_code(&declared(conn), &[], &mentions.registers);
+        assert_eq!(silent, [REG_ACC_SILENT]);
     }
 
     #[test]
@@ -1522,11 +1875,10 @@ mod tests {
         let conn = storage.conn();
         let files = reach_set(conn);
         let declared = declared(conn);
-        let writes =
-            collect_writes(conn, &declared, WriteScope::Files(&files), CAP_WRITES).unwrap();
+        let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
         let reach: Vec<String> = files.iter().cloned().collect();
         let mentions = build_mentions(conn, DOC, &reach, true, false, CAP_MENTIONS).unwrap();
-        let silent = registers_without_code(&declared, &writes.rows, &mentions.rows);
+        let silent = registers_without_code(&declared, &writes.rows, &mentions.registers);
         assert_eq!(silent, vec![REG_ACC_SILENT.to_string()]);
     }
 
