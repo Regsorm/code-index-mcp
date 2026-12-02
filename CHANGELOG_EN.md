@@ -7,6 +7,14 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Object tools accept the plural form of a metadata type: `Documents.ЗаказКлиента` and `Документы.ЗаказКлиента` resolve to `Document.ЗаказКлиента`, as `Документ.ЗаказКлиента` already did. The plural form is how `metadata_forms.owner_full_name` and `metadata_modules.object_name` name an object (the dump folder), while links, usages and rights are stored in the singular, so a name taken from one table returned zero in the others. On ERP Управление холдингом 3.3.4.7 `get_register_writers('Documents.ЗаказКлиента')` returned 0 registers instead of 12, `find_references` 0 code usages instead of 1,676, `get_data_links`, `posting_map`, `find_data_path` and the `source` filter of `get_event_subscriptions` came back empty, and `get_object_profile` and `get_object_structure` reported the object as not found. The forms come from the collection manager table and the dump folders, so `CommonModules.X`, `Roles.X` and `РегистрыСведений.X` work too.
+- `get_register_writers`, `find_references` and `get_data_links` return `found` — whether the object is in the metadata list, as `get_object_profile` does. An object that does not exist used to return the same zeros as an object without links. With `found: false` and an empty answer the response also carries `did_you_mean` with similar names and a hint.
+- `bsl_sql` preserves Russian type names inside SQL literals, such as patterns searching source code. Russian prefixes at the start of a literal still normalize for compound names, `LIKE` patterns, and concatenation. `normalized_literals` lists the replacements. Set `normalize_object_literals: false` to use the SQL as written. Values passed through `params` are preserved in both modes.
+- `get_callers` reports platform handlers in EDT modules and common forms, including EDT forms named `Ext`. Same-named procedures in common modules and services retain their previous classification.
+- No reindexing is required for these fixes.
+
 ## [1.19.7] - 2026-12-02
 
 ### Fixed
