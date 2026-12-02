@@ -7,6 +7,14 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `grep_code`, `grep_text`, `read_file` and `git_show_file` skip the initial UTF-8 BOM. The `^` anchor matches the start of the first line.
+- `get_function`, `search_function`, `find_symbol` and `get_file_summary` return `override_type` and `override_target` for extension overrides.
+- `find_symbol` returns file paths for variables and imports. Searches for 1C variables match case variants and honour language and path filters and the multi-repository search limit.
+- `get_role_rights` accepts role names case-insensitively, the `Роль.` prefix and Russian names for child object types.
+- `get_form_handlers` matches owner, form and element names case-insensitively with Unicode normalization. `get_event_subscriptions` does the same for events and handler modules. Responses retain spelling from the index.
+
 ## [1.19.6] - 2026-12-02
 
 ### Fixed

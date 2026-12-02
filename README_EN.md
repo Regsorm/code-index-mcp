@@ -340,6 +340,8 @@ is one JSON line. Build: `cargo build --release -p code-index-copy`; options and
 
 ## MCP Tools
 
+For 1C, `find_symbol` matches variable names case-insensitively and returns file paths for variables and imports. `get_role_rights` accepts a role such as `role="Роль.полныеправа"`. `get_form_handlers` matches the owner, form and element regardless of case or Unicode normalization form. `get_event_subscriptions` does the same for events and handler modules. Responses retain spelling from the index.
+
 | Tool | Description |
 |------|-------------|
 | `search_function` | Full-text search across functions (name, docstring, body) |
