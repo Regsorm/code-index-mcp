@@ -490,6 +490,15 @@ allowed_hosts = ["192.0.2.10:8011", "ci.internal"]
 
 Эти инструменты появляются в `tools/list` **только при наличии BSL-репо** (conditional registration). При смене состава репо в `daemon.toml` сервер шлёт `notifications/tools/list_changed`; на текущей версии Claude Code 2.1.120 уведомление [игнорируется](https://github.com/anthropics/claude-code/issues/13646), workaround — `/mcp Reconnect`.
 
+**Страницы записей в `posting_map`.** Если `writes.has_more` равно `true`, вызовите
+`posting_map` с теми же `repo`, `object` и `depth`, передав `writes.next_offset`
+в аргументе `writes_offset`. Для чтения только записей с начала передайте
+`writes_offset=0`. Каждая страница содержит до 200 строк и принимает
+`max_response_bytes`. `writes.count` показывает доставленные строки,
+`writes.total` — найденные записи. `registers_without_code` учитывает обращения
+за пределами видимых строк. Если `registers_without_code_complete=false`,
+покрытие исходных данных неполное.
+
 **Начиная с v0.8.1** эти BSL-tools работают во **всех** сценариях (в v0.8.0 были не работоспособны — см. CHANGELOG):
 
 * через `bsl-indexer.exe daemon run` — даemon применяет `schema_extensions` и `index_extras` при инициализации каждого BSL-репо (создаёт `metadata_objects` / `metadata_forms` / `event_subscriptions` / `proc_call_graph` и заполняет их из `Configuration.xml`).

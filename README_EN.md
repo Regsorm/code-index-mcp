@@ -487,6 +487,16 @@ When BSL repos are present in `daemon.toml` (`language = "bsl"`), 17 BSL-specifi
 
 These tools appear in `tools/list` **only when at least one BSL repo is configured** (conditional registration). When the repo set changes in `daemon.toml`, the server emits `notifications/tools/list_changed`. On Claude Code 2.1.120 this notification is currently [ignored](https://github.com/anthropics/claude-code/issues/13646); workaround — manual `/mcp Reconnect`.
 
+**Write pages in `posting_map`.** When `writes.has_more` is `true`, call
+`posting_map` with the same `repo`, `object`, and `depth`, passing
+`writes.next_offset` as `writes_offset`. Use `writes_offset=0` to read only
+writes from the start. Each page contains up to 200 rows and accepts
+`max_response_bytes`. `writes.count` is the number of delivered rows and
+`writes.total` is the number of matching writes. `registers_without_code`
+accounts for matches beyond the visible rows. If
+`registers_without_code_complete=false`, coverage of the underlying data is
+incomplete.
+
 **Since v0.8.1**, these BSL-tools work in **all** scenarios (was broken in v0.8.0, see CHANGELOG):
 
 * via `bsl-indexer.exe daemon run` — daemon now applies `schema_extensions` and `index_extras` for each BSL repo on startup (creates `metadata_objects` / `metadata_forms` / `event_subscriptions` / `proc_call_graph` and fills them from `Configuration.xml`).
