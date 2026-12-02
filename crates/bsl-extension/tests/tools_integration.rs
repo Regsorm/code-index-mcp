@@ -19,8 +19,8 @@ use bsl_extension::{
     tools::{
         FindDataPathTool, FindPathBslTool, GetDataLinksTool, GetDcsSchemaTool,
         GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
-        GetObjectStructureTool, GetRegisterWritersTool, PostingMapTool, QueryCallSitesTool,
-        SearchTermsTool,
+        GetObjectStructureTool, GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool,
+        QueryCallSitesTool, SearchTermsTool,
     },
 };
 use code_index_core::extension::{IndexTool, ToolContext};
@@ -1031,6 +1031,242 @@ async fn get_event_subscriptions_filters_by_source() {
     )
     .await;
     assert_eq!(res3["count"].as_u64(), Some(0));
+}
+
+// ── Регистр и русские имена в фильтрах ────────────────────────────────────
+//
+// Имена в 1С регистронезависимы, а сравнение шло побайтно: роль, форма,
+// элемент формы, событие и модуль подписки в другом регистре давали пустой
+// ответ или «not found».
+
+#[tokio::test]
+async fn role_rights_accept_role_in_any_case_and_russian_prefix() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    {
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+             VALUES (?, 'Role.БазовыеПрава', 'Role', 'БазовыеПрава')",
+            params![REPO],
+        )
+        .unwrap();
+        bsl_extension::schema::backfill_metadata_object_keys(conn).unwrap();
+        for object in ["Catalog.Организации", "Catalog.Организации.Attribute.ИНН"]
+        {
+            conn.execute(
+                "INSERT INTO role_rights (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES (?, 'БазовыеПрава', ?, 'Read', ?)",
+                params![REPO, object, object.to_lowercase()],
+            )
+            .unwrap();
+        }
+    }
+    for role in [
+        "БазовыеПрава",
+        "базовыеправа",
+        "Role.БАЗОВЫЕПРАВА",
+        "Роль.БазовыеПрава",
+        "роль.базовыеправа",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "role": role}),
+        )
+        .await;
+        assert_eq!(res["objects_count"].as_u64(), Some(2), "{role}: {res}");
+        // В ответе роль названа так, как записана в конфигурации.
+        assert_eq!(res["role"].as_str(), Some("БазовыеПрава"), "{role}: {res}");
+    }
+    // Подчинённый объект: русский вид и иной регистр имени.
+    for object in [
+        "Catalog.Организации.Attribute.ИНН",
+        "Справочник.Организации.Реквизит.ИНН",
+        "справочник.организации.реквизит.инн",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": object}),
+        )
+        .await;
+        assert_eq!(res["roles_count"].as_u64(), Some(1), "{object}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn form_handlers_ignore_case_of_owner_form_and_element() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    let handlers_json = serde_json::json!([
+        {"event": "ПриОткрытии", "handler": "ПриОткрытии"},
+        {"event": "ПриИзменении", "handler": "ТоварыПриИзменении", "element": "Товары"},
+        {"event": "Выбор", "handler": "ТоварыВыбор", "element": "Товары"}
+    ])
+    .to_string();
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
+                 VALUES (?, 'Documents.РеализацияТоваров', 'ФормаДокумента', ?)",
+                params![REPO, handlers_json],
+            )
+            .unwrap();
+    }
+    for (owner, form) in [
+        ("Document.РеализацияТоваров", "ФормаДокумента"),
+        ("document.реализациятоваров", "ФормаДокумента"),
+        ("Document.РеализацияТоваров", "формадокумента"),
+        ("Документ.РЕАЛИЗАЦИЯТОВАРОВ", "ФОРМАДОКУМЕНТА"),
+    ] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "owner_full_name": owner, "form_name": form}),
+        )
+        .await;
+        assert_eq!(
+            res["handlers_total"].as_u64(),
+            Some(3),
+            "{owner}/{form}: {res}"
+        );
+        // Имена в ответе — из базы: их копируют в следующий вызов.
+        assert_eq!(res["form_name"].as_str(), Some("ФормаДокумента"), "{res}");
+        assert_eq!(
+            res["owner_full_name"].as_str(),
+            Some("Documents.РеализацияТоваров"),
+            "{res}"
+        );
+    }
+    // Все формы объекта — владелец в другом регистре.
+    let res = run_tool(
+        &GetFormHandlersTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "owner_full_name": "document.реализациятоваров"}),
+    )
+    .await;
+    assert_eq!(res["forms_total"].as_u64(), Some(1), "{res}");
+    // Фильтр по элементу формы.
+    for element in ["Товары", "товары", "ТОВАРЫ"] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({
+                "repo": REPO,
+                "owner_full_name": "Document.РеализацияТоваров",
+                "form_name": "ФормаДокумента",
+                "element": element
+            }),
+        )
+        .await;
+        assert_eq!(res["handlers_shown"].as_u64(), Some(2), "{element}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn form_handlers_find_stored_decomposed_names_without_metadata_owner() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let owner = "Documents.Краи\u{306}";
+    let form = "Основнои\u{306}";
+    let handlers = serde_json::json!([{"event": "Выбор", "element": "Краи\u{306}"}]).to_string();
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json)
+             VALUES (?, ?, ?, ?)",
+            params![REPO, owner, form, handlers],
+        )
+        .unwrap();
+    let pool = StoragePool::single(storage);
+    for query in ["Document.КРАЙ", "documents.край", "Документ.Край"] {
+        let response = run_tool(
+            &GetFormHandlersTool,
+            &pool,
+            serde_json::json!({
+                "repo": REPO, "owner_full_name": query, "form_name": "основной", "element": "край"
+            }),
+        )
+        .await;
+        assert_eq!(response["owner_full_name"], owner, "{query}: {response}");
+        assert_eq!(response["form_name"], form, "{query}: {response}");
+        assert_eq!(response["handlers_shown"], 1, "{query}: {response}");
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_find_stored_decomposed_module_name() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let module = "CommonModule.И\u{306}од";
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO event_subscriptions
+             (repo, name, event, handler_module, handler_proc, sources_json)
+             VALUES (?, 'Example', 'ПриЗаписи', ?, 'Handle', '[]')",
+            params![REPO, module],
+        )
+        .unwrap();
+    let pool = StoragePool::single(storage);
+    for query in [module, "CommonModule.Йод", "йод", "и\u{306}од"] {
+        let response = run_tool(
+            &GetEventSubscriptionsTool,
+            &pool,
+            serde_json::json!({"repo": REPO, "handler_module": query, "event": "onwrite"}),
+        )
+        .await;
+        assert_eq!(response["total"], 1, "{query}: {response}");
+        assert_eq!(response["subscriptions"][0]["handler_module"], module);
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filters_ignore_case() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for (name, event, module) in [
+            ("ЗаписьАудита", "ПриЗаписи", "CommonModule.АудитСобытия"),
+            (
+                "ПроверкаОбмена",
+                "ПередЗаписью",
+                "CommonModule.ОбменДанными",
+            ),
+        ] {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions \
+                     (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, ?, ?, 'Обработать', '[]')",
+                    params![REPO, name, event, module],
+                )
+                .unwrap();
+        }
+    }
+    for filter in [
+        serde_json::json!({"event": "ПриЗаписи"}),
+        serde_json::json!({"event": "призаписи"}),
+        serde_json::json!({"event": "OnWrite"}),
+        serde_json::json!({"event": "onwrite"}),
+        serde_json::json!({"handler_module": "АудитСобытия"}),
+        serde_json::json!({"handler_module": "аудитсобытия"}),
+        serde_json::json!({"handler_module": "CommonModule.АудитСобытия"}),
+        serde_json::json!({"handler_module": "commonmodule.АУДИТСОБЫТИЯ"}),
+    ] {
+        let mut args = filter.clone();
+        args["repo"] = serde_json::json!(REPO);
+        let res = run_tool(&GetEventSubscriptionsTool, &storage, args).await;
+        assert_eq!(res["total"].as_u64(), Some(1), "{filter}: {res}");
+        assert_eq!(
+            res["subscriptions"][0]["name"].as_str(),
+            Some("ЗаписьАудита"),
+            "{filter}: {res}"
+        );
+    }
 }
 
 #[tokio::test]

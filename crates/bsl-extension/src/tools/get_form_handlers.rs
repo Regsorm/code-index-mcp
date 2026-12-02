@@ -109,19 +109,15 @@ impl IndexTool for GetFormHandlersTool {
             };
             let conn = storage.conn();
 
-            // В БД owner_full_name хранится в формате папки выгрузки
-            // ('Documents.X', plural). Принимаем оба формата: сначала точный
-            // матч как есть, при промахе — повтор с конвертацией
-            // '<Singular>.<Name>' → '<PluralFolder>.<Name>'.
-            let mut owner_keys: Vec<String> = vec![owner.clone()];
-            if let Some((meta_type, name)) = owner.split_once('.') {
-                if let Some(folder) = crate::tools::meta_type_to_folder(meta_type) {
-                    let candidate = format!("{}.{}", folder, name);
-                    if candidate != owner {
-                        owner_keys.push(candidate);
-                    }
+            let owner = crate::tools::canonical_object_name(conn, &owner);
+            let owner_keys = match form_owner_keys(conn, &owner) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({"error": format!("database error: {e}")}),
+                    );
                 }
-            }
+            };
 
             let Some(form_name) = form_name else {
                 // ── Все формы объекта одним вызовом ───────────────────────────
@@ -147,18 +143,21 @@ impl IndexTool for GetFormHandlersTool {
                 return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
             };
 
-            let mut found: Option<(String, Option<String>)> = None;
+            // Имя формы сравнивается без учёта регистра, в ответ идёт имя из базы.
+            let form_key = crate::tools::name_key(&form_name);
+            let mut found: Option<(String, String, Option<String>)> = None;
             for key in &owner_keys {
                 let row = conn.query_row(
-                    "SELECT handlers_json \
+                    "SELECT form_name, handlers_json \
                      FROM metadata_forms \
-                     WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
-                    params!["default", key, &form_name],
-                    |r| r.get::<_, Option<String>>(0),
+                     WHERE repo = ? AND owner_full_name = ? AND lower(unicode_nfc(form_name)) = ?
+                     ORDER BY (form_name = ?) DESC, form_name LIMIT 1",
+                    params!["default", key, &form_key, &form_name],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                 );
                 match row {
-                    Ok(handlers_json) => {
-                        found = Some((key.clone(), handlers_json));
+                    Ok((stored_name, handlers_json)) => {
+                        found = Some((key.clone(), stored_name, handlers_json));
                         break;
                     }
                     Err(rusqlite::Error::QueryReturnedNoRows) => continue,
@@ -171,7 +170,7 @@ impl IndexTool for GetFormHandlersTool {
             }
 
             let result_value = match found {
-                Some((matched_owner, handlers_json)) => {
+                Some((matched_owner, form_name, handlers_json)) => {
                     let handlers = handlers_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -224,6 +223,42 @@ impl IndexTool for GetFormHandlersTool {
             crate::tools::wrap_with_meta("get_form_handlers", result_value, Vec::new())
         })
     }
+}
+
+/// Файловые формы обычно привязаны к имени папки выгрузки (`Documents.X`).
+/// Если точных ключей нет, резолвим имя из самих форм. Метаданные владельца
+/// могут отсутствовать, а старые индексы сохраняют исходное написание имени.
+fn form_owner_keys(conn: &rusqlite::Connection, owner: &str) -> rusqlite::Result<Vec<String>> {
+    let mut keys = vec![owner.to_string()];
+    if let Some((meta_type, name)) = owner.split_once('.') {
+        if let Some(folder) = crate::tools::meta_type_to_folder(meta_type) {
+            let candidate = format!("{folder}.{name}");
+            if candidate != owner {
+                keys.push(candidate);
+            }
+        }
+    }
+    let mut exact = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM metadata_forms WHERE repo = 'default' AND owner_full_name = ?1)",
+    )?;
+    for key in &keys {
+        if exact.query_row([key], |r| r.get::<_, bool>(0))? {
+            return Ok(keys);
+        }
+    }
+    let mut fallback = conn.prepare_cached(
+        "SELECT owner_full_name FROM metadata_forms
+         WHERE repo = 'default' AND lower(unicode_nfc(owner_full_name)) = ?1
+         ORDER BY owner_full_name LIMIT 1",
+    )?;
+    let mut resolved = Vec::new();
+    for key in keys {
+        let rows = fallback.query_map([crate::tools::name_key(&key)], |r| r.get(0))?;
+        for row in rows {
+            resolved.push(row?);
+        }
+    }
+    Ok(resolved)
 }
 
 /// Ошибка «владельца нет в индексе» с подсказкой про формат имени.
@@ -334,12 +369,18 @@ fn one_form_response(
 ) -> Value {
     let total = len_of(&handlers);
     let handlers = match (element_filter, handlers) {
-        (Some(filter), Value::Array(items)) => Value::Array(
-            items
-                .into_iter()
-                .filter(|h| h.get("element").and_then(|v| v.as_str()).unwrap_or("") == filter)
-                .collect(),
-        ),
+        (Some(filter), Value::Array(items)) => {
+            let filter = crate::tools::name_key(filter);
+            Value::Array(
+                items
+                    .into_iter()
+                    .filter(|h| {
+                        let element = h.get("element").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::tools::name_key(element) == filter
+                    })
+                    .collect(),
+            )
+        }
         (_, other) => other,
     };
     let shown = len_of(&handlers);

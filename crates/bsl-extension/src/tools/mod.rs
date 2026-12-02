@@ -442,6 +442,12 @@ pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> O
     .flatten()
 }
 
+/// Ключ имени 1С, эквивалентный `lower(unicode_nfc(...))` в запросах к индексу.
+pub(crate) fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
+}
+
 /// Имя объекта для запроса: канон из перечня, а если объекта там нет — как
 /// передали. Обёртка над [`resolve_object_name`] для мест, где нужна строка,
 /// а не признак «нашёлся ли объект».
