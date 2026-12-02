@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.7] - 2026-12-02
+
 ### Fixed
 
 - `grep_code`, `grep_text`, `read_file` and `git_show_file` skip the initial UTF-8 BOM. The `^` anchor matches the start of the first line.
