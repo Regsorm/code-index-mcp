@@ -7,6 +7,14 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.6] - 2026-12-02
+
+### Fixed
+
+- `posting_map` suppresses duplicate write flags next to a direct write in the same procedure. When the map cannot fit every write, pass `writes.next_offset` as `writes_offset` to continue. `registers_without_code` accounts for matching writes and mentions beyond the visible rows. The tool reports incomplete coverage while the full-text index is being built.
+- `get_event_subscriptions` preserves `limit` and an explicitly requested `max_response_bytes` in the next-page hint.
+- The page window `offset..offset + limit` taken before splitting by the response budget is a shared `page_window` in `cap.rs`, used by `get_data_links` and `get_event_subscriptions`. Behaviour is unchanged.
+
 ## [1.19.5] - 2026-12-01
 
 ### Fixed
