@@ -2989,6 +2989,28 @@ impl Storage {
         (where_clause, params_dyn)
     }
 
+    /// Есть ли в индексе хотя бы один файл, в том числе текстовый или oversize.
+    pub(crate) fn has_indexed_files(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?)
+    }
+
+    /// Проверка отбора без чтения содержимого и без подсчёта всех совпадений.
+    pub(crate) fn has_files_matching(
+        &self,
+        path_glob: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<bool> {
+        let (clause, params) = Self::files_filter_clause(path_glob, None, language);
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM files {clause})");
+        Ok(self.conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(params.iter().map(Box::as_ref)),
+            |row| row.get(0),
+        )?)
+    }
+
     /// Сколько файлов подходит под те же фильтры, что и `list_files_filtered`,
     /// но без ограничения по числу. Нужен, чтобы выдача могла честно сказать
     /// «показано 500 из N», а не выглядеть полным перечнем каталога (M-12).

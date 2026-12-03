@@ -2422,6 +2422,70 @@ struct ParamDiagnostics {
     search_conflict: Option<serde_json::Value>,
 }
 
+impl ParamDiagnostics {
+    fn allowed_note(&self) -> String {
+        if self.allowed.is_empty() {
+            "Инструмент не принимает параметров.".to_string()
+        } else {
+            format!(
+                "Допустимые ключи этого инструмента: {}.",
+                self.allowed.join(", ")
+            )
+        }
+    }
+
+    fn annotate_argument_error(&self, mut result: CallToolResult) -> CallToolResult {
+        if self.names.is_empty() || result.structured_content.is_some() {
+            return result;
+        }
+        // rmcp преобразует ошибки десериализации в tool result с isError.
+        let [ContentBlock::Text(error)] = result.content.as_mut_slice() else {
+            return result;
+        };
+        let Some(reason) = error
+            .text
+            .strip_prefix("failed to deserialize parameters: ")
+        else {
+            return result;
+        };
+        let missing = reason
+            .strip_prefix("missing field `")
+            .and_then(|field| field.split_once('`'))
+            .map(|(field, _)| field)
+            .filter(|field| self.allowed.iter().any(|key| key == field));
+        let suggestions: BTreeMap<&str, &str> = missing
+            .into_iter()
+            .flat_map(|field| {
+                self.names
+                    .iter()
+                    .filter(move |key| key.split('_').any(|part| part == field))
+                    .map(move |key| (key.as_str(), field))
+            })
+            .collect();
+        let note = format!(
+            "Ключ(и) не распознаны сервером: {}. {}",
+            self.names.join(", "),
+            self.allowed_note(),
+        );
+        let mut message = format!("{}. {}", error.text, note);
+        for (key, field) in &suggestions {
+            message.push_str(&format!(" Используйте `{field}` вместо `{key}`."));
+        }
+        let mut data = serde_json::json!({
+            "error": message,
+            "unknown_params": self.names,
+            "unknown_params_note": note,
+            "allowed_params": self.allowed,
+        });
+        if !suggestions.is_empty() {
+            data["did_you_mean"] = serde_json::json!(suggestions);
+        }
+        error.text = message;
+        result.structured_content = Some(data);
+        result
+    }
+}
+
 /// Показать фактически выбранный ключ полнотекстовых grep до нормализации.
 /// Пустые строки пропускаются; приоритет совпадает с grep_regex_from_params.
 fn grep_search_conflict(
@@ -2483,14 +2547,7 @@ fn annotate_param_diagnostics(
         Ok(v) => v,
         Err(_) => return result,
     };
-    let allowed_note = if unknown.allowed.is_empty() {
-        "Инструмент не принимает параметров.".to_string()
-    } else {
-        format!(
-            "Допустимые ключи этого инструмента: {}.",
-            unknown.allowed.join(", ")
-        )
-    };
+    let allowed_note = unknown.allowed_note();
     let mut payload = serde_json::json!({
         "unknown_params": &unknown.names,
         "unknown_params_note": format!(
@@ -2791,15 +2848,16 @@ impl CodeIndexServer {
         unknown: &ParamDiagnostics,
         multi_budget: Option<usize>,
     ) -> Result<CallToolResult, ErrorData> {
-        let Ok(res) = &result else {
-            return result;
+        let res = match result {
+            Ok(res) if res.is_error.unwrap_or(false) => {
+                return Ok(unknown.annotate_argument_error(res));
+            }
+            Ok(res) => res,
+            Err(error) => return Err(error),
         };
-        if res.is_error.unwrap_or(false) {
-            return result;
-        }
         // Нераспознанные ключи дописываем ДО дедупа и среза `_meta`: ответ на
         // повторный вызов тоже должен их нести.
-        let annotated = annotate_param_diagnostics(res.clone(), unknown);
+        let annotated = annotate_param_diagnostics(res, unknown);
         let mut delivery = None;
         let mut preparation_error = None;
         if let Ok(value) = serde_json::to_value(&annotated) {
@@ -2867,7 +2925,7 @@ impl CodeIndexServer {
             }
         }
         let Ok(s) = serde_json::to_string(&annotated) else {
-            return result;
+            return Ok(annotated);
         };
         // 1. Сессионный дедуп ре-доставки (опустить уже отданные в этой сессии
         //    строки табличного результата). Выключен → проходим без изменений.
@@ -4106,6 +4164,40 @@ mod unknown_params_tests {
 
     fn args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().cloned().expect("объект аргументов")
+    }
+
+    #[test]
+    fn invalid_read_file_arguments_keep_unknown_parameter_diagnostics() {
+        let server = server();
+        let input = serde_json::json!({"repo": "cs", "file_path": "README.md"});
+        let diagnostics = server.param_diagnostics("read_file", Some(&args(input.clone())));
+        let cause = serde_json::from_value::<ReadFileParams>(input).unwrap_err();
+        let message = format!("failed to deserialize parameters: {cause}");
+        let error = CallToolResult::error(vec![ContentBlock::text(&message)]);
+        let result = server
+            .finish(&None, "read_file", Ok(error.clone()), &diagnostics)
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.starts_with(&message));
+        assert!(text.contains("Используйте `path` вместо `file_path`"));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["unknown_params"], serde_json::json!(["file_path"]));
+        assert_eq!(data["did_you_mean"]["file_path"], "path");
+        assert!(data["allowed_params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "path"));
+        let control = server
+            .finish(
+                &None,
+                "read_file",
+                Ok(error.clone()),
+                &ParamDiagnostics::default(),
+            )
+            .unwrap();
+        assert_eq!(control, error);
     }
 
     #[test]

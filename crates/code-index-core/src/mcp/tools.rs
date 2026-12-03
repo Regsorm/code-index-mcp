@@ -2712,6 +2712,20 @@ pub(crate) fn map_response_payload(
     response
 }
 
+const HINT_EMPTY_INDEX: &str = "В индексе этого репозитория 0 файлов.";
+
+fn index_empty(storage: &crate::storage::Storage) -> Option<bool> {
+    storage.has_indexed_files().ok().map(|has_files| !has_files)
+}
+
+fn list_files_empty_hint(storage: &crate::storage::Storage) -> &'static str {
+    if index_empty(storage) == Some(true) {
+        HINT_EMPTY_INDEX
+    } else {
+        HINT_LIST_FILES_EMPTY
+    }
+}
+
 /// Статистика по одному репо: читает локальный SQLite. Для remote — паника
 /// (диспатчер не должен сюда попадать). get_stats остаётся диагностическим:
 /// возвращает данные даже если папка не Ready.
@@ -2733,6 +2747,7 @@ async fn local_stats(alias: &str, entry: &RepoEntry) -> serde_json::Value {
             stats.indexing_status = None;
             serde_json::json!({
                 "repo": alias,
+                "empty": stats.total_files == 0,
                 "db": stats,
                 "data_version": data_version_block(storage.data_version_status(), Some(root)),
                 "path": root.display().to_string(),
@@ -2975,13 +2990,18 @@ pub async fn grep_body(
     // того, что выборка упёрлась в limit.
     let ctx = context_lines.unwrap_or(0);
     let want = limit.unwrap_or(30);
+    // Проверяем отбор до чтения тел. Для пустого отбора LIMIT 0 оставляет
+    // обычную валидацию pattern/regex и избавляет от прохода по телам.
+    let no_files_selected =
+        grep_body_selects_no_files(&storage, path_glob.as_deref(), language.as_deref());
+    let scan_limit = if no_files_selected { 0 } else { want };
     let result = if path_glob.is_some() || ctx > 0 {
         storage.grep_body_with_options(crate::storage::GrepBodyOptions {
             pattern: pattern.as_deref(),
             regex_pattern: regex.as_deref(),
             language: language.as_deref(),
             path_glob: path_glob.as_deref(),
-            limit: want,
+            limit: scan_limit,
             context_lines: ctx,
             max_total_bytes: GREP_TOTAL_BYTES_CAP,
         })
@@ -2995,7 +3015,7 @@ pub async fn grep_body(
                 // совпадений действительно больше и обрезка честная. Раньше признак
                 // выводился из `len >= want` и срабатывал ложно, когда находок
                 // оказалось ровно столько, сколько запросили.
-                want.saturating_add(1),
+                scan_limit.saturating_add(usize::from(!no_files_selected)),
             )
             .map(|mut r| {
                 let truncated = r.len() > want;
@@ -3030,14 +3050,42 @@ pub async fn grep_body(
                 })
                 .flatten();
             let hint = if shown == 0 {
-                Some(grep_body_empty_hint(entry.language.as_deref()))
+                Some(grep_body_no_matches_hint(
+                    &storage,
+                    entry.language.as_deref(),
+                    no_files_selected,
+                ))
             } else {
-                declarative.as_deref()
+                declarative
             };
-            wrap_with_meta_hint(&storage, &payload, deps, hint)
+            wrap_with_meta_hint(&storage, &payload, deps, hint.as_deref())
         }
         Err(e) => format!("{{\"error\": \"grep_body: {}\"}}", e),
     }
+}
+
+fn grep_body_selects_no_files(
+    storage: &crate::storage::Storage,
+    path_glob: Option<&str>,
+    language: Option<&str>,
+) -> bool {
+    (path_glob.is_some() || language.is_some())
+        && matches!(storage.has_files_matching(path_glob, language), Ok(false))
+}
+
+fn grep_body_no_matches_hint(
+    storage: &crate::storage::Storage,
+    repo_language: Option<&str>,
+    no_files_selected: bool,
+) -> String {
+    if index_empty(storage) == Some(true) {
+        return HINT_EMPTY_INDEX.to_owned();
+    }
+    let mut hint = grep_body_empty_hint(repo_language).to_owned();
+    if no_files_selected {
+        hint = format!("{} {hint}", filter_hint("в индексе"));
+    }
+    hint
 }
 
 // ── Phase 1 tool-handlers ───────────────────────────────────────────────────
@@ -3108,7 +3156,7 @@ fn list_files_with(
                     "search_usage": result.usage.to_json(),
                 });
                 if result.complete && result.files.is_empty() {
-                    extra["hint"] = serde_json::json!(HINT_LIST_FILES_EMPTY);
+                    extra["hint"] = serde_json::json!(list_files_empty_hint(storage));
                 }
                 let listed = compact_listed_files(&result.files);
                 let extra = collect_derived_annotations_any(storage, deps.clone())
@@ -3168,7 +3216,7 @@ fn list_files_with(
                     })
                 })
             } else if r.is_empty() {
-                Some(serde_json::json!({ "hint": HINT_LIST_FILES_EMPTY }))
+                Some(serde_json::json!({ "hint": list_files_empty_hint(storage) }))
             } else {
                 None
             };
@@ -3238,14 +3286,18 @@ fn grep_path_hint(
     if glob.is_none() || usage.files != 0 || !usage.complete() {
         return;
     }
-    let message = format!(
-        "Фильтры path_glob/language не отобрали файлов категории {category}. \
-         Пути считаются от корня индекса. Проверьте их через list_files и используйте * или ** как wildcard; % обозначает буквальный знак."
-    );
+    let message = filter_hint(&format!("категории {category}"));
     *hint = Some(match hint.take() {
         Some(hint) => format!("{message} {hint}"),
         None => message,
     });
+}
+
+fn filter_hint(scope: &str) -> String {
+    format!(
+        "Фильтры path_glob/language не отобрали файлов {scope}. \
+         Пути считаются от корня индекса. Проверьте их через list_files и используйте * или ** как wildcard; % обозначает буквальный знак."
+    )
 }
 
 pub async fn grep_text(
@@ -3302,7 +3354,10 @@ pub async fn grep_text(
                 None
             };
             let mut other = None;
-            if shown == 0 {
+            let empty = shown == 0 && usage.files == 0 && index_empty(&storage) == Some(true);
+            if empty {
+                hint = Some(HINT_EMPTY_INDEX.to_owned());
+            } else if shown == 0 {
                 // #31: ноль в text-категории не значит ноль в индексе — один
                 // ограниченный проход по code-файлам тем же шаблоном.
                 if let Some(probe) = probe_other_category(
@@ -3320,7 +3375,9 @@ pub async fn grep_text(
                     other = Some(probe);
                 }
             }
-            grep_path_hint(&mut hint, path_glob.as_deref(), "text", &usage);
+            if !empty {
+                grep_path_hint(&mut hint, path_glob.as_deref(), "text", &usage);
+            }
             let mut extra = serde_json::Map::new();
             if let Some(h) = hint {
                 extra.insert("hint".to_string(), serde_json::json!(h));
@@ -3501,7 +3558,10 @@ pub async fn grep_code(
             };
             let mut hint = hint;
             let mut other = None;
-            if shown == 0 {
+            let empty = shown == 0 && usage.files == 0 && index_empty(&storage) == Some(true);
+            if empty {
+                hint = Some(HINT_EMPTY_INDEX.to_owned());
+            } else if shown == 0 {
                 // #31: ноль в code-категории не значит ноль в индексе — один
                 // ограниченный проход по text-файлам тем же шаблоном.
                 if let Some(probe) = probe_other_category(
@@ -3519,7 +3579,9 @@ pub async fn grep_code(
                     other = Some(probe);
                 }
             }
-            grep_path_hint(&mut hint, path_glob.as_deref(), "code", &usage);
+            if !empty {
+                grep_path_hint(&mut hint, path_glob.as_deref(), "code", &usage);
+            }
             let mut extra = serde_json::Map::new();
             if let Some(h) = hint {
                 extra.insert("hint".to_string(), serde_json::json!(h));
@@ -3795,6 +3857,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         let daemon = client::health().await.ok();
         let repos = server.repos.load_full();
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut empty_repos = 0;
         for entry in repos.values() {
             let status = match (&daemon, entry.root_path.as_deref()) {
                 (_, None) => "remote".into(),
@@ -3806,6 +3869,15 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
                             &row.path
                         });
                     let status = path.map_or(PathStatus::NotStarted, |row| row.status);
+                    if status == PathStatus::Ready {
+                        let empty = entry
+                            .storage_pool()
+                            .get()
+                            .await
+                            .ok()
+                            .and_then(|storage| index_empty(&storage));
+                        empty_repos += usize::from(empty == Some(true));
+                    }
                     serde_json::to_value(status)
                         .ok()
                         .and_then(|value| value.as_str().map(str::to_owned))
@@ -3817,7 +3889,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         return to_json(&serde_json::json!({
             "mcp": {"status": "ok", "version": env!("CARGO_PKG_VERSION")},
             "daemon": {"status": if daemon.is_some() { "online" } else { "offline" }},
-            "repos_summary": {"total": repos.len(), "by_status": counts},
+            "repos_summary": {"total": repos.len(), "by_status": counts, "empty": empty_repos},
         }));
     }
     let daemon_info = client::runtime_info();
@@ -3855,20 +3927,17 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         };
         // Соединение может не выдаться (пул закрыт, БД недоступна) — тогда поле
         // опускается: сводка живости важна целиком, и номер версии её не ломает.
-        let data_version = match entry.storage_pool().get().await {
-            Ok(storage) => Some(data_version_block(
-                storage.data_version_status(),
-                Some(root),
-            )),
-            Err(_) => None,
-        };
         let mut repo_obj = serde_json::json!({
             "repo": alias,
             "root_path": root.display().to_string(),
             "path_status": path_status,
         });
-        if let Some(dv) = data_version {
-            repo_obj["data_version"] = dv;
+        if let Ok(storage) = entry.storage_pool().get().await {
+            repo_obj["data_version"] =
+                data_version_block(storage.data_version_status(), Some(root));
+            if let Some(empty) = index_empty(&storage) {
+                repo_obj["empty"] = serde_json::json!(empty);
+            }
         }
         repos.push(repo_obj);
     }
@@ -4879,6 +4948,8 @@ mod tests {
         drop(storage);
         let value = local_stats("test", &entry).await;
         assert_eq!(value["data_version"]["stale"], serde_json::json!(false));
+        assert_eq!(value["db"]["total_files"], 0);
+        assert_eq!(value["empty"], true);
     }
 
     /// Репозиторий 1С с одной переменной на файл: `(путь, язык файла, имя)`.
@@ -4916,6 +4987,33 @@ mod tests {
             language: Some("bsl".to_string()),
             processor: None,
             git_config: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn search_hints_distinguish_empty_index_from_empty_results() {
+        let empty = variables_repo(&[]);
+        let empty = empty.storage_pool().get().await.unwrap();
+        let full = variables_repo(&[("src/Module.bsl", "bsl", "Control")]);
+        let full = full.storage_pool().get().await.unwrap();
+        let glob = "**/missing/**";
+        assert_eq!(listed_value(&empty, glob, 3)["hint"], HINT_EMPTY_INDEX);
+        assert_eq!(listed_value(&full, glob, 3)["hint"], HINT_LIST_FILES_EMPTY);
+        assert!(grep_body_selects_no_files(&empty, Some(glob), None));
+        assert_eq!(
+            grep_body_no_matches_hint(&empty, Some("bsl"), true),
+            HINT_EMPTY_INDEX
+        );
+
+        for (glob, language, selected) in [
+            (Some("**/missing/**"), None, false),
+            (None, Some("rust"), false),
+            (Some("**/*.bsl"), Some("bsl"), true),
+        ] {
+            let no_files_selected = grep_body_selects_no_files(&full, glob, language);
+            assert_eq!(no_files_selected, !selected);
+            let hint = grep_body_no_matches_hint(&full, Some("bsl"), no_files_selected);
+            assert_eq!(hint.starts_with("Фильтры path_glob/language"), !selected);
         }
     }
 
