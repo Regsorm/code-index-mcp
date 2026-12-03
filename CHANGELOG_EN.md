@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.9] - 2026-12-03
+
+### Fixed
+
+- An index with zero files could be `ready` while a search showed the usual filter-miss hint. `get_stats` and full `health` now report `empty`. `health(brief=true)` counts empty, ready local indexes. `grep_code`, `grep_text`, `grep_body`, and `list_files` report when the index contains zero files (#63).
+- A parameter parsing error hid the unknown key. MCP now lists unknown and accepted keys and suggests `path` for `read_file` calls with `file_path`. `grep_body` explains when path or language filters select no files and skips reading bodies. For a path that does not exist, the Windows median/P95 was 157/177 ms versus 193/212 ms on v1.19.8, with 11 uncached calls per version (#64).
+
 ## [1.19.8] - 2026-12-02
 
 ### Fixed
