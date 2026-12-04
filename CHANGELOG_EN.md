@@ -7,6 +7,16 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.10] - 2026-12-04
+
+### Fixed
+
+- Symbol and text searches, file and 1C object lookups, rights, and event subscriptions explain empty responses when the index contains zero files. `search_terms` suggests rebuilding a missing term index only when files are present (#63).
+- The call graph resolves calls to a common module made through a variable, `Модуль = ОбщегоНазначения.ОбщийМодуль("Имя"); Модуль.Метод()` (also `CommonModule`), when every assignment in the procedure yields the same module and the variable is not reassigned; such a call used to be dropped, so `get_callers` showed no callers from optional SSL subsystems. On ERP Управление холдингом 3.3.4.7 16,007 calls now resolve (`get_callers('РазделыДляОбъекта')` returns 52 instead of 0), on a configuration based on 1C:ERP WE ENG 2,812 (`get_callers('SectionsForObject')` returns 22 instead of 0). The daemon also recomputes such an address in other files when an edit to a common module changes it: a method gains or loses `Export`, or the factory function or the global variables of the application module change. Reindexing is required (`index --force`).
+- `code-index-copy` no longer inherits git variables that point at another repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and related ones). `git rebase -x` and git hooks pass them to child processes: the tool created the branch and the worktree in the other repository or overwrote its index.
+- The tests of `code-index-core` and `code-index-copy` set up their temporary repositories without these variables. Run through `git rebase -x` from a linked worktree, they wrote `core.bare = true`, an author and commits into the repository they were started from.
+- A single helper, `git_tools::git_command`, removes the variables for serve, `code-index-copy` and the `git_tools` tests. The list follows `git rev-parse --local-env-vars`: serve now also removes `GIT_CONFIG`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_IMPLICIT_WORK_TREE` and `GIT_REPLACE_REF_BASE`. `GIT_NO_REPLACE_OBJECTS` (turns replace refs off) and configuration variables (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) are still inherited.
+
 ## [1.19.9] - 2026-12-03
 
 ### Fixed
