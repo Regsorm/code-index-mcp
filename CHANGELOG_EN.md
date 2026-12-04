@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The call graph resolves calls to a common module made through a variable, `Модуль = ОбщегоНазначения.ОбщийМодуль("Имя"); Модуль.Метод()` (also `CommonModule`), when every assignment in the procedure yields the same module and the variable is not reassigned; such a call used to be dropped, so `get_callers` showed no callers from optional SSL subsystems. On ERP Управление холдингом 3.3.4.7 16,007 calls now resolve (`get_callers('РазделыДляОбъекта')` returns 52 instead of 0), on a configuration based on 1C:ERP WE ENG 2,812 (`get_callers('SectionsForObject')` returns 22 instead of 0). The daemon also recomputes such an address in other files when an edit to a common module changes it: a method gains or loses `Export`, or the factory function or the global variables of the application module change. Reindexing is required (`index --force`).
+
 ## [1.19.9] - 2026-12-03
 
 ### Fixed

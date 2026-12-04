@@ -50,10 +50,9 @@
 //     `ШрифтыСтиля.X`) и ссылка `style:X` в XML: `object_ref = "StyleItem.X"`.
 //   * `common_module_via_literal` — строковый доступ к общему модулю
 //     `ОбщийМодуль("Имя")` (EN: `CommonModule("Имя")`): `object_ref =
-//     "CommonModule.<Имя>"`. Это обращение к САМОМУ объекту `CommonModule`
-//     (в отличие от канала графа, который видит только вызовы
-//     `Модуль.Метод()`); цель задана строкой, поэтому без разбора литерала
-//     ссылки в графе нет.
+//     "CommonModule.<Имя>"`. Это обращение к САМОМУ объекту `CommonModule`;
+//     вызов его метода через переменную (`М = ОбщийМодуль("Имя"); М.Метод()`)
+//     адресует граф вызовов (`index_extras/module_variables.rs`).
 //
 // Что НЕ ловит (осознанно): доступ через локальные переменные
 // (`Док = Документы.X; Док.Товары`) — нужен type inference, вне охвата.
@@ -61,7 +60,8 @@
 // нелитеральный аргумент (переменная/склейка/второй аргумент), `template_call_multiline` (вызов с
 // переносом строки до литерала), `common_module_via_qualified_or_expression`
 // (`ОбщийМодуль(Выражение)` и метод-форма `ОбщегоНазначения.ОбщийМодуль("X")`),
-// `common_module_calls_via_*`.
+// `common_module_calls_via_*` (вызов метода через переменную адресует граф
+// вызовов, см. `common_module_via_literal`).
 //
 // Русские формы множественного числа/типов нерегулярны (РегистрСведений →
 // РегистрыСведений, Обработка → Обработки) — задаются явной таблицей, не правилом.
@@ -600,7 +600,7 @@ fn en_reftype_map() -> &'static HashMap<String, &'static str> {
     })
 }
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -608,7 +608,7 @@ fn is_word(c: char) -> bool {
 /// кавычки-открытия. По нему `template_calls` связывает вызов с содержимым
 /// литерала (сам литерал вырезан из `code`). Управляющий символ не бывает
 /// частью реального BSL-кода, поэтому слова/пары `dotted_pairs` он не ломает.
-const STRING_MARKER: char = '\u{0}';
+pub(crate) const STRING_MARKER: char = '\u{0}';
 
 /// Разделить строку кода на «реальный код» (без строк/комментариев) и список
 /// фрагментов строковых литералов. Порт `_scan_module` (по одной строке).
@@ -616,7 +616,7 @@ const STRING_MARKER: char = '\u{0}';
 /// Возвращает `(code, strings, in_string_after)`. Каждому литералу в `code`
 /// отвечает маркер [`STRING_MARKER`] в порядке появления (нумерация маркеров
 /// совпадает с нумерацией `strings`), — это позволяет искать `Вызов("литерал")`.
-fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>, bool) {
+pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>, bool) {
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
     let mut i = 0usize;

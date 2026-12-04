@@ -597,6 +597,7 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
     // Общий с инкрементом хелпер: run_incremental_extras зовёт его же ОДИН раз
     // после пофайловой вставки рёбер батча → идентичность full↔incremental.
     resolve_and_prune_direct_edges(conn, EdgeScope::All, "tmp_pcg_direct")?;
+    rebuild_module_variable_index(conn)?;
 
     // Выжившие рёбра — в основную таблицу. Порядок вставки задан ключом
     // уникальности: строки ложатся в его дерево по возрастанию, а не вразнобой,
@@ -695,6 +696,14 @@ pub(crate) fn resolve_and_prune_direct_edges(
         "резолв: адреса через менеджеры — {} мс",
         t.elapsed().as_millis()
     );
+    // Переменная с общим модулем — до правила (д): иначе вызов через неё из
+    // модуля формы привязался бы к одноимённому методу модуля объекта.
+    let t = std::time::Instant::now();
+    resolve_callee_keys_by_module_variable(conn, scope, edges)?;
+    tracing::debug!(
+        "резолв: вызовы общих модулей через переменную — {} мс",
+        t.elapsed().as_millis()
+    );
     let t = std::time::Instant::now();
     resolve_callee_keys_by_form_owner(conn, scope, edges)?;
     tracing::debug!(
@@ -738,7 +747,8 @@ pub(crate) enum EdgeScope {
     /// Весь граф репозитория (полный пересбор).
     All,
     /// Только файлы пакета — их пути лежат во временной таблице
-    /// `tmp_pcg_scope`, которую готовит [`create_batch_scope`].
+    /// `tmp_pcg_scope`, которую готовит [`create_batch_scope`], — и процедуры
+    /// других файлов, которые добавляет [`extend_batch_scope`].
     Batch,
 }
 
@@ -749,7 +759,7 @@ impl EdgeScope {
     /// пути из него: `substr(...)` от индексированного столбца индексом не
     /// пользуется, и просмотр шёл бы по всему графу — ровно то, от чего мы тут
     /// уходим (замер: 6,3 с на пакете из трёх файлов).
-    fn clause(self) -> &'static str {
+    pub(crate) fn clause(self) -> &'static str {
         match self {
             EdgeScope::All => "",
             EdgeScope::Batch => " AND caller_proc_key IN (SELECT key FROM tmp_pcg_keys)",
@@ -781,6 +791,47 @@ pub(crate) fn create_batch_scope(conn: &rusqlite::Connection, paths: &[String]) 
          WHERE repo = ?1 AND source_file IN (SELECT path FROM tmp_pcg_scope)",
         params![REPO_DEFAULT],
     )?;
+    Ok(())
+}
+
+/// Рёбра процедур `(путь, имя)` заново из `direct_edge_files`, с пустым адресом
+/// и вместе с теми, что убрал отсев, — как [`update_call_graph_direct_for_file`]
+/// для файла, но только для этих процедур. Транзакцией не управляет.
+pub(crate) fn reset_direct_edges_of_callers(
+    conn: &rusqlite::Connection,
+    callers: &[(String, String)],
+) -> Result<()> {
+    let mut del = conn.prepare(
+        "DELETE FROM proc_call_graph \
+         WHERE repo = ?1 AND caller_proc_key = ?2 AND call_type IN ('direct', 'platform')",
+    )?;
+    let mut ins = conn.prepare(
+        "INSERT OR IGNORE INTO proc_call_graph \
+         (repo, caller_proc_key, callee_proc_name, call_type) \
+         SELECT ?1, ?2, callee, 'direct' FROM direct_edge_files \
+         WHERE repo = ?1 AND source_file = ?3 AND caller = ?4",
+    )?;
+    for (file, caller) in callers {
+        let key = format!("{file}::{caller}");
+        del.execute(params![REPO_DEFAULT, key])?;
+        ins.execute(params![REPO_DEFAULT, key, file, caller])?;
+    }
+    Ok(())
+}
+
+/// Добавить к области пакета процедуры `(путь, имя)` из других файлов: их
+/// ключи — к рёбрам области, пути — к файлам области (по ним правило (д) ищет
+/// модуль объекта формы). Прочие процедуры этих файлов в область не входят.
+pub(crate) fn extend_batch_scope(
+    conn: &rusqlite::Connection,
+    callers: &[(String, String)],
+) -> Result<()> {
+    let mut path = conn.prepare("INSERT OR IGNORE INTO tmp_pcg_scope(path) VALUES (?1)")?;
+    let mut key = conn.prepare("INSERT OR IGNORE INTO tmp_pcg_keys(key) VALUES (?1)")?;
+    for (file, caller) in callers {
+        path.execute(params![file])?;
+        key.execute(params![format!("{file}::{caller}")])?;
+    }
     Ok(())
 }
 
@@ -1666,7 +1717,7 @@ pub(crate) fn form_owner_object_module_candidates(path: &str) -> Vec<String> {
 /// через переменную `Модуль<Имя>` (`Module<Имя>`), если общий модуль `<Имя>` существует. Замер на
 /// бухгалтерии (выгрузки EDT и Конфигуратора): из 2830 связей правила оба
 /// исключения убирают 60 ложных, верных — ни одной.
-/// Правило идёт после (в) и (г), до отсева. Транзакцией не управляет.
+/// Правило идёт после (в), (г) и (е), до отсева. Транзакцией не управляет.
 pub(crate) fn resolve_callee_keys_by_form_owner(
     conn: &rusqlite::Connection,
     scope: EdgeScope,

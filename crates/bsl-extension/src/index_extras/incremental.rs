@@ -441,6 +441,26 @@ fn is_config_template_content(path: &Path) -> bool {
         == Some("Templates")
 }
 
+/// Процедуры других файлов, адреса вызовов через переменную в которых зависят
+/// от файлов пакета ([`module_variable_dependents`]): их рёбра собираются
+/// заново, вместе с теми, что убрал отсев, и добавляются к области
+/// ([`extend_batch_scope`]), чтобы перерешиться с пакетом, как при полном
+/// пересборе. Идёт в транзакции резолва — клиент не видит рёбер до отсева.
+fn module_variable_dependents_reset(conn: &rusqlite::Connection, batch: &[String]) -> Result<()> {
+    let t = std::time::Instant::now();
+    let dependents = module_variable_dependents(conn, batch)?;
+    let found = t.elapsed();
+    reset_direct_edges_of_callers(conn, &dependents)?;
+    extend_batch_scope(conn, &dependents)?;
+    tracing::debug!(
+        "вызовы через переменную: зависимых процедур {} — поиск {} мс, рёбра {} мс",
+        dependents.len(),
+        found.as_millis(),
+        (t.elapsed() - found).as_millis()
+    );
+    Ok(())
+}
+
 /// Инкрементально обновить extras для файлов одного watcher-батча.
 ///
 /// Маршрутизация по типу файла:
@@ -808,13 +828,15 @@ pub fn run_incremental_extras(
             rebuild_exported_procs(conn)?;
             conn.execute("COMMIT", [])?;
         }
-        // Область — только файлы пакета: рёбра, которые не удалось адресовать
+        // Область — файлы пакета и процедуры, адрес которых от них зависит
+        // (правило (е), `module_variable_dependents_reset`): рёбра, которые не удалось адресовать
         // однозначно, остаются с пустым адресом навсегда, и проход «по всем
         // неадресованным» каждый раз перебирал бы весь граф заново.
         let scope_paths: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
         create_batch_scope(conn, &scope_paths)?;
         let _ = conn.execute("ROLLBACK", []);
         conn.execute("BEGIN", [])?;
+        module_variable_dependents_reset(conn, &scope_paths)?;
         resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
         conn.execute("COMMIT", [])?;
         drop_batch_scope(conn)?;
@@ -1819,7 +1841,14 @@ pub(crate) fn run_incremental_extras_edt(
         }
     }
 
-    if !bsl_changed.is_empty() {
+    // Удалённый общий модуль меняет адреса вызывающих в других файлах.
+    let bsl_batch: Vec<String> = bsl_changed
+        .iter()
+        .chain(bsl_deleted.iter())
+        .map(|p| rel_path(repo_root, p))
+        .collect();
+    let scope_paths: Vec<String> = bsl_changed.iter().map(|p| rel_path(repo_root, p)).collect();
+    if !bsl_batch.is_empty() {
         // База, проиндексированная прежней версией, справочника не имеет — без
         // него резолв ниже отработает вхолостую, не проставив ни одного адреса.
         if exported_procs_empty(conn) {
@@ -1832,10 +1861,10 @@ pub(crate) fn run_incremental_extras_edt(
         // Область резолва — файлы пакета, как и в ветке формата Конфигуратора.
         // Без временных таблиц области запрос падал на `tmp_pcg_keys`, и слой
         // extras оставался несобранным до перезапуска демона (issue #8).
-        let scope_paths: Vec<String> = bsl_changed.iter().map(|p| rel_path(repo_root, p)).collect();
         create_batch_scope(conn, &scope_paths)?;
         let _ = conn.execute("ROLLBACK", []);
         conn.execute("BEGIN", [])?;
+        module_variable_dependents_reset(conn, &bsl_batch)?;
         resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
         conn.execute("COMMIT", [])?;
         drop_batch_scope(conn)?;
