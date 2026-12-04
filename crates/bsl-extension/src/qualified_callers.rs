@@ -6,8 +6,9 @@
 //! поэтому точный поиск по голому имени такие вызовы не находит. Здесь мы
 //! добираем их двумя источниками: точными написаниями по месту объявления имени
 //! (`exported_procs`) и рёбрами графа, привязанными к объявлениям имени (сюда
-//! попадают вызовы через переменную из формы, привязанные к модулю своего
-//! объекта — правило (д) в `index_extras::call_graph`).
+//! попадают вызовы через переменную: из формы, привязанные к модулю своего
+//! объекта, — правило (д) в `index_extras::call_graph`, и через переменную с
+//! общим модулем — правило (е) в `index_extras::module_variables`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -90,7 +91,8 @@ fn collect(
 
     // ── 2. Рёбра графа, привязанные к объявлениям этого имени ─────────────
     // Сюда попадают вызовы через переменную (`Объект.Метод`), которым адрес
-    // проставило правило привязки к модулю объекта формы.
+    // проставило правило привязки к модулю объекта формы (д) или к общему
+    // модулю из присваивания `Переменная = ОбщийМодуль("Имя")` (е).
     let edges: Vec<(String, String)> = {
         let mut st = conn.prepare(
             "SELECT caller_proc_key, callee_proc_name FROM proc_call_graph \
@@ -106,6 +108,16 @@ fn collect(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
+    // Строки `calls` читаются одним запросом на написание вызова и
+    // раскладываются по (путь, вызывающая): у шаблона БСП одно написание дают
+    // тысячи процедур, и запрос на каждое ребро был квадратичным. Порядок тот
+    // же: рёбра по очереди, у ребра — строки по возрастанию `id`.
+    let mut st = conn.prepare(
+        "SELECT c.id, c.file_id, c.caller, c.callee, c.line, f.path \
+         FROM calls c JOIN files f ON f.id = c.file_id WHERE c.callee = ?1 ORDER BY c.id",
+    )?;
+    let mut by_spelling: HashMap<String, HashMap<(String, String), Vec<CallRecord>>> =
+        HashMap::new();
     for (caller_key, callee_name) in &edges {
         // Вызовы, уже взятые точным написанием, повторно не берём.
         if spellings.contains(callee_name) {
@@ -116,17 +128,24 @@ fn collect(
             Some(v) => v,
             None => continue,
         };
-        let mut st = conn.prepare(
-            "SELECT c.id, c.file_id, c.caller, c.callee, c.line \
-             FROM calls c JOIN files f ON f.id = c.file_id \
-             WHERE c.callee = ?1 AND c.caller = ?2 AND f.path = ?3",
-        )?;
-        let rows = st
-            .query_map(params![callee_name, caller, path], read_call)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for c in rows {
+        if !by_spelling.contains_key(callee_name) {
+            let mut grouped: HashMap<(String, String), Vec<CallRecord>> = HashMap::new();
+            let mut rows = st.query(params![callee_name])?;
+            while let Some(r) = rows.next()? {
+                let c = read_call(r)?;
+                grouped
+                    .entry((r.get(5)?, c.caller.clone()))
+                    .or_default()
+                    .push(c);
+            }
+            by_spelling.insert(callee_name.clone(), grouped);
+        }
+        let rows = by_spelling
+            .get(callee_name)
+            .and_then(|g| g.get(&(path.to_string(), caller.to_string())));
+        for c in rows.into_iter().flatten() {
             if c.id.is_none_or(|id| seen.insert(id)) {
-                out.push(c);
+                out.push(c.clone());
             }
         }
     }

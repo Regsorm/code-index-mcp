@@ -517,6 +517,34 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     // Прежние рёбра файла + per-file DELETE при обновлении/удалении файла.
     "CREATE INDEX IF NOT EXISTS idx_def_source ON direct_edge_files(repo, source_file);",
 
+    // ── module_variable_users / module_variable_state ─────────────────────
+    // Правило (е): вызовы фабрики `Квалификатор.ОбщийМодуль("Имя")` по
+    // процедурам (ключи квалификатора, литерала-аргумента и переменной, в которую
+    // кладётся результат; `*` — не разобрано) и то, от чего адрес зависит
+    // вне файла вызывающего: модули-фабрики и глобальные переменные. По ним
+    // пакет находит процедуры других файлов, адрес которых изменила правка
+    // общего модуля, без чтения их тел. Заполняются при полном построении,
+    // пакет обновляет строки своих файлов.
+    "
+    CREATE TABLE IF NOT EXISTS module_variable_users (
+        repo TEXT NOT NULL,
+        file TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        qualifier TEXT NOT NULL,
+        literal TEXT NOT NULL,
+        variable TEXT NOT NULL,
+        UNIQUE(repo, file, caller, qualifier, literal, variable)
+    );
+    ",
+    "
+    CREATE TABLE IF NOT EXISTS module_variable_state (
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        PRIMARY KEY (repo, kind, key)
+    );
+    ",
+
     // ── role_rights ───────────────────────────────────────────────────────
     // Права ролей конфигурации: одна строка = одно granted-право пары
     // роль↔объект. Источник — `Roles/<Имя>/Ext/Rights.xml` (парсит

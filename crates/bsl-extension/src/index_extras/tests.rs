@@ -3048,6 +3048,24 @@ fn snapshot_pcg(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
     v
 }
 
+/// Прямые рёбра графа с адресом (`''` — без адреса), отсортированные.
+fn snapshot_direct_keys(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT caller_proc_key, callee_proc_name, IFNULL(callee_proc_key, '') \
+             FROM proc_call_graph WHERE repo = ?1 AND call_type = 'direct'",
+        )
+        .unwrap()
+        .query_map(params![REPO_DEFAULT], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    v.sort();
+    v
+}
+
 fn snapshot_dl(conn: &rusqlite::Connection) -> Vec<(String, String, String, String)> {
     let mut v: Vec<(String, String, String, String)> = conn
         .prepare(
@@ -6567,22 +6585,6 @@ fn form_call_filters_incremental_matches_full_rebuild() {
         set_calls(conn, form, form_edges);
         form
     };
-    let graph = |conn: &rusqlite::Connection| -> Vec<(String, String, String)> {
-        let mut v: Vec<(String, String, String)> = conn
-            .prepare(
-                "SELECT caller_proc_key, callee_proc_name, IFNULL(callee_proc_key, '') \
-                 FROM proc_call_graph WHERE repo = ?1 AND call_type = 'direct'",
-            )
-            .unwrap()
-            .query_map(params![REPO_DEFAULT], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        v.sort();
-        v
-    };
 
     // truth: конечное состояние сразу, полный пересбор.
     let tmp_t = TempDir::new().unwrap();
@@ -6604,8 +6606,8 @@ fn form_call_filters_incremental_matches_full_rebuild() {
     run_incremental_extras(&repo_i, &mut st_i, &[repo_i.join(TEST_FORM)], &[]).unwrap();
 
     assert_eq!(
-        graph(st_i.conn()),
-        graph(st_t.conn()),
+        snapshot_direct_keys(st_i.conn()),
+        snapshot_direct_keys(st_t.conn()),
         "граф с адресами после батч-инкремента != полному пересбору"
     );
     let target = format!("{TEST_OBJ}::Метод");
@@ -7043,4 +7045,1190 @@ fn xml_usage_rows_removed_when_file_deleted() {
             .any(|(_, _, _, p)| p == form_rel),
         "строки удалённого XML должны быть снесены"
     );
+}
+
+fn set_func_body(conn: &rusqlite::Connection, file_id: i64, name: &str, args: &str, body: &str) {
+    conn.execute(
+        "INSERT INTO functions (file_id, name, args, body) VALUES (?, ?, ?, ?)",
+        params![file_id, name, args, body],
+    )
+    .unwrap();
+}
+
+const MV_FILES: &str = "CommonModules/Файлы/Ext/Module.bsl";
+const MV_COMMON: &str = "CommonModules/ОбщегоНазначения/Ext/Module.bsl";
+const MV_ASSIGN: &str = "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");";
+const MV_BARE_BRANCHES: &str = "CommonModules/ГолаяДвеВетки/Ext/Module.bsl";
+
+/// Общие модули фикстуры правила (е): путь и экспортные процедуры.
+const MV_MODULES: [(&str, &[&str]); 10] = [
+    (MV_FILES, &["Открыть", "Закрыть"]),
+    ("CommonModules/Печать/Ext/Module.bsl", &["Открыть"]),
+    ("CommonModules/Отчёты/Ext/Module.bsl", &["Открыть"]),
+    ("CommonModules/Files/Ext/Module.bsl", &["Open"]),
+    ("cfgA/CommonModules/Двойной/Ext/Module.bsl", &["Открыть"]),
+    ("cfgB/CommonModules/Двойной/Ext/Module.bsl", &["Открыть"]),
+    ("cfgA/CommonModules/Утилиты/Ext/Module.bsl", &["Открыть"]),
+    ("cfgB/CommonModules/утилиты/Ext/Module.bsl", &["Закрыть"]),
+    (
+        "CommonModules/Внешний/CommonModules/Глубокий/Ext/Module.bsl",
+        &["Открыть"],
+    ),
+    (TEST_OBJ, &["Открыть"]),
+];
+
+fn seed_module_variable_modules(conn: &rusqlite::Connection) {
+    for (path, procs) in MV_MODULES {
+        let id = ensure_file(conn, path);
+        for p in procs {
+            set_func(conn, id, p, "() Экспорт");
+        }
+    }
+    let common = ensure_file(conn, MV_COMMON);
+    set_func(conn, common, "ОбщийМодуль", "(Имя) Экспорт");
+    let en_common = ensure_file(conn, "CommonModules/Common/Ext/Module.bsl");
+    set_func(conn, en_common, "CommonModule", "(Name) Экспорт");
+    let two = ensure_file(conn, "CommonModules/ДваПараметра/Ext/Module.bsl");
+    set_func(conn, two, "ОбщийМодуль", "(Имя, Подмена) Экспорт");
+    let mixed = ensure_file(conn, "CommonModules/СмешанныйРегистр/Ext/Module.bsl");
+    set_func(conn, mixed, "Общиймодуль", "(Имя) Экспорт");
+    for (path, args) in [
+        (
+            "cfgA/CommonModules/Фабрика2/Ext/Module.bsl",
+            "(Имя) Экспорт",
+        ),
+        (
+            "cfgB/CommonModules/фабрика2/Ext/Module.bsl",
+            "(Имя, Режим) Экспорт",
+        ),
+    ] {
+        let id = ensure_file(conn, path);
+        set_func(conn, id, "ОбщийМодуль", args);
+    }
+    // Фабрика не в общем модуле: модуль менеджера справочника `CommonModules`.
+    let manager = ensure_file(conn, "Catalogs/CommonModules/Ext/ManagerModule.bsl");
+    set_func(conn, manager, "ОбщийМодуль", "(Имя) Экспорт");
+    let upper = ensure_file(conn, "CommonModules/ВерхнийРегистр/Ext/Module.bsl");
+    set_func(conn, upper, "ОБЩИЙМОДУЛЬ", "(Имя) Экспорт");
+    // Экспортная и неэкспортная функции под `#Если`; голая форма — в этом модуле.
+    let bare = ensure_file(conn, MV_BARE_BRANCHES);
+    set_func(conn, bare, "ОбщийМодуль", "(Имя) Экспорт");
+    set_func(conn, bare, "ОбщийМоДуль", "(Имя, Режим = 0)");
+    // Две функции под `#Если`: ключ имени один, сигнатуры разные.
+    let branches = ensure_file(conn, "CommonModules/ДвеВетки/Ext/Module.bsl");
+    set_func(conn, branches, "ОбщийМоДуль", "(Имя, Режим = 0) Экспорт");
+    set_func(conn, branches, "ОбщийМодуль", "(Имя) Экспорт");
+    let app = ensure_file(conn, "Ext/ManagedApplicationModule.bsl");
+    conn.execute(
+        "INSERT INTO variables (file_id, name, value) VALUES (?1, 'ГМ', 'Экспорт'), (?1, 'Приватная', NULL)",
+        params![app],
+    )
+    .unwrap();
+}
+
+/// Случай табличного теста правила (е): процедура `П` с телом `body` (без
+/// заголовка, если он не дан) в модуле `Documents/<id>/Ext/ObjectModule.bsl`
+/// или в `file` вызывает `callee`; `expect` — ожидаемый адрес.
+struct MvCase {
+    id: &'static str,
+    body: &'static str,
+    callee: &'static str,
+    expect: Option<&'static str>,
+    file: Option<&'static str>,
+    /// Переменная модуля (`Перем` вне процедур) в модуле вызывающего.
+    module_var: Option<&'static str>,
+    /// Тело второй процедуры `П` в том же модуле.
+    twin: Option<&'static str>,
+}
+
+/// `М.Открыть` с адресом `Файлы.Открыть`.
+const fn yes(id: &'static str, body: &'static str) -> MvCase {
+    MvCase {
+        id,
+        body,
+        callee: "М.Открыть",
+        expect: Some("CommonModules/Файлы/Ext/Module.bsl::Открыть"),
+        file: None,
+        module_var: None,
+        twin: None,
+    }
+}
+
+/// `М.Открыть` без адреса.
+const fn no(id: &'static str, body: &'static str) -> MvCase {
+    MvCase {
+        expect: None,
+        ..yes(id, body)
+    }
+}
+
+fn mv_caller_path(c: &MvCase) -> String {
+    c.file.map_or_else(
+        || format!("Documents/{}/Ext/ObjectModule.bsl", c.id),
+        str::to_string,
+    )
+}
+
+/// Прогнать случаи на одной базе и вернуть расхождения с ожидаемым.
+fn run_module_variable_cases(cases: &[MvCase]) -> Vec<String> {
+    run_module_variable_cases_with(&[], cases)
+}
+
+/// То же с дополнительными общими модулями `modules` (процедура `Открыть`).
+fn run_module_variable_cases_with(modules: &[&str], cases: &[MvCase]) -> Vec<String> {
+    use rusqlite::OptionalExtension;
+    let wrap = |body: &str| {
+        if body.starts_with("Процедура") {
+            body.to_string()
+        } else {
+            format!("Процедура П()\n{body}\nКонецПроцедуры")
+        }
+    };
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    {
+        let conn = st.conn();
+        seed_module_variable_modules(conn);
+        for path in modules {
+            let id = ensure_file(conn, path);
+            set_func(conn, id, "Открыть", "() Экспорт");
+        }
+        for c in cases {
+            let id = ensure_file(conn, &mv_caller_path(c));
+            set_func_body(conn, id, "П", "()", &wrap(c.body));
+            if let Some(twin) = c.twin {
+                set_func_body(conn, id, "П", "()", &wrap(twin));
+            }
+            if let Some(var) = c.module_var {
+                conn.execute(
+                    "INSERT INTO variables (file_id, name) VALUES (?, ?)",
+                    params![id, var],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO calls (file_id, caller, callee, line) VALUES (?, 'П', ?, 1)",
+                params![id, c.callee],
+            )
+            .unwrap();
+        }
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    let mut wrong = Vec::new();
+    for c in cases {
+        let got: Option<String> = st
+            .conn()
+            .query_row(
+                "SELECT callee_proc_key FROM proc_call_graph WHERE call_type = 'direct' \
+                 AND caller_proc_key = ?1 AND callee_proc_name = ?2",
+                params![format!("{}::П", mv_caller_path(c)), c.callee],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten();
+        if got.as_deref() != c.expect {
+            wrong.push(format!("{}: ждали {:?}, получили {got:?}", c.id, c.expect));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn module_variable_calls_get_address() {
+    let cases = [
+        yes(
+            "условие",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n\tМ.Открыть();\nКонецЕсли;",
+        ),
+        MvCase {
+            callee: "МОДУЛЬ.открыть",
+            ..yes(
+                "регистр",
+                "модуль = общегоназначения.общиймодуль(\"ФАЙЛЫ\");\nМОДУЛЬ.открыть();",
+            )
+        },
+        yes(
+            "регистр кириллицы вперемешку",
+            "М = ОбщегоНазначения.ОбщиЙМоДуЛь(\"Файлы\");\nМ.Открыть();",
+        ),
+        MvCase {
+            callee: "Мои\u{306}.Открыть",
+            expect: Some("CommonModules/Отчёты/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "NFD",
+                "Мои\u{306} = ОбщегоНазначения.ОбщийМодуль(\"Отче\u{308}ты\");\nМои\u{306}.Открыть();",
+            )
+        },
+        MvCase {
+            callee: "M.Open",
+            expect: Some("CommonModules/Files/Ext/Module.bsl::Open"),
+            ..yes(
+                "английский",
+                "Var M;\nIf True Then\n\tM = Common.CommonModule(\"Files\")\nEndIf;\nM.Open();",
+            )
+        },
+        yes(
+            "область",
+            "#Область Основная\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#КонецОбласти\nМ.Открыть();",
+        ),
+        yes(
+            "метка",
+            "~Начало:\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "тот же литерал дважды",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"файлы\");\nКонецЕсли;\nМ.Открыть();",
+        ),
+        yes(
+            "аргумент конструктора",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nС = Новый Структура(\"Модуль\", М);\nМ.Открыть();",
+        ),
+        yes(
+            "проверка после присваивания",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли М <> Неопределено Тогда\n\tМ.Открыть();\nКонецЕсли;",
+        ),
+        yes(
+            "член объекта с тем же именем",
+            "Х = Объект.М;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "метод объекта Выполнить",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЗапрос.Выполнить();\nМ.Открыть();",
+        ),
+        MvCase {
+            file: Some(MV_COMMON),
+            ..yes(
+                "голая форма в своём модуле",
+                "М = ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        yes(
+            "функция объявлена в другом регистре",
+            "М = СмешанныйРегистр.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "функция объявлена в верхнем регистре",
+            "М = ВерхнийРегистр.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "затенён другой квалификатор",
+            "Common = 1;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        MvCase {
+            callee: "Приватная.Открыть",
+            ..yes(
+                "неэкспортная переменная модуля приложения",
+                "Приватная = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nПриватная.Открыть();",
+            )
+        },
+        MvCase {
+            module_var: Some("М"),
+            ..yes(
+                "своя Перем при переменной модуля",
+                "Перем М;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        // В модуле формы правило (д) иначе привязало бы вызов к одноимённому
+        // методу модуля объекта.
+        MvCase {
+            file: Some(TEST_FORM),
+            ..yes(
+                "модуль формы",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+    ];
+    let mut wrong = run_module_variable_cases(&cases);
+    // Общий модуль `Ext` в обеих раскладках; по одному на базу, иначе имя
+    // неоднозначно.
+    for (module, expect) in [
+        (
+            "src/CommonModules/Ext/Module.bsl",
+            "src/CommonModules/Ext/Module.bsl::Открыть",
+        ),
+        (
+            "CommonModules/Ext/Ext/Module.bsl",
+            "CommonModules/Ext/Ext/Module.bsl::Открыть",
+        ),
+    ] {
+        let case = MvCase {
+            expect: Some(expect),
+            ..yes(
+                "модуль Ext",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Ext\");\nМ.Открыть();",
+            )
+        };
+        wrong.extend(run_module_variable_cases_with(&[module], &[case]));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn module_variable_calls_stay_without_address() {
+    let cases = [
+        no(
+            "разные литералы",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nКонецЕсли;\nМ.Открыть();",
+        ),
+        no(
+            "оператор после КонецЕсли без точки с запятой",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли Истина Тогда\n\tФ();\nКонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
+        ),
+        no(
+            "сначала Неопределено",
+            "М = Неопределено;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "параметр",
+            "Процедура П(М)\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nКонецПроцедуры",
+        ),
+        no(
+            "вызов до присваивания",
+            "М.Открыть();\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");",
+        ),
+        no(
+            "переменная цикла",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nДля Каждого М Из Список Цикл\n\tМ.Открыть();\nКонецЦикла;",
+        ),
+        no(
+            "метод чужого объекта",
+            "М = Объект.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "голая форма в чужом модуле",
+            "М = ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "сравнение в правой части",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\") <> Неопределено;\nМ.Открыть();",
+        ),
+        no(
+            "сравнение справа от присваивания",
+            "Р = М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "сравнение после Если",
+            "Если М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\") Тогда\n\tМ.Открыть();\nКонецЕсли;",
+        ),
+        no(
+            "пустой литерал",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"\");\nМ.Открыть();",
+        ),
+        no(
+            "склейка",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Фай\" + \"лы\");\nМ.Открыть();",
+        ),
+        no(
+            "второй аргумент",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\", Истина);\nМ.Открыть();",
+        ),
+        no(
+            "метод результата",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\").Открыть();\nМ.Открыть();",
+        ),
+        no(
+            "комментарий и строка",
+            "// М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nТ = \"М = ОбщегоНазначения.ОбщийМодуль(\"\"Файлы\"\")\";\nМ.Открыть();",
+        ),
+        no(
+            "передача аргументом",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nПодменить(М);\nМ.Открыть();",
+        ),
+        no(
+            "Выполнить",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nВыполнить(\"М = ОбщегоНазначения.ОбщийМодуль(\"\"Печать\"\")\");\nМ.Открыть();",
+        ),
+        no(
+            "Перем без точки с запятой",
+            "Перем М\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
+        ),
+        no(
+            "неоднозначный модуль",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Двойной\");\nМ.Открыть();",
+        ),
+        no(
+            "одноимённый модуль без метода",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\nМ.Открыть();",
+        ),
+        no(
+            "Выполнить в другой строке",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nТекст = \"Подменить(М)\";\nВыполнить(Текст);\nМ.Открыть();",
+        ),
+        no(
+            "Вычислить",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nХ = Вычислить(\"Подменить(М)\");\nМ.Открыть();",
+        ),
+        no(
+            "Вставка",
+            "#Вставка\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#КонецВставки\nМ.Открыть();",
+        ),
+        no(
+            "If",
+            "#If Server Then\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#EndIf\nМ.Открыть();",
+        ),
+        no(
+            "присваивание, разорванное директивой",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ\n#Если Сервер Тогда\n= ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#Иначе\n= ОбщегоНазначения.ОбщийМодуль(\"Печать\");\n#КонецЕсли\nМ.Открыть();",
+        ),
+        MvCase {
+            module_var: Some("М"),
+            ..no(
+                "Перем под Если",
+                "#Если Клиент Тогда\nПерем М;\n#КонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИнициализировать();\nМ.Открыть();",
+            )
+        },
+        no(
+            "функция с двумя параметрами",
+            "М = ДваПараметра.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "фабрика другой сигнатуры в другой конфигурации",
+            "М = Фабрика2.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "у функции две сигнатуры",
+            "М = ДвеВетки.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "модуль в CommonModules другого модуля",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Глубокий\");\nМ.Открыть();",
+        ),
+        no(
+            "фабрика в модуле менеджера",
+            "М = Ext.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        MvCase {
+            file: Some(MV_BARE_BRANCHES),
+            ..no(
+                "голая форма при неэкспортной второй сигнатуре",
+                "М = ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        no(
+            "код в строке Области",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#Область Р М = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\n#КонецОбласти\nМ.Открыть();",
+        ),
+        no(
+            "аргумент внутри Области",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nПодменить(\n#Область А\nМ\n#КонецОбласти\n);\nМ.Открыть();",
+        ),
+        MvCase {
+            file: Some("CommonModules/Common/Ext/Module.bsl"),
+            ..no(
+                "голая форма в другом написании",
+                "М = ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            callee: "ГМ.Открыть",
+            ..no(
+                "глобальная переменная",
+                "ГМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nГМ.Открыть();",
+            )
+        },
+        no(
+            "квалификатор переприсвоен",
+            "ОбщегоНазначения = Обработки.Х.Создать();\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        no(
+            "квалификатор объявлен в процедуре",
+            "Перем ОбщегоНазначения;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        MvCase {
+            module_var: Some("ОбщегоНазначения"),
+            ..no(
+                "квалификатор — переменная модуля",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            module_var: Some("М"),
+            ..no("переменная модуля", "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();")
+        },
+        MvCase {
+            twin: Some("М = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();"),
+            ..no(
+                "две процедуры с одним именем",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            twin: Some("М = ДругойОбъект();\nМ.Открыть();"),
+            ..no(
+                "вторая процедура без общего модуля",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            )
+        },
+    ];
+    let wrong = run_module_variable_cases(&cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn module_variable_incremental_matches_full_rebuild() {
+    // Обе ветки пакетного инкремента: выгрузка Конфигуратора и раскладка EDT.
+    // `Отчеты` и `отчеты` в двух конфигурациях: вызов `В` адреса не получает,
+    // хотя в пачке только один из литералов.
+    let seed = |conn: &rusqlite::Connection, paths: [&str; 5], with_calls| {
+        let [files, common, caller, reports_a, reports_b] = paths;
+        for module in [files, reports_a, reports_b] {
+            let id = ensure_file(conn, module);
+            set_func(conn, id, "Открыть", "() Экспорт");
+        }
+        let common = ensure_file(conn, common);
+        set_func(conn, common, "ОбщийМодуль", "(Имя) Экспорт");
+        let caller = ensure_file(conn, caller);
+        if with_calls {
+            set_func_body(
+                conn,
+                caller,
+                "А",
+                "()",
+                &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nКонецПроцедуры"),
+            );
+            set_func_body(
+                conn,
+                caller,
+                "Б",
+                "()",
+                "Процедура Б()\nМ.Открыть();\nКонецПроцедуры",
+            );
+            set_func_body(
+                conn,
+                caller,
+                "В",
+                "()",
+                "Процедура В()\nМ = ОбщегоНазначения.ОбщийМодуль(\"Отчеты\");\nМ.Открыть();\nКонецПроцедуры",
+            );
+            set_calls(
+                conn,
+                caller,
+                &[("А", "М.Открыть"), ("Б", "М.Открыть"), ("В", "М.Открыть")],
+            );
+        }
+    };
+    let cfg = [
+        MV_FILES,
+        MV_COMMON,
+        "Documents/Заказ/Ext/ObjectModule.bsl",
+        "cfgA/CommonModules/Отчеты/Ext/Module.bsl",
+        "cfgB/CommonModules/отчеты/Ext/Module.bsl",
+    ];
+    let edt = [
+        "src/CommonModules/Файлы/Module.bsl",
+        "src/CommonModules/ОбщегоНазначения/Module.bsl",
+        "src/Documents/Заказ/ObjectModule.bsl",
+        "src/CommonModules/Отчеты/Module.bsl",
+        "src2/CommonModules/отчеты/Module.bsl",
+    ];
+    for (paths, is_edt) in [(cfg, false), (edt, true)] {
+        let tmp_t = TempDir::new().unwrap();
+        let repo_t = tmp_t.path().join("repo");
+        std::fs::create_dir(&repo_t).unwrap();
+        let mut st_t = fresh_storage(&tmp_t);
+        seed(st_t.conn(), paths, true);
+        run_index_extras(&repo_t, &mut st_t).unwrap();
+
+        // Сперва вызывающий модуль без процедур и полный пересбор, затем
+        // процедуры с вызовами и батч-инкремент только по этому модулю.
+        let tmp_i = TempDir::new().unwrap();
+        let repo_i = tmp_i.path().join("repo");
+        std::fs::create_dir(&repo_i).unwrap();
+        let mut st_i = fresh_storage(&tmp_i);
+        seed(st_i.conn(), paths, false);
+        run_index_extras(&repo_i, &mut st_i).unwrap();
+        seed(st_i.conn(), paths, true);
+        let changed = [repo_i.join(paths[2])];
+        if is_edt {
+            run_incremental_extras_edt(&repo_i, &mut st_i, &changed, &[]).unwrap();
+        } else {
+            run_incremental_extras(&repo_i, &mut st_i, &changed, &[]).unwrap();
+        }
+
+        let truth = snapshot_direct_keys(st_t.conn());
+        let target = format!("{}::Открыть", paths[0]);
+        assert_eq!(
+            truth,
+            vec![(format!("{}::А", paths[2]), "М.Открыть".to_string(), target)],
+            "в полном пересборе адрес есть, прочие вызовы отсеяны (EDT: {is_edt})"
+        );
+        assert_eq!(
+            snapshot_direct_keys(st_i.conn()),
+            truth,
+            "граф с адресами после батч-инкремента != полному пересбору (EDT: {is_edt})"
+        );
+    }
+}
+
+/// Пути сценария правки вызываемой стороны: модуль `Файлы`, фабрика,
+/// вызывающий, вызывающий в модуле формы и модуль объекта этой формы (без
+/// адреса правила (е) его вызов берёт правило (д)), одноимённый модуль другой
+/// конфигурации, модуль приложения.
+struct CalleeSidePaths {
+    files: &'static str,
+    common: &'static str,
+    caller: &'static str,
+    form: &'static str,
+    form_object: &'static str,
+    twin: &'static str,
+    app: &'static str,
+}
+
+/// Содержимое изменяемого файла сценария: `None` — файла нет.
+type CalleeSideFile = fn(&rusqlite::Connection, &str);
+
+fn callee_side_seed(
+    conn: &rusqlite::Connection,
+    p: &CalleeSidePaths,
+    changed: &str,
+    state: Option<CalleeSideFile>,
+) {
+    let defaults: [(&str, CalleeSideFile); 3] = [
+        (p.files, |c, path| {
+            set_func(c, ensure_file(c, path), "Открыть", "() Экспорт")
+        }),
+        (p.common, |c, path| {
+            set_func(c, ensure_file(c, path), "ОбщийМодуль", "(Имя) Экспорт")
+        }),
+        (p.app, |c, path| {
+            ensure_file(c, path);
+        }),
+    ];
+    for (path, fill) in defaults {
+        if path != changed {
+            fill(conn, path);
+        }
+    }
+    if let Some(fill) = state {
+        fill(conn, changed);
+    }
+    set_func(
+        conn,
+        ensure_file(conn, p.form_object),
+        "Открыть",
+        "() Экспорт",
+    );
+    for path in [p.caller, p.form] {
+        let caller = ensure_file(conn, path);
+        set_func_body(
+            conn,
+            caller,
+            "А",
+            "()",
+            &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nКонецПроцедуры"),
+        );
+        set_calls(
+            conn,
+            caller,
+            &[("А", "ОбщегоНазначения.ОбщийМодуль"), ("А", "М.Открыть")],
+        );
+    }
+}
+
+/// Перевести изменяемый файл в новое состояние на месте, как это сделал бы
+/// базовый индексатор перед вызовом надстройки.
+fn callee_side_apply(conn: &rusqlite::Connection, changed: &str, state: Option<CalleeSideFile>) {
+    if let Ok(id) = conn.query_row(
+        "SELECT id FROM files WHERE path = ?1",
+        params![changed],
+        |r| r.get::<_, i64>(0),
+    ) {
+        for table in ["functions", "calls", "variables"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE file_id = ?1"),
+                params![id],
+            )
+            .unwrap();
+        }
+        conn.execute("DELETE FROM files WHERE id = ?1", params![id])
+            .unwrap();
+    }
+    if let Some(fill) = state {
+        fill(conn, changed);
+    }
+}
+
+#[test]
+fn module_variable_callee_side_edit_matches_full_rebuild() {
+    // Правка только вызываемой стороны: пачка не содержит вызывающего файла,
+    // но его ребро должно стать таким же, как при полном пересборе.
+    let not_exported: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "Открыть", "()");
+    let exported: CalleeSideFile =
+        |c, path| set_func(c, ensure_file(c, path), "Открыть", "() Экспорт");
+    let factory: CalleeSideFile =
+        |c, path| set_func(c, ensure_file(c, path), "ОбщийМодуль", "(Имя) Экспорт");
+    let factory_two: CalleeSideFile = |c, path| {
+        set_func(
+            c,
+            ensure_file(c, path),
+            "ОбщийМодуль",
+            "(Имя, Режим) Экспорт",
+        )
+    };
+    let app_empty: CalleeSideFile = |c, path| {
+        ensure_file(c, path);
+    };
+    let app_global: CalleeSideFile = |c, path| {
+        let id = ensure_file(c, path);
+        c.execute(
+            "INSERT INTO variables (file_id, name, value) VALUES (?1, 'М', 'Экспорт')",
+            params![id],
+        )
+        .unwrap();
+    };
+    let app_shadow: CalleeSideFile = |c, path| {
+        let id = ensure_file(c, path);
+        c.execute(
+            "INSERT INTO variables (file_id, name, value) VALUES (?1, 'ОбщегоНазначения', 'Экспорт')",
+            params![id],
+        )
+        .unwrap();
+    };
+    let cfg = CalleeSidePaths {
+        files: MV_FILES,
+        common: MV_COMMON,
+        caller: "Documents/Заказ/Ext/ObjectModule.bsl",
+        form: "Documents/Счёт/Forms/Форма/Ext/Form/Module.bsl",
+        form_object: "Documents/Счёт/Ext/ObjectModule.bsl",
+        twin: "cfgB/CommonModules/Файлы/Ext/Module.bsl",
+        app: "Ext/ManagedApplicationModule.bsl",
+    };
+    let edt = CalleeSidePaths {
+        files: "src/CommonModules/Файлы/Module.bsl",
+        common: "src/CommonModules/ОбщегоНазначения/Module.bsl",
+        caller: "src/Documents/Заказ/ObjectModule.bsl",
+        form: "src/Documents/Счёт/Forms/Форма/Module.bsl",
+        form_object: "src/Documents/Счёт/ObjectModule.bsl",
+        twin: "src2/CommonModules/Файлы/Module.bsl",
+        app: "src/Configuration/ManagedApplicationModule.bsl",
+    };
+    for (p, is_edt) in [(&cfg, false), (&edt, true)] {
+        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 7] = [
+            (
+                "Экспорт добавлен",
+                p.files,
+                Some(not_exported),
+                Some(exported),
+            ),
+            ("Экспорт снят", p.files, Some(exported), Some(not_exported)),
+            (
+                "у фабрики второй параметр",
+                p.common,
+                Some(factory),
+                Some(factory_two),
+            ),
+            (
+                "одноимённый модуль другой конфигурации",
+                p.twin,
+                None,
+                Some(exported),
+            ),
+            (
+                "глобальная переменная с именем переменной",
+                p.app,
+                Some(app_empty),
+                Some(app_global),
+            ),
+            (
+                "глобальная переменная с именем квалификатора",
+                p.app,
+                Some(app_empty),
+                Some(app_shadow),
+            ),
+            ("модуль удалён", p.files, Some(exported), None),
+        ];
+        for (name, changed, before, after) in cases {
+            let full = |state| {
+                let tmp = TempDir::new().unwrap();
+                let repo = tmp.path().join("repo");
+                std::fs::create_dir(&repo).unwrap();
+                let mut st = fresh_storage(&tmp);
+                callee_side_seed(st.conn(), p, changed, state);
+                run_index_extras(&repo, &mut st).unwrap();
+                snapshot_direct_keys(st.conn())
+            };
+            let truth = full(after);
+            assert_ne!(
+                full(before),
+                truth,
+                "{name}: сценарий не меняет граф (EDT: {is_edt})"
+            );
+
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let mut st = fresh_storage(&tmp);
+            callee_side_seed(st.conn(), p, changed, before);
+            run_index_extras(&repo, &mut st).unwrap();
+            callee_side_apply(st.conn(), changed, after);
+            let (changed_files, deleted_files) = match after {
+                Some(_) => (vec![repo.join(changed)], vec![]),
+                None => (vec![], vec![repo.join(changed)]),
+            };
+            if is_edt {
+                run_incremental_extras_edt(&repo, &mut st, &changed_files, &deleted_files).unwrap();
+            } else {
+                run_incremental_extras(&repo, &mut st, &changed_files, &deleted_files).unwrap();
+            }
+            assert_eq!(
+                snapshot_direct_keys(st.conn()),
+                truth,
+                "{name}: граф после пачки только с вызываемой стороной != полному пересбору (EDT: {is_edt})"
+            );
+        }
+    }
+}
+
+#[test]
+fn module_variable_dependents_only_when_dependency_changed() {
+    // Пачка с модулем фабрики или приложения, где фабрика и глобальные
+    // переменные прежние (правка комментария), зависимых не даёт; пачка с
+    // целевым модулем даёт обе процедуры с его литералом.
+    let p = CalleeSidePaths {
+        files: MV_FILES,
+        common: MV_COMMON,
+        caller: "Documents/Заказ/Ext/ObjectModule.bsl",
+        form: "Documents/Счёт/Forms/Форма/Ext/Form/Module.bsl",
+        form_object: "Documents/Счёт/Ext/ObjectModule.bsl",
+        twin: "cfgB/CommonModules/Файлы/Ext/Module.bsl",
+        app: "Ext/ManagedApplicationModule.bsl",
+    };
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    callee_side_seed(st.conn(), &p, "", None);
+    run_index_extras(&repo, &mut st).unwrap();
+    for unchanged in [p.common, p.app] {
+        assert_eq!(
+            module_variable_dependents(st.conn(), &[unchanged.to_string()]).unwrap(),
+            Vec::<(String, String)>::new(),
+            "{unchanged}: фабрика и глобальные переменные не менялись"
+        );
+    }
+    let both = vec![
+        (p.caller.to_string(), "А".to_string()),
+        (p.form.to_string(), "А".to_string()),
+    ];
+    assert_eq!(
+        module_variable_dependents(st.conn(), &[p.files.to_string()]).unwrap(),
+        both
+    );
+    // Новая глобальная переменная задевает только процедуры, где результат
+    // фабрики кладут в переменную с её именем.
+    let app = ensure_file(st.conn(), p.app);
+    for (global, expected) in [("Другая", Vec::new()), ("М", both)] {
+        st.conn()
+            .execute(
+                "INSERT INTO variables (file_id, name, value) VALUES (?1, ?2, 'Экспорт')",
+                params![app, global],
+            )
+            .unwrap();
+        assert_eq!(
+            module_variable_dependents(st.conn(), &[p.app.to_string()]).unwrap(),
+            expected,
+            "глобальная `{global}`"
+        );
+    }
+    // Вызов фабрики, тело которого не разобрать (`*`), зависит от любого
+    // общего модуля пачки.
+    let unparsed = "Documents/Г/Ext/ObjectModule.bsl";
+    let id = ensure_file(st.conn(), unparsed);
+    set_func(st.conn(), id, "А", "()");
+    set_calls(st.conn(), id, &[("А", "ОбщегоНазначения.ОбщийМодуль")]);
+    module_variable_dependents(st.conn(), &[unparsed.to_string()]).unwrap();
+    assert!(
+        module_variable_dependents(st.conn(), &[p.files.to_string()])
+            .unwrap()
+            .contains(&(unparsed.to_string(), "А".to_string()))
+    );
+}
+
+#[test]
+fn module_variable_bare_call_survives_removal_of_another_factory() {
+    // Два модуля `Factory` из разных конфигураций: у одного фабрика с одним
+    // параметром, у другого с двумя, поэтому квалификатора `Factory` нет, а
+    // голая форма в первом модуле допустима. Удаление посторонней фабрики
+    // оставляет набор квалификаторов пустым — адрес голой формы сохраняется и
+    // в пачке, и в полном пересборе.
+    for (factory, twin, files, external, is_edt) in [
+        (
+            "cfgA/CommonModules/Factory/Ext/Module.bsl",
+            "cfgB/CommonModules/Factory/Ext/Module.bsl",
+            "cfgA/CommonModules/Files/Ext/Module.bsl",
+            "cfgA/CommonModules/ExternalFactory/Ext/Module.bsl",
+            false,
+        ),
+        (
+            "src/CommonModules/Factory/Module.bsl",
+            "src2/CommonModules/Factory/Module.bsl",
+            "src/CommonModules/Files/Module.bsl",
+            "src/CommonModules/ExternalFactory/Module.bsl",
+            true,
+        ),
+    ] {
+        let seed = |conn: &rusqlite::Connection, with_external: bool| {
+            let id = ensure_file(conn, factory);
+            set_func(conn, id, "ОбщийМодуль", "(Имя) Экспорт");
+            set_func_body(
+                conn,
+                id,
+                "П",
+                "()",
+                "Процедура П()\nМ = ОбщийМодуль(\"Files\");\nМ.Открыть();\nКонецПроцедуры",
+            );
+            set_calls(conn, id, &[("П", "ОбщийМодуль"), ("П", "М.Открыть")]);
+            set_func(
+                conn,
+                ensure_file(conn, twin),
+                "ОбщийМодуль",
+                "(Имя, Режим) Экспорт",
+            );
+            set_func(conn, ensure_file(conn, files), "Открыть", "() Экспорт");
+            if with_external {
+                set_func(
+                    conn,
+                    ensure_file(conn, external),
+                    "ОбщийМодуль",
+                    "(Имя) Экспорт",
+                );
+            }
+        };
+        let expected = vec![(
+            format!("{factory}::П"),
+            "М.Открыть".to_string(),
+            format!("{files}::Открыть"),
+        )];
+
+        let tmp_t = TempDir::new().unwrap();
+        let repo_t = tmp_t.path().join("repo");
+        std::fs::create_dir(&repo_t).unwrap();
+        let mut st_t = fresh_storage(&tmp_t);
+        seed(st_t.conn(), false);
+        run_index_extras(&repo_t, &mut st_t).unwrap();
+        let address = |conn: &rusqlite::Connection| {
+            snapshot_direct_keys(conn)
+                .into_iter()
+                .filter(|(_, callee, _)| callee == "М.Открыть")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            address(st_t.conn()),
+            expected,
+            "полный пересбор (EDT: {is_edt})"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut st = fresh_storage(&tmp);
+        seed(st.conn(), true);
+        run_index_extras(&repo, &mut st).unwrap();
+        callee_side_apply(st.conn(), external, None);
+        let deleted = [repo.join(external)];
+        if is_edt {
+            run_incremental_extras_edt(&repo, &mut st, &[], &deleted).unwrap();
+        } else {
+            run_incremental_extras(&repo, &mut st, &[], &deleted).unwrap();
+        }
+        assert_eq!(
+            snapshot_direct_keys(st.conn()),
+            snapshot_direct_keys(st_t.conn()),
+            "пачка с удалённой посторонней фабрикой != полному пересбору (EDT: {is_edt})"
+        );
+    }
+}
+
+#[test]
+fn module_variable_users_take_every_spelling() {
+    // Полное построение берёт в справочник вызов фабрики в любом регистре
+    // кириллицы и в английском написании.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    let callers = [
+        (
+            "Documents/А/Ext/ObjectModule.bsl",
+            "ОбщегоНазначения.ОБЩИЙМОДУЛЬ",
+        ),
+        (
+            "Documents/Б/Ext/ObjectModule.bsl",
+            "ОбщегоНазначения.ОбщиЙМоДуЛь",
+        ),
+        ("Documents/В/Ext/ObjectModule.bsl", "Common.CommonModule"),
+    ];
+    for (path, factory) in callers {
+        let id = ensure_file(st.conn(), path);
+        set_func_body(
+            st.conn(),
+            id,
+            "П",
+            "()",
+            &format!("Процедура П()\nМ = {factory}(\"Файлы\");\nМ.Открыть();\nКонецПроцедуры"),
+        );
+        set_calls(st.conn(), id, &[("П", factory), ("П", "М.Открыть")]);
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    let rows: Vec<(String, String, String, String)> = st
+        .conn()
+        .prepare(
+            "SELECT file, qualifier, literal, variable FROM module_variable_users ORDER BY file",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let row = |file: &str, qualifier: &str| {
+        (
+            file.to_string(),
+            qualifier.to_string(),
+            "файлы".to_string(),
+            "м".to_string(),
+        )
+    };
+    assert_eq!(
+        rows,
+        vec![
+            row(callers[0].0, "общегоназначения"),
+            row(callers[1].0, "общегоназначения"),
+            row(callers[2].0, "common"),
+        ]
+    );
+}
+
+#[test]
+fn module_variable_caller_then_callee_edit_matches_full_rebuild() {
+    // Пачка вызывающего обновляет справочник вызовов фабрики, и следующая
+    // пачка только с вызываемым модулем находит новую процедуру.
+    let p = CalleeSidePaths {
+        files: MV_FILES,
+        common: MV_COMMON,
+        caller: "Documents/Заказ/Ext/ObjectModule.bsl",
+        form: "Documents/Счёт/Forms/Форма/Ext/Form/Module.bsl",
+        form_object: "Documents/Счёт/Ext/ObjectModule.bsl",
+        twin: "cfgB/CommonModules/Файлы/Ext/Module.bsl",
+        app: "Ext/ManagedApplicationModule.bsl",
+    };
+    let not_exported: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "Открыть", "()");
+    let tmp_t = TempDir::new().unwrap();
+    let repo_t = tmp_t.path().join("repo");
+    std::fs::create_dir(&repo_t).unwrap();
+    let mut st_t = fresh_storage(&tmp_t);
+    callee_side_seed(st_t.conn(), &p, p.files, Some(not_exported));
+    run_index_extras(&repo_t, &mut st_t).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    callee_side_seed(st.conn(), &p, "", None);
+    let empty: CalleeSideFile = |c, path| {
+        ensure_file(c, path);
+    };
+    let caller: CalleeSideFile = |c, path| {
+        let id = ensure_file(c, path);
+        set_func_body(
+            c,
+            id,
+            "А",
+            "()",
+            &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nКонецПроцедуры"),
+        );
+        set_calls(
+            c,
+            id,
+            &[("А", "ОбщегоНазначения.ОбщийМодуль"), ("А", "М.Открыть")],
+        );
+    };
+    for path in [p.caller, p.form] {
+        callee_side_apply(st.conn(), path, Some(empty));
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    for path in [p.caller, p.form] {
+        callee_side_apply(st.conn(), path, Some(caller));
+    }
+    let callers = [repo.join(p.caller), repo.join(p.form)];
+    run_incremental_extras(&repo, &mut st, &callers, &[]).unwrap();
+    callee_side_apply(st.conn(), p.files, Some(not_exported));
+    run_incremental_extras(&repo, &mut st, &[repo.join(p.files)], &[]).unwrap();
+    assert_eq!(
+        snapshot_direct_keys(st.conn()),
+        snapshot_direct_keys(st_t.conn())
+    );
+}
+
+#[test]
+fn qualified_callers_variable_edges_keep_per_edge_order() {
+    // Шаг 2 читает строки `calls` одним запросом на написание; ответ должен
+    // совпасть с чтением по каждому ребру: та же очередь рёбер, у ребра — его
+    // строки по возрастанию `id`, без строк одноимённой процедуры другого модуля.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    let body = format!("Процедура П()\n{MV_ASSIGN}\nМ.Открыть();\nМ.Открыть();\nКонецПроцедуры");
+    {
+        let conn = st.conn();
+        seed_module_variable_modules(conn);
+        for (i, doc) in ["Б", "А", "В", "Г"].iter().enumerate() {
+            let id = ensure_file(conn, &format!("Documents/{doc}/Ext/ObjectModule.bsl"));
+            // У `Г` присваивания нет: его вызовы адреса не получают.
+            let text = if *doc == "Г" {
+                "Процедура П()\nКонецПроцедуры"
+            } else {
+                &body
+            };
+            set_func_body(conn, id, "П", "()", text);
+            set_func_body(conn, id, "Р", "()", &body);
+            let calls = [
+                ("П", "М.Открыть"),
+                ("Р", "М.Открыть"),
+                ("П", "М.Открыть"),
+                ("Р", "М.Закрыть"),
+            ];
+            set_calls(conn, id, &calls[i % 2..]);
+        }
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+
+    let conn = st.conn();
+    let edges: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT caller_proc_key, callee_proc_name FROM proc_call_graph \
+             WHERE repo = ?1 AND call_type = 'direct' \
+               AND callee_proc_key IN (SELECT path || '::' || name FROM exported_procs \
+                                       WHERE repo = ?1 AND name = 'Открыть') \
+               AND instr(callee_proc_name, '.') > 0",
+        )
+        .unwrap()
+        .query_map(params![REPO_DEFAULT], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut want: Vec<i64> = Vec::new();
+    for (key, callee) in &edges {
+        let (path, caller) = key.split_once("::").unwrap();
+        let ids = conn
+            .prepare(
+                "SELECT c.id FROM calls c JOIN files f ON f.id = c.file_id \
+                 WHERE c.callee = ?1 AND c.caller = ?2 AND f.path = ?3",
+            )
+            .unwrap()
+            .query_map(params![callee, caller, path], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        want.extend(ids);
+    }
+    let got: Vec<i64> = crate::qualified_callers::qualified_callers(&st, "Открыть")
+        .into_iter()
+        .filter_map(|c| c.id)
+        .collect();
+    assert_eq!(want.len(), 9, "строки трёх модулей с присваиванием");
+    assert_eq!(got, want);
 }
