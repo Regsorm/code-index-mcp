@@ -1,14 +1,33 @@
 use code_index_core::indexer::Indexer;
 use code_index_core::storage::Storage;
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
+/// Процесс без переменных `GIT_*` из окружения тестов, кроме настроек
+/// `GIT_CONFIG*`: через `GIT_CONFIG_GLOBAL` и `GIT_CONFIG_NOSYSTEM` песочницы
+/// сборки изолируют git от конфигурации машины. Оснастка намеренно не зависит
+/// от проверяемого `git_tools::git_command`: если он перестанет снимать
+/// переменные, тесты, запущенные из git-хука или `git rebase -x`, всё равно не
+/// дойдут до репозитория, из которого их запустили. Имя сравнивается без учёта
+/// регистра: в Windows `git_dir` и `GIT_DIR` - одна переменная.
+fn clean_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("GIT_") && !name.starts_with("GIT_CONFIG") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 fn git(root: &Path, args: &[&str]) -> Output {
-    let output = Command::new("git")
+    let output = clean_command("git")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -78,10 +97,15 @@ impl Fixture {
     }
 
     fn run(&self, extra: &[&str]) -> (Output, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_code-index-copy"))
+        self.run_with_env(extra, &[])
+    }
+
+    fn run_with_env(&self, extra: &[&str], env: &[(&str, &OsStr)]) -> (Output, Value) {
+        let output = clean_command(env!("CARGO_BIN_EXE_code-index-copy"))
             .arg(&self.src)
             .arg(&self.dest)
             .args(extra)
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         let report = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
@@ -136,6 +160,81 @@ fn worktree_keeps_index_and_skips_hook() {
         &["rev-parse", "--verify", "refs/heads/copy-test"],
     );
     fixture.assert_unchanged();
+}
+
+/// Запущенный из git-хука или `git rebase -x` процесс наследует `GIT_DIR`,
+/// `GIT_WORK_TREE` или `GIT_INDEX_FILE` чужого репозитория. Копия всё равно
+/// строится из источника, а тот репозиторий не меняется. Каждая переменная
+/// проверяется отдельно, падение называет все сработавшие.
+#[test]
+fn inherited_git_variables_do_not_redirect_copy() {
+    let failed: Vec<_> = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]
+        .into_iter()
+        .filter(|var| std::panic::catch_unwind(|| copy_ignores_inherited(var)).is_err())
+        .collect();
+    assert!(failed.is_empty(), "переменные дошли до git: {failed:?}");
+}
+
+fn copy_ignores_inherited(var: &str) {
+    let fixture = Fixture::new();
+    fixture.index();
+    let other = Fixture::new();
+    fs::write(other.src.join("other.py"), "def other():\n    return 1\n").unwrap();
+    git(&other.src, &["add", "other.py"]);
+    let value = match var {
+        "GIT_DIR" => other.src.join(".git"),
+        "GIT_WORK_TREE" => other.src.clone(),
+        _ => other.src.join(".git/index"),
+    };
+    let other_index = fs::read(other.src.join(".git/index")).unwrap();
+    let (output, report) = fixture.run_with_env(
+        &["--worktree", "--branch", "copy-test"],
+        &[(var, value.as_os_str())],
+    );
+    assert_eq!(output.status.code(), Some(0), "{var}: {report}");
+    assert!(
+        fs::read(other.src.join(".git/index")).unwrap() == other_index,
+        "{var}: индекс другого репозитория изменён"
+    );
+    assert!(!fixture.dest.join("other.py").exists(), "{var}");
+    git(
+        &fixture.src,
+        &["rev-parse", "--verify", "refs/heads/copy-test"],
+    );
+    let branches = git(&other.src, &["branch", "--list", "copy-test"]);
+    assert!(branches.stdout.is_empty(), "{var}");
+    let worktrees = git(&other.src, &["worktree", "list", "--porcelain"]);
+    let listed = String::from_utf8_lossy(&worktrees.stdout);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{var}: {listed}");
+    fixture.assert_unchanged();
+}
+
+/// Контроль: настройки из окружения доходят до git, как и раньше. `git -c`
+/// передаёт их потомкам через `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`
+/// задаёт явно (так, например, передают `safe.directory`). Здесь заведомо
+/// неверное значение `core.autocrlf` роняет первую же команду git, и копия
+/// отказывает на проверках с сообщением git. `GIT_CONFIG_PARAMETERS` задан в
+/// старом формате, который понимают все версии git; `GIT_CONFIG_COUNT` - с
+/// git 2.31.
+#[test]
+fn inherited_git_configuration_still_reaches_git() {
+    let cases: [&[(&str, &str)]; 2] = [
+        &[("GIT_CONFIG_PARAMETERS", "'core.autocrlf=bogus'")],
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.autocrlf"),
+            ("GIT_CONFIG_VALUE_0", "bogus"),
+        ],
+    ];
+    for case in cases {
+        let fixture = Fixture::new();
+        let env: Vec<_> = case.iter().map(|(k, v)| (*k, OsStr::new(v))).collect();
+        let (output, report) = fixture.run_with_env(&[], &env);
+        assert_eq!(output.status.code(), Some(3), "{case:?}: {report}");
+        assert_eq!(report["error"]["stage"], "checks", "{case:?}");
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains("core.autocrlf"), "{case:?}: {message}");
+    }
 }
 
 fn marker_removed(worktree: bool) {
@@ -293,7 +392,7 @@ fn occupied_destination_changes_nothing() {
         "keep"
     );
     assert!(!fixture.home.exists());
-    let branch = Command::new("git")
+    let branch = clean_command("git")
         .arg("-C")
         .arg(&fixture.src)
         .args(["rev-parse", "--verify", "--quiet", "refs/heads/copy-test"])
@@ -306,7 +405,7 @@ fn occupied_destination_changes_nothing() {
 fn rejects_subdirectory_and_non_git_source() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.src.join("subdir")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_code-index-copy"))
+    let output = clean_command(env!("CARGO_BIN_EXE_code-index-copy"))
         .arg(fixture.src.join("subdir"))
         .arg(&fixture.dest)
         .output()
@@ -316,7 +415,7 @@ fn rejects_subdirectory_and_non_git_source() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["stage"],
         "checks"
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_code-index-copy"))
+    let output = clean_command(env!("CARGO_BIN_EXE_code-index-copy"))
         .arg(fixture._temp.path())
         .arg(&fixture.dest)
         .output()
@@ -338,7 +437,7 @@ fn failed_backup_rolls_back_worktree_and_branch() {
     assert_eq!(report["error"]["stage"], "backup");
     assert!(!report["error"]["message"].as_str().unwrap().is_empty());
     assert!(!fixture.dest.exists());
-    let branch = Command::new("git")
+    let branch = clean_command("git")
         .arg("-C")
         .arg(&fixture.src)
         .args(["rev-parse", "--verify", "--quiet", "refs/heads/copy-test"])
