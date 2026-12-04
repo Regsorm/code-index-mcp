@@ -187,15 +187,28 @@ impl GitOutput {
 }
 
 /// Переменные, перенаправляющие git в чужой репозиторий или объектное
-/// хранилище. Наследовать их нельзя: serve может быть запущен из оболочки,
-/// где они выставлены для другой задачи.
-const GIT_ENV_REMOVED: [&str; 12] = [
+/// хранилище либо меняющие, какие объекты и ссылки он в нём видит
+/// (`GIT_GRAFT_FILE`, `GIT_REPLACE_REF_BASE`). `GIT_NO_REPLACE_OBJECTS`
+/// остаётся действующим: им отключают replace-ссылки для serve.
+/// Наследовать их нельзя: serve может быть запущен из оболочки,
+/// где они выставлены для другой задачи, а git-хуки и `git rebase -x`
+/// передают потомкам `GIT_DIR` или `GIT_INDEX_FILE`. Сюда входит всё, что git
+/// сам сбрасывает при переходе в другой репозиторий (`git rev-parse
+/// --local-env-vars`), кроме переменных с настройками (`GIT_CONFIG_PARAMETERS`
+/// от `git -c` и `GIT_CONFIG_COUNT`): через них задают, например,
+/// `safe.directory`.
+const GIT_ENV_REMOVED: [&str; 17] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG",
     "GIT_NAMESPACE",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
@@ -204,11 +217,23 @@ const GIT_ENV_REMOVED: [&str; 12] = [
     "GIT_DIFF_OPTS",
 ];
 
-/// Единственная точка запуска git: без shell, с безопасными опциями и
+/// `git` без переменных из `GIT_ENV_REMOVED` и без запроса пароля в терминале.
+/// Через него git запускают инструменты serve, `code-index-copy` и тесты
+/// `git_tools`.
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in GIT_ENV_REMOVED {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+/// Единственная точка запуска git в serve: без shell, с безопасными опциями и
 /// изолированным окружением. Запрещена ленивая сетевая подгрузка объектов.
 async fn run_git(cwd: Option<PathBuf>, args: Vec<String>) -> Result<GitOutput, String> {
     let output = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         cmd.arg("--no-pager")
             .arg("-c")
             .arg("core.quotepath=false")
@@ -218,11 +243,7 @@ async fn run_git(cwd: Option<PathBuf>, args: Vec<String>) -> Result<GitOutput, S
             cmd.arg("-C").arg(dir);
         }
         cmd.args(&args);
-        for var in GIT_ENV_REMOVED {
-            cmd.env_remove(var);
-        }
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
             // Ленивая подгрузка объектов из сети запрещена: инструмент обязан
             // работать на локальном клоне, а не тянуть пакеты с origin.
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -1795,7 +1816,48 @@ mod tests {
     };
     use serde_json::Value;
     use std::path::Path;
-    use std::process::Command;
+
+    /// Запущенный git не наследует ни одной переменной из `GIT_ENV_REMOVED`.
+    #[test]
+    fn git_command_drops_inherited_repository_variables() {
+        let cmd = git_command();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        // Имена записаны явно, а не взяты из `GIT_ENV_REMOVED`: перебор самого
+        // списка не заметил бы, что из него убрали переменную.
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_SHALLOW_FILE",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_CONFIG",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+        ] {
+            assert!(envs.contains(&(var.to_string(), None)), "{var} наследуется");
+        }
+        assert!(
+            envs.contains(&("GIT_TERMINAL_PROMPT".to_string(), Some("0".to_string()))),
+            "git может спросить пароль в терминале"
+        );
+        assert!(
+            !envs.iter().any(|(key, _)| key == "GIT_NO_REPLACE_OBJECTS"),
+            "GIT_NO_REPLACE_OBJECTS снят: serve перестал бы его учитывать"
+        );
+    }
 
     #[test]
     fn git_dates_keep_explicit_offsets_and_range_boundaries() {
@@ -1851,7 +1913,7 @@ mod tests {
 
     /// git есть в PATH? Без него проверки пропускаются, а не падают.
     fn git_available() -> bool {
-        Command::new("git")
+        git_command()
             .arg("--version")
             .output()
             .map(|out| out.status.success())
@@ -1859,7 +1921,7 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = git_command()
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -1891,7 +1953,7 @@ mod tests {
 
     fn commit_at(dir: &Path, message: &str, date: &str) {
         run_git(dir, &["add", "-A"]);
-        let out = Command::new("git")
+        let out = git_command()
             .arg("-C")
             .arg(dir)
             .args(["commit", "-m", message])
@@ -2015,7 +2077,7 @@ mod tests {
 
         let holder = tempfile::tempdir().expect("временный каталог");
         let clone = holder.path().join("clone");
-        let status = Command::new("git")
+        let status = git_command()
             .args(["clone", "--depth", "1", "--no-local"])
             .arg(origin.path())
             .arg(&clone)
@@ -2324,6 +2386,92 @@ mod tests {
         assert!(
             zero["error"].as_str().unwrap_or_default().contains(">= 1"),
             "{zero}"
+        );
+    }
+
+    /// `GIT_NO_REPLACE_OBJECTS` из окружения serve доходит до git: версия файла
+    /// читается без replace-ссылок. Без флага действует `refs/replace`, как и
+    /// прежде. Каждая проверка идёт в своём дочернем процессе (тот же тестовый
+    /// бинарь, [`git_show_file_child_process`]), флаг ему задаёт `Command::env`
+    /// или `env_remove`: окружение этого процесса и соседних тестов не меняется.
+    #[tokio::test]
+    async fn git_show_file_honours_inherited_no_replace_objects() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        let head = |dir: &Path| {
+            let out = git_command()
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("git rev-parse");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        write_file(&dir.path().join("sample.txt"), "original\n");
+        commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
+        let original = head(dir.path());
+        write_file(&dir.path().join("sample.txt"), "replacement\n");
+        commit_at(dir.path(), "второй", "2020-01-02T10:00:00+03:00");
+        let replacement = head(dir.path());
+        run_git(dir.path(), &["replace", &original, &replacement]);
+
+        let child = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest)
+            .to_string()
+            + "::git_show_file_child_process";
+        let show = |no_replace: bool| {
+            let mut cmd = Command::new(std::env::current_exe().expect("путь тестового бинаря"));
+            cmd.args([child.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_REPO, dir.path())
+                .env(CHILD_REV, &original);
+            if no_replace {
+                cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+            } else {
+                cmd.env_remove("GIT_NO_REPLACE_OBJECTS");
+            }
+            let out = cmd.output().expect("дочерний тест запускается");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let content = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(CHILD_MARK))
+                .map(str::to_string);
+            (content, stdout)
+        };
+        let (without, stdout) = show(false);
+        assert_eq!(without.as_deref(), Some("replacement"), "{stdout}");
+        let (with, stdout) = show(true);
+        assert_eq!(with.as_deref(), Some("original"), "{stdout}");
+    }
+
+    const CHILD_REPO: &str = "CODE_INDEX_TEST_SHOW_FILE_REPO";
+    const CHILD_REV: &str = "CODE_INDEX_TEST_SHOW_FILE_REV";
+    const CHILD_MARK: &str = "SHOW_FILE_CONTENT=";
+
+    /// Дочерний процесс для [`git_show_file_honours_inherited_no_replace_objects`]:
+    /// читает `sample.txt` через `git_show_file` и печатает содержимое. Без
+    /// переменных `CODE_INDEX_TEST_SHOW_FILE_*` (обычный прогон) ничего не делает.
+    #[tokio::test]
+    async fn git_show_file_child_process() {
+        let (Some(repo), Ok(rev)) = (std::env::var_os(CHILD_REPO), std::env::var(CHILD_REV)) else {
+            return;
+        };
+        let params = GitShowFileParams {
+            repo: "demo".to_string(),
+            path: "sample.txt".to_string(),
+            rev: Some(rev),
+            line_start: None,
+            line_end: None,
+            max_chars: None,
+            tz: None,
+        };
+        let out = parse(&git_show_file(&entry(Path::new(&repo), true), params).await);
+        // С новой строки: libtest пишет имя теста без перевода строки.
+        println!(
+            "\n{CHILD_MARK}{}",
+            out["content"].as_str().unwrap_or("<нет content>")
         );
     }
 

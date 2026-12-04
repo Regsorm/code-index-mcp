@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Исправлено
+
+- `code-index-copy` не наследует переменные git, указывающие на другой репозиторий (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` и соседние). Их передают потомкам `git rebase -x` и git-хуки: инструмент создавал ветку и рабочую копию в чужом репозитории или перезаписывал его индекс.
+- Тесты `code-index-core` и `code-index-copy` готовят временные репозитории без этих переменных. Запущенные через `git rebase -x` из связанной рабочей копии, они записывали `core.bare = true`, автора и коммиты в репозиторий, из которого их запустили.
+- Переменные снимает один помощник `git_tools::git_command` для serve, `code-index-copy` и тестов `git_tools`. Список сверен с `git rev-parse --local-env-vars`: serve дополнительно снимает `GIT_CONFIG`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_IMPLICIT_WORK_TREE` и `GIT_REPLACE_REF_BASE`. Наследуются, как и раньше, `GIT_NO_REPLACE_OBJECTS` (отключает replace-ссылки) и переменные настроек (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`).
+
 ## [1.19.9] - 2026-12-03
 
 ### Исправлено

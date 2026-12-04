@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `code-index-copy` no longer inherits git variables that point at another repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and related ones). `git rebase -x` and git hooks pass them to child processes: the tool created the branch and the worktree in the other repository or overwrote its index.
+- The tests of `code-index-core` and `code-index-copy` set up their temporary repositories without these variables. Run through `git rebase -x` from a linked worktree, they wrote `core.bare = true`, an author and commits into the repository they were started from.
+- A single helper, `git_tools::git_command`, removes the variables for serve, `code-index-copy` and the `git_tools` tests. The list follows `git rev-parse --local-env-vars`: serve now also removes `GIT_CONFIG`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_IMPLICIT_WORK_TREE` and `GIT_REPLACE_REF_BASE`. `GIT_NO_REPLACE_OBJECTS` (turns replace refs off) and configuration variables (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) are still inherited.
+
 ## [1.19.9] - 2026-12-03
 
 ### Fixed
