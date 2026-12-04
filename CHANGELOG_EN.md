@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `search_function` and `search_class` (and the CLI commands `search-function`, `search-class`) put first the definitions whose name equals a single-name query, case-insensitively; `bm25` used to rank above them functions with a longer name sharing the prefix. The definition came first for 364 names out of 400 on 1C:ERP Holding Management 3.3.4.7 and for 379 out of 400 on a configuration based on 1C:ERP WE ENG, where `ScheduleAccessUpdate` was 18th; now it comes first for all of them. With `path_glob` exact-name definitions under the path are looked up separately and go first too: with many definitions elsewhere they used to miss the prefetch, and `OnCreateAtServer` in `Documents/SalesOrder/**` returned nothing. With `path_glob` the prefetch is ranked on the full-text index alone and full rows are read only for the rows it keeps, and exact names under a mask with a literal path prefix are looked up among the functions of the files under it: on 1C:ERP Holding Management 3.3.4.7 a full path or a narrow folder answers 5-8 times faster than on v1.19.10. No reindex is needed.
+
 ## [1.19.10] - 2026-12-04
 
 ### Fixed

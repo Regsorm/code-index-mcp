@@ -945,18 +945,24 @@ pub async fn search_function(
     } else {
         want
     };
-    match storage.search_functions(&query, sql_limit, language.as_deref()) {
-        Ok(mut r) => {
-            // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
-            let prefetched = r.len();
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
-                };
-                r.retain(|fr| matches_with(&matcher, &lookup_path(&storage, fr.file_id)));
-                r.truncate(want);
-            }
+    let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+        Ok(m) => m,
+        Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+    };
+    let in_path = path_glob
+        .as_deref()
+        .zip(matcher.as_ref())
+        .map(|(glob, m)| (glob, move |path: &str| matches_with(m, path)));
+    match find_functions(
+        &storage,
+        &query,
+        sql_limit,
+        want,
+        language.as_deref(),
+        in_path,
+    ) {
+        // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
+        Ok((r, prefetched)) => {
             let deps = collect_paths_via(&storage, &r, |fr| fr.file_id);
             // W-бенч 11.06: на BSL-репо пустой результат ведёт в search_terms.
             // M-8: плюс признак, что пусто из-за исчерпанной предвыборки.
@@ -997,6 +1003,75 @@ pub async fn search_function(
     }
 }
 
+/// Выдача `search_function` и размер предвыборки для подсказок M-8/M-11. Без
+/// сужения по пути — выдача хранилища, точное имя первым. С сужением — прежняя
+/// предвыборка в порядке `bm25`, отобранная по пути, а впереди неё точные имена
+/// под путём из отдельного запроса: в предвыборку из всего индекса они не
+/// попадают, когда определений вне пути больше её размера. `in_path` — образец
+/// `path_glob` и проверка пути по нему.
+fn find_functions(
+    storage: &crate::storage::Storage,
+    query: &str,
+    sql_limit: usize,
+    want: usize,
+    language: Option<&str>,
+    in_path: Option<(&str, impl Fn(&str) -> bool)>,
+) -> anyhow::Result<(Vec<crate::storage::models::FunctionRecord>, usize)> {
+    let Some((glob, in_path)) = in_path else {
+        let rows = storage.search_functions(query, sql_limit, language)?;
+        let prefetched = rows.len();
+        return Ok((rows, prefetched));
+    };
+    let rows = storage.search_functions_by_rank(query, sql_limit, language)?;
+    let exact = storage.search_functions_named(query, language, want, glob, &in_path)?;
+    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
+    Ok(exact_then_rest(exact, rows, &in_file, want, |f| {
+        (f.id, f.file_id)
+    }))
+}
+
+/// Выдача `search_class` — зеркало [`find_functions`].
+fn find_classes(
+    storage: &crate::storage::Storage,
+    query: &str,
+    sql_limit: usize,
+    want: usize,
+    language: Option<&str>,
+    in_path: Option<(&str, impl Fn(&str) -> bool)>,
+) -> anyhow::Result<(Vec<crate::storage::models::ClassRecord>, usize)> {
+    let Some((glob, in_path)) = in_path else {
+        let rows = storage.search_classes(query, sql_limit, language)?;
+        let prefetched = rows.len();
+        return Ok((rows, prefetched));
+    };
+    let rows = storage.search_classes_by_rank(query, sql_limit, language)?;
+    let exact = storage.search_classes_named(query, language, want, glob, &in_path)?;
+    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
+    Ok(exact_then_rest(exact, rows, &in_file, want, |c| {
+        (c.id, c.file_id)
+    }))
+}
+
+/// Точные имена под путём, за ними предвыборка под путём (`in_path` по
+/// `file_id`) без повторов, не больше `want`. Размер — предвыборки до отбора по
+/// пути, как и раньше.
+fn exact_then_rest<T>(
+    mut exact: Vec<T>,
+    rows: Vec<T>,
+    in_path: &impl Fn(i64) -> bool,
+    want: usize,
+    ids: impl Fn(&T) -> (Option<i64>, i64),
+) -> (Vec<T>, usize) {
+    let prefetched = rows.len();
+    let seen: std::collections::HashSet<_> = exact.iter().map(|row| ids(row).0).collect();
+    exact.extend(rows.into_iter().filter(|row| {
+        let (id, file_id) = ids(row);
+        in_path(file_id) && !seen.contains(&id)
+    }));
+    exact.truncate(want);
+    (exact, prefetched)
+}
+
 pub async fn search_class(
     entry: &RepoEntry,
     query: String,
@@ -1013,18 +1088,24 @@ pub async fn search_class(
     } else {
         want
     };
-    match storage.search_classes(&query, sql_limit, language.as_deref()) {
-        Ok(mut r) => {
-            // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
-            let prefetched = r.len();
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
-                };
-                r.retain(|cr| matches_with(&matcher, &lookup_path(&storage, cr.file_id)));
-                r.truncate(want);
-            }
+    let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+        Ok(m) => m,
+        Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+    };
+    let in_path = path_glob
+        .as_deref()
+        .zip(matcher.as_ref())
+        .map(|(glob, m)| (glob, move |path: &str| matches_with(m, path)));
+    match find_classes(
+        &storage,
+        &query,
+        sql_limit,
+        want,
+        language.as_deref(),
+        in_path,
+    ) {
+        // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
+        Ok((r, prefetched)) => {
             let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             let extra = search_extra(
                 &storage,
@@ -4986,6 +5067,225 @@ mod tests {
         assert_eq!(value["data_version"]["stale"], serde_json::json!(false));
         assert_eq!(value["db"]["total_files"], 0);
         assert_eq!(value["empty"], true);
+    }
+
+    /// С сужением по пути точные имена под путём находятся отдельным запросом и
+    /// стоят первыми, даже когда в предвыборку из всего индекса они не попали;
+    /// размер предвыборки для подсказок — прежний.
+    #[test]
+    fn search_by_path_finds_exact_names_beyond_prefetch() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file = |path: &str| {
+            storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: path.to_string(),
+                    content_hash: path.to_string(),
+                    language: "bsl".to_string(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-04".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap()
+        };
+        let function =
+            |file_id: i64, name: String, body: String| crate::storage::models::FunctionRecord {
+                id: None,
+                file_id,
+                path: None,
+                qualified_name: Some(format!("module.{name}")),
+                docstring: Some(format!("Вычисляет {name}")),
+                name,
+                line_start: 1,
+                line_end: 2,
+                args: Some("()".to_string()),
+                return_type: None,
+                body,
+                is_async: false,
+                node_hash: String::new(),
+                override_type: None,
+                override_target: None,
+            };
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = file(&format!("src/Соседи{i}.bsl"));
+            functions.push(function(
+                file_id,
+                format!("ОтключитьОбработчик{i}"),
+                format!(
+                    "Процедура ОтключитьОбработчик{i}()\n    Отключить();\n    Отключить();\nКонецПроцедуры"
+                ),
+            ));
+        }
+        // Тридцать определений — больше предвыборки (25 при limit = 5).
+        let modules: Vec<i64> = (0..30)
+            .map(|i| file(&format!("src/Модуль{i}.bsl")))
+            .collect();
+        for &file_id in &modules {
+            let body = "def Отключить(x, y):\n    return x + y".to_string();
+            functions.push(function(file_id, "Отключить".to_string(), body));
+        }
+        storage.insert_functions(&functions).unwrap();
+        let names = |rows: &[crate::storage::models::FunctionRecord]| {
+            rows.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        };
+        // Образец `path_glob` и проверка пути по нему, как в `search_function`.
+        type PathFilter<'a> = (&'a str, fn(&str) -> bool);
+        let no_path: Option<PathFilter> = None;
+        let by_glob = |glob: &str| {
+            let matcher = build_path_matcher(glob).unwrap();
+            move |path: &str| matches_with(&matcher, path)
+        };
+
+        let (plain, prefetched) =
+            find_functions(&storage, "Отключить", 5, 5, None, no_path).unwrap();
+        assert_eq!(
+            (names(&plain), prefetched),
+            (vec!["Отключить".to_string(); 5], 5)
+        );
+
+        // Под путь подходят последнее определение и первый сосед предвыборки.
+        let by_rank = storage
+            .search_functions_by_rank("Отключить", 25, None)
+            .unwrap();
+        let target = *modules.last().unwrap();
+        assert!(by_rank.iter().all(|f| f.file_id != target));
+        let [target_path, neighbour] =
+            [target, by_rank[0].file_id].map(|id| lookup_path(&storage, id));
+        // Два полных пути — файлы под образцом перебираются по одному; образец без
+        // буквального начала — точные имена ищутся по столбцу имени.
+        let two_files = format!("{{{target_path},{neighbour}}}");
+        let any_dir = format!("{{**/{target_path},**/{neighbour}}}");
+        for glob in [two_files.as_str(), any_dir.as_str()] {
+            let in_path = Some((glob, by_glob(glob)));
+            let (found, prefetched) =
+                find_functions(&storage, "Отключить", 25, 5, None, in_path).unwrap();
+            assert_eq!(prefetched, 25, "{glob}");
+            assert_eq!(
+                names(&found),
+                ["Отключить".to_string(), by_rank[0].name.clone()],
+                "{glob}"
+            );
+            assert_eq!(found[0].file_id, target, "{glob}");
+        }
+        let in_path = || Some((two_files.as_str(), by_glob(&two_files)));
+        let (one, _) = find_functions(&storage, "отключить", 25, 1, None, in_path()).unwrap();
+        assert_eq!(names(&one), ["Отключить"]);
+        // Каталога нет: пусто, предвыборка та же.
+        let (none, prefetched) = find_functions(
+            &storage,
+            "Отключить",
+            25,
+            5,
+            None,
+            Some(("нет/**", by_glob("нет/**"))),
+        )
+        .unwrap();
+        assert_eq!((none.len(), prefetched), (0, 25));
+        // Фраза точного имени не даёт: только предвыборка под путём.
+        let (phrase, _) =
+            find_functions(&storage, "Отключить обработчик", 25, 5, None, in_path()).unwrap();
+        assert!(
+            phrase.iter().all(|f| f.name != "Отключить"),
+            "{:?}",
+            names(&phrase)
+        );
+        // Путь определения записан со знаком кельвина, маска — с обычной `K`:
+        // `matches_with` сравнивает в NFC, и отбор по началу пути файл не теряет.
+        let kiosk = file("src/\u{212A}iosk29.bsl");
+        let body = "def Отключить(x, y):\n    return x + y".to_string();
+        storage
+            .insert_functions(&[function(kiosk, "Отключить".to_string(), body)])
+            .unwrap();
+        // Как и прочие определения, в предвыборку оно не попадает.
+        assert!(storage
+            .search_functions_by_rank("Отключить", 25, None)
+            .unwrap()
+            .iter()
+            .all(|f| f.file_id != kiosk));
+        for glob in [
+            format!("{{src/Kiosk29.bsl,{neighbour}}}"),
+            format!("{{**/src/Kiosk29.bsl,**/{neighbour}}}"),
+        ] {
+            let (found, _) = find_functions(
+                &storage,
+                "Отключить",
+                25,
+                5,
+                None,
+                Some((&glob, by_glob(&glob))),
+            )
+            .unwrap();
+            assert_eq!(
+                names(&found),
+                ["Отключить".to_string(), by_rank[0].name.clone()],
+                "{glob}"
+            );
+            assert_eq!(found[0].file_id, kiosk, "{glob}");
+        }
+
+        // Классы: при равном bm25 сосед, записанный раньше, впереди.
+        let catalogs_file = file("src/Разделы/SectionCatalogs.xml");
+        let classes: Vec<_> = [
+            ("SectionCatalogs", catalogs_file),
+            ("Section", file("src/Разделы/Section.xml")),
+        ]
+        .into_iter()
+        .map(|(name, file_id)| crate::storage::models::ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: None,
+            body: String::new(),
+            node_hash: String::new(),
+        })
+        .collect();
+        storage.insert_classes(&classes).unwrap();
+        let class_names = |rows: Vec<crate::storage::models::ClassRecord>| {
+            rows.into_iter().map(|c| c.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            class_names(storage.search_classes_by_rank("section", 1, None).unwrap()),
+            ["SectionCatalogs"]
+        );
+        // Предвыборка из двух строк уже содержит `Section`: повтора нет.
+        let (by_path, prefetched) = find_classes(
+            &storage,
+            "section",
+            2,
+            3,
+            Some("bsl"),
+            Some(("**", by_glob("**"))),
+        )
+        .unwrap();
+        assert_eq!(
+            (class_names(by_path), prefetched),
+            (vec!["Section".to_string(), "SectionCatalogs".into()], 2)
+        );
+        // Под путь подходит только сосед: предвыборка в порядке bm25 его сохраняет.
+        let catalogs_path = lookup_path(&storage, catalogs_file);
+        let catalogs = Some((catalogs_path.as_str(), by_glob(&catalogs_path)));
+        let (only, _) = find_classes(&storage, "section", 1, 1, None, catalogs).unwrap();
+        assert_eq!(class_names(only), ["SectionCatalogs"]);
+        // Тот же каталог, имя `Section` в нём: находится перебором файлов каталога.
+        let (dir, _) = find_classes(
+            &storage,
+            "section",
+            1,
+            1,
+            None,
+            Some(("src/Разделы/*", by_glob("src/Разделы/*"))),
+        )
+        .unwrap();
+        assert_eq!(class_names(dir), ["Section"]);
+        let no_path: Option<PathFilter> = None;
+        let (plain, _) = find_classes(&storage, "section", 1, 1, None, no_path).unwrap();
+        assert_eq!(class_names(plain), ["Section"]);
     }
 
     /// Репозиторий 1С с одной переменной на файл: `(путь, язык файла, имя)`.

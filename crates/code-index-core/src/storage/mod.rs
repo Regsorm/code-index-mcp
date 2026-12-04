@@ -1492,16 +1492,259 @@ impl Storage {
     /// (описание «расчёт цены продажи», а не точное имя) превращается в
     /// `"слово"* OR "слово"* …` — совпадение по ЛЮБОМУ слову, префиксные термы.
     /// Ранжирование — `bm25` с весами столбцов: имя важнее qualified_name,
-    /// тех важнее docstring, тех важнее тела. Так точные совпадения по имени
-    /// всплывают наверх, а функции, где слова лишь в теле/комментариях, идут
-    /// ниже, но не теряются (раньше неявный AND давал пусто).
+    /// тех важнее docstring, тех важнее тела. Функции, где слова лишь в
+    /// теле/комментариях, идут ниже, но не теряются (раньше неявный AND давал
+    /// пусто). Запрос из одного имени ставит функции с этим именем
+    /// ([`ExactName`]) впереди: по `bm25` их обгоняют функции с более
+    /// длинным именем того же начала (префиксный терм) и функции, которые часто
+    /// зовут искомую в теле, и без этого правила определение выпадает из `limit`.
     pub fn search_functions(
         &self,
         query: &str,
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<FunctionRecord>> {
+        self.search_functions_ordered(query, limit, language, true)
+    }
+
+    /// Выдача [`search_functions`](Self::search_functions) в чистом порядке
+    /// `bm25` — предвыборка для сужения по пути: точные совпадения вне пути не
+    /// должны вытеснять из неё остальные. Без фильтра языка ранжирует один
+    /// полнотекстовый индекс ([`fts_ranked_ids`](Self::fts_ranked_ids)).
+    pub(crate) fn search_functions_by_rank(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<FunctionRecord>> {
+        if language.is_none() {
+            let ids = self.fts_ranked_ids("fts_functions", "10.0, 5.0, 2.0, 1.0", query, limit)?;
+            let one = format!(
+                "SELECT {} FROM functions f WHERE f.id = ?1",
+                function_columns("f.")
+            );
+            if let Some(rows) = self.load_in_order(&one, &ids, row_to_function)? {
+                return Ok(rows);
+            }
+        }
+        self.search_functions_ordered(query, limit, language, false)
+    }
+
+    /// `rowid` первых `limit` строк полнотекстового индекса `fts` по `bm25` с
+    /// весами столбцов `weights` — порядок и веса те же, что у запроса с
+    /// соединением, но таблица при ранжировании не читается. У популярного слова
+    /// кандидатов тысячи, и поиск строки таблицы ради каждого из них — основная
+    /// цена такого запроса; полные записи дочитываются только для попавших в
+    /// предел ([`load_in_order`](Self::load_in_order)).
+    fn fts_ranked_ids(
+        &self,
+        fts: &str,
+        weights: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rowid FROM {fts} WHERE {fts} MATCH ?1 ORDER BY bm25({fts}, {weights}) LIMIT ?2"
+        ))?;
+        let ids = stmt
+            .query_map(params![build_fts_or_query(query), limit as i64], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Записи по `id` в их порядке (`sql` выбирает одну запись по `?1`). `None`,
+    /// если какой-то записи нет: индекс отстал от таблицы (при пакетном
+    /// обновлении он перестраивается в конце), и вызывающий берёт запрос с
+    /// соединением, который такие строки отбрасывает.
+    fn load_in_order<T>(
+        &self,
+        sql: &str,
+        ids: &[i64],
+        row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<Vec<T>>> {
+        let mut one = self.conn.prepare(sql)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            match one.query_row(params![id], &row).optional()? {
+                Some(record) => out.push(record),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `id` строк с точным именем `exact` в файлах под образцом `glob`, чей путь
+    /// пропускает `keep`, по возрастанию — не больше `want`.
+    ///
+    /// Кандидаты — слова запроса по столбцу имени (`sql.candidates`), их
+    /// `rowid` полнотекстовый индекс отдаёт без чтения таблицы. Если образец
+    /// ограничивает файлы буквальным началом пути и файлов под ним не больше, чем
+    /// кандидатов ([`files_under_glob`](Self::files_under_glob)), строка таблицы
+    /// читается (`sql.by_id`: язык и точное имя) только у кандидатов среди
+    /// функций этих файлов (`sql.in_scope`, по индексам пути и `file_id`): полный
+    /// путь, каталог без файлов или без функций не читают тысячи строк
+    /// популярного имени вне пути. Иначе кандидаты с точным именем идут одним
+    /// запросом (`sql.by_name`) по возрастанию `id`, путь проверяется у каждого, и
+    /// обход останавливается, набрав `want`.
+    ///
+    /// Запросы не сортируют в SQLite: у популярного имени тысячи строк, и
+    /// сортировка под кешем соединения пула уходит во временный файл, который на
+    /// базе только для чтения может не открыться. `bm25` не считается: у строк с
+    /// точным именем столбец имени одинаковый, и счёт у них равный.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_name_ids(
+        &self,
+        sql: &NamedSql,
+        query: &str,
+        language: Option<&str>,
+        exact: &ExactName,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<i64>> {
+        let words = format!("name : ({})", build_fts_or_query(query));
+        let candidates: Vec<i64> = self
+            .conn
+            .prepare_cached(sql.candidates)?
+            .query_map(params![words], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ids = Vec::new();
+        if let Some(files) = self.files_under_glob(glob, candidates.len(), keep)? {
+            let files: std::collections::HashSet<i64> = files.into_iter().collect();
+            let mut in_scope = std::collections::HashSet::new();
+            let mut stmt = self.conn.prepare_cached(sql.in_scope)?;
+            for prefix in glob_prefixes(glob).unwrap_or_default() {
+                let rows = stmt.query_map(params![format!("{prefix}*")], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (file_id, id) = row?;
+                    if files.contains(&file_id) {
+                        in_scope.insert(id);
+                    }
+                }
+            }
+            let mut by_id = self.conn.prepare_cached(sql.by_id)?;
+            for id in candidates.into_iter().filter(|id| in_scope.contains(id)) {
+                if ids.len() == want {
+                    break;
+                }
+                let found = by_id
+                    .query_row(
+                        params![id, language, exact.key, exact.min_len, exact.max_len],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if found.is_some() {
+                    ids.push(id);
+                }
+            }
+            return Ok(ids);
+        }
+        let mut stmt = self.conn.prepare_cached(sql.by_name)?;
+        let mut rows = stmt.query(params![
+            words,
+            language,
+            exact.key,
+            exact.min_len,
+            exact.max_len
+        ])?;
+        while ids.len() < want {
+            let Some(row) = rows.next()? else { break };
+            if keep(row.get_ref(1)?.as_str()?) {
+                ids.push(row.get::<_, i64>(0)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Файлы под образцом пути `glob`, которые пропускает `keep`, по
+    /// возрастанию `id` — если у каждого варианта образца есть буквальное начало
+    /// ([`glob_prefixes`]) и файлов с таким началом не больше `cap`. Начало ищется
+    /// по индексу пути, и полный путь или каталог, которого нет, обходятся за один
+    /// поиск по индексу. Иначе `None`: образец без буквального начала
+    /// (`**/Module.bsl`) или файлов под ним больше `cap`.
+    pub(crate) fn files_under_glob(
+        &self,
+        glob: &str,
+        cap: usize,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(prefixes) = glob_prefixes(glob) else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, path FROM files WHERE path GLOB ?1 LIMIT ?2")?;
+        let mut ids = Vec::new();
+        let mut seen = 0;
+        for prefix in prefixes {
+            let mut rows = stmt.query(params![format!("{prefix}*"), cap as i64 + 1])?;
+            while let Some(row) = rows.next()? {
+                seen += 1;
+                if seen > cap {
+                    return Ok(None);
+                }
+                if keep(row.get_ref(1)?.as_str()?) {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
+    }
+
+    /// Функции с точным именем запроса ([`ExactName`]) в файлах под образцом
+    /// `glob`, чей путь пропускает `keep`, — не больше `want`; без точного имени —
+    /// пусто. Тела и описания не читаются, и определения под путём находятся,
+    /// сколько бы их ни было вне его. Кандидаты — слова запроса по столбцу имени с
+    /// префиксом, как у основного запроса: фраза целиком не находит имя,
+    /// записанное в разложенной форме (NFD).
+    pub(crate) fn search_functions_named(
+        &self,
+        query: &str,
+        language: Option<&str>,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<FunctionRecord>> {
+        let Some(exact) = ExactName::of(query) else {
+            return Ok(Vec::new());
+        };
+        let ids = self.exact_name_ids(
+            &FUNCTIONS_NAMED_SQL,
+            query,
+            language,
+            &exact,
+            want,
+            glob,
+            keep,
+        )?;
+        let mut one = self.conn.prepare(&format!(
+            "SELECT {} FROM functions f WHERE f.id = ?1",
+            function_columns("f.")
+        ))?;
+        ids.into_iter()
+            .map(|id| {
+                one.query_row(params![id], row_to_function)
+                    .map_err(Into::into)
+            })
+            .collect()
+    }
+
+    fn search_functions_ordered(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+        exact_first: bool,
+    ) -> Result<Vec<FunctionRecord>> {
         let safe_query = build_fts_or_query(query);
+        let exact = exact_first.then(|| ExactName::of(query)).flatten();
+        let (key, min_len, max_len) = exact_name_params(exact.as_ref());
         match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(&format!(
@@ -1510,12 +1753,16 @@ impl Storage {
                      JOIN functions f ON f.id = ft.rowid
                      JOIN files fi ON fi.id = f.file_id
                      WHERE fts_functions MATCH ?1 AND fi.language = ?2
-                     ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(f.name) BETWEEN ?5 AND ?6
+                                   THEN lower(unicode_nfc(f.name)) = ?4 ELSE 0 END DESC,
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?3",
                     function_columns("f.")
                 ))?;
-                let rows =
-                    stmt.query_map(params![safe_query, lang, limit as i64], row_to_function)?;
+                let rows = stmt.query_map(
+                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    row_to_function,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
             None => {
@@ -1524,25 +1771,88 @@ impl Storage {
                      FROM fts_functions ft
                      JOIN functions f ON f.id = ft.rowid
                      WHERE fts_functions MATCH ?1
-                     ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(f.name) BETWEEN ?4 AND ?5
+                                   THEN lower(unicode_nfc(f.name)) = ?3 ELSE 0 END DESC,
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?2",
                     function_columns("f.")
                 ))?;
-                let rows = stmt.query_map(params![safe_query, limit as i64], row_to_function)?;
+                let rows = stmt.query_map(
+                    params![safe_query, limit as i64, key, min_len, max_len],
+                    row_to_function,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
         }
     }
 
     /// Полнотекстовый поиск классов через FTS5. См. [`search_functions`] —
-    /// та же OR-семантика и bm25-ранжирование (столбцы: имя, docstring, тело).
+    /// та же OR-семантика, bm25-ранжирование (столбцы: имя, docstring, тело) и
+    /// точное имя впереди.
     pub fn search_classes(
         &self,
         query: &str,
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<ClassRecord>> {
+        self.search_classes_ordered(query, limit, language, true)
+    }
+
+    /// Выдача [`search_classes`](Self::search_classes) в чистом порядке `bm25` —
+    /// зеркало [`search_functions_by_rank`](Self::search_functions_by_rank).
+    pub(crate) fn search_classes_by_rank(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<ClassRecord>> {
+        if language.is_none() {
+            let ids = self.fts_ranked_ids("fts_classes", "10.0, 2.0, 1.0", query, limit)?;
+            if let Some(rows) = self.load_in_order(CLASS_BY_ID_SQL, &ids, row_to_class)? {
+                return Ok(rows);
+            }
+        }
+        self.search_classes_ordered(query, limit, language, false)
+    }
+
+    /// Классы с точным именем запроса — зеркало
+    /// [`search_functions_named`](Self::search_functions_named).
+    pub(crate) fn search_classes_named(
+        &self,
+        query: &str,
+        language: Option<&str>,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<ClassRecord>> {
+        let Some(exact) = ExactName::of(query) else {
+            return Ok(Vec::new());
+        };
+        let ids = self.exact_name_ids(
+            &CLASSES_NAMED_SQL,
+            query,
+            language,
+            &exact,
+            want,
+            glob,
+            keep,
+        )?;
+        let mut one = self.conn.prepare(CLASS_BY_ID_SQL)?;
+        ids.into_iter()
+            .map(|id| one.query_row(params![id], row_to_class).map_err(Into::into))
+            .collect()
+    }
+
+    fn search_classes_ordered(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+        exact_first: bool,
+    ) -> Result<Vec<ClassRecord>> {
         let safe_query = build_fts_or_query(query);
+        let exact = exact_first.then(|| ExactName::of(query)).flatten();
+        let (key, min_len, max_len) = exact_name_params(exact.as_ref());
         match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
@@ -1552,10 +1862,15 @@ impl Storage {
                      JOIN classes c ON c.id = ft.rowid
                      JOIN files fi ON fi.id = c.file_id
                      WHERE fts_classes MATCH ?1 AND fi.language = ?2
-                     ORDER BY bm25(fts_classes, 10.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(c.name) BETWEEN ?5 AND ?6
+                                   THEN lower(unicode_nfc(c.name)) = ?4 ELSE 0 END DESC,
+                              bm25(fts_classes, 10.0, 2.0, 1.0)
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![safe_query, lang, limit as i64], row_to_class)?;
+                let rows = stmt.query_map(
+                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    row_to_class,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
             None => {
@@ -1565,10 +1880,15 @@ impl Storage {
                      FROM fts_classes ft
                      JOIN classes c ON c.id = ft.rowid
                      WHERE fts_classes MATCH ?1
-                     ORDER BY bm25(fts_classes, 10.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(c.name) BETWEEN ?4 AND ?5
+                                   THEN lower(unicode_nfc(c.name)) = ?3 ELSE 0 END DESC,
+                              bm25(fts_classes, 10.0, 2.0, 1.0)
                      LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![safe_query, limit as i64], row_to_class)?;
+                let rows = stmt.query_map(
+                    params![safe_query, limit as i64, key, min_len, max_len],
+                    row_to_class,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
         }
@@ -4034,6 +4354,163 @@ fn fts_name_phrase(name: &str) -> Option<String> {
     (!tokens.is_empty()).then(|| format!("name : \"{}\"", tokens.join(" ")))
 }
 
+/// Класс по `id` (`?1`) — столбцы, которые читает `row_to_class`.
+const CLASS_BY_ID_SQL: &str = "SELECT c.id, c.file_id, c.name, c.line_start, c.line_end,
+        c.bases, c.docstring, c.body, c.node_hash
+ FROM classes c WHERE c.id = ?1";
+
+/// Запросы точного имени для [`Storage::exact_name_ids`]. `candidates` —
+/// `rowid` по словам запроса в столбце имени (`?1`). `in_scope` — `(file_id,
+/// id)` функций или классов файлов, путь которых начинается с `?1` (образец
+/// `GLOB`). `by_id` — строка `?1`, если подходят язык (`?2`), ключ и границы
+/// длины [`ExactName`] (`?3`-`?5`). `by_name` — `(id, путь файла)` кандидатов
+/// `?1` с подходящими языком и именем (`?2`-`?5`), по возрастанию `id`. Первые
+/// два читают только индексы.
+struct NamedSql {
+    candidates: &'static str,
+    in_scope: &'static str,
+    by_id: &'static str,
+    by_name: &'static str,
+}
+
+const FUNCTIONS_NAMED_SQL: NamedSql = NamedSql {
+    candidates: "SELECT rowid FROM fts_functions WHERE fts_functions MATCH ?1",
+    in_scope: "SELECT f.file_id, f.id FROM files fi JOIN functions f ON f.file_id = fi.id
+WHERE fi.path GLOB ?1",
+    by_id: "SELECT 1
+FROM functions f
+JOIN files fi ON fi.id = f.file_id
+WHERE f.id = ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(f.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(f.name)) = ?3",
+    by_name: "SELECT f.id, fi.path
+FROM fts_functions ft
+JOIN functions f ON f.id = ft.rowid
+JOIN files fi ON fi.id = f.file_id
+WHERE fts_functions MATCH ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(f.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(f.name)) = ?3
+ORDER BY ft.rowid",
+};
+
+const CLASSES_NAMED_SQL: NamedSql = NamedSql {
+    candidates: "SELECT rowid FROM fts_classes WHERE fts_classes MATCH ?1",
+    in_scope: "SELECT c.file_id, c.id FROM files fi JOIN classes c ON c.file_id = fi.id
+WHERE fi.path GLOB ?1",
+    by_id: "SELECT 1
+FROM classes c
+JOIN files fi ON fi.id = c.file_id
+WHERE c.id = ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(c.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(c.name)) = ?3",
+    by_name: "SELECT c.id, fi.path
+FROM fts_classes ft
+JOIN classes c ON c.id = ft.rowid
+JOIN files fi ON fi.id = c.file_id
+WHERE fts_classes MATCH ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(c.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(c.name)) = ?3
+ORDER BY ft.rowid",
+};
+
+/// Буквальные начала всех вариантов образца пути ([`expand_glob_variants`],
+/// [`stable_path_prefix`]); `None`, если хоть у одного варианта начала нет.
+fn glob_prefixes(glob: &str) -> Option<Vec<String>> {
+    expand_glob_variants(glob)
+        .iter()
+        .map(|variant| stable_path_prefix(&normalize_glob(variant)).map(str::to_string))
+        .collect()
+}
+
+/// Символы, в которые при нормализации переходит другой символ целиком
+/// (каноническое разложение из одного символа): `K` из знака кельвина U+212A,
+/// `;` из греческого вопросительного знака U+037E, `Ω` из знака ома U+2126.
+static NORMALIZATION_TARGETS: LazyLock<std::collections::HashSet<char>> = LazyLock::new(|| {
+    use unicode_normalization::char::decompose_canonical;
+    (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter_map(|c| {
+            let mut parts = Vec::new();
+            decompose_canonical(c, |d| parts.push(d));
+            match parts.as_slice() {
+                [d] if *d != c => Some(*d),
+                _ => None,
+            }
+        })
+        .collect()
+});
+
+/// Буквальное начало образца пути, с которого начинается любая
+/// Unicode-эквивалентная запись подходящего пути, или `None`, если оно пустое.
+/// Образец уже в NFC ([`normalize_glob`]), а путь в индексе хранится как
+/// записан на диске: в том числе в разложенной форме (NFD) или с символом,
+/// который нормализуется в другой (знак кельвина в `K`). Поэтому начало
+/// обрывается на первом знаке образца (`*`, `?`, `[`, `{`, `\`) или на первом
+/// символе, который раскладывается, сам комбинирующий или получается из другого
+/// при нормализации ([`NORMALIZATION_TARGETS`]), а последний символ перед
+/// обрывом снимается: с ним мог сложиться следующий знак.
+fn stable_path_prefix(pattern: &str) -> Option<&str> {
+    use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
+    // Начало последнего символа, вошедшего в буквальное начало: по нему режем.
+    let mut last = 0;
+    for (i, c) in pattern.char_indices() {
+        let mut parts = 0;
+        let mut itself = true;
+        decompose_canonical(c, |d| {
+            parts += 1;
+            itself &= d == c;
+        });
+        let stable = parts == 1
+            && itself
+            && canonical_combining_class(c) == 0
+            && !NORMALIZATION_TARGETS.contains(&c);
+        if !stable || matches!(c, '*' | '?' | '[' | '{' | '\\') {
+            break;
+        }
+        last = i;
+    }
+    let prefix = &pattern[..last];
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Точное имя в поиске функций и классов: запрос из одного имени (буквы, цифры,
+/// `_`) после NFC и `to_lowercase`. Имя в SQL приводится так же — функциями
+/// `unicode_nfc` и `lower` этого соединения — и совпадает в любом регистре и в
+/// разложенной форме (NFD). Фраза из нескольких
+/// слов точного имени не даёт, её порядок — чистый `bm25`.
+#[derive(Debug)]
+pub(crate) struct ExactName {
+    key: String,
+    /// Длина имени, при которой оно может совпасть: от составной формы до
+    /// разложенной. Встроенный `length` отсекает остальные строки выдачи до
+    /// `unicode_nfc` и `lower` — функций на Rust с выделением строки.
+    min_len: i64,
+    max_len: i64,
+}
+
+impl ExactName {
+    pub(crate) fn of(query: &str) -> Option<Self> {
+        let query = query.trim();
+        let nfc: String = query.nfc().collect();
+        if nfc.is_empty() || !nfc.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let key = nfc.to_lowercase();
+        let len = |s: &str| s.chars().count() as i64;
+        let nfd = |s: &str| s.nfd().collect::<String>();
+        Some(Self {
+            min_len: len(&nfc).min(len(&key)),
+            max_len: len(&nfd(query)).max(len(&nfd(&key))),
+            key,
+        })
+    }
+}
+
+/// Параметры SQL-сортировки «точное имя первым»: ключ и границы длины. Без
+/// точного имени границы пусты, и до сравнения имени не доходит.
+fn exact_name_params(exact: Option<&ExactName>) -> (String, i64, i64) {
+    match exact {
+        Some(e) => (e.key.clone(), e.min_len, e.max_len),
+        None => (String::new(), -1, -1),
+    }
+}
+
 fn build_fts_or_query(query: &str) -> String {
     let tokens: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -5032,6 +5509,500 @@ mod tests {
             "все определения, а не те, что попали в первую сотню"
         );
         assert!(ci.iter().all(|f| f.name == "Отключить"));
+    }
+
+    /// Сто пятьдесят функций `{name}Обработчик{i}` дважды зовут `name` в теле и
+    /// по bm25 обгоняют определения `stored` (`defs` штук).
+    fn crowd_around(storage: &Storage, name: &str, stored: &str, defs: usize) {
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/{name}Соседи{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, &format!("{name}Обработчик{i}"));
+            f.body = format!(
+                "Процедура {name}Обработчик{i}()\n    {name}();\n    {name}();\nКонецПроцедуры"
+            );
+            functions.push(f);
+        }
+        for i in 0..defs {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/{name}{i}.bsl")))
+                .unwrap();
+            functions.push(make_function(file_id, stored));
+        }
+        storage.insert_functions(&functions).unwrap();
+    }
+
+    #[test]
+    fn test_search_functions_puts_exact_name_first() {
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        // Имена той же длины, что «Отключить»: сравнение имени для них идёт, но не
+        // совпадает, и место в выдаче остаётся за bm25.
+        let same_len = storage
+            .upsert_file(&make_file("/src/Включить.bsl"))
+            .unwrap();
+        let same_len: Vec<_> = ["ВключитьА", "ВключитьБ"]
+            .into_iter()
+            .map(|name| {
+                let mut f = make_function(same_len, name);
+                f.body = "Отключить();".into();
+                f
+            })
+            .collect();
+        storage.insert_functions(&same_len).unwrap();
+        let names =
+            |found: &[FunctionRecord]| found.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        // Без правила определения в первые пять не попадают.
+        let by_rank = storage
+            .search_functions_by_rank("Отключить", 5, None)
+            .unwrap();
+        assert!(
+            by_rank.iter().all(|f| f.name != "Отключить"),
+            "{:?}",
+            names(&by_rank)
+        );
+
+        for query in ["Отключить", "отключить", "ОТКЛЮЧИТЬ"] {
+            let found = storage.search_functions(query, 5, None).unwrap();
+            assert_eq!(found.len(), 5, "{query}");
+            assert!(
+                found[..3].iter().all(|f| f.name == "Отключить"),
+                "{query}: {:?}",
+                names(&found)
+            );
+            assert!(found[3..].iter().all(|f| f.name != "Отключить"), "{query}");
+        }
+        // Предел больше числа совпадений: каждая функция ровно раз, после точных
+        // совпадений — прежний порядок bm25.
+        let all = storage.search_functions("отключить", 500, None).unwrap();
+        let ids: std::collections::HashSet<_> = all.iter().map(|f| f.id).collect();
+        assert_eq!((all.len(), ids.len()), (155, 155));
+        let mut rest = names(
+            &storage
+                .search_functions_by_rank("отключить", 500, None)
+                .unwrap(),
+        );
+        rest.retain(|name| name != "Отключить");
+        assert_eq!(names(&all[3..]), rest);
+        // Отдельный запрос точных имён: только они, с отбором по пути и пределом.
+        let named = storage
+            .search_functions_named("отключить", None, 10, "*", &|_| true)
+            .unwrap();
+        assert_eq!(names(&named), ["Отключить"; 3]);
+        let second = named[1].file_id;
+        let path = storage.get_path_by_file_id(second).unwrap().unwrap();
+        let picked = storage
+            .search_functions_named("отключить", None, 1, &path, &|p| p == path)
+            .unwrap();
+        assert_eq!(
+            picked.iter().map(|f| f.file_id).collect::<Vec<_>>(),
+            [second]
+        );
+        // Предел — первые по `id`, и с отбором по пути тоже: обход по имени
+        // останавливается, набрав предел.
+        let ids = |found: Vec<FunctionRecord>| found.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        let all_ids = ids(named.clone());
+        assert!(all_ids.windows(2).all(|w| w[0] < w[1]), "{all_ids:?}");
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 2, "*", &|_| true)
+                .unwrap()),
+            all_ids[..2]
+        );
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 1, "*", &|p| p != path)
+                .unwrap()),
+            all_ids[..1]
+        );
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 2, "*", &|p| p != path)
+                .unwrap()),
+            [all_ids[0], all_ids[2]]
+        );
+        assert!(storage
+            .search_functions_named("Отключить обработчик", None, 10, "*", &|_| { true })
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .search_functions_named("Отключить", Some("bsl"), 10, "*", &|_| true)
+            .unwrap()
+            .is_empty());
+        // Фраза из нескольких слов — прежний порядок bm25.
+        let phrase = storage
+            .search_functions("Отключить обработчик", 10, None)
+            .unwrap();
+        let phrase_by_rank = storage
+            .search_functions_by_rank("Отключить обработчик", 10, None)
+            .unwrap();
+        assert_eq!(names(&phrase), names(&phrase_by_rank));
+        // Фильтр по языку действует и на точные совпадения (`make_file` пишет `python`).
+        assert!(storage
+            .search_functions("Отключить", 5, Some("bsl"))
+            .unwrap()
+            .is_empty());
+        let python = storage
+            .search_functions("Отключить", 5, Some("python"))
+            .unwrap();
+        assert!(python[..3].iter().all(|f| f.name == "Отключить"));
+    }
+
+    /// Предвыборка ранжирует один полнотекстовый индекс: порядок тот же, что у
+    /// запроса с соединением, и при равном `bm25`; строка индекса без записи в
+    /// таблице переводит на запрос с соединением.
+    #[test]
+    fn test_rank_by_fts_matches_join_and_falls_back() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        let file_id = storage.upsert_file(&make_file("/src/types.py")).unwrap();
+        // Слово только в теле или только в описании: место таких строк задают
+        // веса столбцов.
+        let mut in_body = make_function(file_id, "Сервис");
+        in_body.body = "Отключить(); Отключить(); Отключить(); Отключить();".into();
+        let mut in_doc = make_function(file_id, "Служба");
+        in_doc.docstring = Some("Отключить отключить отключить".into());
+        storage.insert_functions(&[in_body, in_doc]).unwrap();
+        let class = |name: &str, docstring: &str, body: &str| ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: Some(docstring.to_string()),
+            body: body.to_string(),
+            node_hash: "h".into(),
+        };
+        let classes = [
+            class("SectionB", "", ""),
+            class("SectionA", "", ""),
+            class("Section", "", ""),
+            class("SectionC", "", ""),
+            class("Panel", "", "section section section section"),
+            class("Board", "section section section", ""),
+        ];
+        storage.insert_classes(&classes).unwrap();
+        let functions =
+            |rows: Vec<FunctionRecord>| rows.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        let classes = |rows: Vec<ClassRecord>| rows.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let joined = |limit| {
+            functions(
+                storage
+                    .search_functions_ordered("отключить", limit, None, false)
+                    .unwrap(),
+            )
+        };
+        for limit in [5, 50, 500] {
+            let ranked = functions(
+                storage
+                    .search_functions_by_rank("отключить", limit, None)
+                    .unwrap(),
+            );
+            assert_eq!(ranked, joined(limit), "{limit}");
+            assert_eq!(
+                classes(
+                    storage
+                        .search_classes_by_rank("section", limit, None)
+                        .unwrap()
+                ),
+                classes(
+                    storage
+                        .search_classes_ordered("section", limit, None, false)
+                        .unwrap()
+                ),
+                "{limit}"
+            );
+        }
+        let first = joined(5)[0].unwrap();
+        schema::drop_fts_triggers(&storage.conn).unwrap();
+        storage
+            .conn
+            .execute("DELETE FROM functions WHERE id = ?1", params![first])
+            .unwrap();
+        let ranked = functions(
+            storage
+                .search_functions_by_rank("отключить", 5, None)
+                .unwrap(),
+        );
+        assert_eq!(ranked.len(), 5);
+        assert!(!ranked.contains(&Some(first)));
+        assert_eq!(ranked, joined(5));
+    }
+
+    #[test]
+    fn test_search_functions_exact_name_with_underscore_and_nfd() {
+        // Имя с `_`: токенайзер режет его на два слова, запрос — всё равно одно имя.
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Получить_Данные", "Получить_Данные", 1);
+        let by_rank = storage
+            .search_functions_by_rank("получить_данные", 5, None)
+            .unwrap();
+        assert_ne!(by_rank[0].name, "Получить_Данные");
+        let found = storage
+            .search_functions("получить_данные", 5, None)
+            .unwrap();
+        assert_eq!(found[0].name, "Получить_Данные");
+
+        // Разложенная форма (NFD, как пишет macOS) в имени и в запросе, любой регистр.
+        let nfd = "Настрои\u{306}ка";
+        let exact = ExactName::of(nfd).unwrap();
+        // Длина имени: от составной формы (9) до разложенной (10).
+        assert_eq!(
+            (exact.key.as_str(), exact.min_len, exact.max_len),
+            ("настройка", 9, 10)
+        );
+        assert!(ExactName::of("Настройка()").is_none());
+        // Имя в NFD: FTS находит его и раньше, теперь оно и первое.
+        for (stored, query) in [("Cafe\u{301}", "café"), (nfd, "НАСТРОИ\u{306}КА")] {
+            let storage = Storage::open_in_memory().unwrap();
+            crowd_around(&storage, stored, stored, 1);
+            let names =
+                |found: Vec<FunctionRecord>| found.into_iter().map(|f| f.name).collect::<Vec<_>>();
+            let by_rank = names(storage.search_functions_by_rank(query, 5, None).unwrap());
+            assert!(
+                !by_rank.contains(&stored.to_string()),
+                "{query:?}: {by_rank:?}"
+            );
+            let found = names(storage.search_functions(query, 5, None).unwrap());
+            assert_eq!(found[0], stored, "{query:?}: {found:?}");
+            let named = storage
+                .search_functions_named(query, None, 5, "*", &|_| true)
+                .unwrap();
+            assert_eq!(names(named), [stored], "{query:?}");
+        }
+    }
+
+    /// План запроса: шаги `EXPLAIN QUERY PLAN` с привязанными параметрами.
+    fn query_plan(storage: &Storage, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+        storage
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Запросы точных имён не сортируют в SQLite: у популярного имени тысячи
+    /// строк, и под кешем соединения пула сортировка уходит во временный файл,
+    /// который на базе только для чтения может не открыться. Запрос по файлу идёт
+    /// по индексу `file_id`, файлы под началом пути — по индексу пути.
+    #[test]
+    fn test_named_queries_do_not_sort_in_sqlite() {
+        let storage = Storage::open_in_memory().unwrap();
+        for (sql, index) in [
+            (FUNCTIONS_NAMED_SQL, "COVERING INDEX idx_functions_file"),
+            (CLASSES_NAMED_SQL, "COVERING INDEX idx_classes_file"),
+        ] {
+            let candidates = query_plan(&storage, sql.candidates, params!["name : (\"x\"*)"]);
+            let in_scope = query_plan(&storage, sql.in_scope, params!["Documents/Заказ*"]);
+            let by_id = query_plan(&storage, sql.by_id, params![1, None::<String>, "x", 1, 1]);
+            let by_name = query_plan(
+                &storage,
+                sql.by_name,
+                params!["name : (\"x\"*)", None::<String>, "x", 1, 1],
+            );
+            for plan in [&candidates, &in_scope, &by_id, &by_name] {
+                assert!(
+                    plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                    "{plan:?}"
+                );
+            }
+            // Функции файлов под началом пути — только из индексов.
+            assert!(
+                in_scope.iter().any(|step| step.contains(index))
+                    && in_scope
+                        .iter()
+                        .any(|step| step.contains("idx_files_path (path>? AND path<?)")),
+                "{in_scope:?}"
+            );
+        }
+        let files = query_plan(
+            &storage,
+            "SELECT id, path FROM files WHERE path GLOB ?1 LIMIT ?2",
+            params!["Documents/Заказ*", 10],
+        );
+        assert!(
+            files
+                .iter()
+                .any(|step| step.contains("idx_files_path (path>? AND path<?)")),
+            "{files:?}"
+        );
+    }
+
+    /// Под образцом с буквальным началом путь проверяется по файлам под ним, а не
+    /// у каждого кандидата; ответ тот же. Обход останавливается, набрав предел.
+    #[test]
+    fn test_named_search_scope() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        let all = storage
+            .search_functions_named("отключить", None, 10, "*", &|_| true)
+            .unwrap();
+        let target = storage
+            .get_path_by_file_id(all[2].file_id)
+            .unwrap()
+            .unwrap();
+        // `keep` и число его вызовов: по файлам под образцом или по кандидатам.
+        let run = |glob: &str, language: Option<&str>, want: usize| {
+            let calls = std::cell::Cell::new(0);
+            let found = storage
+                .search_functions_named("отключить", language, want, glob, &|p| {
+                    calls.set(calls.get() + 1);
+                    p == target
+                })
+                .unwrap();
+            (
+                found.into_iter().map(|f| f.id).collect::<Vec<_>>(),
+                calls.get(),
+            )
+        };
+        // Полный путь: один файл под образцом, один вызов `keep`.
+        assert_eq!(run(&target, None, 5), (vec![all[2].id], 1));
+        assert_eq!(run(&target, Some("python"), 5), (vec![all[2].id], 1));
+        assert_eq!(run(&target, Some("bsl"), 5), (vec![], 1));
+        // Без буквального начала — путь у каждого кандидата с точным именем.
+        assert_eq!(run("**/x", None, 5), (vec![all[2].id], 3));
+        // Начало пути общее у определений и у соседей, которые зовут имя в теле:
+        // ответ — точные имена под образцом, первые по `id`, и только те, чей файл
+        // пропускает `keep`.
+        let ids = |glob: &str, want: usize, keep: &dyn Fn(&str) -> bool| {
+            storage
+                .search_functions_named("отключить", None, want, glob, keep)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("/src/Отключить*", 2, &|_| true), [all[0].id, all[1].id]);
+        assert_eq!(ids("/src/Отключить*", 5, &|p| p == target), [all[2].id]);
+        // Каталога нет: ни одного файла, ни одной строки таблицы.
+        assert_eq!(run("нет/**", None, 5).0, vec![]);
+        // Предел: первые по `id`, остальные кандидаты не проверяются.
+        let calls = std::cell::Cell::new(0);
+        let found = storage
+            .search_functions_named("отключить", None, 1, "*", &|_| {
+                calls.set(calls.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!((found[0].id, calls.get()), (all[0].id, 1));
+    }
+
+    #[test]
+    fn test_stable_path_prefix() {
+        for (pattern, prefix) in [
+            (
+                "Documents/Заказ/Ext/ObjectModule.bsl",
+                Some("Documents/Заказ/Ext/ObjectModule.bs"),
+            ),
+            ("Documents/Заказ/*", Some("Documents/Заказ")),
+            ("Documents/З?каз/*", Some("Documents/")),
+            ("Documents/[ЗП]аказ/*", Some("Documents")),
+            ("Documents/{Заказ,Счёт}/*", Some("Documents")),
+            ("Documents\\Заказ", Some("Document")),
+            // `й` и `ё` раскладываются: до них и без предыдущего символа.
+            ("Catalogs/Настройки/*", Some("Catalogs/Настр")),
+            ("Catalogs/Счёт", Some("Catalogs/С")),
+            // Комбинирующий знак сам по себе.
+            ("dir/cafe\u{301}", Some("dir/caf")),
+            // В записи пути `K` бывает знаком кельвина, `;` — греческим знаком вопроса.
+            ("src/Kiosk29.bsl", Some("src")),
+            ("src/a;b", Some("src/")),
+            ("*/Module.bsl", None),
+            ("й/x", None),
+            ("a", None),
+        ] {
+            assert_eq!(stable_path_prefix(pattern), prefix, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_files_under_glob() {
+        let storage = Storage::open_in_memory().unwrap();
+        let id = |path: &str| storage.upsert_file(&make_file(path)).unwrap();
+        let a = id("dir/a.bsl");
+        let b = id("dir/b.bsl");
+        let nfd = id("dir/Тестовыи\u{306}.bsl");
+        let kelvin = id("src/\u{212A}iosk29.bsl");
+        id("other/c.bsl");
+        let all = |_: &str| true;
+        let ids = |glob: &str, cap: usize, keep: &dyn Fn(&str) -> bool| {
+            storage.files_under_glob(glob, cap, keep).unwrap()
+        };
+        assert_eq!(ids("dir/a.bsl", 10, &all), Some(vec![a]));
+        assert_eq!(ids("dir/*", 10, &all), Some(vec![a, b, nfd]));
+        assert_eq!(ids("{dir/b.bsl,dir/a.bsl}", 10, &all), Some(vec![a, b]));
+        // `keep` решает окончательно: под началом `dir/a.bs` могут быть и другие файлы.
+        assert_eq!(ids("dir/*", 10, &|p| p.ends_with("a.bsl")), Some(vec![a]));
+        // Путь в индексе в разложенной форме, образец — в составной.
+        let nfc = |p: &str| p.nfc().collect::<String>() == "dir/Тестовый.bsl";
+        assert_eq!(ids("dir/Тестовый.bsl", 10, &nfc), Some(vec![nfd]));
+        // В индексе знак кельвина, в образце обычная `K`.
+        let k = |p: &str| p.nfc().collect::<String>() == "src/Kiosk29.bsl";
+        assert_eq!(ids("src/Kiosk29.bsl", 10, &k), Some(vec![kelvin]));
+        // Каталога нет — пусто; без буквального начала или шире предела — `None`.
+        assert_eq!(ids("нет/**", 10, &all), Some(vec![]));
+        assert_eq!(ids("**/a.bsl", 10, &all), None);
+        assert_eq!(ids("{dir/a.bsl,*/a.bsl}", 10, &all), None);
+        assert_eq!(ids("dir/*", 2, &all), None);
+        assert_eq!(ids("dir/*", 3, &all), Some(vec![a, b, nfd]));
+    }
+
+    #[test]
+    fn test_search_classes_puts_exact_name_first() {
+        // Как разделы `MasterDataSection*` в выгрузке 1С: слово только в имени,
+        // у соседей того же начала bm25 тот же, и при равенстве их записанные
+        // раньше строки шли впереди точного имени.
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        let file_id = storage.upsert_file(&make_file("/src/types.py")).unwrap();
+        let class = |name: &str| ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: Some("Master data panel".into()),
+            body: String::new(),
+            node_hash: "h".into(),
+        };
+        let classes: Vec<ClassRecord> = [
+            "SectionCatalogs",
+            "SectionProduction",
+            "SectionWarehouse",
+            "Section",
+        ]
+        .into_iter()
+        .map(class)
+        .collect();
+        storage.insert_classes(&classes).unwrap();
+        let names =
+            |found: &[ClassRecord]| found.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+
+        let by_rank = storage.search_classes_by_rank("section", 3, None).unwrap();
+        assert!(
+            by_rank.iter().all(|c| c.name != "Section"),
+            "{:?}",
+            names(&by_rank)
+        );
+        let found = storage.search_classes("section", 3, None).unwrap();
+        assert_eq!(found[0].name, "Section", "{:?}", names(&found));
+        // Ветка с фильтром языка (`make_file` пишет `python`).
+        let python = storage
+            .search_classes("section", 3, Some("python"))
+            .unwrap();
+        assert_eq!(python[0].name, "Section", "{:?}", names(&python));
+        let named = storage
+            .search_classes_named("SECTION", Some("python"), 5, "*", &|_| true)
+            .unwrap();
+        assert_eq!(names(&named), ["Section"]);
     }
 
     #[test]
