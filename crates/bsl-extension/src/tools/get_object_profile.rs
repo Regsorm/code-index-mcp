@@ -194,6 +194,8 @@ impl IndexTool for GetObjectProfileTool {
             };
             if value["found"].as_bool() == Some(true) {
                 crate::tools::add_descriptor_freshness(&storage, ctx.root_path, &mut value);
+            } else if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
+                value["hint"] = json!(hint);
             }
             // Паспорт — СТРУКТУРНЫЙ ответ: слепой обрез массивов (cap_response)
             // исказил бы структуру объекта — «1 реквизит из 200». Поэтому

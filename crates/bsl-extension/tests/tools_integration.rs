@@ -60,6 +60,77 @@ async fn run_tool(tool: &dyn IndexTool, storage: &Arc<StoragePool>, args: Value)
     raw["result"].clone()
 }
 
+#[tokio::test]
+async fn lookup_hints_distinguish_empty_index_from_empty_results() {
+    use code_index_core::mcp::tools::HINT_EMPTY_INDEX;
+    use code_index_core::storage::models::FileRecord;
+    use serde_json::json;
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let pool = StoragePool::single(storage);
+    let cases: [(&dyn IndexTool, Value); 8] = [
+        (
+            &GetObjectStructureTool,
+            json!({"full_name": "Document.Missing"}),
+        ),
+        (
+            &GetObjectStructureTool,
+            json!({"full_names": ["Document.Missing"]}),
+        ),
+        (&GetObjectStructureTool, json!({"name_like": "Missing"})),
+        (
+            &GetObjectProfileTool,
+            json!({"full_name": "Document.Missing"}),
+        ),
+        (&GetRoleRightsTool, json!({"role": "Missing"})),
+        (&GetRoleRightsTool, json!({"object": "Document.Missing"})),
+        (
+            &GetEventSubscriptionsTool,
+            json!({"handler_module": "Missing"}),
+        ),
+        (&SearchTermsTool, json!({"query": "Missing"})),
+    ];
+    for is_empty in [true, false] {
+        if !is_empty {
+            pool.get()
+                .await
+                .unwrap()
+                .upsert_file(&FileRecord {
+                    id: None,
+                    path: "Module.bsl".into(),
+                    content_hash: "test".into(),
+                    language: "bsl".into(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+        }
+        for (tool, args) in &cases {
+            let response = run_tool(*tool, &pool, args.clone()).await;
+            let value = if args.get("full_names").is_some() {
+                &response["results"][0]
+            } else {
+                &response
+            };
+            assert_eq!(
+                value["hint"] == HINT_EMPTY_INDEX,
+                is_empty,
+                "{}: {response}",
+                tool.name()
+            );
+            if tool.name() == "search_terms" {
+                assert_eq!(
+                    value["hint"].as_str().unwrap().contains("--force"),
+                    !is_empty
+                );
+            }
+        }
+    }
+}
+
 // ── get_dcs_schema ────────────────────────────────────────────────────────
 
 /// Схема компоновки: одна строка `dcs_schemas`, один набор и одно ребро

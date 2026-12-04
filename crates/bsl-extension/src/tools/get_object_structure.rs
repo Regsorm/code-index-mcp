@@ -139,7 +139,11 @@ impl IndexTool for GetObjectStructureTool {
                         offset,
                         budget,
                     );
-                    if !names_only && value.get("error").is_none() {
+                    if value.get("did_you_mean").is_some() {
+                        if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(storage) {
+                            value["hint"] = json!(hint);
+                        }
+                    } else if !names_only && value.get("error").is_none() {
                         crate::tools::add_descriptor_freshness(
                             storage,
                             root.as_deref(),
@@ -185,8 +189,16 @@ impl IndexTool for GetObjectStructureTool {
                             .unwrap_or(NAME_LIKE_CAP)
                             .min(NAME_LIKE_CAP),
                     )
+                    .map(|(objects, truncated)| {
+                        let hint = if objects.is_empty() {
+                            code_index_core::mcp::tools::empty_index_hint(&storage)
+                        } else {
+                            None
+                        };
+                        (objects, truncated, hint)
+                    })
                 };
-                let (matched_objects, truncated) = match expanded {
+                let (matched_objects, truncated, empty_hint) = match expanded {
                     Ok(t) => t,
                     Err(e) => {
                         return crate::tools::wrap_error(json!({
@@ -200,7 +212,7 @@ impl IndexTool for GetObjectStructureTool {
                         "results": [],
                         "truncated": truncated,
                         "complete": !truncated,
-                        "hint": format!(
+                        "hint": empty_hint.map(str::to_owned).unwrap_or_else(|| format!(
                             "Критерий name_like='{}'{} не нашёл объектов. Совпадение ищется \
                              внутри имени ИЛИ синонима без учёта регистра (кириллица тоже); \
                              '%' — любая последовательность, '_' — один символ, остальные \
@@ -210,7 +222,7 @@ impl IndexTool for GetObjectStructureTool {
                             meta_type
                                 .map(|m| format!(", meta_type='{}'", m))
                                 .unwrap_or_default()
-                        )
+                        ))
                     })
                 } else {
                     let matched = matched_objects.len();

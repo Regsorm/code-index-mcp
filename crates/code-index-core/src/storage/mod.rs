@@ -2990,7 +2990,7 @@ impl Storage {
     }
 
     /// Есть ли в индексе хотя бы один файл, в том числе текстовый или oversize.
-    pub(crate) fn has_indexed_files(&self) -> Result<bool> {
+    pub fn has_indexed_files(&self) -> Result<bool> {
         Ok(self
             .conn
             .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?)

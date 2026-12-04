@@ -297,6 +297,16 @@ impl IndexTool for GetRoleRightsTool {
                 payload.insert("objects".into(), json!(summary.objects));
             }
 
+            if ["roles", "objects"].iter().all(|key| {
+                payload
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            }) {
+                if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
+                    payload.insert("hint".into(), json!(hint));
+                }
+            }
             let response =
                 crate::tools::wrap_with_meta("get_role_rights", Value::Object(payload), Vec::new());
             // A sampled array would no longer match the advertised next offset.

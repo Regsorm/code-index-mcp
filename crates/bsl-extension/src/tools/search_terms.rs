@@ -194,11 +194,9 @@ impl IndexTool for SearchTermsTool {
                 }
             };
 
-            // E1: пустой результат + пустая таблица обогащения → подсказка,
-            // что enrich не запускался (иначе пусто читается как «нет совпадений»,
-            // и агент зря тратит вызов вместо grep_body/search_function).
             // fts_query показываем для прозрачности: агент видит, как его
             // запрос был переписан (OR-семантика), и может скорректироваться.
+            let no_results = rows.is_empty();
             let mut result = json!({ "query": query, "fts_query": fts_query, "results": rows });
             if rows_unreadable > 0 {
                 result["rows_unreadable"] = json!(rows_unreadable);
@@ -208,33 +206,30 @@ impl IndexTool for SearchTermsTool {
                     rows_unreadable
                 ));
             }
-            if result["results"]
-                .as_array()
-                .map(|a| a.is_empty())
-                .unwrap_or(false)
-            {
-                let enriched: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM procedure_enrichment WHERE repo = ?1",
+            if no_results {
+                let hint =
+                    match storage.has_indexed_files() {
+                        Ok(false) => code_index_core::mcp::tools::HINT_EMPTY_INDEX,
+                        Ok(true)
+                            if matches!(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM procedure_enrichment WHERE repo = ?1)",
                         params!["default"],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if enriched == 0 {
-                    result["hint"] = json!(
-                        "Таблица термов пуста — репо ещё не переиндексировано версией с \
+                        |r| r.get::<_, bool>(0),
+                    ), Ok(false)) =>
+                        {
+                            "Таблица термов пуста — репо ещё не переиндексировано версией с \
                          механическим обогащением (0.30.0+). Нужна полная переиндексация \
                          (`bsl-indexer index <path> --force`); до неё используйте \
                          grep_body/grep_code/search_function/get_function."
-                    );
-                } else {
-                    result["hint"] = json!(
-                        "0 совпадений. Триграммный поиск: запрос должен быть ≥3 символов; \
+                        }
+                        _ => {
+                            "0 совпадений. Триграммный поиск: запрос должен быть ≥3 символов; \
                          попробуйте другую словоформу/корень слова ('провед' вместо \
                          'проведение'), синоним понятия или OR-комбинацию. Точное имя \
                          символа → find_symbol/get_function."
-                    );
-                }
+                        }
+                    };
+                result["hint"] = json!(hint);
             }
             crate::tools::wrap_with_meta("search_terms", result, Vec::new())
         })

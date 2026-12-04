@@ -857,6 +857,7 @@ fn prefilter_exhausted_extra(
 /// Выбор добавки к ответу поиска с сужением по пути: пусто → подсказка M-8,
 /// непусто на исчерпанной предвыборке → признак неполноты M-11, иначе ничего.
 fn search_extra(
+    storage: &crate::storage::Storage,
     base_hint: &str,
     has_glob: bool,
     prefetched: usize,
@@ -864,6 +865,9 @@ fn search_extra(
     shown: usize,
 ) -> Option<serde_json::Value> {
     if shown == 0 {
+        if prefetched == 0 && index_empty(storage) == Some(true) {
+            return Some(serde_json::json!({ "hint": HINT_EMPTY_INDEX }));
+        }
         return Some(empty_search_extra(
             base_hint, has_glob, prefetched, sql_limit,
         ));
@@ -958,6 +962,7 @@ pub async fn search_function(
             // M-8: плюс признак, что пусто из-за исчерпанной предвыборки.
             // M-11: и то же самое, когда результат непуст, но неполон.
             let extra = search_extra(
+                &storage,
                 search_empty_hint(entry.language.as_deref()),
                 path_glob.is_some(),
                 prefetched,
@@ -1022,6 +1027,7 @@ pub async fn search_class(
             }
             let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             let extra = search_extra(
+                &storage,
                 HINT_SEARCH_EMPTY,
                 path_glob.is_some(),
                 prefetched,
@@ -1213,6 +1219,9 @@ pub fn get_function_with(
                 return wrap_with_meta_extra(storage, &hits, deps, Some(extra));
             }
             if r.is_empty() {
+                if let Some(hint) = empty_index_hint(storage) {
+                    return wrap_with_meta_hint(storage, &r, deps, Some(hint));
+                }
                 // 0 после точного и ci-поиска → did_you_mean с похожими именами
                 // (префикс-LIKE + FTS, ранжирование Левенштейном). Экономит модели
                 // повторные слепые вызовы с вариациями имени.
@@ -2238,7 +2247,10 @@ fn find_symbol_with(
                 && r.variables.is_empty()
                 && r.imports.is_empty();
             let hint = if empty {
-                Some(find_symbol_empty_hint(entry.language.as_deref()))
+                Some(
+                    empty_index_hint(&storage)
+                        .unwrap_or_else(|| find_symbol_empty_hint(entry.language.as_deref())),
+                )
             } else {
                 None
             };
@@ -2388,7 +2400,11 @@ pub async fn get_imports(
 pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.get_file_summary(&path) {
+    get_file_summary_with(&storage, &path)
+}
+
+fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> String {
+    match storage.get_file_summary(path) {
         Ok(Some(s)) => {
             let indexed_path = s.file.path.clone();
             // Это КАРТА/оглавление файла, а не исходник: тела функций/классов
@@ -2481,9 +2497,15 @@ pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
             // конкретную функцию бери get_function(name) / grep_body.
             let (payload, _capped) =
                 crate::mcp::cap::cap_response(payload, crate::mcp::cap::response_cap());
-            wrap_with_meta(&storage, &payload, vec![indexed_path])
+            wrap_with_meta(storage, &payload, vec![indexed_path])
         }
-        Ok(None) => format!("{{\"error\": \"Файл '{}' не найден\"}}", path),
+        Ok(None) => {
+            let mut value = serde_json::json!({"error": format!("Файл '{path}' не найден")});
+            if let Some(hint) = empty_index_hint(storage) {
+                value["hint"] = serde_json::json!(hint);
+            }
+            value.to_string()
+        }
         Err(e) => format!("{{\"error\": \"get_file_summary: {}\"}}", e),
     }
 }
@@ -2712,10 +2734,15 @@ pub(crate) fn map_response_payload(
     response
 }
 
-const HINT_EMPTY_INDEX: &str = "В индексе этого репозитория 0 файлов.";
+pub const HINT_EMPTY_INDEX: &str = "В индексе этого репозитория 0 файлов.";
 
 fn index_empty(storage: &crate::storage::Storage) -> Option<bool> {
     storage.has_indexed_files().ok().map(|has_files| !has_files)
+}
+
+/// Подсказка только для подтверждённого пустого индекса. Вызывается на промахе.
+pub fn empty_index_hint(storage: &crate::storage::Storage) -> Option<&'static str> {
+    (index_empty(storage) == Some(true)).then_some(HINT_EMPTY_INDEX)
 }
 
 fn list_files_empty_hint(storage: &crate::storage::Storage) -> &'static str {
@@ -2954,6 +2981,7 @@ pub async fn search_text(
                 .map(|(path, snippet)| serde_json::json!({ "path": path, "snippet": snippet }))
                 .collect();
             let mut extra = search_extra(
+                &storage,
                 HINT_SEARCH_TEXT_EMPTY,
                 path_glob.is_some(),
                 prefetched,
@@ -3093,13 +3121,20 @@ fn grep_body_no_matches_hint(
 pub async fn stat_file(entry: &RepoEntry, path: String) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    stat_file_with(&storage, &path)
+}
+
+fn stat_file_with(storage: &crate::storage::Storage, path: &str) -> String {
     // stat_file намеренно НЕ заворачиваем в `_meta` — он non-cacheable по
     // policy (всегда быстрая прямая выборка, к тому же быстро меняется на
     // тонких операциях типа `oversize` после реиндексации). Прокси даже не
     // увидит этот ответ в кэше.
-    match storage.stat_file_meta(&path) {
+    match storage.stat_file_meta(path) {
         Ok(mut r) => {
             r.indexed_at = r.indexed_at.as_deref().map(indexed_at_utc);
+            if !r.exists && index_empty(storage) == Some(true) {
+                r.hint = Some(HINT_EMPTY_INDEX.to_owned());
+            }
             to_json(&r)
         }
         Err(e) => serde_json::json!({"error": format!("stat_file: {e}")}).to_string(),
@@ -4350,9 +4385,10 @@ mod tests {
     /// выглядел как полный.
     #[test]
     fn search_extra_marks_incomplete_nonempty_result() {
+        let storage = Storage::open_in_memory().unwrap();
         // Предвыборка упёрлась в потолок, после фильтра осталось 12 из многих —
         // признак обязан быть, несмотря на непустой результат.
-        let v = search_extra("база", true, 100, 100, 12).expect("признак неполноты");
+        let v = search_extra(&storage, "база", true, 100, 100, 12).expect("признак неполноты");
         assert_eq!(v["prefilter_exhausted"], serde_json::json!(true));
         assert_eq!(v["prefetched"], serde_json::json!(100));
         assert_eq!(v["shown"], serde_json::json!(12));
@@ -4363,13 +4399,13 @@ mod tests {
         );
 
         // Потолок не достигнут — выдача честно полная, признака нет.
-        assert!(search_extra("база", true, 7, 100, 7).is_none());
+        assert!(search_extra(&storage, "база", true, 7, 100, 7).is_none());
 
         // Без сужения по пути предвыборки нет вовсе — признака нет.
-        assert!(search_extra("база", false, 100, 100, 20).is_none());
+        assert!(search_extra(&storage, "база", false, 100, 100, 20).is_none());
 
         // Пустой результат по-прежнему идёт через empty_search_extra.
-        let empty = search_extra("база", true, 100, 100, 0).expect("подсказка на пусто");
+        let empty = search_extra(&storage, "база", true, 100, 100, 0).expect("подсказка на пусто");
         assert_eq!(empty["prefilter_exhausted"], serde_json::json!(true));
         assert!(empty["hint"].as_str().unwrap().starts_with("база"));
     }
@@ -5014,6 +5050,31 @@ mod tests {
             assert_eq!(no_files_selected, !selected);
             let hint = grep_body_no_matches_hint(&full, Some("bsl"), no_files_selected);
             assert_eq!(hint.starts_with("Фильтры path_glob/language"), !selected);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_hints_distinguish_empty_index_from_empty_results() {
+        let empty = variables_repo(&[]);
+        let full = variables_repo(&[("src/Module.bsl", "bsl", "Control")]);
+        let missing = "Missing";
+        let path = "missing.bsl";
+        for (entry, is_empty) in [(&empty, true), (&full, false)] {
+            let storage = entry.storage_pool().get().await.unwrap();
+            for base_hint in [HINT_SEARCH_EMPTY, HINT_SEARCH_TEXT_EMPTY] {
+                let extra = search_extra(&storage, base_hint, false, 0, 20, 0).unwrap();
+                assert_eq!(extra["hint"] == HINT_EMPTY_INDEX, is_empty);
+            }
+            let replies = [
+                get_function_with(&storage, Path::new("."), missing.into(), None, true),
+                get_file_summary_with(&storage, path),
+                stat_file_with(&storage, path),
+                find_symbol_with(entry, storage, missing.into(), None, None),
+            ];
+            for result in replies {
+                let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(value["hint"] == HINT_EMPTY_INDEX, is_empty, "{value}");
+            }
         }
     }
 

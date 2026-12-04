@@ -439,6 +439,10 @@ impl IndexTool for GetEventSubscriptionsTool {
                             )
                         )),
                     );
+                } else if page.total == 0 {
+                    if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
+                        obj.insert("hint".into(), json!(hint));
+                    }
                 }
             }
 
