@@ -350,7 +350,7 @@ For 1C, `find_symbol` matches variable names case-insensitively and returns file
 | `get_class` | Get class by exact name (case-insensitive fallback; **(v0.44.0)** on 0 matches returns `did_you_mean` with similar names) |
 | `get_object_structure` | Structure of a 1C object. **v0.63.0:** object templates are now in the registry — a row `Catalog.X.Template.Y` with the owner, the template kind and a `content_indexed` flag (large templates stay out of the index, yet the template itself is visible and findable by name) |
 | `get_callers` | Who calls this function? **(v0.35.0)** each row carries the caller's source `path` (distinguishes same-named callers from different files). **v0.62.0:** for 1C configurations, form event handler bindings (`kind: form_binding`) are added to the code callers — such a procedure is run by the platform per an entry in the form description and has no call in the code; when the name belongs to several procedures, a single record with a sample `get_form_handlers` call arrives instead of a list. **v1.2.0:** for 1C configurations, qualified calls are found as well — `CommonModule.Method`, `Catalogs.Object.Method`, and `Variable.Method` from a form module when the method is exported from the object module of that form (a variable holding `FormAttributeToValue("Object")`); previously a bare name found only unqualified calls. **v1.10.0:** bindings now also cover event subscriptions (`kind: subscription`, listing the source objects), extension overrides in both directions (`extension_override` — "this procedure overrides a base one", `extension_override_target` — "this procedure is overridden by an extension") and handlers the platform calls by naming convention (`kind: platform_convention`: document posting and unposting, fill, write events, command handler, manager form choice). The file path identifies the module kind in both Designer and EDT exports, including common forms, so a same-named procedure in a common module is not treated as a platform handler. **v1.13.0:** `path_glob` scopes the result by the caller's file path (SQL pushdown); when several functions share the name, the response carries `ambiguous_name` — how many definitions there are, their `qualified_name`, path and line |
-| `get_callees` | What does this function call? **(v0.35.0)** each row carries the source `path`. **v1.2.0:** in 1C, for a call with a receiver (`ОбработкаОбъект.Метод`, `CommonModule.Method`) `callee_path`/`callee_line` come from the call graph binding. **v1.13.0:** `path_glob` filters by the calling file's path; on an ambiguous name the response carries `ambiguous_name` with the definitions |
+| `get_callees` | What does this function call? Each row carries the source `path`. For 1C, `callee_path` and `callee_line` come from the call graph binding. A call such as `Query.Execute().Select()` appears as `().Select` without a definition when the receiver is unknown. A direct call through a verified `CommonModule("Name")` factory links to an exported method of the named module. `path_glob` filters the calling file. An ambiguous name returns `ambiguous_name` with the definitions. |
 | `find_path` | **(v0.23.0)** Shortest path in the call graph between two functions `from`→`to` (iterative cycle-safe BFS over unique `calls` nodes, `max_depth=5`, any language). Returns path edges `[{caller, callee, line}]`. **v0.57.0:** an empty answer carries walk cut-off flags `walk_depth_exhausted` / `walk_nodes_capped`, and the hint distinguishes «hit the node cap», «ran out of depth» and «exhausted the reachable subgraph» — all three used to look like «no path». **v1.2.0:** in 1C the path continues through a call with a receiver — with the procedure the call graph bound it to |
 | `get_call_tree` | **(v0.23.0)** Call tree from a `root` function up to `max_depth` (default 3). `direction`: `callees`/`down` (downstream) or `callers`/`up`. Flat edge list `[{caller, callee, line, depth, path}]` (**(v0.35.0)** `path` = source file of each edge) + nested `{name, children}` tree; `max_nodes` cap. **v1.2.0:** in 1C qualified calls are added upwards (as in `get_callers`), and downwards a call with a receiver continues with the bound procedure; tree nodes are procedure names. **v1.2.2:** the response is size-limited (48 KB by default): the farthest edges are dropped, there is no `tree` field, the response carries `truncated`, `edges_total`, `edges_shown` and a hint on how to get the rest; `max_response_bytes` — the budget for one call. **v1.13.0:** `depth` is accepted as a synonym of `max_depth` |
 | `find_symbol` | Search everywhere (functions, classes, variables, imports) |
@@ -437,11 +437,22 @@ In `serve`, each repo is read through a pool of read-only SQLite connections ins
 pool_size = 4               # connections per repo (default 4)
 per_conn_cache_kib = 16384  # page-cache per connection, KiB (default 16384 = 16 MB)
 busy_timeout_ms = 5000      # SQLite busy_timeout per connection, ms (default 5000)
+reserve_for_short_requests = false # leave one connection available to other requests
 ```
 
 All fields are optional; omitting the section uses the defaults. The default is memory-neutral: `4 × 16 MB = 64 MB` per active repo, the same as the previous single connection. Connections open lazily up to `pool_size` and return to the pool when a request finishes; `0` is clamped to a safe value. WAL mode (already used by the index) makes the multiple readers safe alongside the indexing daemon's writes.
 
 Every tool in `tools/list` declares `readOnlyHint`, so a client that honours the hint (Claude Code, for example) sends the calls of one model turn at once, and the pool serves them in parallel.
+
+With `reserve_for_short_requests = true`, broad `grep_code`, `grep_text`, and
+`grep_body` calls use at most `pool_size - 1` connections per repository.
+Other calls, including searches with an exact path, take any available
+connection. This mode is off by default. With `pool_size = 1`, all calls to
+the pool share its single connection.
+
+For four concurrent broad searches per repository, set `pool_size = 5` and
+`reserve_for_short_requests = true` in the `[pool]` section of `serve.toml`,
+then restart `serve`. The fifth connection stays available to other requests.
 
 ### Re-reading `serve.toml` without a restart (v1.1.0)
 
