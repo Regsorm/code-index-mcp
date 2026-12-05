@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use code_index_core::parser::bsl::RESULT_CALL_PREFIX;
 use rusqlite::params;
 use unicode_normalization::UnicodeNormalization;
 
@@ -219,6 +220,7 @@ fn module_variables(
     bare: &HashSet<String>,
     module_vars: &HashSet<String>,
     globals: &HashSet<String>,
+    callees: &[String],
 ) -> HashMap<String, String> {
     #[derive(Default)]
     struct State {
@@ -326,10 +328,23 @@ fn module_variables(
     let shared = |name: &String| {
         (module_vars.contains(name) || globals.contains(name)) && !local_decl.contains(name)
     };
-    vars.into_iter()
+    let mut receivers: HashMap<String, String> = vars
+        .into_iter()
         .filter(|(name, s)| !(s.poisoned || shared(name)))
         .filter_map(|(name, s)| s.module.map(|m| (name, m)))
-        .collect()
+        .collect();
+    for callee in callees {
+        let Some((receiver, _)) = callee
+            .strip_prefix(RESULT_CALL_PREFIX)
+            .and_then(|call| call.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if let Some(module) = module_literal(&lex(receiver), 0, qualifiers, &shadowed, bare) {
+            receivers.insert(format!("{RESULT_CALL_PREFIX}{receiver}"), module);
+        }
+    }
+    receivers
 }
 
 /// Один ли параметр в списке `args` из справочника функций (`(Имя) Экспорт`).
@@ -745,8 +760,8 @@ pub(crate) fn module_variable_dependents(
     Ok(out)
 }
 
-/// Правило (е): адрес вызова `Переменная.Метод`, когда в переменной общий модуль
-/// (условия — у [`module_variables`]) и `Метод` — его экспортная процедура.
+/// Правило (е): адрес вызова `Метод` через переменную с общим модулем либо
+/// непосредственно через фабрику. Метод должен быть экспортным.
 ///
 /// Трогает только рёбра без адреса, поэтому адрес, выведенный другими
 /// правилами, не меняется. Идёт до правила (д): переменная с общим модулем в
@@ -757,18 +772,23 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     scope: EdgeScope,
     edges: &str,
 ) -> Result<()> {
-    // Неадресованные одноточечные вызовы области, по вызывающей процедуре.
+    // Одноточечные вызовы переменных и помеченные вызовы через фабрику.
     let mut by_caller: HashMap<String, Vec<String>> = HashMap::new();
     {
         let sql = format!(
             "SELECT caller_proc_key, callee_proc_name FROM {edges} \
              WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND instr(callee_proc_name, '.') > 0 \
-               AND instr(substr(callee_proc_name, instr(callee_proc_name, '.') + 1), '.') = 0{}",
+               AND ((instr(callee_proc_name, '.') > 0 \
+                     AND instr(substr(callee_proc_name, instr(callee_proc_name, '.') + 1), '.') = 0 \
+                     AND callee_proc_name NOT GLOB ?2) OR callee_proc_name GLOB ?3){}",
             scope.clause()
         );
         let mut st = conn.prepare(&sql)?;
-        let mut rows = st.query(params![REPO_DEFAULT])?;
+        let mut rows = st.query(params![
+            REPO_DEFAULT,
+            format!("{RESULT_CALL_PREFIX}*"),
+            format!("{RESULT_CALL_PREFIX}*.*")
+        ])?;
         while let Some(r) = rows.next()? {
             by_caller.entry(r.get(0)?).or_default().push(r.get(1)?);
         }
@@ -786,7 +806,7 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         by_caller.retain(|_, callees| {
             callees.retain(|c| {
-                c.split_once('.')
+                c.rsplit_once('.')
                     .is_some_and(|(_, m)| names.contains(&name_key(m)))
             });
             !callees.is_empty()
@@ -872,7 +892,14 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         let path = caller.split_once("::").map_or(caller.as_str(), |(p, _)| p);
         let body = bodies[caller].as_deref().unwrap_or_default();
         let bare = bare_by_path.get(path).unwrap_or(&no_names);
-        module_variables(body, &qualifiers, bare, &module_vars[path], globals)
+        module_variables(
+            body,
+            &qualifiers,
+            bare,
+            &module_vars[path],
+            globals,
+            &by_caller[caller],
+        )
     };
     let mut caller_vars: Vec<(&String, HashMap<String, String>)> = bodies
         .keys()
@@ -932,12 +959,16 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     let mut pairs: Vec<(&String, &String, &String)> = Vec::new();
     for (caller, vars) in &caller_vars {
         for callee in by_caller.get(*caller).into_iter().flatten() {
-            let Some((var, method)) = callee.split_once('.') else {
+            let Some((receiver, method)) = callee.rsplit_once('.') else {
                 continue;
             };
-            let target = vars
-                .get(&name_key(var))
-                .and_then(|module| methods.get(&(name_key(module), name_key(method))));
+            let module = if receiver.starts_with(RESULT_CALL_PREFIX) {
+                vars.get(receiver)
+            } else {
+                vars.get(&name_key(receiver))
+            };
+            let target =
+                module.and_then(|module| methods.get(&(name_key(module), name_key(method))));
             if let Some(key) = target {
                 pairs.push((caller, callee, key));
             }

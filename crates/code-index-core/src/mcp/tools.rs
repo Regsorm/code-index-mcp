@@ -439,11 +439,34 @@ macro_rules! bail_if_fts_building {
 /// прежний `entry.local_storage().lock().await` (один мьютекс → пул соединений).
 macro_rules! acquire_storage {
     ($entry:expr) => {
-        match $entry.storage_pool().get().await {
+        acquire_storage!(@result $entry.storage_pool().get().await)
+    };
+    ($entry:expr, $path_glob:expr) => {
+        acquire_storage!(@result acquire_scan_storage($entry, $path_glob).await)
+    };
+    (@result $result:expr) => {
+        match $result {
             Ok(s) => s,
             Err(e) => return format!("{{\"error\": \"storage pool: {}\"}}", e),
         }
     };
+}
+
+async fn acquire_scan_storage(
+    entry: &RepoEntry,
+    path_glob: Option<&str>,
+) -> anyhow::Result<crate::storage::PooledStorage> {
+    let pool = entry.storage_pool();
+    // Точный путь не требует обхода группы файлов. Лимит строк и фильтр языка
+    // сами по себе не ограничивают объём сканирования при редком совпадении.
+    if !pool.reserves_connection_for_short_reads()
+        || path_glob
+            .is_some_and(|path| !path.trim().is_empty() && !path.contains(['*', '?', '[', '{']))
+    {
+        pool.get().await
+    } else {
+        pool.get_heavy().await
+    }
 }
 
 /// Конкуррентное исполнение mass-mode (`names[]`/`full_names[]`): на каждый
@@ -1630,7 +1653,11 @@ pub async fn get_callees(
             let mut defs: std::collections::HashMap<String, Option<(String, usize)>> =
                 std::collections::HashMap::new();
             for cr in r.iter() {
-                if defs.contains_key(&cr.callee) {
+                if defs.contains_key(&cr.callee)
+                    || cr
+                        .callee
+                        .starts_with(crate::parser::bsl::RESULT_CALL_PREFIX)
+                {
                     continue;
                 }
                 // Квалификатор перед точкой — имя модуля (`СтроковыеФункции.Подставить`).
@@ -3107,7 +3134,7 @@ pub async fn grep_body(
     context_lines: Option<usize>,
 ) -> String {
     bail_if_text_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     // Если есть либо path_glob, либо context_lines — идём через grep_body_with_options
     // (он отдаёт флаг обрезки). Иначе старый grep_body для обратной совместимости с
     // CHANGELOG / тестами; там байтового потолка нет, поэтому truncated выводим из
@@ -3440,7 +3467,7 @@ pub async fn grep_text(
     context_lines: Option<usize>,
 ) -> String {
     bail_if_text_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     let want = limit.unwrap_or_else(|| {
         // Без path_glob и language full-scan может быть тяжёлым — занижаем default.
         if path_glob.is_none() && language.is_none() {
@@ -3630,7 +3657,7 @@ pub async fn grep_code(
     empty_hint: Option<String>,
 ) -> String {
     bail_if_text_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     let want = limit.unwrap_or(GREP_CODE_DEFAULT_LIMIT);
     match storage.grep_code_filtered_budgeted(
         &regex,
@@ -4647,6 +4674,7 @@ mod tests {
             max_size: 4,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -5091,6 +5119,7 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..crate::storage::PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
         let held = pool.get().await.unwrap();

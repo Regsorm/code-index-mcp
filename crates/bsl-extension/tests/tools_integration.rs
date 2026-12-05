@@ -2299,6 +2299,37 @@ async fn query_call_sites_finds_platform_method_without_graph_edges() {
 }
 
 #[tokio::test]
+async fn query_call_sites_matches_expression_method_by_short_name() {
+    let (_tmp, storage) = fresh_storage();
+    let s = storage.get().await.unwrap();
+    let conn = s.conn();
+    conn.execute(
+        "INSERT INTO files (path, content_hash, language) VALUES ('Example.bsl', 'h', 'bsl')",
+        [],
+    )
+    .unwrap();
+    let file_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO calls (file_id, caller, callee, line) VALUES (?1, 'Тест', '().Выбрать', 2)",
+        params![file_id],
+    )
+    .unwrap();
+    s.upsert_file_content(
+        file_id,
+        "Процедура Тест()\nЗапрос.Выполнить().Выбрать();\nКонецПроцедуры",
+        5 * 1024 * 1024,
+    )
+    .unwrap();
+    drop(s);
+    for callee in ["Выбрать", "().Выбрать"] {
+        let res = run_query_call_sites(&storage, serde_json::json!({"callee": callee})).await;
+        assert_eq!(res["files_candidates"], 1, "{res}");
+        assert_eq!(res["count"], 1, "{res}");
+        assert_eq!(res["calls"][0]["callee"], "().Выбрать", "{res}");
+    }
+}
+
+#[tokio::test]
 async fn query_call_sites_finds_calls_in_modules_missing_from_partial_graph() {
     let (_tmp, storage) = fresh_storage();
     seed_platform_call_in_loop(&storage, 2).await;

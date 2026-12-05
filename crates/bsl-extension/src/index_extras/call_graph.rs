@@ -1533,11 +1533,12 @@ pub(crate) fn prune_null_direct_edges(
     let mut sql = format!(
         "DELETE FROM {edges} \
          WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-           AND ({})",
+           AND callee_proc_name NOT GLOB ?2 AND ({})",
         ors.join(" OR ")
     );
     sql.push_str(scope.clause());
-    conn.execute(&sql, params![REPO_DEFAULT])?;
+    let result_call = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
+    conn.execute(&sql, params![REPO_DEFAULT, format!("{result_call}*")])?;
     conn.execute_batch("DROP TABLE IF EXISTS tmp_pmods; DROP TABLE IF EXISTS tmp_pcolls;")?;
     Ok(())
 }
@@ -1818,6 +1819,7 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
          WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
            AND instr({edges}.callee_proc_name, '.') > 0 \
            AND {single_dot} \
+           AND {edges}.callee_proc_name NOT GLOB ?2 \
            AND {form_of_caller} IN (SELECT form_path FROM tmp_pcg_formobj) \
            AND {first} NOT IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL) \
            AND {first} NOT IN ({colls}) \
@@ -1826,7 +1828,8 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
            AND {exists}"
     );
     sql.push_str(scope.clause());
-    conn.execute(&sql, params![REPO_DEFAULT])?;
+    let result_call = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
+    conn.execute(&sql, params![REPO_DEFAULT, format!("{result_call}*")])?;
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_formobj; DROP TABLE IF EXISTS tmp_pcg_formclient;",
     )?;

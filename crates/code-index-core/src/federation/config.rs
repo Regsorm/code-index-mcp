@@ -69,6 +69,9 @@ pub struct PoolSettings {
     /// busy_timeout соединения, мс. Отсутствует → `DEFAULT_BUSY_TIMEOUT_MS` (5000).
     #[serde(default)]
     pub busy_timeout_ms: Option<u32>,
+    /// Оставлять одно соединение для запросов вне лимита широких поисков.
+    #[serde(default)]
+    pub reserve_for_short_requests: bool,
 }
 
 impl PoolSettings {
@@ -81,6 +84,7 @@ impl PoolSettings {
                 .per_conn_cache_kib
                 .unwrap_or(DEFAULT_PER_CONN_CACHE_KIB),
             busy_timeout_ms: self.busy_timeout_ms.unwrap_or(DEFAULT_BUSY_TIMEOUT_MS),
+            reserve_for_short_requests: self.reserve_for_short_requests,
         }
         .sanitized()
     }

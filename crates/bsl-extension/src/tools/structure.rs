@@ -132,10 +132,18 @@ fn files_calling(
     callee: &str,
     limit: usize,
 ) -> (Vec<String>, usize) {
+    let prefix = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
+    let expression_calls = if callee.contains('.') {
+        String::new()
+    } else {
+        format!(" OR (c.callee GLOB '{prefix}*' AND substr(c.callee, -length(?1) - 1) = '.' || ?1)")
+    };
     paths_for_name(
         storage,
-        "SELECT DISTINCT f.path FROM calls c JOIN files f ON f.id = c.file_id \
-         WHERE c.callee = ?1",
+        &format!(
+            "SELECT DISTINCT f.path FROM calls c JOIN files f ON f.id = c.file_id \
+                  WHERE c.callee = ?1{expression_calls}"
+        ),
         callee,
         limit,
     )
@@ -313,7 +321,15 @@ impl IndexTool for QueryCallSitesTool {
                         break 'outer;
                     }
                     if let Some(c) = callee {
-                        if call.callee != c {
+                        let method_on_result = !c.contains('.')
+                            && call
+                                .callee
+                                .starts_with(code_index_core::parser::bsl::RESULT_CALL_PREFIX)
+                            && call
+                                .callee
+                                .rsplit_once('.')
+                                .is_some_and(|(_, method)| method == c);
+                        if call.callee != c && !method_on_result {
                             continue;
                         }
                     }

@@ -7712,20 +7712,28 @@ fn callee_side_seed(
         "() Экспорт",
     );
     for path in [p.caller, p.form] {
-        let caller = ensure_file(conn, path);
-        set_func_body(
-            conn,
-            caller,
-            "А",
-            "()",
-            &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nКонецПроцедуры"),
-        );
-        set_calls(
-            conn,
-            caller,
-            &[("А", "ОбщегоНазначения.ОбщийМодуль"), ("А", "М.Открыть")],
-        );
+        seed_callee_side_caller(conn, path);
     }
+}
+
+fn seed_callee_side_caller(conn: &rusqlite::Connection, path: &str) {
+    let caller = ensure_file(conn, path);
+    set_func_body(
+        conn,
+        caller,
+        "А",
+        "()",
+        &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nОбщегоНазначения.ОбщийМодуль(\"Файлы\").Открыть();\nКонецПроцедуры"),
+    );
+    set_calls(
+        conn,
+        caller,
+        &[
+            ("А", "ОбщегоНазначения.ОбщийМодуль"),
+            ("А", "М.Открыть"),
+            ("А", r#"().ОбщегоНазначения.ОбщийМодуль("Файлы").Открыть"#),
+        ],
+    );
 }
 
 /// Перевести изменяемый файл в новое состояние на месте, как это сделал бы
@@ -7948,6 +7956,74 @@ fn module_variable_dependents_only_when_dependency_changed() {
 }
 
 #[test]
+fn expression_receivers_do_not_bind_to_local_or_form_methods() {
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    let conn = storage.conn();
+    seed_module_variable_modules(conn);
+    let source = r#"Процедура Вызовы()
+    Запрос.Выполнить().Открыть();
+    ОбщегоНазначения.ОбщийМодуль("Файлы").Открыть();
+    Common.CommonModule("Files").Open();
+    Файлы.Открыть();
+    Открыть();
+КонецПроцедуры
+
+Процедура Подмена(ОбщегоНазначения)
+    ОбщегоНазначения.ОбщийМодуль("Файлы").Открыть();
+КонецПроцедуры"#;
+    let parsed = BslParser::new().parse(source, TEST_FORM).unwrap();
+    let form = ensure_file(conn, TEST_FORM);
+    for f in parsed.functions {
+        set_func_body(
+            conn,
+            form,
+            &f.name,
+            f.args.as_deref().unwrap_or("()"),
+            &f.body,
+        );
+    }
+    set_func(conn, form, "Открыть", "()");
+    let calls: Vec<_> = parsed
+        .calls
+        .iter()
+        .map(|c| (c.caller.as_str(), c.callee.as_str()))
+        .collect();
+    set_calls(conn, form, &calls);
+    build_call_graph(conn).unwrap();
+    let target = |caller: &str, callee: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT callee_proc_key FROM proc_call_graph WHERE caller_proc_key = ?1 AND callee_proc_name = ?2",
+            params![format!("{TEST_FORM}::{caller}"), callee],
+            |r| r.get(0),
+        ).unwrap_or_else(|error| panic!("{caller} → {callee}: {error}; indexed calls: {calls:?}"))
+    };
+    let factory = r#"().ОбщегоНазначения.ОбщийМодуль("Файлы").Открыть"#;
+    assert_eq!(target("Вызовы", "().Открыть"), None);
+    assert_eq!(
+        target("Вызовы", factory),
+        Some(format!("{MV_FILES}::Открыть"))
+    );
+    assert_eq!(target("Подмена", factory), None);
+    assert_eq!(
+        target("Вызовы", r#"().Common.CommonModule("Files").Open"#).as_deref(),
+        Some("CommonModules/Files/Ext/Module.bsl::Open")
+    );
+    assert_eq!(
+        target("Вызовы", "Файлы.Открыть"),
+        Some(format!("{MV_FILES}::Открыть"))
+    );
+    assert_eq!(
+        target("Вызовы", "Открыть"),
+        Some(format!("{TEST_FORM}::Открыть"))
+    );
+}
+
+#[test]
 fn module_variable_bare_call_survives_removal_of_another_factory() {
     // Два модуля `Factory` из разных конфигураций: у одного фабрика с одним
     // параметром, у другого с двумя, поэтому квалификатора `Factory` нет, а
@@ -8130,27 +8206,12 @@ fn module_variable_caller_then_callee_edit_matches_full_rebuild() {
     let empty: CalleeSideFile = |c, path| {
         ensure_file(c, path);
     };
-    let caller: CalleeSideFile = |c, path| {
-        let id = ensure_file(c, path);
-        set_func_body(
-            c,
-            id,
-            "А",
-            "()",
-            &format!("Процедура А()\n{MV_ASSIGN}\nМ.Открыть();\nКонецПроцедуры"),
-        );
-        set_calls(
-            c,
-            id,
-            &[("А", "ОбщегоНазначения.ОбщийМодуль"), ("А", "М.Открыть")],
-        );
-    };
     for path in [p.caller, p.form] {
         callee_side_apply(st.conn(), path, Some(empty));
     }
     run_index_extras(&repo, &mut st).unwrap();
     for path in [p.caller, p.form] {
-        callee_side_apply(st.conn(), path, Some(caller));
+        callee_side_apply(st.conn(), path, Some(seed_callee_side_caller));
     }
     let callers = [repo.join(p.caller), repo.join(p.form)];
     run_incremental_extras(&repo, &mut st, &callers, &[]).unwrap();

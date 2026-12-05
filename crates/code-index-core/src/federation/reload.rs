@@ -310,6 +310,7 @@ fn pool_differs(left: PoolConfig, right: PoolConfig) -> bool {
     left.max_size != right.max_size
         || left.cache_kib != right.cache_kib
         || left.busy_timeout_ms != right.busy_timeout_ms
+        || left.reserve_for_short_requests != right.reserve_for_short_requests
 }
 
 fn repo_changed(left: &RepoEntry, right: &RepoEntry) -> bool {
@@ -600,18 +601,21 @@ mod tests {
     #[tokio::test]
     async fn pool_change_is_reported_while_repo_change_is_applied() {
         let f = remote_fixture();
+        let serve = serve_text(&(remote("old", "192.0.2.10") + &remote("new", "192.0.2.20")));
+        fs::write(&f.serve_path, format!("{serve}\n[pool]\npool_size = 9\n")).unwrap();
+        let result = f.reloader.reload().await;
+        assert!(result.reloaded);
+        assert_eq!(result.restart_required, vec!["[pool]"]);
+        assert_eq!(result.added, vec!["new"]);
+
         fs::write(
             &f.serve_path,
-            format!(
-                "{}\n[pool]\npool_size = 9\n",
-                serve_text(&(remote("old", "192.0.2.10") + &remote("new", "192.0.2.20")))
-            ),
+            format!("{serve}\n[pool]\nreserve_for_short_requests = true\n"),
         )
         .unwrap();
         let result = f.reloader.reload().await;
         assert!(result.reloaded);
         assert_eq!(result.restart_required, vec!["[pool]"]);
-        assert_eq!(result.added, vec!["new"]);
     }
 
     #[tokio::test]

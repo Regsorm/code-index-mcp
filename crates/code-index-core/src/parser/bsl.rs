@@ -7,6 +7,11 @@ use super::types::{
     ParsedVariable, PARSE_TIMEOUT_MS,
 };
 use super::LanguageParser;
+use unicode_normalization::UnicodeNormalization;
+
+/// Метка вызова метода у результата выражения. Такой вызов нельзя
+/// адресовать по одному имени метода.
+pub const RESULT_CALL_PREFIX: &str = "().";
 
 /// Парсер BSL-файлов (1С:Предприятие / OneScript) на основе tree-sitter-bsl
 pub struct BslParser;
@@ -343,20 +348,66 @@ fn callee_of(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
         {
             let receiver = parent.named_child(0).expect("named_child_count() > 1");
             let q = node_text(receiver, source);
-            // Квалификатор — только цепочка имён (`ОбщегоНазначения`,
-            // `Справочники.Номенклатура`). Получатель-выражение
-            // (`Ф(1).Метод()`, `Массив[0].Метод()`) в имя не идёт: там
-            // оказывался кусок исходника со скобками и переносами строк,
-            // который поиск по графу не находил никогда.
             if is_plain_qualifier(q) {
                 format!("{q}.{method}")
+            } else if let Some(factory) = module_factory_receiver(receiver, source) {
+                format!("{RESULT_CALL_PREFIX}{factory}.{method}")
             } else {
-                method
+                format!("{RESULT_CALL_PREFIX}{method}")
             }
         }
         _ => method,
     };
     Some(callee)
+}
+
+/// Сохраняет только непосредственную фабрику с одним именем модуля в строке.
+/// Её объявление и отсутствие подмены квалификатора проверяет граф BSL.
+fn module_factory_receiver(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let (qualifier, call) = match node.named_child_count() {
+        1 => (None, node.named_child(0)?),
+        2 => {
+            let qualifier = node_text(node.named_child(0)?, source);
+            if qualifier.contains('.') || !is_plain_qualifier(qualifier) {
+                return None;
+            }
+            (Some(qualifier), node.named_child(1)?)
+        }
+        _ => return None,
+    };
+    if call.kind() != "method_call" {
+        return None;
+    }
+    let name = node_text(call.child_by_field_name("name")?, source);
+    let key: String = name.nfc().collect::<String>().to_lowercase();
+    if !matches!(key.as_str(), "общиймодуль" | "commonmodule") {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let expression = arguments.named_child(0)?;
+    let constant = expression.named_child(0)?;
+    let literal = constant.named_child(0)?;
+    if arguments.named_child_count() != 1
+        || expression.named_child_count() != 1
+        || constant.kind() != "const_expression"
+        || constant.named_child_count() != 1
+        || literal.kind() != "string"
+    {
+        return None;
+    }
+    let literal = node_text(literal, source);
+    let module: String = literal
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .nfc()
+        .collect();
+    if module.is_empty() || !module.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(match qualifier {
+        Some(qualifier) => format!("{qualifier}.{name}({literal})"),
+        None => format!("{name}({literal})"),
+    })
 }
 
 /// Обработать var_definition — объявление переменной(ых) модуля.
@@ -901,22 +952,41 @@ mod tests {
         assert!(names.contains(&"ГолыйВызов"), "callee: {:?}", names);
     }
 
-    /// Квалификатор приклеивается только когда получатель — имя. Получатель-
-    /// выражение (`Ф(1).Метод()`) прежде давал callee `Ф(1).Метод` — кусок
-    /// исходника, который поиск по графу не находил.
+    /// Методы результата выражения остаются видимы без ложного локального адреса.
     #[test]
-    fn test_parse_bsl_calls_receiver_expression_not_qualified() {
+    fn test_parse_bsl_calls_receiver_expression() {
         let parser = BslParser::new();
         let source = "Процедура Тест()\n    Ф(1).Метод();\n    Массив[0].Другой();\nКонецПроцедуры";
         let result = parser.parse(source, "test.bsl").unwrap();
         let names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
 
-        assert!(names.contains(&"Метод"), "callee: {names:?}");
-        assert!(names.contains(&"Другой"), "callee: {names:?}");
-        assert!(
-            !names.iter().any(|n| n.contains('(') || n.contains('[')),
-            "в callee попал текст выражения: {names:?}"
-        );
+        assert_eq!(names, ["Ф", "().Метод", "().Другой"]);
+    }
+
+    #[test]
+    fn test_parse_bsl_immediate_module_factory_receivers() {
+        let source = r#"Процедура Тест()
+    Возврат Основные.ОбщийМодуль("Справка").Открыть();
+    CommonModule("Help").Open();
+    Query.Execute().Unload();
+    Основные.ОбщийМодуль(Имя).Другой();
+КонецПроцедуры"#;
+        let result = BslParser::new().parse(source, "test.bsl").unwrap();
+        let expected = [
+            "Основные.ОбщийМодуль",
+            "().Основные.ОбщийМодуль(\"Справка\").Открыть",
+            "CommonModule",
+            "().CommonModule(\"Help\").Open",
+            "Query.Execute",
+            "().Unload",
+            "Основные.ОбщийМодуль",
+            "().Другой",
+        ];
+        let names: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+        let structure = parse_structure(source);
+        let names: Vec<_> = structure.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub struct PoolConfig {
     pub cache_kib: usize,
     /// busy_timeout соединения, мс.
     pub busy_timeout_ms: u32,
+    /// Оставлять одно соединение вне лимита широких поисков.
+    pub reserve_for_short_requests: bool,
 }
 
 impl Default for PoolConfig {
@@ -66,6 +68,7 @@ impl Default for PoolConfig {
             max_size: DEFAULT_POOL_SIZE,
             cache_kib: DEFAULT_PER_CONN_CACHE_KIB,
             busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+            reserve_for_short_requests: false,
         }
     }
 }
@@ -108,6 +111,8 @@ pub struct StoragePool {
     next_checkout: AtomicU64,
     /// Ограничивает число одновременно выданных соединений = `cfg.max_size`.
     sem: Arc<Semaphore>,
+    /// Широкие поиски могут занять на одно соединение меньше размера пула.
+    heavy_searches: Option<Arc<Semaphore>>,
     /// Соединение для чтений состояния индекса ([`read_state`](Self::read_state)),
     /// вне `sem`.
     state_conn: AsyncMutex<Option<Storage>>,
@@ -127,6 +132,8 @@ impl StoragePool {
             checkouts: Mutex::new(HashMap::new()),
             next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(cfg.max_size)),
+            heavy_searches: (cfg.reserve_for_short_requests && cfg.max_size > 1)
+                .then(|| Arc::new(Semaphore::new(cfg.max_size - 1))),
             state_conn: AsyncMutex::new(None),
             cfg,
         }))
@@ -142,6 +149,7 @@ impl StoragePool {
             checkouts: Mutex::new(HashMap::new()),
             next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(1)),
+            heavy_searches: None,
             state_conn: AsyncMutex::new(None),
             cfg: PoolConfig {
                 max_size: 1,
@@ -187,10 +195,33 @@ impl StoragePool {
     /// `max_size`), переиспользует idle-соединение либо лениво открывает новое
     /// (только если задан `db_path`). Гость возвращает соединение в пул по Drop.
     pub async fn get(self: &Arc<Self>) -> Result<PooledStorage> {
+        self.checkout(None).await
+    }
+
+    pub(crate) fn reserves_connection_for_short_reads(&self) -> bool {
+        self.heavy_searches.is_some()
+    }
+
+    /// Тяжёлый поиск ждёт своей очереди до обращения к общему пулу.
+    pub(crate) async fn get_heavy(self: &Arc<Self>) -> Result<PooledStorage> {
+        self.checkout(self.heavy_searches.as_ref()).await
+    }
+
+    async fn checkout(
+        self: &Arc<Self>,
+        heavy_searches: Option<&Arc<Semaphore>>,
+    ) -> Result<PooledStorage> {
         // Долгие выдачи проверяем ДО ожидания семафора: если все соединения
         // выданы и зависли, ожидание здесь бесконечно, и предупреждение должно
         // прозвучать раньше.
         self.report_long_checkouts();
+
+        let heavy_permit = match heavy_searches {
+            Some(limit) => Some(Arc::clone(limit).acquire_owned().await.map_err(|_| {
+                anyhow!("очередь тяжёлых поисков закрыта — сервер выдачи останавливается")
+            })?),
+            None => None,
+        };
 
         // Семафор закрывается только при остановке сервера выдачи. Это штатное
         // завершение, а не нарушенный инвариант: отдаём ошибку вызывающему,
@@ -231,6 +262,7 @@ impl StoragePool {
             pool: Arc::clone(self),
             checkout_id,
             _permit: permit,
+            _heavy_permit: heavy_permit,
         })
     }
 
@@ -332,6 +364,7 @@ pub struct PooledStorage {
     /// Номер выдачи — ключ записи в учёте пула (`StoragePool::checkouts`).
     checkout_id: u64,
     _permit: OwnedSemaphorePermit,
+    _heavy_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl std::ops::Deref for PooledStorage {
@@ -418,7 +451,7 @@ impl Drop for PooledStorage {
                 self.pool.lock_idle().push(s);
             }
         }
-        // permit освобождается автоматически при Drop _permit.
+        // После возврата соединения автоматически освобождаются оба разрешения.
     }
 }
 
@@ -447,6 +480,9 @@ mod tests {
 
     #[tokio::test]
     async fn pool_reuses_and_parallelizes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         // Готовим файловую БД с минимальной схемой (open_file создаёт схему).
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = tmp.path().join("index.db");
@@ -456,6 +492,7 @@ mod tests {
             max_size: 2,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            reserve_for_short_requests: true,
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -471,6 +508,35 @@ mod tests {
         // После возврата соединения переиспользуются (idle не пуст).
         let c = pool.get().await.unwrap();
         let _ = c.conn().execute_batch("SELECT 1;");
+        drop(c);
+
+        let heavy = pool.get_heavy().await.unwrap();
+        let mut queued_heavy = Box::pin(pool.get_heavy());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(queued_heavy.as_mut().poll(&mut cx).is_pending());
+        let mut short_query = Box::pin(pool.get());
+        let Poll::Ready(Ok(short)) = short_query.as_mut().poll(&mut cx) else {
+            panic!("ожидающий тяжёлый поиск занял место для короткого запроса")
+        };
+        drop(short);
+        drop(heavy);
+        let Poll::Ready(Ok(next_heavy)) = queued_heavy.as_mut().poll(&mut cx) else {
+            panic!("разрешение на тяжёлый поиск не вернулось вместе с соединением")
+        };
+        drop(next_heavy);
+
+        let a = pool.get().await.unwrap();
+        let b = pool.get().await.unwrap();
+        let mut cancelled = Box::pin(pool.get_heavy());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        drop(a);
+        let mut next_heavy = Box::pin(pool.get_heavy());
+        assert!(matches!(
+            next_heavy.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+        drop(b);
     }
 
     /// Отравить замок списка свободных соединений: поток паникует, удерживая его.
@@ -555,6 +621,7 @@ mod tests {
             max_size: 0,
             cache_kib: 0,
             busy_timeout_ms: 0,
+            ..PoolConfig::default()
         }
         .sanitized();
         assert_eq!(cfg.max_size, 1);
@@ -584,11 +651,13 @@ mod tests {
             max_size: 2,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        assert!(!pool.reserves_connection_for_short_reads());
 
         // «Тяжёлый» держатель: берёт соединение и держит 300 мс.
-        let held = pool.get().await.unwrap();
+        let held = pool.get_heavy().await.unwrap();
         let holder = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(held);
@@ -596,7 +665,7 @@ mod tests {
 
         // Второй запрос получает соединение, не дожидаясь первого.
         let start = Instant::now();
-        let other = pool.get().await.unwrap();
+        let other = pool.get_heavy().await.unwrap();
         let elapsed = start.elapsed();
         let _ = other.conn().execute_batch("SELECT 1;");
         assert!(
@@ -622,17 +691,19 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            reserve_for_short_requests: true,
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        assert!(!pool.reserves_connection_for_short_reads());
 
-        let held = pool.get().await.unwrap();
+        let held = pool.get_heavy().await.unwrap();
         let holder = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(held);
         });
 
         let start = Instant::now();
-        let other = pool.get().await.unwrap();
+        let other = pool.get_heavy().await.unwrap();
         let elapsed = start.elapsed();
         drop(other);
         assert!(
@@ -655,6 +726,7 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -697,6 +769,7 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
         let stale = |pool: Arc<StoragePool>| async move {
@@ -773,6 +846,7 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -820,6 +894,7 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
