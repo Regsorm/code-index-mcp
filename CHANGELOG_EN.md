@@ -7,9 +7,15 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.11] - 2026-12-05
+
 ### Fixed
 
 - `search_function` and `search_class` (and the CLI commands `search-function`, `search-class`) put first the definitions whose name equals a single-name query, case-insensitively; `bm25` used to rank above them functions with a longer name sharing the prefix. The definition came first for 364 names out of 400 on 1C:ERP Holding Management 3.3.4.7 and for 379 out of 400 on a configuration based on 1C:ERP WE ENG, where `ScheduleAccessUpdate` was 18th; now it comes first for all of them. With `path_glob` exact-name definitions under the path are looked up separately and go first too: with many definitions elsewhere they used to miss the prefetch, and `OnCreateAtServer` in `Documents/SalesOrder/**` returned nothing. With `path_glob` the prefetch is ranked on the full-text index alone and full rows are read only for the rows it keeps, and exact names under a mask with a literal path prefix are looked up among the functions of the files under it: on 1C:ERP Holding Management 3.3.4.7 a full path or a narrow folder answers 5-8 times faster than on v1.19.10. No reindex is needed.
+
+- In BSL, a call such as `Query.Execute().Select()` remains in the call graph without a target when the receiver is unknown. A call through `CommonModule("Name")` links to an exported method of the named common module when the factory is verified. Index data version 10 requires `index --force` to repair existing BSL call graphs. [#67](https://github.com/Regsorm/code-index-mcp/issues/67)
+
+- Setting `reserve_for_short_requests = true` in the `[pool]` section of `serve.toml` keeps one connection in each repository pool available to requests other than broad `grep_code`, `grep_text`, and `grep_body` searches. This mode is off by default. With a pool size of 1, requests to that pool share its single connection. [#69](https://github.com/Regsorm/code-index-mcp/issues/69)
 
 - Service checks of the index state no longer wait for a busy connection pool: the data version note on a response, including a cached one, the `data_version` and `empty` fields of `health` and the extras-layer readiness check before the 1C tools are read on a separate connection. On 1C:ERP Holding Management 3.3.4.7 under 16 concurrent full-text searches a cached `grep_code` response used to arrive after 106 s and a brief `health` after 105 s; now as fast as without load (0.7-1.8 s in two runs) and in 0.02 s. Calls that need a connection for the work itself still wait for it in the shared queue.
 
