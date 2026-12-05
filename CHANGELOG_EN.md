@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The call graph resolves calls to a manager module made through the module factory, through a variable and directly: `ОбщегоНазначения.ОбщийМодуль("Справочники.Организации").Метод()` (also `CommonModule("Catalogs.Name")`), when the object has a single manager module in the repository; a call through a variable used to be dropped, and a direct one stayed without a target. On 1C:ERP Holding Management 3.3.4.7, 599 graph edges now resolve (191 through a variable, 408 direct), and `Справочники.Организации.ОрганизацияПоУмолчанию` has 493 calling procedures in the graph instead of 54; on a configuration based on 1C:ERP WE ENG, 32 edges. Reindexing is required (`index --force`).
+
 ## [1.19.11] - 2026-12-05
 
 ### Fixed
