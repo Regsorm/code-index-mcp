@@ -598,6 +598,34 @@ async fn page_through_links(
 }
 
 #[tokio::test]
+async fn data_links_cap_hint_depends_on_depth() {
+    // На глубине 1 полное число и виды подсчитаны точно — уменьшать depth
+    // некуда; глубже совет остаётся.
+    let (_tmp, storage) = fresh_storage();
+    seed_incoming_links(&storage, "Catalog.Центр", 30).await;
+    for (depth, exact) in [(1, true), (2, false)] {
+        let res = run_tool(
+            &GetDataLinksTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Центр", "direction": "in", "depth": depth, "limit": 1}),
+        )
+        .await;
+        assert_eq!(res["walk_edges_capped"], serde_json::json!(true), "{res}");
+        let hint = res["hint"].as_str().unwrap_or_default();
+        assert_eq!(
+            hint.contains("подсчитаны точно"),
+            exact,
+            "depth={depth}: {hint}"
+        );
+        assert_eq!(
+            hint.contains("Уменьшите depth"),
+            !exact,
+            "depth={depth}: {hint}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn data_links_limit_bounds_the_page() {
     let (_tmp, storage) = fresh_storage();
     seed_incoming_links(&storage, "Catalog.Центр", 30).await;

@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- At depth 1, when the walk stops, `get_data_links` counts `<direction>_by_kind` over the whole link set rather than over the edges collected before the stop: the counters used to depend on `limit` and miss link kinds the hint points to. On 1C:ERP Holding Management 3.3.4.7 `Catalog.Организации` has 2 676 incoming links of nine kinds: `in_by_kind` used to sum to 1 000 (50 with `limit=5`) over three kinds, now it sums to 2 676 over all nine for any `limit`. No reindex is needed.
+
 ## [1.19.12] - 2026-12-07
 
 ### Fixed

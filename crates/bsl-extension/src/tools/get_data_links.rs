@@ -291,19 +291,36 @@ impl IndexTool for GetDataLinksTool {
             if let Some(obj) = result.as_object_mut() {
                 if stopped_by_time {
                     obj.insert("walk_stopped_by_time".to_string(), json!(true));
-                    hints.push(format!(
-                        "Обход прерван по времени ({} с) — отдано то, что успело собраться. \
-                         Уменьшите depth: на глубине больше 1 число рёбер растёт кратно.",
-                        WALK_TIMEOUT_SECS
-                    ));
+                    hints.push(if depth > 1 {
+                        format!(
+                            "Обход прерван по времени ({} с) — отдано то, что успело собраться. \
+                             Уменьшите depth: на глубине больше 1 число рёбер растёт кратно.",
+                            WALK_TIMEOUT_SECS
+                        )
+                    } else {
+                        format!(
+                            "Обход прерван по времени ({} с) — отдано то, что успело собраться; \
+                             полное число рёбер и счётчики по видам связи подсчитаны точно. \
+                             Рёбра направления, до которого обход не дошёл, — отдельным вызовом с direction.",
+                            WALK_TIMEOUT_SECS
+                        )
+                    });
                 }
                 if edges_capped {
                     obj.insert("walk_edges_capped".to_string(), json!(true));
-                    hints.push(format!(
-                        "Обход остановлен на {} рёбрах — столько в один ответ всё равно не уходит. \
-                         Уменьшите depth или разбирайте по видам связи.",
-                        cap
-                    ));
+                    hints.push(if depth > 1 {
+                        format!(
+                            "Обход остановлен на {} рёбрах — столько в один ответ всё равно не уходит. \
+                             Уменьшите depth или разбирайте по видам связи.",
+                            cap
+                        )
+                    } else {
+                        format!(
+                            "Обход остановлен на {} рёбрах — столько в один ответ всё равно не уходит. \
+                             Полное число рёбер и счётчики по видам связи подсчитаны точно.",
+                            cap
+                        )
+                    });
                 }
                 if !hints.is_empty() {
                     obj.insert("hint".to_string(), json!(hints.join("\n")));
@@ -359,7 +376,8 @@ impl Direction {
 struct Walk {
     /// Рёбра в порядке обхода (по возрастанию глубины).
     edges: Vec<Value>,
-    /// Счётчики по видам связи по всем собранным рёбрам.
+    /// Счётчики по видам связи: на глубине 1 при остановке обхода — по всему
+    /// набору (точный подсчёт), иначе — по собранным рёбрам.
     by_kind: Map<String, Value>,
     /// Обход прерван по времени.
     stopped_by_time: bool,
@@ -481,12 +499,30 @@ fn walk_links(
     let exact_total = if depth == 1 && (edges_capped || stopped_by_time) {
         let count_sql = match dir {
             Direction::Out => {
-                "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND from_object = ?2"
+                "SELECT link_kind, COUNT(*) FROM data_links WHERE repo = ?1 AND from_object = ?2 \
+                 GROUP BY link_kind"
             }
-            Direction::In => "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND to_object = ?2",
+            Direction::In => {
+                "SELECT link_kind, COUNT(*) FROM data_links WHERE repo = ?1 AND to_object = ?2 \
+                 GROUP BY link_kind"
+            }
         };
-        let exact: i64 = conn.query_row(count_sql, params!["default", object], |r| r.get(0))?;
-        Some(exact.max(0) as usize)
+        // Счётчики по видам — тем же подсчётом: собранные до остановки рёбра
+        // дали бы виды только первой части набора. Покрывающий индекс по
+        // объекту вида связи не несёт, поэтому подсчёт читает строки связей —
+        // это цена точных счётчиков, и платится она только здесь.
+        let mut exact = 0usize;
+        let mut st = conn.prepare(count_sql)?;
+        let rows = st.query_map(params!["default", object], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (link_kind, n) = row?;
+            let n = n.max(0) as usize;
+            exact += n;
+            by_kind.insert(link_kind, json!(n));
+        }
+        Some(exact)
     } else {
         None
     };
@@ -641,6 +677,69 @@ mod tests {
         // считается: собрали 10, а в графе 50 — и это видно читателю.
         assert_eq!(w.total(), 50);
         assert!(!w.total_is_partial());
+    }
+
+    #[test]
+    fn time_stop_at_depth_one_counts_every_kind() {
+        // Срок истёк до первого узла: рёбер не собрано, а полное число и
+        // счётчики по видам всё равно точные.
+        let conn = mem();
+        for i in 0..6 {
+            let kind = if i < 4 { "attr" } else { "dimension" };
+            link(
+                &conn,
+                &format!("Document.Д{i}"),
+                "Поле",
+                "Catalog.Центр",
+                kind,
+                false,
+            );
+        }
+        let past = Instant::now() - Duration::from_secs(1);
+        let w = walk_links(&conn, "Catalog.Центр", 1, &Direction::In, 100, past).unwrap();
+        assert!(w.stopped_by_time);
+        assert!(w.edges.is_empty());
+        assert_eq!(w.total(), 6);
+        assert_eq!(w.by_kind["attr"], json!(4));
+        assert_eq!(w.by_kind["dimension"], json!(2));
+    }
+
+    #[test]
+    fn capped_depth_one_counts_every_kind() {
+        // Виды идут после потолка: первые 10 рёбер — реквизиты, дальше —
+        // табличная часть и измерение. Счётчики обязаны видеть весь набор.
+        let conn = mem();
+        for i in 0..30 {
+            let kind = match i {
+                0..=19 => "attr",
+                20..=27 => "tabular_attr",
+                _ => "dimension",
+            };
+            link(
+                &conn,
+                "Catalog.Центр",
+                &format!("Поле{:02}", i),
+                &format!("Catalog.Ц{}", i),
+                kind,
+                false,
+            );
+        }
+        let w = walk_links(
+            &conn,
+            "Catalog.Центр",
+            1,
+            &Direction::Out,
+            walk_cap(1, 0, 1),
+            far_deadline(),
+        )
+        .unwrap();
+        assert!(w.edges_capped);
+        assert_eq!(w.edges.len(), 10);
+        assert_eq!(w.total(), 30);
+        assert_eq!(w.by_kind["attr"], json!(20));
+        assert_eq!(w.by_kind["tabular_attr"], json!(8));
+        assert_eq!(w.by_kind["dimension"], json!(2));
+        assert_eq!(w.by_kind.len(), 3);
     }
 
     #[test]
