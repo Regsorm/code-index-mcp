@@ -238,8 +238,11 @@ pub fn format_unavailable(value: ToolUnavailable) -> String {
 pub async fn extras_building_response(
     storage: &std::sync::Arc<crate::storage::StoragePool>,
 ) -> Option<serde_json::Value> {
-    let conn = storage.get().await.ok()?;
-    let building = match conn.extras_build_complete_state() {
+    let state = storage
+        .read_state(|s| s.extras_build_complete_state())
+        .await
+        .ok()?;
+    let building = match state {
         Ok(Some(false)) => true,
         Ok(_) => false,
         Err(e) => {
@@ -2722,11 +2725,9 @@ pub(crate) async fn annotate_stale_index(
     pool: &std::sync::Arc<crate::storage::StoragePool>,
     root: Option<&std::path::Path>,
 ) -> serde_json::Value {
-    let storage = match pool.get().await {
-        Ok(s) => s,
-        Err(_) => return value,
+    let Ok(status) = pool.read_state(|s| s.data_version_status()).await else {
+        return value;
     };
-    let status = storage.data_version_status();
     let value = clear_data_version_annotation(value);
     if !status.stale {
         return value;
@@ -2819,6 +2820,20 @@ pub const HINT_EMPTY_INDEX: &str = "В индексе этого репозит�
 
 fn index_empty(storage: &crate::storage::Storage) -> Option<bool> {
     storage.has_indexed_files().ok().map(|has_files| !has_files)
+}
+
+/// Пуст ли индекс репо — служебным чтением пула, без очереди за занятыми
+/// соединениями (для `health`).
+async fn repo_index_empty(pool: &std::sync::Arc<crate::storage::StoragePool>) -> Option<bool> {
+    pool.read_state(index_empty).await.ok().flatten()
+}
+
+/// Версия данных и пуст ли индекс репо — тем же служебным чтением.
+async fn repo_index_state(
+    pool: &std::sync::Arc<crate::storage::StoragePool>,
+) -> anyhow::Result<(crate::storage::DataVersionStatus, Option<bool>)> {
+    pool.read_state(|s| (s.data_version_status(), index_empty(s)))
+        .await
 }
 
 /// Подсказка только для подтверждённого пустого индекса. Вызывается на промахе.
@@ -3986,12 +4001,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
                         });
                     let status = path.map_or(PathStatus::NotStarted, |row| row.status);
                     if status == PathStatus::Ready {
-                        let empty = entry
-                            .storage_pool()
-                            .get()
-                            .await
-                            .ok()
-                            .and_then(|storage| index_empty(&storage));
+                        let empty = repo_index_empty(entry.storage_pool()).await;
                         empty_repos += usize::from(empty == Some(true));
                     }
                     serde_json::to_value(status)
@@ -4041,17 +4051,17 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
             Ok(s) => serde_json::to_value(s).unwrap_or(serde_json::Value::Null),
             Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
-        // Соединение может не выдаться (пул закрыт, БД недоступна) — тогда поле
-        // опускается: сводка живости важна целиком, и номер версии её не ломает.
+        // Состояние может не прочитаться (БД недоступна) — тогда поля
+        // опускаются: сводка живости важна целиком, и номер версии её не ломает.
         let mut repo_obj = serde_json::json!({
             "repo": alias,
             "root_path": root.display().to_string(),
             "path_status": path_status,
         });
-        if let Ok(storage) = entry.storage_pool().get().await {
-            repo_obj["data_version"] =
-                data_version_block(storage.data_version_status(), Some(root));
-            if let Some(empty) = index_empty(&storage) {
+        let state = repo_index_state(entry.storage_pool()).await;
+        if let Ok((status, empty)) = state {
+            repo_obj["data_version"] = data_version_block(status, Some(root));
+            if let Some(empty) = empty {
                 repo_obj["empty"] = serde_json::json!(empty);
             }
         }
@@ -5067,6 +5077,48 @@ mod tests {
         assert_eq!(value["data_version"]["stale"], serde_json::json!(false));
         assert_eq!(value["db"]["total_files"], 0);
         assert_eq!(value["empty"], true);
+    }
+
+    /// Отметка версии данных на ответе и признак пустого индекса для `health`
+    /// не ждут занятый пул: все соединения держат тяжёлые поиски.
+    #[tokio::test]
+    async fn service_checks_do_not_wait_for_busy_pool() {
+        use std::time::Duration;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+        let cfg = crate::storage::PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        let held = pool.get().await.unwrap();
+
+        let value = serde_json::json!({"result": []});
+        let annotated = tokio::time::timeout(
+            Duration::from_secs(5),
+            annotate_stale_index(value, &pool, None),
+        )
+        .await
+        .expect("отметка версии данных ждала занятый пул");
+        // Свежая база без номера версии - устаревшая: отметка поставлена.
+        assert_eq!(annotated["data_version_stale"], serde_json::json!(true));
+        let empty = tokio::time::timeout(Duration::from_secs(5), repo_index_empty(&pool))
+            .await
+            .expect("признак пустого индекса ждал занятый пул");
+        assert_eq!(empty, Some(true));
+        let (_, empty) = tokio::time::timeout(Duration::from_secs(5), repo_index_state(&pool))
+            .await
+            .expect("состояние индекса для health ждало занятый пул")
+            .unwrap();
+        assert_eq!(empty, Some(true));
+        let building =
+            tokio::time::timeout(Duration::from_secs(5), extras_building_response(&pool))
+                .await
+                .expect("отметка слоя надстройки ждала занятый пул");
+        assert!(building.is_none());
+        drop(held);
     }
 
     /// С сужением по пути точные имена под путём находятся отдельным запросом и
