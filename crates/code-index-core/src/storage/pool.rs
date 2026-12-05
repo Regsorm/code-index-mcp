@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use super::Storage;
 
@@ -108,6 +108,9 @@ pub struct StoragePool {
     next_checkout: AtomicU64,
     /// Ограничивает число одновременно выданных соединений = `cfg.max_size`.
     sem: Arc<Semaphore>,
+    /// Соединение для чтений состояния индекса ([`read_state`](Self::read_state)),
+    /// вне `sem`.
+    state_conn: AsyncMutex<Option<Storage>>,
     cfg: PoolConfig,
 }
 
@@ -124,6 +127,7 @@ impl StoragePool {
             checkouts: Mutex::new(HashMap::new()),
             next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(cfg.max_size)),
+            state_conn: AsyncMutex::new(None),
             cfg,
         }))
     }
@@ -138,6 +142,7 @@ impl StoragePool {
             checkouts: Mutex::new(HashMap::new()),
             next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(1)),
+            state_conn: AsyncMutex::new(None),
             cfg: PoolConfig {
                 max_size: 1,
                 ..PoolConfig::default()
@@ -229,6 +234,57 @@ impl StoragePool {
         })
     }
 
+    /// Короткое чтение состояния индекса (версия данных, пуст ли индекс, готов ли
+    /// слой надстройки) на отдельном соединении, без ожидания [`get`](Self::get):
+    /// иначе отметка на готовом ответе, в том числе из кэша, и `health` стоят в
+    /// очереди за тяжёлыми поисками, которые заняли все `max_size` соединений.
+    ///
+    /// Соединение одно на пул, открывается при первом вызове, вызовы идут по
+    /// одному; кэш страниц у него маленький - читаются единицы строк. Соединение
+    /// с незакрытым чтением или транзакцией не возвращается в слот, как и в
+    /// [`PooledStorage`]: следующий вызов откроет новое. Если открыть не удалось,
+    /// чтение идёт через обычную выдачу - не хуже, чем раньше. Пул одного
+    /// предзагруженного соединения (`db_path` нет) тоже читает через выдачу.
+    pub(crate) async fn read_state<T>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&Storage) -> T,
+    ) -> Result<T> {
+        self.report_long_checkouts();
+        let Some(path) = &self.db_path else {
+            let storage = self.get().await?;
+            return Ok(read(&storage));
+        };
+        let mut slot = self.state_conn.lock().await;
+        let storage = match slot.take() {
+            Some(storage) => storage,
+            None => match open_state_conn(path, &self.cfg) {
+                Ok(storage) => storage,
+                Err(e) => {
+                    drop(slot);
+                    tracing::warn!(
+                        "соединение для чтения состояния не открылось (база: {}): {:#}; \
+                         читаю через общую очередь",
+                        self.db_label(),
+                        e
+                    );
+                    let storage = self.get().await?;
+                    return Ok(read(&storage));
+                }
+            },
+        };
+        let value = read(&storage);
+        if conn_is_clean(&storage) {
+            *slot = Some(storage);
+        } else {
+            tracing::warn!(
+                "соединение для чтения состояния осталось с незакрытым чтением (база: {}) - \
+                 закрываю, следующее чтение откроет новое",
+                self.db_label()
+            );
+        }
+        Ok(value)
+    }
+
     /// Записать в журнал выдачи, которые держат соединение дольше
     /// [`LONG_CHECKOUT_WARN`]. Про каждую выдачу — ровно один раз, иначе журнал
     /// забьётся повторами на каждом `get`.
@@ -290,6 +346,17 @@ impl std::ops::Deref for PooledStorage {
 /// Чисто ли соединение перед возвратом в пул: не в транзакции и без незакрытого
 /// запроса. Всё прочее — незакрытое чтение, из-за которого демон не может
 /// схлопнуть журнал WAL этой базы.
+/// Соединение для [`StoragePool::read_state`]: как у пула, но с маленьким кэшем
+/// страниц - оно читает единицы строк, и граница памяти пула не растёт.
+fn open_state_conn(db_path: &Path, cfg: &PoolConfig) -> Result<Storage> {
+    let storage = open_conn(db_path, cfg)?;
+    storage
+        .conn()
+        .execute_batch("PRAGMA cache_size=-256;")
+        .with_context(|| format!("PRAGMA соединения состояния: {}", db_path.display()))?;
+    Ok(storage)
+}
+
 fn conn_is_clean(storage: &Storage) -> bool {
     storage.conn().is_autocommit() && !storage.conn().is_busy()
 }
@@ -575,6 +642,91 @@ mod tests {
         );
 
         holder.await.unwrap();
+    }
+
+    /// Служебное чтение не ждёт выдачи: все соединения пула заняты, а версия
+    /// данных читается сразу.
+    #[tokio::test]
+    async fn service_read_does_not_wait_for_busy_pool() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+
+        let held = pool.get().await.unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.read_state(|s| s.data_version_status()),
+        )
+        .await
+        .expect("служебное чтение ждало занятый пул")
+        .unwrap();
+        // Обычная выдача по-прежнему ждёт: соединение пула держит `held`.
+        assert!(tokio::time::timeout(Duration::from_millis(200), pool.get())
+            .await
+            .is_err());
+        drop(held);
+        // Прочитано то же, что через обычную выдачу.
+        let pooled = pool.get().await.unwrap().data_version_status();
+        assert_eq!(format!("{status:?}"), format!("{pooled:?}"));
+    }
+
+    /// Чтение состояния видит запись, сделанную после открытия его соединения,
+    /// и не держит журнал WAL; соединение, оставленное с незакрытым чтением, в
+    /// слот не возвращается.
+    #[tokio::test]
+    async fn state_read_sees_new_writes_and_does_not_hold_wal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let writer = Storage::open_file(&db_path).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'text')",
+                    rusqlite::params![name],
+                )
+                .unwrap();
+        }
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        let stale = |pool: Arc<StoragePool>| async move {
+            pool.read_state(|s| s.data_version_status().stale)
+                .await
+                .unwrap()
+        };
+
+        assert!(stale(Arc::clone(&pool)).await);
+        writer
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        assert!(!stale(Arc::clone(&pool)).await);
+
+        // Строки не закрыты (`forget`): запрос остаётся несброшенным.
+        pool.read_state(|s| {
+            let mut stmt = s.conn().prepare_cached("SELECT path FROM files").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            rows.next().unwrap();
+            std::mem::forget(rows);
+        })
+        .await
+        .unwrap();
+        let checkpoint = rusqlite::Connection::open(&db_path).unwrap();
+        checkpoint.execute_batch("PRAGMA busy_timeout=0;").unwrap();
+        let busy: i64 = checkpoint
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "журнал WAL держит соединение состояния");
+        assert!(!stale(Arc::clone(&pool)).await);
     }
 
     /// Метка выдачи: `CHECKOUT_LABEL` (её ставит `call_tool`) попадает в учёт

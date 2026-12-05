@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Service checks of the index state no longer wait for a busy connection pool: the data version note on a response, including a cached one, the `data_version` and `empty` fields of `health` and the extras-layer readiness check before the 1C tools are read on a separate connection. On 1C:ERP Holding Management 3.3.4.7 under 16 concurrent full-text searches a cached `grep_code` response used to arrive after 106 s and a brief `health` after 105 s; now as fast as without load (0.7-1.8 s in two runs) and in 0.02 s. Calls that need a connection for the work itself still wait for it in the shared queue.
+
 ## [1.19.10] - 2026-12-04
 
 ### Fixed
