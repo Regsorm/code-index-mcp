@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Performance
+
+- When detecting EDT, the indexer checks candidate paths directly and skips scanning object directories that have no format marker.
+- Incremental call graph resolution uses existing SQLite indexes to look up manager methods and match procedure names case-insensitively.
+- Full call graph builds deduplicate calls before looking up file paths, and extension override resolution uses the call graph index.
+
 ## [1.19.11] - 2026-12-05
 
 ### Fixed

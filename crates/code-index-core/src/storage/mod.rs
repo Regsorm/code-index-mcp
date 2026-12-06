@@ -38,7 +38,7 @@ type StatFileRow = (
 /// character has no preceding cased letter, so contextual final sigma
 /// cannot affect it. This includes expansions such as İ and extra spellings
 /// such as K, which are missed by calling to_uppercase on the search key.
-static VARIABLE_CASE_PREFIXES: LazyLock<HashMap<char, Vec<char>>> = LazyLock::new(|| {
+static CASE_PREFIXES: LazyLock<HashMap<char, Vec<char>>> = LazyLock::new(|| {
     let mut prefixes: HashMap<char, Vec<char>> = HashMap::new();
     for ch in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
         let folded = ch
@@ -51,6 +51,18 @@ static VARIABLE_CASE_PREFIXES: LazyLock<HashMap<char, Vec<char>>> = LazyLock::ne
     }
     prefixes
 });
+
+/// Indexed GLOB ranges that can contain a name with this lowercase initial.
+/// The caller still checks the full Unicode-lowercased name.
+pub fn case_insensitive_name_globs(first: char) -> Vec<String> {
+    if matches!(first, '*' | '?' | '[' | '\0') {
+        return vec!["*".to_owned()];
+    }
+    let mut prefixes = CASE_PREFIXES.get(&first).cloned().unwrap_or_default();
+    prefixes.push(first);
+    prefixes.sort_unstable();
+    prefixes.into_iter().map(|ch| format!("{ch}*")).collect()
+}
 
 pub struct ReadFileOptions {
     pub line_start: Option<usize>,
@@ -194,7 +206,7 @@ fn register_unicode_case(conn: &Connection) -> Result<()> {
 /// видели одинаковую семантику.
 fn register_sql_functions(conn: &Connection) -> Result<()> {
     // Load the small Unicode table once during connection setup.
-    LazyLock::force(&VARIABLE_CASE_PREFIXES);
+    LazyLock::force(&CASE_PREFIXES);
     register_regexp(conn)?;
     register_unicode_case(conn)?;
     conn.create_scalar_function(
@@ -2235,17 +2247,7 @@ impl Storage {
         let Some(first) = want.chars().next() else {
             return Ok((Vec::new(), false));
         };
-        let patterns = if matches!(first, '*' | '?' | '[' | '\0') {
-            vec!["*".to_string()]
-        } else {
-            let mut prefixes = VARIABLE_CASE_PREFIXES
-                .get(&first)
-                .cloned()
-                .unwrap_or_default();
-            prefixes.push(first);
-            prefixes.sort_unstable();
-            prefixes.into_iter().map(|ch| format!("{ch}*")).collect()
-        };
+        let patterns = case_insensitive_name_globs(first);
         let mut names = self
             .conn
             .prepare_cached("SELECT DISTINCT name FROM variables WHERE name GLOB ?1")?;

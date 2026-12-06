@@ -346,7 +346,9 @@ fn resolve_extension_override_keys(conn: &rusqlite::Connection) -> Result<()> {
         SET callee_proc_key = (
             SELECT k.callee_key FROM tmp_nd_ovr k
             WHERE k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
-        WHERE call_type = 'extension_override' AND callee_proc_key IS NULL;
+         -- SQLite requires the partial-index predicate to appear in the query.
+         WHERE call_type = 'extension_override' AND call_type <> 'direct'
+           AND callee_proc_key IS NULL;
         DROP TABLE IF EXISTS tmp_nd_ovr;
         "#,
     )?;
@@ -445,7 +447,19 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
     // (DISTINCT сразу с `path`/`caller` в составе) вышла на ~3 с ХУЖЕ: DISTINCT
     // по семи колонкам дороже двух проходов по трём. Оставлено как есть.
     let t_step = std::time::Instant::now();
-    conn.execute_batch("DROP TABLE IF EXISTS tmp_direct_raw; CREATE TEMP TABLE tmp_direct_raw AS SELECT DISTINCT f.path AS path, c.caller AS caller, c.callee AS callee FROM calls c JOIN files f ON f.id = c.file_id WHERE c.caller IS NOT NULL AND c.callee IS NOT NULL;")?;
+    // files.path уникален: убираем дубли по числовому file_id, прежде чем
+    // подставлять длинный путь. CROSS JOIN оставляет полученные рёбра внешней
+    // стороной соединения, чтобы не строить ещё один временный индекс.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS tmp_direct_raw;
+         CREATE TEMP TABLE tmp_direct_raw AS
+         SELECT f.path, raw.caller, raw.callee
+         FROM (
+             SELECT DISTINCT file_id, caller, callee
+             FROM calls
+             WHERE caller IS NOT NULL AND callee IS NOT NULL
+         ) raw CROSS JOIN files f ON f.id = raw.file_id;",
+    )?;
     tracing::debug!(
         "выборка рёбер из вызовов — {} мс",
         t_step.elapsed().as_millis()
@@ -1279,28 +1293,56 @@ fn resolve_case_insensitive_keys(
     // Адрес по имени в нижнем регистре; `None` — имя неоднозначно.
     let mut map: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    {
+    let mut record = |folded: &str, name: &str, path: &str| {
+        let key = format!("{path}::{name}");
+        let slot = map
+            .entry(folded.to_owned())
+            .or_insert_with(|| Some(key.clone()));
+        if slot.as_deref() != Some(key.as_str()) {
+            *slot = None;
+        }
+    };
+    if scope == EdgeScope::All {
         let mut stmt = conn.prepare(
             "SELECT fn.name, fl.path FROM functions fn JOIN files fl ON fl.id = fn.file_id \
              WHERE fn.name IS NOT NULL AND fn.name != ''",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            let lower = name.to_lowercase();
-            if !wanted.contains(&lower) {
-                continue;
+            let name = row.get_ref(0)?.as_str()?;
+            let folded = name.to_lowercase();
+            if wanted.contains(&folded) {
+                record(&folded, name, row.get_ref(1)?.as_str()?);
             }
-            let path: String = row.get(1)?;
-            let key = format!("{path}::{name}");
-            match map.get_mut(&lower) {
-                Some(slot) => {
-                    if slot.as_deref() != Some(key.as_str()) {
-                        *slot = None;
+        }
+    } else {
+        // Один диапазон на возможное написание первой буквы, а путь читаем
+        // только для имён из пакета. Сравнение и неоднозначность те же, что
+        // у полного прохода; SQLite не используется для свёртки регистра.
+        let initials: std::collections::HashSet<_> =
+            wanted.iter().filter_map(|s| s.chars().next()).collect();
+        let mut patterns: std::collections::HashSet<_> = initials
+            .into_iter()
+            .flat_map(code_index_core::storage::case_insensitive_name_globs)
+            .collect();
+        if patterns.contains("*") {
+            patterns.retain(|p| p == "*");
+        }
+        let mut names =
+            conn.prepare_cached("SELECT DISTINCT name FROM functions WHERE name GLOB ?1")?;
+        let mut paths = conn.prepare_cached(
+            "SELECT fl.path FROM functions fn JOIN files fl ON fl.id = fn.file_id WHERE fn.name = ?1",
+        )?;
+        for pattern in patterns {
+            let mut candidates = names.query([pattern])?;
+            while let Some(row) = candidates.next()? {
+                let name = row.get_ref(0)?.as_str()?;
+                let folded = name.to_lowercase();
+                if wanted.contains(&folded) {
+                    let mut paths = paths.query([name])?;
+                    while let Some(row) = paths.next()? {
+                        record(&folded, name, row.get_ref(0)?.as_str()?);
                     }
-                }
-                None => {
-                    map.insert(lower, Some(key));
                 }
             }
         }
@@ -1601,10 +1643,10 @@ pub(crate) fn build_manager_module_methods(conn: &rusqlite::Connection) -> Resul
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_mmeth;\n\
          CREATE TEMP TABLE tmp_pcg_mmeth AS\n\
-           SELECT folder AS folder, owner AS object, name AS method, path AS path\n\
+            SELECT folder, owner, name, path\n\
            FROM exported_procs\n\
            WHERE kind = 'manager' AND owner IS NOT NULL AND folder IS NOT NULL;\n\
-         CREATE INDEX tmp_pcg_mmeth_idx ON tmp_pcg_mmeth(folder, object, method);",
+          CREATE INDEX tmp_pcg_mmeth_idx ON tmp_pcg_mmeth(folder, owner, name);",
     )?;
     Ok(())
 }
@@ -1635,7 +1677,17 @@ pub(crate) fn resolve_callee_keys_by_manager(
     scope: EdgeScope,
     edges: &str,
 ) -> Result<()> {
-    build_manager_module_methods(conn)?;
+    let (methods, filter) = match scope {
+        EdgeScope::All => {
+            build_manager_module_methods(conn)?;
+            ("tmp_pcg_mmeth", "")
+        }
+        // idx_ep_folder: объект, метод и папка ищутся прямо в справочнике.
+        EdgeScope::Batch => (
+            "exported_procs",
+            " AND mm.repo = ?1 AND mm.kind = 'manager'",
+        ),
+    };
     build_collection_folder_map(conn)?;
     let col = format!("{edges}.callee_proc_name");
     let s1 = format!("substr({col},1,instr({col},'.')-1)");
@@ -1643,16 +1695,16 @@ pub(crate) fn resolve_callee_keys_by_manager(
     let s2 = format!("substr({rest},1,instr({rest},'.')-1)");
     let s3 = format!("substr({rest},instr({rest},'.')+1)");
     let twodots = format!("(length({col})-length(replace({col},'.','')))=2");
-    let join_cond = format!("cc.coll = {s1} AND mm.object = {s2} AND mm.method = {s3}");
+    let join_cond = format!("cc.coll = {s1} AND mm.owner = {s2} AND mm.name = {s3}{filter}");
     let mut sql = format!(
         "UPDATE {edges} \
          SET callee_proc_key = ( \
-             SELECT MIN(mm.path || '::' || mm.method) \
-             FROM tmp_pcg_coll cc JOIN tmp_pcg_mmeth mm ON mm.folder = cc.folder \
+              SELECT MIN(mm.path || '::' || mm.name) \
+              FROM tmp_pcg_coll cc JOIN {methods} mm ON mm.folder = cc.folder \
              WHERE {join_cond}) \
          WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL AND {twodots} \
            AND EXISTS ( \
-             SELECT 1 FROM tmp_pcg_coll cc JOIN tmp_pcg_mmeth mm ON mm.folder = cc.folder \
+              SELECT 1 FROM tmp_pcg_coll cc JOIN {methods} mm ON mm.folder = cc.folder \
              WHERE {join_cond})"
     );
     sql.push_str(scope.clause());

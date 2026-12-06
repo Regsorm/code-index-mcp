@@ -8293,3 +8293,61 @@ fn qualified_callers_variable_edges_keep_per_edge_order() {
     assert_eq!(want.len(), 9, "строки трёх модулей с присваиванием");
     assert_eq!(got, want);
 }
+
+#[test]
+fn indexed_case_resolution_matches_full_for_unicode_and_ambiguity() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    write(&repo.join("Configuration.xml"), "<Configuration/>");
+    let caller = "CommonModules/Caller/Ext/Module.bsl";
+    let a = "CommonModules/First/Ext/Module.bsl";
+    let b = "CommonModules/Second/Ext/Module.bsl";
+    let make_storage = || {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let conn = storage.conn();
+        let caller = ensure_file(conn, caller);
+        set_func(conn, caller, "Caller", "()");
+        set_calls(
+            conn,
+            caller,
+            &[
+                ("Caller", "ключмодуля"),
+                ("Caller", "keycase"),
+                ("Caller", "i\u{307}sim"),
+                ("Caller", "DUPLICATEKEY"),
+            ],
+        );
+        let first = ensure_file(conn, a);
+        for name in ["КлючМодуля", "KeyCase", "İsim", "DuplicateKey"] {
+            set_func(conn, first, name, "()");
+        }
+        set_func(conn, ensure_file(conn, b), "duplicatekey", "()");
+        storage
+    };
+    let mut full = make_storage();
+    run_index_extras(repo, &mut full).unwrap();
+    let mut batch = make_storage();
+    run_incremental_extras(repo, &mut batch, &[repo.join(caller)], &[]).unwrap();
+    let expected = snapshot_direct_keys(full.conn());
+    assert_eq!(snapshot_direct_keys(batch.conn()), expected);
+    for (name, target) in [
+        ("ключмодуля", "КлючМодуля"),
+        ("keycase", "KeyCase"),
+        ("i\u{307}sim", "İsim"),
+        ("DUPLICATEKEY", ""),
+    ] {
+        let edge = expected
+            .iter()
+            .find(|(_, callee, _)| callee == name)
+            .unwrap();
+        let address = if target.is_empty() {
+            String::new()
+        } else {
+            format!("{a}::{target}")
+        };
+        assert_eq!(edge.2, address);
+    }
+}

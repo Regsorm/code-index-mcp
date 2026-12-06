@@ -1222,16 +1222,41 @@ pub fn parse_mdo_event_subscription(
 /// типов (`src/`, где лежат `Catalogs/`, `Documents/` и т.д.).
 /// Признак EDT: файл `<...>/Configuration/Configuration.mdo`.
 pub fn detect_edt_src(repo_root: &Path) -> Option<PathBuf> {
+    const MAX_MARKER_DEPTH: usize = 4;
+    const CONFIG_DIR: &str = "Configuration";
+    const MARKER: &str = "Configuration.mdo";
     let filter = crate::index_extras::DirFilter::load(repo_root);
     for entry in WalkDir::new(repo_root)
-        .max_depth(4)
+        .max_depth(MAX_MARKER_DEPTH)
         .into_iter()
-        .filter_entry(|e| filter.allows(e))
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return e.file_name() == MARKER;
+            }
+            if !filter.allows(e) {
+                return false;
+            }
+            if e.depth() == MAX_MARKER_DEPTH - 2 {
+                // Осталось два уровня. Проверка точных путей позволяет не
+                // перебирать содержимое больших каталогов объектов 1С.
+                // При наличии кандидата или ошибке проверяем его обычным
+                // обходом: он сохраняет регистр, фильтры и порядок выбора.
+                return e
+                    .path()
+                    .join(CONFIG_DIR)
+                    .join(MARKER)
+                    .try_exists()
+                    .unwrap_or(true)
+                    || (e.file_name() == CONFIG_DIR
+                        && e.path().join(MARKER).try_exists().unwrap_or(true));
+            }
+            e.depth() < MAX_MARKER_DEPTH - 1 || e.file_name() == CONFIG_DIR
+        })
         .filter_map(|e| e.ok())
     {
-        if entry.file_type().is_file() && entry.file_name().to_str() == Some("Configuration.mdo") {
+        if entry.file_type().is_file() && entry.file_name() == MARKER {
             if let Some(cfg_dir) = entry.path().parent() {
-                if cfg_dir.file_name().and_then(|s| s.to_str()) == Some("Configuration") {
+                if cfg_dir.file_name().is_some_and(|name| name == CONFIG_DIR) {
                     if let Some(src) = cfg_dir.parent() {
                         return Some(src.to_path_buf());
                     }
@@ -1508,6 +1533,37 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edt_detection_checks_marker_parent_and_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        for dir in [
+            "proj/src/Other",
+            "proj/wrong/configuration",
+            "proj/too/deep/Configuration",
+        ] {
+            let path = repo.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("Configuration.mdo"), "").unwrap();
+        }
+        assert_eq!(detect_edt_src(repo), None);
+
+        let src = repo.join("proj/src");
+        let dir = src.join("Configuration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("Configuration.mdo");
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(detect_edt_src(repo), Some(src));
+
+        let shallower = repo.join("proj/Configuration");
+        std::fs::create_dir_all(&shallower).unwrap();
+        let moved_marker = shallower.join("Configuration.mdo");
+        std::fs::rename(marker, &moved_marker).unwrap();
+        assert_eq!(detect_edt_src(repo), Some(repo.join("proj")));
+        std::fs::remove_file(moved_marker).unwrap();
+        assert_eq!(detect_edt_src(repo), None);
+    }
 
     const CATALOG_MDO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <mdclass:Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="cf336ad9">
