@@ -9,7 +9,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
-- The call graph resolves calls to a manager module made through the module factory, through a variable and directly: `ОбщегоНазначения.ОбщийМодуль("Справочники.Организации").Метод()` (also `CommonModule("Catalogs.Name")`), when the object has a single manager module in the repository; a call through a variable used to be dropped, and a direct one stayed without a target. On 1C:ERP Holding Management 3.3.4.7, 599 graph edges now resolve (191 through a variable, 408 direct), and `Справочники.Организации.ОрганизацияПоУмолчанию` has 493 calling procedures in the graph instead of 54; on a configuration based on 1C:ERP WE ENG, 32 edges. Reindexing is required (`index --force`).
+- The call graph resolves calls to a manager module made through the module factory, through a variable and directly: `ОбщегоНазначения.ОбщийМодуль("Справочники.Организации").Метод()` (also `CommonModule("Catalogs.Name")`), when the factory body has the `СерверныйМодульМенеджера` / `ServerManagerModule` branch, as the SSL server factory does, and the object has a single manager module in the repository; a call through a variable used to be dropped, and a direct one stayed without a target. On 1C:ERP Holding Management 3.3.4.7, 596 graph edges now resolve (188 through a variable, 408 direct); on a configuration based on 1C:ERP WE ENG, 32. Reindexing is required (`index --force`).
+
+### Changed
+
+- A daemon batch resets the edges of procedures that call the edited module through the `ОбщийМодуль` factory faster: a procedure's edges are read by its file, not by the procedure name across the whole configuration. On 1C:ERP Holding Management 3.3.4.7, an edit to the `УправлениеДоступом` common module resets the edges of 1,274 such procedures in 0.3–0.4 s instead of 1.2–1.6 s.
 
 ## [1.19.11] - 2026-12-05
 

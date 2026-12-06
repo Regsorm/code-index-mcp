@@ -17,11 +17,13 @@
 //! присваивания в той же процедуре — при условиях, перечисленных у
 //! [`module_variables`]; всё прочее остаётся без адреса.
 //!
-//! Та же фабрика с именем вида `"Вид.Имя"` возвращает модуль менеджера объекта
-//! (`ОбщегоНазначения.ОбщийМодуль("Справочники.ВерсииФайлов")`, в БСП —
+//! Серверная фабрика БСП с именем вида `"Вид.Имя"` возвращает модуль менеджера
+//! объекта (`ОбщегоНазначения.ОбщийМодуль("Справочники.ВерсииФайлов")`, ветка
 //! `СерверныйМодульМенеджера`). Вызов через такую переменную получает адрес
 //! экспортной процедуры модуля менеджера ([`MANAGER_FOLDERS`]) — при тех же
-//! условиях, что и вызов общего модуля.
+//! условиях, что и вызов общего модуля, и только у фабрики с этой веткой
+//! ([`returns_manager_modules`]): клиентская `ОбщегоНазначенияКлиент.ОбщийМодуль`
+//! её не имеет.
 
 use std::collections::{HashMap, HashSet};
 
@@ -269,13 +271,14 @@ fn statement_start(lx: &[Token], i: usize) -> bool {
 /// `<Квалификатор>.ОбщийМодуль("Имя")` целиком до конца оператора, где функция —
 /// из тех, что `qualifiers` числит за квалификатором; голая форма
 /// `ОбщийМодуль("Имя")` — только с функцией из `bare`. Литерал с точкой — модуль
-/// менеджера, `"<Папка>.<Имя>"` ([`manager_literal`]).
+/// менеджера, `"<Папка>.<Имя>"` ([`manager_literal`]), и только у фабрики,
+/// которая его отдаёт ([`returns_manager_modules`]).
 fn module_literal(
     lx: &[Token],
     j: usize,
-    qualifiers: &HashMap<String, HashSet<String>>,
+    qualifiers: &FunctionSets,
     shadowed: &HashSet<&str>,
-    bare: &HashSet<String>,
+    bare: &HashMap<String, bool>,
 ) -> Option<String> {
     let (k, functions) = match (sym(lx, j + 1, '.'), word(lx, j)) {
         (true, Some(q)) => (j + 2, qualifiers.get(q).filter(|_| !shadowed.contains(q))?),
@@ -286,7 +289,7 @@ fn module_literal(
         Some(Token::Str(s)) => s,
         _ => return None,
     };
-    let function = word(lx, k).filter(|f| functions.contains(*f))?;
+    let (function, &managers) = functions.get_key_value(word(lx, k)?)?;
     let is_call = sym(lx, k + 1, '(') && sym(lx, k + 3, ')');
     let ends = match lx.get(k + 4) {
         None | Some(Token::Sym(';')) => true,
@@ -297,7 +300,7 @@ fn module_literal(
         return None;
     }
     if name.contains('.') {
-        manager_literal(function, name)
+        manager_literal(function, name).filter(|_| managers)
     } else {
         Some(name.clone())
     }
@@ -314,8 +317,8 @@ fn module_literal(
 /// табличных тестов `module_variable_calls_*`.
 fn module_variables(
     body: &str,
-    qualifiers: &HashMap<String, HashSet<String>>,
-    bare: &HashSet<String>,
+    qualifiers: &FunctionSets,
+    bare: &HashMap<String, bool>,
     module_vars: &HashSet<String>,
     globals: &HashSet<String>,
     callees: &[String],
@@ -488,14 +491,34 @@ fn mentions_factory(body: &str) -> bool {
 /// Ключи [`name_key`] имени функции-фабрики.
 const FACTORY_KEYS: [&str; 2] = ["общиймодуль", "commonmodule"];
 
-/// Ключ (модуль или путь) → ключи функций `ОбщийМодуль` / `CommonModule`.
-type FunctionSets = HashMap<String, HashSet<String>>;
+/// Функции модуля менеджера, которыми фабрика отдаёт его по имени `"Вид.Имя"`
+/// (ключи [`name_key`]): ветка `ОбщегоНазначения.ОбщийМодуль` БСП.
+const MANAGER_BRANCH_KEYS: [&str; 2] = ["серверныймодульменеджера", "servermanagermodule"];
+
+/// Отдаёт ли фабрика с телом `body` модуль менеджера: в коде тела есть
+/// `СерверныйМодульМенеджера` / `ServerManagerModule`. Клиентская
+/// `ОбщегоНазначенияКлиент.ОбщийМодуль` такой ветки не имеет, а фабрика,
+/// которая передаёт имя другой, — подтверждённой ветки; упоминание в
+/// комментарии или строке не в счёт. Директива препроцессора в теле (кроме
+/// строк `#Область` / `#КонецОбласти`) — отказ: ветка под `#Если Сервер Тогда`
+/// у клиентского вызова фабрики `КлиентСервер` не исполняется. Это проверка по
+/// лексемам, а не разбор исполнения: ветку под `Если Ложь Тогда` она засчитает.
+fn returns_manager_modules(body: &str) -> bool {
+    let lx = lex(body);
+    !(0..lx.len()).any(|k| sym(&lx, k, '#'))
+        && (0..lx.len()).any(|k| word(&lx, k).is_some_and(|w| MANAGER_BRANCH_KEYS.contains(&w)))
+}
+
+/// Ключ (модуль или путь) → ключи функций `ОбщийМодуль` / `CommonModule` и
+/// признак «отдаёт модуль менеджера» ([`returns_manager_modules`]).
+type FunctionSets = HashMap<String, HashMap<String, bool>>;
 
 /// Функции `ОбщийМодуль` / `CommonModule`, которые общие модули экспортируют
 /// (ключи [`name_key`]): по ключу имени модуля-квалификатора и по пути модуля.
 /// Функция берётся, если у каждой функции модуля с тем же ключом (в любом
 /// регистре, под `#Если`, экспортной или нет) и у одноимённых модулей ровно
-/// один параметр.
+/// один параметр. Модуль менеджера она отдаёт, если это верно для каждой из
+/// них.
 fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, FunctionSets)> {
     // Имя в любом регистре начинается с одной из этих пар букв: диапазоны
     // `idx_ep_name` дают все написания без чтения справочника целиком, ключ
@@ -504,7 +527,10 @@ fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, Funct
     let mut names_in = conn.prepare(
         "SELECT path, name FROM exported_procs WHERE repo = ?1 AND name >= ?2 AND name < ?3",
     )?;
-    let mut exported: HashMap<String, HashSet<String>> = HashMap::new();
+    // Признаки складываются через «и», от порядка путей результат не зависит;
+    // порядок задан, чтобы обход был воспроизводим от прогона к прогону.
+    let mut exported: std::collections::BTreeMap<String, HashSet<String>> =
+        std::collections::BTreeMap::new();
     for prefix in PREFIXES {
         let mut upper: Vec<char> = prefix.chars().collect();
         upper[1] = char::from_u32(upper[1] as u32 + 1).unwrap_or(upper[1]);
@@ -519,36 +545,49 @@ fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, Funct
         }
     }
     let mut functions_of = conn.prepare(
-        "SELECT fn.name, fn.args FROM files fl JOIN functions fn ON fn.file_id = fl.id \
+        "SELECT fn.name, fn.args, fn.body FROM files fl JOIN functions fn ON fn.file_id = fl.id \
          WHERE fl.path = ?1",
     )?;
-    let mut by_owner: HashMap<(String, String), bool> = HashMap::new();
+    // (один параметр, отдаёт модуль менеджера) — у каждой функции с этим ключом.
+    let mut by_owner: HashMap<(String, String), (bool, bool)> = HashMap::new();
     let mut by_path = FunctionSets::new();
     for (path, functions) in exported {
-        let mut one: HashMap<String, bool> = HashMap::new();
+        let mut traits: HashMap<String, (bool, bool)> = HashMap::new();
         let mut rows = functions_of.query(params![path])?;
         while let Some(r) = rows.next()? {
             let (name, args): (String, Option<String>) = (r.get(0)?, r.get(1)?);
             let function = name_key(&name);
             if FACTORY_KEYS.contains(&function.as_str()) {
-                *one.entry(function).or_insert(true) &=
-                    has_one_parameter(&args.unwrap_or_default());
+                // Тело читается только у самой фабрики: остальные функции
+                // модуля (сотни на модуль) его не требуют.
+                let body: Option<String> = r.get(2)?;
+                let (one, managers) = traits.entry(function).or_insert((true, true));
+                *one &= has_one_parameter(&args.unwrap_or_default());
+                *managers &= returns_manager_modules(&body.unwrap_or_default());
             }
         }
         let owner = name_key(common_module_name(&path).unwrap_or_default());
         for function in functions {
-            let one = one.get(&function).copied().unwrap_or(false);
-            *by_owner
+            let (one, managers) = traits.get(&function).copied().unwrap_or((false, false));
+            let both = by_owner
                 .entry((owner.clone(), function.clone()))
-                .or_insert(true) &= one;
+                .or_insert((true, true));
+            both.0 &= one;
+            both.1 &= managers;
             if one {
-                by_path.entry(path.clone()).or_default().insert(function);
+                by_path
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(function, managers);
             }
         }
     }
     let mut qualifiers = FunctionSets::new();
-    for ((owner, function), _) in by_owner.into_iter().filter(|(_, one)| *one) {
-        qualifiers.entry(owner).or_default().insert(function);
+    for ((owner, function), (_, managers)) in by_owner.into_iter().filter(|(_, (one, _))| *one) {
+        qualifiers
+            .entry(owner)
+            .or_default()
+            .insert(function, managers);
     }
     Ok((qualifiers, by_path))
 }
@@ -735,13 +774,17 @@ fn update_module_variable_users(
     Ok(())
 }
 
-/// Модули-фабрики (`<ключ модуля>\t<ключ функции>`), от которых зависит
-/// адрес правила (е) вне файла вызывающего.
+/// Модули-фабрики (`<ключ модуля>\t<ключ функции>\t<отдаёт ли модуль
+/// менеджера>`), от которых зависит адрес правила (е) вне файла вызывающего.
 fn factory_state(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
     let (qualifiers, _) = factory_functions(conn)?;
     Ok(qualifiers
         .into_iter()
-        .flat_map(|(owner, functions)| functions.into_iter().map(move |f| format!("{owner}\t{f}")))
+        .flat_map(|(owner, functions)| {
+            functions
+                .into_iter()
+                .map(move |(f, managers)| format!("{owner}\t{f}\t{managers}"))
+        })
         .collect())
 }
 
@@ -801,8 +844,9 @@ pub(crate) fn rebuild_module_variable_index(conn: &rusqlite::Connection) -> Resu
 /// - Модуль менеджера `Вид.Имя` в пакете: его экспортные процедуры и
 ///   единственность модуля менеджера объекта. Зависят процедуры с литералом
 ///   `"Вид.Имя"` на любом из двух языков.
-/// - Изменился набор модулей-фабрик (правка общего модуля): зависят процедуры,
-///   которые зовут фабрику квалификатором такого модуля.
+/// - Изменился набор модулей-фабрик или то, отдаёт ли фабрика модуль менеджера
+///   (правка общего модуля): зависят процедуры, которые зовут фабрику
+///   квалификатором такого модуля.
 /// - Изменились экспортные глобальные переменные (правка модуля приложения или
 ///   внешнего соединения): зависят процедуры, которые кладут результат фабрики
 ///   в переменную с именем такой глобальной или зовут фабрику квалификатором с
@@ -1009,10 +1053,11 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     // только сужают ответ, поэтому пути файлов читаются, лишь когда без них
     // кандидаты есть.
     let no_names = HashSet::new();
+    let no_functions = HashMap::new();
     let vars_of = |caller: &String, globals: &HashSet<String>| {
         let path = caller.split_once("::").map_or(caller.as_str(), |(p, _)| p);
         let body = bodies[caller].as_deref().unwrap_or_default();
-        let bare = bare_by_path.get(path).unwrap_or(&no_names);
+        let bare = bare_by_path.get(path).unwrap_or(&no_functions);
         module_variables(
             body,
             &qualifiers,
