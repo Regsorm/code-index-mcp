@@ -38,29 +38,38 @@ const EXPORT_MARK: &str = "%) Экспорт%";
 /// * `other`   — прочие модули; участвуют только в проверке «это имя
 ///   где-нибудь экспортно» (отсев платформенного балласта).
 pub(crate) fn classify_module(path: &str) -> (&'static str, Option<String>, Option<String>) {
-    const CM: &str = "CommonModules/";
-    if path.ends_with("/Module.bsl") {
-        if let Some(idx) = path.find(CM) {
-            let seg = &path[idx + CM.len()..];
-            if let Some(slash) = seg.find('/') {
-                return ("common", Some(seg[..slash].to_string()), None);
-            }
-        }
+    if let Some(owner) = common_module_name(path) {
+        return ("common", Some(owner.to_owned()), None);
     }
-    let manager = path
-        .strip_suffix("/Ext/ManagerModule.bsl")
-        .or_else(|| path.strip_suffix("/ManagerModule.bsl"));
-    if let Some(prefix) = manager {
-        let mut segs = prefix.rsplit('/');
-        if let (Some(object), Some(folder)) = (segs.next(), segs.next()) {
-            return (
-                "manager",
-                Some(object.to_string()),
-                Some(folder.to_string()),
-            );
-        }
+    let Some(dir) = path.strip_suffix("/ManagerModule.bsl") else {
+        return ("other", None, None);
+    };
+    let is_folder = |folder: &str| {
+        ALL_OBJECT_FOLDERS
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(folder))
+    };
+    let mut parts = dir.rsplit('/');
+    let manager = match (parts.next(), parts.next(), parts.next()) {
+        (Some("Ext"), Some(object), Some(folder)) if is_folder(folder) => Some((object, folder)),
+        (Some(object), Some(folder), _) if is_folder(folder) => Some((object, folder)),
+        _ => None,
+    };
+    match manager {
+        Some((object, folder)) => ("manager", Some(object.to_owned()), Some(folder.to_owned())),
+        None => ("other", None, None),
     }
-    ("other", None, None)
+}
+
+/// Общий модуль находится в хвосте пути (Конфигуратор или EDT).
+pub(crate) fn common_module_name(path: &str) -> Option<&str> {
+    let mut parts = path.strip_suffix("/Module.bsl")?.rsplit('/');
+    let common = |folder: &str| folder.eq_ignore_ascii_case("CommonModules");
+    match (parts.next()?, parts.next()?, parts.next()) {
+        ("Ext", name, Some(folder)) if common(folder) => Some(name),
+        (name, folder, _) if common(folder) => Some(name),
+        _ => None,
+    }
 }
 
 /// Собрать справочник заново по всей конфигурации. Зовётся при полном

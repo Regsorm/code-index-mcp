@@ -10,6 +10,8 @@ Versioning — [SemVer](https://semver.org/).
 ### Fixed
 
 - The daemon resolves direct calls to common and manager modules from other files again when an exported procedure is added, removed, or renamed (#70).
+- Designer and EDT indexing distinguish parent directory and object names from layout directories for modules, forms, and commands (#71).
+- Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 11).
 
 ### Performance
 

@@ -381,44 +381,35 @@ pub(crate) fn build_module_row_edt(
 ) -> Option<ModuleRow> {
     let file_name = bsl_path.file_name().and_then(|n| n.to_str())?;
     let module_type = module_type_by_filename(file_name)?;
-    let (effective_type, _) = classify_module(bsl_path, module_type);
-    let property_id = property_id_by_type(effective_type)?;
-
-    let segments: Vec<&str> = bsl_path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    if segments.len() < 3 {
-        return None;
-    }
-
-    // Папка объекта = каталог, в котором лежит `<Имя>.mdo`. Поднимаемся от
-    // модуля вверх, пока такой не найдётся: так одинаково разбираются и
-    // `<Объект>/ObjectModule.bsl`, и `<Объект>/Forms/<Ф>/Module.bsl`,
-    // и `<Объект>/Commands/<К>/CommandModule.bsl`.
-    let mut obj_dir = bsl_path.parent()?.to_path_buf();
-    let mdo_path = loop {
-        let name = obj_dir.file_name().and_then(|s| s.to_str())?;
-        let candidate = obj_dir.join(format!("{}.mdo", name));
-        if candidate.is_file() {
-            break candidate;
+    let module_dir = bsl_path.parent()?;
+    let container = module_dir.parent()?;
+    // У вложенной формы и команды служебный каталог находится между их
+    // собственной папкой и папкой объекта-владельца.
+    let child = match (module_type, container.file_name()?.to_str()?) {
+        ("Module", "Forms") => Some(("forms", "Form", module_dir.file_name()?.to_str()?)),
+        ("CommandModule", "Commands") => {
+            Some(("commands", "Command", module_dir.file_name()?.to_str()?))
         }
-        obj_dir = obj_dir.parent()?.to_path_buf();
-        // Модули самой конфигурации (`Configuration/SessionModule.bsl` и
-        // соседние) владельца-объекта не имеют — их пропускает и формат
-        // Конфигуратора.
-        if obj_dir.file_name().and_then(|s| s.to_str()) == Some("src") {
-            return None;
-        }
+        _ => None,
     };
-    let owner_name = obj_dir.file_name().and_then(|s| s.to_str())?;
-    let meta_folder = obj_dir.parent()?.file_name().and_then(|s| s.to_str())?;
+    let obj_dir = if child.is_some() {
+        container.parent()?
+    } else {
+        module_dir
+    };
+    let owner_name = obj_dir.file_name()?.to_str()?;
+    let meta_folder = obj_dir.parent()?.file_name()?.to_str()?;
     if meta_folder == "src" || owner_name == "Configuration" {
         return None;
     }
+    let effective_type =
+        if module_type == "Module" && (child.is_some() || meta_folder == "CommonForms") {
+            "FormModule"
+        } else {
+            module_type
+        };
+    let property_id = property_id_by_type(effective_type)?;
+    let mdo_path = obj_dir.join(format!("{owner_name}.mdo"));
 
     let content = match mdo_cache.get(&mdo_path) {
         Some(c) => c,
@@ -431,21 +422,14 @@ pub(crate) fn build_module_row_edt(
     // Имя владельца и источник идентификатора зависят от вида модуля:
     // форма и команда объекта описаны внутри `.mdo` владельца, остальные
     // модули принадлежат самому объекту.
-    let (object_name, uuid) = if let Some(idx) = segments.iter().rposition(|s| *s == "Forms") {
-        let form_name = segments.get(idx + 1)?;
+    let (object_name, uuid) = if let Some((section, kind, child_name)) = child {
         (
-            format!("{}.{}.Form.{}", meta_folder, owner_name, form_name),
-            crate::xml::edt_mdo::parse_mdo_child_uuid(content, "forms", form_name),
-        )
-    } else if let Some(idx) = segments.iter().rposition(|s| *s == "Commands") {
-        let command_name = segments.get(idx + 1)?;
-        (
-            format!("{}.{}.Command.{}", meta_folder, owner_name, command_name),
-            crate::xml::edt_mdo::parse_mdo_child_uuid(content, "commands", command_name),
+            format!("{meta_folder}.{owner_name}.{kind}.{child_name}"),
+            crate::xml::edt_mdo::parse_mdo_child_uuid(content, section, child_name),
         )
     } else {
         (
-            format!("{}.{}", meta_folder, owner_name),
+            format!("{meta_folder}.{owner_name}"),
             crate::xml::edt_mdo::parse_mdo_root_uuid(content),
         )
     };
@@ -627,9 +611,7 @@ pub(crate) fn classify_module(
     bsl_path: &Path,
     raw_type: &'static str,
 ) -> (&'static str, OwnerKind) {
-    if raw_type == "Module"
-        && (path_has_segment(bsl_path, "Forms") || path_has_segment(bsl_path, "CommonForms"))
-    {
+    if raw_type == "Module" && form_module_directory(bsl_path).is_some() {
         return ("FormModule", OwnerKind::Form);
     }
     // CommandModule в `<Object>/Commands/<CmdName>/Ext/CommandModule.bsl` —
@@ -637,13 +619,6 @@ pub(crate) fn classify_module(
     // owner = ближайший XML «вверху». Большинство CommandModule всё равно
     // отработают через find_object_owner.
     (raw_type, OwnerKind::Object)
-}
-
-pub(crate) fn path_has_segment(p: &Path, segment: &str) -> bool {
-    p.components().any(|c| match c {
-        std::path::Component::Normal(s) => s.to_str() == Some(segment),
-        _ => false,
-    })
 }
 
 /// Найти XML-владельца для модуля формы.
@@ -655,48 +630,32 @@ pub(crate) fn path_has_segment(p: &Path, segment: &str) -> bool {
 /// запасной layout-вариант.
 /// Возвращает (путь к XML, owner_full_name).
 pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, String)> {
-    let segments: Vec<&str> = bsl_path
+    let dir = form_module_directory(bsl_path)?;
+    let (owner, form_name) = form_owner_from_dir(dir)?;
+    let name = if dir.parent()?.file_name()?.to_str()? == "CommonForms" {
+        owner
+    } else {
+        format!("{owner}.Form.{form_name}")
+    };
+    let candidates = [
+        dir.parent()?.join(format!("{form_name}.xml")),
+        dir.join("Ext").join("Form.xml"),
+        dir.join("Form.xml"),
+    ];
+    let xml_path = candidates.into_iter().find(|p| p.is_file())?;
+    Some((xml_path, name))
+}
+
+fn form_module_directory(path: &Path) -> Option<&Path> {
+    let parts: Vec<_> = path
         .components()
         .filter_map(|c| match c {
             std::path::Component::Normal(s) => s.to_str(),
             _ => None,
         })
         .collect();
-    let (form_idx, owner_full) = if let Some(idx) = segments.iter().rposition(|s| *s == "Forms") {
-        if idx + 1 >= segments.len() || idx < 2 {
-            return None;
-        }
-        let form_name = segments[idx + 1];
-        let owner_name = segments[idx - 1];
-        let meta_type = segments[idx - 2];
-        (
-            idx + 1,
-            format!("{}.{}.Form.{}", meta_type, owner_name, form_name),
-        )
-    } else {
-        let idx = segments.iter().rposition(|s| *s == "CommonForms")?;
-        if idx + 1 >= segments.len() {
-            return None;
-        }
-        (idx + 1, format!("CommonForms.{}", segments[idx + 1]))
-    };
-    let form_name = segments[form_idx];
-    // Папка формы — сегмент сразу после `Forms`/`CommonForms`. Подъём до первой
-    // папки с именем формы здесь не годится: у формы `Form` модуль лежит в
-    // `Form/Ext/Form/Module.bsl`, и первой нашлась бы служебная `Ext/Form`.
-    let form_dir = bsl_path
-        .ancestors()
-        .nth(segments.len() - 1 - form_idx)?
-        .to_path_buf();
-    // Кандидаты владельца по приоритету (см. doc-комментарий).
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(forms_dir) = form_dir.parent() {
-        candidates.push(forms_dir.join(format!("{form_name}.xml")));
-    }
-    candidates.push(form_dir.join("Ext").join("Form.xml"));
-    candidates.push(form_dir.join("Form.xml"));
-    let xml_path = candidates.into_iter().find(|p| p.is_file())?;
-    Some((xml_path, owner_full))
+    let (dir, _) = crate::form_bindings::form_dir(&parts)?;
+    path.ancestors().nth(parts.len() - dir.len())
 }
 
 /// Найти владельца для модуля команды ОБЪЕКТА:
@@ -707,42 +666,28 @@ pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, St
 pub(crate) fn find_object_command_owner(
     bsl_path: &Path,
 ) -> Option<(std::path::PathBuf, String, String)> {
-    let segments: Vec<&str> = bsl_path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    let idx = segments.iter().rposition(|s| *s == "Commands")?;
-    if idx < 2 || idx + 1 >= segments.len() {
+    let module_dir = bsl_path.parent()?;
+    let cmd_dir = if module_dir.file_name()?.to_str()? == "Ext"
+        && module_dir.parent()?.parent()?.file_name()?.to_str()? == "Commands"
+    {
+        module_dir.parent()?
+    } else {
+        module_dir
+    };
+    let commands = cmd_dir.parent()?;
+    if commands.file_name()?.to_str()? != "Commands" {
         return None;
     }
-    let meta_type = segments[idx - 2];
-    let owner_name = segments[idx - 1];
-    let command_name = segments[idx + 1];
-
-    // Поднимаемся до каталога `Commands`; папка объекта — его родитель, а XML
-    // объекта — сосед этой папки. Раньше подъём шёл до папки С ИМЕНЕМ ОБЪЕКТА,
-    // и у команды, названной так же, как сам объект (обычное дело у отчётов и
-    // обработок), первой снизу встречалась папка КОМАНДЫ: владелец искался как
-    // `Commands/<Имя>.xml`, не находился, и модуль пропускался молча — 91 из
-    // 587 модулей команд типовой бухгалтерии (E-12).
-    let mut dir = bsl_path.to_path_buf();
-    loop {
-        let parent = dir.parent()?;
-        if parent.file_name().and_then(|s| s.to_str()) == Some("Commands") {
-            dir = parent.parent()?.to_path_buf();
-            break;
-        }
-        dir = parent.to_path_buf();
-    }
-    let owner_xml = dir.parent()?.join(format!("{}.xml", owner_name));
+    let dir = commands.parent()?;
+    let owner = dir.file_name()?.to_str()?;
+    let meta_type = dir.parent()?.file_name()?.to_str()?;
+    let name = cmd_dir.file_name()?.to_str()?;
+    let owner_xml = dir.parent()?.join(format!("{owner}.xml"));
     if !owner_xml.is_file() {
         return None;
     }
-    let full = format!("{}.{}.Command.{}", meta_type, owner_name, command_name);
-    Some((owner_xml, full, command_name.to_string()))
+    let full = format!("{meta_type}.{owner}.Command.{name}");
+    Some((owner_xml, full, name.to_owned()))
 }
 
 /// Найти XML-файл владельца для не-form модуля.
@@ -750,53 +695,19 @@ pub(crate) fn find_object_command_owner(
 /// → искать `<...>/<MetaType>/<OwnerName>.xml`.
 /// Возвращает (путь к XML, owner_full_name = "<MetaType>.<OwnerName>").
 pub(crate) fn find_object_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, String)> {
-    let segments: Vec<&str> = bsl_path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-
-    // Ищем папку объекта: путь имеет вид .../MetaType/OwnerName/[Ext/]filename.bsl
-    // → сегмент с именем .bsl-файла последний; снимаем 1 (или 2 если есть Ext) уровень
-    // и берём имя папки = OwnerName, выше — MetaType.
-    if segments.len() < 3 {
-        return None;
-    }
-    // Снимаем filename.bsl
-    let mut up = segments.len() - 1;
-    // Возможно есть `/Ext/` — снимаем и его.
-    if up > 0 && segments[up - 1] == "Ext" {
-        up -= 1;
-    }
-    if up < 2 {
-        return None;
-    }
-    let owner_name = segments[up - 1];
-    let meta_type = segments[up - 2];
-
-    // Конструируем путь до XML: до OwnerName + ".xml" в папке MetaType.
-    let mut xml = bsl_path.to_path_buf();
-    // Поднимаемся пока имя текущей папки не станет owner_name.
-    while let Some(parent) = xml.parent() {
-        xml = parent.to_path_buf();
-        if xml
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s == owner_name)
-            .unwrap_or(false)
-        {
-            break;
+    let module_dir = bsl_path.parent()?;
+    let ext_owner = (module_dir.file_name()?.to_str()? == "Ext")
+        .then(|| module_dir.parent())
+        .flatten();
+    for dir in ext_owner.into_iter().chain([module_dir]) {
+        let owner_name = dir.file_name()?.to_str()?;
+        let meta_type = dir.parent()?.file_name()?.to_str()?;
+        let owner_xml = dir.with_extension("xml");
+        if owner_xml.is_file() {
+            return Some((owner_xml, format!("{meta_type}.{owner_name}")));
         }
     }
-    // xml = .../MetaType/OwnerName, его сосед = .../MetaType/OwnerName.xml
-    let owner_xml = xml.with_extension("xml");
-    if !owner_xml.is_file() {
-        return None;
-    }
-    let owner_full = format!("{}.{}", meta_type, owner_name);
-    Some((owner_xml, owner_full))
+    None
 }
 
 /// Точечное обновление `metadata_modules` для одного изменённого `.bsl`

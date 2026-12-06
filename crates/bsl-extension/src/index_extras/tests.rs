@@ -8463,3 +8463,167 @@ fn issue_70_direct_callers_follow_export_changes_in_both_layouts() {
         }
     }
 }
+
+#[test]
+fn issue_71_reserved_names_in_designer_paths() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("Forms").join("base");
+    write(&repo.join("Configuration.xml"), "<Configuration/>");
+    for (path, xml, kind, owner) in [
+        (
+            "CommonModules/Forms/Ext/Module.bsl",
+            "CommonModules/Forms.xml",
+            "Module",
+            "CommonModules.Forms",
+        ),
+        (
+            "HTTPServices/CommonForms/Ext/Module.bsl",
+            "HTTPServices/CommonForms.xml",
+            "Module",
+            "HTTPServices.CommonForms",
+        ),
+        (
+            "CommonForms/Forms/Ext/Form/Module.bsl",
+            "CommonForms/Forms.xml",
+            "FormModule",
+            "CommonForms.Forms",
+        ),
+        (
+            "Catalogs/Ext/Ext/ObjectModule.bsl",
+            "Catalogs/Ext.xml",
+            "ObjectModule",
+            "Catalogs.Ext",
+        ),
+    ] {
+        let path = repo.join(path);
+        let xml = repo.join(xml);
+        write(&xml, "<MetaDataObject/>");
+        let raw_type = if kind == "FormModule" { "Module" } else { kind };
+        let (actual, _) = modules::classify_module(&path, raw_type);
+        assert_eq!(actual, kind, "{path:?}");
+        let (actual_xml, actual_owner) = if kind == "FormModule" {
+            find_form_owner(&path)
+        } else {
+            find_object_owner(&path)
+        }
+        .unwrap();
+        assert_eq!((actual_xml, actual_owner), (xml, owner.to_owned()));
+    }
+    for object in ["Forms", "CommonForms", "CommonModules"] {
+        let dir = format!("Catalogs/{object}/Forms/Forms");
+        assert_eq!(
+            decode_form_path(&repo, &repo.join(&dir).join("Ext/Form.xml")),
+            Some((format!("Catalogs.{object}"), "Forms".to_owned()))
+        );
+        assert_eq!(
+            form_owner_object_module_candidates(&format!("{dir}/Ext/Form/Module.bsl")),
+            [format!("Catalogs/{object}/Ext/ObjectModule.bsl")]
+        );
+        assert_eq!(
+            exported::classify_module(&format!("{dir}/Ext/Form/Module.bsl")).0,
+            "other"
+        );
+    }
+    assert_eq!(
+        decode_form_path(&repo, &repo.join("Catalogs/CommonForms/Forms/Ext/Form.xml")),
+        Some(("Catalogs.CommonForms".into(), "Ext".into()))
+    );
+    assert_eq!(
+        decode_form_path(&repo, &repo.join("CommonForms/CommonForms/Ext/Form.xml")),
+        Some(("CommonForms.CommonForms".into(), "CommonForms".into()))
+    );
+    let control = repo.join("CommonCommands/Commands.xml");
+    write(&control, "<MetaDataObject/>");
+    assert!(
+        find_object_command_owner(&repo.join("CommonCommands/Commands/Ext/CommandModule.bsl"))
+            .is_none()
+    );
+    assert_eq!(
+        exported::classify_module("src/Catalogs/Ext/ManagerModule.bsl"),
+        ("manager", Some("Ext".into()), Some("Catalogs".into()))
+    );
+    assert_eq!(
+        common_module_name("base/CommonModules/CommonModules/Ext/Module.bsl"),
+        Some("CommonModules")
+    );
+    assert_eq!(
+        common_module_name("src/CommonModules/Ext/Module.bsl"),
+        Some("Ext")
+    );
+}
+
+#[test]
+fn issue_71_edt_modules_and_forms_ignore_project_parent_names() {
+    let tmp = TempDir::new().unwrap();
+    for parent in ["plain", "Forms", "Commands"] {
+        let repo = tmp.path().join(parent).join("proj");
+        edt_stand(&repo);
+        let common = repo.join("src/CommonForms/Forms");
+        let catalog = repo.join("src/Catalogs/Forms");
+        write(
+            &common.join("Forms.mdo"),
+            r#"<CommonForm uuid="common"><name>Forms</name></CommonForm>"#,
+        );
+        write(
+            &catalog.join("Forms.mdo"),
+            r#"<Catalog uuid="object"><name>Forms</name><forms uuid="nested"><name>Forms</name></forms><commands uuid="command"><name>Commands</name></commands></Catalog>"#,
+        );
+        let paths = [
+            (common.join("Module.bsl"), "CommonForms.Forms.FormModule"),
+            (
+                catalog.join("ManagerModule.bsl"),
+                "Catalogs.Forms.ManagerModule",
+            ),
+            (
+                catalog.join("Forms/Forms/Module.bsl"),
+                "Catalogs.Forms.Form.Forms.FormModule",
+            ),
+            (
+                catalog.join("Commands/Commands/CommandModule.bsl"),
+                "Catalogs.Forms.Command.Commands.CommandModule",
+            ),
+        ];
+        for (path, _) in &paths {
+            write(path, "Процедура П()\nКонецПроцедуры");
+        }
+        let form_files = [
+            common.join("Form.form"),
+            catalog.join("Forms/Forms/Form.form"),
+        ];
+        for path in &form_files {
+            write(path, "<Form/>");
+        }
+        let mut full = storage_in_memory_for_graph();
+        run_index_extras(&repo, &mut full).unwrap();
+        for (path, want) in paths {
+            let actual: String = full
+                .conn()
+                .query_row(
+                    "SELECT full_name FROM metadata_modules WHERE code_path = ?1",
+                    [rel_path(&repo, &path)],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            assert_eq!(actual, want);
+        }
+        let mut incremental = storage_in_memory_for_graph();
+        run_incremental_extras(&repo, &mut incremental, &form_files, &[]).unwrap();
+        let matching_forms = |storage: &Storage| {
+            let mut stmt = storage.conn().prepare(
+                "SELECT owner_full_name, form_name FROM metadata_forms WHERE form_name = 'Forms' ORDER BY owner_full_name"
+            ).unwrap();
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            matching_forms(&full),
+            [
+                ("Catalogs.Forms".into(), "Forms".into()),
+                ("CommonForms.Forms".into(), "Forms".into())
+            ]
+        );
+        assert_eq!(matching_forms(&incremental), matching_forms(&full));
+    }
+}

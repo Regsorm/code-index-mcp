@@ -425,37 +425,50 @@ pub(crate) fn merged_object_structure(
 /// Возвращает None, если структура каталогов не похожа на выгрузку 1С.
 pub(crate) fn decode_form_path(repo_root: &Path, form_xml_path: &Path) -> Option<(String, String)> {
     use unicode_normalization::UnicodeNormalization;
-    // Берём отрезок пути относительно корня репо и разбираем сегменты.
-    let rel = form_xml_path.strip_prefix(repo_root).ok()?;
-    let segments: Vec<&str> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
+    let dir = form_xml_path.strip_prefix(repo_root).ok()?.parent()?;
+    let ext_form = (dir.file_name()?.to_str()? == "Ext")
+        .then(|| dir.parent().and_then(form_owner_from_dir))
+        .flatten();
+    let flat_form = form_owner_from_dir(dir);
+    let (owner, name) = match (ext_form, flat_form) {
+        (Some(nested), Some(flat)) => {
+            // `Ext` может быть именем формы. Обе трактовки совпадают по
+            // хвосту в редких случаях, поэтому сверяемся с корнем выгрузки.
+            let root = sub_root_for_path(repo_root, form_xml_path);
+            let within = form_xml_path
+                .strip_prefix(root.as_deref().unwrap_or(repo_root))
+                .ok()?;
+            let flat_depth = if dir.parent()?.file_name()?.to_str()? == "CommonForms" {
+                3
+            } else {
+                5
+            };
+            if within.components().count() == flat_depth {
+                flat
+            } else {
+                nested
+            }
+        }
+        (nested, flat) => nested.or(flat)?,
+    };
+    Some((owner.nfc().collect(), name.nfc().collect()))
+}
 
-    // Общая форма — самостоятельный объект (`CommonForms/<Имя>/Ext/Form.xml`),
-    // каталога `Forms` у неё нет вовсе. Под общий разбор пути такой файл не
-    // подходил, и ни одна общая форма в индекс не попадала — 428 форм типовой
-    // бухгалтерии (E-3). Владелец — сама форма, ключом берём папку выгрузки
-    // `CommonForms.<Имя>`: под ней же лежит её модуль в перечне модулей.
-    if let Some(idx) = segments.iter().position(|s| *s == "CommonForms") {
-        let name = segments.get(idx + 1)?;
-        let name: String = name.nfc().collect();
-        return Some((format!("CommonForms.{}", name), name));
-    }
-    // Ищем индекс "Forms" — он точно есть в правильной структуре.
-    let forms_idx = segments.iter().position(|s| *s == "Forms")?;
-    if forms_idx < 2 {
-        // Должно быть как минимум `<MetaType>/<OwnerName>/Forms/...`.
-        return None;
-    }
-    let meta_type = segments[forms_idx - 2];
-    let owner_name = segments[forms_idx - 1];
-    let form_name = segments.get(forms_idx + 1)?;
-    let owner_full = format!("{}.{}", meta_type, owner_name.nfc().collect::<String>());
-    Some((owner_full, form_name.nfc().collect()))
+/// Владелец и имя по самой папке формы, без поиска совпадений выше по пути.
+pub(crate) fn form_owner_from_dir(dir: &Path) -> Option<(String, &str)> {
+    let name = dir.file_name()?.to_str()?;
+    let container = dir.parent()?;
+    let owner = match container.file_name()?.to_str()? {
+        "CommonForms" => format!("CommonForms.{name}"),
+        "Forms" => {
+            let object = container.parent()?;
+            let folder = object.parent()?.file_name()?.to_str()?;
+            let object = object.file_name()?.to_str()?;
+            format!("{folder}.{object}")
+        }
+        _ => return None,
+    };
+    Some((owner, name))
 }
 
 /// Ближайший предок пути (в пределах `repo_root`), содержащий `Configuration.xml`

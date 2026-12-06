@@ -147,9 +147,10 @@ impl FormLocation {
 /// Разбор идёт с конца пути: имя формы — последний сегмент папки, перед ним
 /// `Forms` (форма объекта) или `CommonForms` (общая форма). Первое вхождение
 /// `Forms` в путь искать нельзя — так называют и объекты, и папки над выгрузкой.
-fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
+pub(crate) fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
     let (dir, edt) = match parts {
         [dir @ .., "Ext", "Form", "Module.bsl"] => (dir, false),
+        [.., "src", _, _, "Forms", _, "Module.bsl"] => (&parts[..parts.len() - 1], true),
         // Конфигуратор так выгружает общий модуль или сервис, названный как
         // папка форм. У формы EDT собственное имя тоже может быть `Ext`.
         [.., "CommonModules" | "HTTPServices" | "WebServices", "Forms" | "CommonForms", "Ext", "Module.bsl"] =>

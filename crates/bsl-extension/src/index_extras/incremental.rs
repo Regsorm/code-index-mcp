@@ -1295,27 +1295,8 @@ fn edt_object_from_mdo(path: &Path) -> Option<(String, String)> {
 /// `<Папка типа>/<Объект>/Forms/<Форма>/Form.form`, общая форма — сама объект
 /// (`CommonForms/<Имя>/Form.form`).
 fn edt_form_owner(path: &Path) -> Option<(String, String)> {
-    let segs: Vec<&str> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    if let Some(i) = segs.iter().rposition(|s| *s == "Forms") {
-        if i < 2 {
-            return None;
-        }
-        let form_name = segs.get(i + 1)?;
-        Some((
-            format!("{}.{}", segs[i - 2], segs[i - 1]),
-            form_name.to_string(),
-        ))
-    } else {
-        let i = segs.iter().rposition(|s| *s == "CommonForms")?;
-        let name = segs.get(i + 1)?;
-        Some((format!("CommonForms.{}", name), name.to_string()))
-    }
+    let (owner, name) = form_owner_from_dir(path.parent()?)?;
+    Some((owner, name.to_owned()))
 }
 
 /// Имя роли по пути `Roles/<Имя>/Rights.rights`.

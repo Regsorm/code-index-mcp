@@ -1726,34 +1726,24 @@ pub(crate) fn resolve_callee_keys_by_manager(
 /// Всё прочее (в том числе `.../CommonForms/<Ф>/Ext/Form/Module.bsl` — там нет
 /// сегмента `/Forms/`) → пустой вектор.
 pub(crate) fn form_owner_object_module_candidates(path: &str) -> Vec<String> {
-    if let Some(idx) = path.rfind("/Forms/") {
-        let head = &path[..idx];
-        let form = &path[idx + "/Forms/".len()..];
-        if !head.is_empty() {
-            if let Some(name) = form.strip_suffix("/Ext/Form/Module.bsl") {
-                if !name.is_empty() && !name.contains('/') {
-                    return vec![format!("{head}/Ext/ObjectModule.bsl")];
-                }
-            }
-            if let Some(name) = form.strip_suffix("/Module.bsl") {
-                if !name.is_empty() && !name.contains('/') {
-                    return vec![format!("{head}/ObjectModule.bsl")];
-                }
-            }
+    let parts: Vec<_> = path.split('/').collect();
+    if let Some(([head @ .., "Forms", name], edt)) = crate::form_bindings::form_dir(&parts) {
+        if !head.is_empty() && !name.is_empty() {
+            let suffix = if edt {
+                "ObjectModule.bsl"
+            } else {
+                "Ext/ObjectModule.bsl"
+            };
+            return vec![format!("{}/{suffix}", head.join("/"))];
         }
     }
-    if let Some(idx) = path.rfind("/Form/") {
-        let head = &path[..idx];
-        let form = &path[idx + "/Form/".len()..];
-        if !head.is_empty() {
-            if let Some(name) = form.strip_suffix("/Form.obj.bsl") {
-                if !name.is_empty() && !name.contains('/') {
-                    return vec![
-                        format!("{head}/ExternalDataProcessor.obj.bsl"),
-                        format!("{head}/ExternalReport.obj.bsl"),
-                    ];
-                }
-            }
+    if let [head @ .., "Form", name, "Form.obj.bsl"] = parts.as_slice() {
+        if !head.is_empty() && !name.is_empty() {
+            let dir = head.join("/");
+            return vec![
+                format!("{dir}/ExternalDataProcessor.obj.bsl"),
+                format!("{dir}/ExternalReport.obj.bsl"),
+            ];
         }
     }
     Vec::new()

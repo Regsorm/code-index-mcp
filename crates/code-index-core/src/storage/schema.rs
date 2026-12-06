@@ -329,7 +329,10 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// 10 — у вызовов методов результата выражения в BSL сохраняется вид
 /// получателя, включая прямой вызов через фабрику общего модуля.
 /// База версии 9 читается, для исправления графа BSL нужен `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 10;
+/// 11 — исправлены владельцы модулей и форм в обоих форматах выгрузки
+/// и пересчёт прямых вызовов при изменении экспортов. Для исправления
+/// существующих данных BSL нужен `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 11;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";

@@ -366,19 +366,6 @@ fn has_one_parameter(args: &str) -> bool {
     commas == 0 && !inner.trim().is_empty()
 }
 
-/// Имя общего модуля по пути его модуля: `…/CommonModules/<Имя>/Ext/Module.bsl`
-/// (Конфигуратор) или `…/CommonModules/<Имя>/Module.bsl` (EDT).
-fn common_module_name(path: &str) -> Option<&str> {
-    let tail: Vec<&str> = path.rsplit('/').take(4).collect();
-    let is_dir = |d: &str| d.eq_ignore_ascii_case("CommonModules");
-    // Сначала EDT: общий модуль может называться `Ext`.
-    match tail[..] {
-        ["Module.bsl", name, dir, ..] if is_dir(dir) => Some(name),
-        ["Module.bsl", "Ext", name, dir] if is_dir(dir) => Some(name),
-        _ => None,
-    }
-}
-
 /// Грубый отбор тела вызывающей процедуры: упомянуты ли `ОбщийМодуль` /
 /// `CommonModule` в любом регистре. Ищется `модуль`, а не `общиймодуль`: в NFD
 /// буква `й` занимает две кодовые точки.
