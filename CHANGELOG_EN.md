@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The daemon resolves direct calls to common and manager modules from other files again when an exported procedure is added, removed, or renamed (#70).
+
 ### Performance
 
 - When detecting EDT, the indexer checks candidate paths directly and skips scanning object directories that have no format marker.

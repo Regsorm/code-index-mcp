@@ -441,23 +441,52 @@ fn is_config_template_content(path: &Path) -> bool {
         == Some("Templates")
 }
 
-/// Процедуры других файлов, адреса вызовов через переменную в которых зависят
-/// от файлов пакета ([`module_variable_dependents`]): их рёбра собираются
-/// заново, вместе с теми, что убрал отсев, и добавляются к области
-/// ([`extend_batch_scope`]), чтобы перерешиться с пакетом, как при полном
-/// пересборе. Идёт в транзакции резолва — клиент не видит рёбер до отсева.
-fn module_variable_dependents_reset(conn: &rusqlite::Connection, batch: &[String]) -> Result<()> {
+/// Обновить справочник экспорта и пересчитать рёбра файлов пакета и зависящих
+/// от них процедур. Сброс возвращает и рёбра, отброшенные прежним отсевом.
+fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Result<()> {
     let t = std::time::Instant::now();
-    let dependents = module_variable_dependents(conn, batch)?;
+    let _ = conn.execute("ROLLBACK", []);
+    let tx = conn.unchecked_transaction()?;
+    let mut affected = std::collections::HashSet::new();
+    for path in batch {
+        affected.extend(update_exported_procs_for_file(&tx, path)?);
+    }
+    if exported_procs_empty(&tx) {
+        tracing::info!("справочник экспортных процедур пуст — собираю целиком");
+        rebuild_exported_procs(&tx)?;
+    }
+    code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
+
+    let t = std::time::Instant::now();
+    create_batch_scope(&tx, batch)?;
+    let mut dependents = module_variable_dependents(&tx, batch)?;
+    if !affected.is_empty() {
+        // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
+        let mut callers = tx.prepare(
+            "SELECT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \
+             WHERE c.callee = ?1 AND c.caller IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM tmp_pcg_keys k \
+                               WHERE k.key = f.path || '::' || c.caller)",
+        )?;
+        for callee in &affected {
+            let rows = callers.query_map([callee], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            dependents.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        dependents.sort_unstable();
+        dependents.dedup();
+    }
     let found = t.elapsed();
-    reset_direct_edges_of_callers(conn, &dependents)?;
-    extend_batch_scope(conn, &dependents)?;
+    reset_direct_edges_of_callers(&tx, &dependents)?;
+    extend_batch_scope(&tx, &dependents)?;
     tracing::debug!(
-        "вызовы через переменную: зависимых процедур {} — поиск {} мс, рёбра {} мс",
+        "зависимых процедур {} — поиск {} мс, рёбра {} мс",
         dependents.len(),
         found.as_millis(),
         (t.elapsed() - found).as_millis()
     );
+    resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
+    drop_batch_scope(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -756,14 +785,6 @@ pub fn run_incremental_extras(
         let t = std::time::Instant::now();
         update_procedure_terms_for_file(repo_root, conn, p)?;
         code_index_core::logging::stage_add("термины процедур", t.elapsed());
-        // Справочник экспортных процедур ведётся вместе с модулем: по нему
-        // резолв узнаёт, куда ведут вызовы, не перебирая всю конфигурацию.
-        let t = std::time::Instant::now();
-        let rel = rel_path(repo_root, p);
-        if let Err(e) = update_exported_procs_for_file(conn, &rel) {
-            tracing::warn!("update_exported_procs_for_file {}: {}", rel, e);
-        }
-        code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
         // Точечное ведение metadata_modules (dbgs): завести/обновить строку
         // модуля этого .bsl. Superset при живом config_changed-триггере.
         let t = std::time::Instant::now();
@@ -819,27 +840,8 @@ pub fn run_incremental_extras(
     // квадратичная деградация на bulk-батче в тысячи файлов).
     let t = std::time::Instant::now();
     if !bsl_paths.is_empty() {
-        // База, проиндексированная прежней версией, справочника не имеет —
-        // тогда собираем его один раз, иначе адреса вызовов не проставятся.
-        if exported_procs_empty(conn) {
-            tracing::info!("справочник экспортных процедур пуст — собираю целиком");
-            let _ = conn.execute("ROLLBACK", []);
-            conn.execute("BEGIN", [])?;
-            rebuild_exported_procs(conn)?;
-            conn.execute("COMMIT", [])?;
-        }
-        // Область — файлы пакета и процедуры, адрес которых от них зависит
-        // (правило (е), `module_variable_dependents_reset`): рёбра, которые не удалось адресовать
-        // однозначно, остаются с пустым адресом навсегда, и проход «по всем
-        // неадресованным» каждый раз перебирал бы весь граф заново.
-        let scope_paths: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
-        create_batch_scope(conn, &scope_paths)?;
-        let _ = conn.execute("ROLLBACK", []);
-        conn.execute("BEGIN", [])?;
-        module_variable_dependents_reset(conn, &scope_paths)?;
-        resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
-        conn.execute("COMMIT", [])?;
-        drop_batch_scope(conn)?;
+        let paths: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
+        refresh_batch_call_graph(conn, &paths)?;
     }
     // Слой extension_override зависит от functions.override_* (обновляется
     // core-индексатором при правке .bsl) — полный пересбор дёшев (один SELECT).
@@ -1812,62 +1814,26 @@ pub(crate) fn run_incremental_extras_edt(
         update_call_graph_direct_for_file(repo_root, conn, p)?;
         update_code_usages_for_file(repo_root, conn, p)?;
         update_procedure_terms_for_file(repo_root, conn, p)?;
-        // Справочник экспортных процедур ведётся вместе с модулем: по нему
-        // резолв узнаёт, куда ведут вызовы. Раскладку EDT `classify_module`
-        // распознаёт наравне с Конфигуратором, а без этой строки новая
-        // экспортная процедура не адресовалась бы до полного пересбора.
-        let rel = rel_path(repo_root, p);
-        if let Err(e) = update_exported_procs_for_file(conn, &rel) {
-            tracing::warn!("update_exported_procs_for_file {}: {}", rel, e);
-        }
         if let Err(e) = update_metadata_module_for_file_edt(repo_root, conn, p) {
             tracing::warn!("edt module {}: {}", p.display(), e);
         }
     }
     for p in &bsl_deleted {
-        let code_path = p
-            .strip_prefix(repo_root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/");
+        update_call_graph_direct_for_file(repo_root, conn, p)?;
+        let code_path = rel_path(repo_root, p);
         conn.execute(
             "DELETE FROM metadata_modules WHERE repo = ? AND code_path = ?",
             params![REPO_DEFAULT, &code_path],
         )?;
-        // Строк в `functions` для удалённого файла уже нет, поэтому вызов
-        // только убирает его процедуры из справочника.
-        if let Err(e) = update_exported_procs_for_file(conn, &code_path) {
-            tracing::warn!("update_exported_procs_for_file {}: {}", code_path, e);
-        }
     }
 
-    // Удалённый общий модуль меняет адреса вызывающих в других файлах.
     let bsl_batch: Vec<String> = bsl_changed
         .iter()
         .chain(bsl_deleted.iter())
         .map(|p| rel_path(repo_root, p))
         .collect();
-    let scope_paths: Vec<String> = bsl_changed.iter().map(|p| rel_path(repo_root, p)).collect();
     if !bsl_batch.is_empty() {
-        // База, проиндексированная прежней версией, справочника не имеет — без
-        // него резолв ниже отработает вхолостую, не проставив ни одного адреса.
-        if exported_procs_empty(conn) {
-            tracing::info!("справочник экспортных процедур пуст — собираю целиком");
-            let _ = conn.execute("ROLLBACK", []);
-            conn.execute("BEGIN", [])?;
-            rebuild_exported_procs(conn)?;
-            conn.execute("COMMIT", [])?;
-        }
-        // Область резолва — файлы пакета, как и в ветке формата Конфигуратора.
-        // Без временных таблиц области запрос падал на `tmp_pcg_keys`, и слой
-        // extras оставался несобранным до перезапуска демона (issue #8).
-        create_batch_scope(conn, &scope_paths)?;
-        let _ = conn.execute("ROLLBACK", []);
-        conn.execute("BEGIN", [])?;
-        module_variable_dependents_reset(conn, &bsl_batch)?;
-        resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
-        conn.execute("COMMIT", [])?;
-        drop_batch_scope(conn)?;
+        refresh_batch_call_graph(conn, &bsl_batch)?;
         rebuild_call_graph_extension_override(conn)?;
     }
     if !forms.is_empty() {

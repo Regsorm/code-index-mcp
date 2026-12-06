@@ -8351,3 +8351,115 @@ fn indexed_case_resolution_matches_full_for_unicode_and_ambiguity() {
         assert_eq!(edge.2, address);
     }
 }
+
+fn storage_in_memory_for_graph() -> Storage {
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    storage
+}
+
+#[test]
+fn issue_70_direct_callers_follow_export_changes_in_both_layouts() {
+    for (edt, common, manager, control) in [
+        (
+            false,
+            "CommonModules/Mod1/Ext/Module.bsl",
+            "Catalogs/Cat/Ext/ManagerModule.bsl",
+            "CommonModules/Control/Ext/Module.bsl",
+        ),
+        (
+            true,
+            "src/CommonModules/Mod1/Module.bsl",
+            "src/Catalogs/Cat/ManagerModule.bsl",
+            "src/CommonModules/Control/Module.bsl",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        if edt {
+            edt_stand(repo);
+        } else {
+            write(&repo.join("Configuration.xml"), "<Configuration/>");
+        }
+        let caller = if edt {
+            "src/CommonModules/Caller/Module.bsl"
+        } else {
+            "CommonModules/Caller/Ext/Module.bsl"
+        };
+        let init = |conn: &rusqlite::Connection| {
+            let id = ensure_file(conn, caller);
+            set_func(conn, id, "Caller", "()");
+            set_calls(
+                conn,
+                id,
+                &[
+                    ("Caller", "Mod1.Foo"),
+                    ("Caller", "Справочники.Cat.Bar"),
+                    ("Caller", "Catalogs.Cat.Bar"),
+                    ("Caller", "Control.Keep"),
+                ],
+            );
+            set_func(conn, ensure_file(conn, control), "Keep", "() Экспорт");
+        };
+        let export_common: CalleeSideFile =
+            |c, p| set_func(c, ensure_file(c, p), "Foo", "() Экспорт");
+        let export_manager: CalleeSideFile =
+            |c, p| set_func(c, ensure_file(c, p), "Bar", "() Экспорт");
+        let no_export_common: CalleeSideFile = |c, p| set_func(c, ensure_file(c, p), "Foo", "()");
+        let no_export_manager: CalleeSideFile = |c, p| set_func(c, ensure_file(c, p), "Bar", "()");
+        let renamed_common: CalleeSideFile =
+            |c, p| set_func(c, ensure_file(c, p), "NewFoo", "() Экспорт");
+        let edited_body: CalleeSideFile =
+            |c, p| set_func_body(c, ensure_file(c, p), "Foo", "() Экспорт", "Возврат 2;");
+        let mut current = storage_in_memory_for_graph();
+        init(current.conn());
+        export_common(current.conn(), common);
+        export_manager(current.conn(), manager);
+        run_index_extras(repo, &mut current).unwrap();
+        let bound = |storage: &Storage| {
+            snapshot_direct_keys(storage.conn())
+                .iter()
+                .filter(|(_, _, key)| !key.is_empty())
+                .count()
+        };
+        assert_eq!(bound(&current), 4);
+
+        for (next_common, next_manager, expected_bound) in [
+            (Some(edited_body), Some(export_manager), 4),
+            (Some(no_export_common), Some(no_export_manager), 1),
+            (Some(export_common), Some(export_manager), 4),
+            (Some(renamed_common), None, 1),
+            (Some(export_common), Some(export_manager), 4),
+            (None, None, 1),
+        ] {
+            let mut changed = Vec::new();
+            let mut deleted = Vec::new();
+            let mut full = storage_in_memory_for_graph();
+            init(full.conn());
+            for (path, state) in [(common, next_common), (manager, next_manager)] {
+                callee_side_apply(current.conn(), path, state);
+                if let Some(fill) = state {
+                    fill(full.conn(), path);
+                    changed.push(repo.join(path));
+                } else {
+                    deleted.push(repo.join(path));
+                }
+            }
+            run_incremental_extras(repo, &mut current, &changed, &deleted).unwrap();
+            run_index_extras(repo, &mut full).unwrap();
+            assert_eq!(bound(&full), expected_bound);
+            assert_eq!(
+                snapshot_direct_keys(current.conn()),
+                snapshot_direct_keys(full.conn()),
+                "EDT={edt}"
+            );
+            assert_eq!(
+                snapshot_pcg(current.conn()),
+                snapshot_pcg(full.conn()),
+                "EDT={edt}"
+            );
+        }
+    }
+}
