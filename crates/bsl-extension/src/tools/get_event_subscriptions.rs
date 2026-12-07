@@ -357,23 +357,35 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 if resolver.is_some() && matched.is_none() {
                                     continue;
                                 }
-                                let base = if adopted && module.is_empty() && proc_.is_empty() {
+                                let candidate = if adopted && module.is_empty() && proc_.is_empty()
+                                {
                                     bases.get(&crate::tools::name_key(&name))
                                 } else {
                                     None
                                 };
+                                let base = candidate.and_then(Option::as_ref);
+                                if candidate.is_some() && base.is_none() {
+                                    warnings.insert(format!(
+                                        "{owner}/{name}: adopted subscription: several base configurations \
+                                         in this repository define a subscription with this name and \
+                                         different event or handler, so neither is taken"
+                                    ));
+                                }
                                 let (event, module, proc_) = match base {
                                     Some(b) => (b.event.clone(), b.module.clone(), b.proc_.clone()),
                                     None => (event, module, proc_),
                                 };
                                 let unresolved = adopted && module.is_empty() && proc_.is_empty();
                                 if adopted && (module_key.is_some() || event_key.is_some()) {
-                                    if unresolved {
+                                    if unresolved && candidate.is_none() {
                                         warnings.insert(format!(
                                             "{owner}/{name}: adopted subscription: its event and handler \
                                              are defined in the base configuration, which is not in this \
                                              repository, so the event/handler_module filter cannot be checked"
                                         ));
+                                        continue;
+                                    }
+                                    if unresolved {
                                         continue;
                                     }
                                     let module_ok = module_key.as_ref().is_none_or(|key| {
@@ -535,9 +547,12 @@ struct AdoptedBase {
 /// подписки ([`crate::tools::name_key`]: регистр и NFC). Имя у заимствованного
 /// объекта то же, что в основной конфигурации. Строка другого расширения
 /// основной не считается. Без заимствованных строк ничего не читается.
+/// Несколько основных конфигураций с одноимённой подпиской, у которых событие
+/// или обработчик различаются, дают `None`: какую заимствовало расширение,
+/// по выгрузке не определить.
 fn adopted_bases(
     conn: &rusqlite::Connection,
-) -> rusqlite::Result<std::collections::HashMap<String, AdoptedBase>> {
+) -> rusqlite::Result<std::collections::HashMap<String, Option<AdoptedBase>>> {
     let mut stmt = conn.prepare(
         "SELECT b.name, b.owner, b.event, b.handler_module, b.handler_proc \
          FROM event_subscriptions b \
@@ -560,8 +575,23 @@ fn adopted_bases(
     let mut out = std::collections::HashMap::new();
     for row in rows {
         let (name, base) = row?;
-        if !is_extension(&base.owner) {
-            out.entry(crate::tools::name_key(&name)).or_insert(base);
+        if is_extension(&base.owner) {
+            continue;
+        }
+        match out.entry(crate::tools::name_key(&name)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(base));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let same = slot.get().as_ref().is_some_and(|first| {
+                    first.event == base.event
+                        && first.module == base.module
+                        && first.proc_ == base.proc_
+                });
+                if !same {
+                    slot.insert(None);
+                }
+            }
         }
     }
     Ok(out)

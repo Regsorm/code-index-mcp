@@ -461,3 +461,61 @@ async fn adopted_subscription_matches_base_name_by_key() {
         "ПриЗаписиДокумента"
     );
 }
+
+/// Две основные конфигурации в одном репозитории определяют одноимённую
+/// подписку с разными обработчиками: какую из них заимствовало расширение, по
+/// выгрузке не определить, поэтому событие и обработчик не подставляются, а
+/// ответ помечен неполным.
+#[tokio::test]
+async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+    write(
+        &root.join("cf2/Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &root.join("cf2/EventSubscriptions/ПриЗаписиДокумента.xml"),
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="3"><Properties>
+        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>OnWrite</Event><Handler>ОбщийМодуль2.ПриЗаписиДокумента</Handler>
+        </Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let pool = index_repo(&tmp, &root);
+
+    let by_source = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(by_source["total"], 1, "{by_source}");
+    let row = &by_source["subscriptions"][0];
+    assert_eq!(row["adopted"], true, "{row}");
+    assert!(
+        row["event"].is_null() && row["handler_module"].is_null(),
+        "{row}"
+    );
+    assert!(row.get("inherited_from").is_none(), "{row}");
+    assert_eq!(by_source["complete"], false, "{by_source}");
+    assert!(
+        by_source["warnings"]
+            .to_string()
+            .contains("several base configurations"),
+        "{by_source}"
+    );
+
+    // Фильтр по модулю одной из основ находит её подписку, но не строку
+    // расширения: проверить, к какой основе она относится, нечем.
+    let by_module = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль2"}),
+    )
+    .await;
+    assert_eq!(by_module["total"], 1, "{by_module}");
+    assert!(
+        by_module["subscriptions"][0].get("adopted").is_none(),
+        "{by_module}"
+    );
+    assert_eq!(by_module["complete"], false, "{by_module}");
+}
