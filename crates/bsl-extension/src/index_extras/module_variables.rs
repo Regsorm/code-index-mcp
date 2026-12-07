@@ -131,7 +131,8 @@ fn manager_kind(folder: &str) -> Option<(&'static str, &'static str)> {
 /// `"Вид.Имя"` → `"<Папка>.<Имя>"`, если вид — из [`MANAGER_FOLDERS`] на языке
 /// функции. Иначе фабрика бросает исключение, и адреса нет. Имя объекта
 /// сверяется при поиске модуля ([`repository_modules`]): `"Вид.Имя.Лишнее"`
-/// модуля не находит.
+/// модуля не находит, потому что каталога объекта с точкой в имени в выгрузке
+/// нет (имя объекта метаданных — идентификатор).
 fn manager_literal(function: &str, literal: &str) -> Option<String> {
     let (kind, object) = literal.split_once('.')?;
     let kind = name_key(kind);
@@ -549,7 +550,7 @@ fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, Funct
         }
     }
     // Тело — отдельным запросом и только у самой фабрики: остальные функции
-    // модуля (сотни на модуль) его не требуют.
+    // модуля (до сотен на модуль) его не требуют.
     let mut functions_of = conn.prepare(
         "SELECT fn.id, fn.name, fn.args FROM files fl JOIN functions fn ON fn.file_id = fl.id \
          WHERE fl.path = ?1",
