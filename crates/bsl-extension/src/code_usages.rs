@@ -645,8 +645,11 @@ fn is_tabular_section_type(low: &str) -> bool {
 }
 
 /// В `content` есть `pair` (`Тип.Имя`) отдельным словом, без продолжения через точку.
+/// Без учёта регистра, как и распознавание типа.
 fn has_bare_pair(content: &str, pair: &str) -> bool {
-    content.match_indices(pair).any(|(at, _)| {
+    let content = content.to_lowercase();
+    let pair = pair.to_lowercase();
+    content.match_indices(pair.as_str()).any(|(at, _)| {
         let before = content[..at].chars().next_back();
         let after = content[at + pair.len()..].chars().next();
         let joined = |c: Option<char>| matches!(c, Some(c) if is_word(c) || c == '.');
@@ -1649,6 +1652,7 @@ mod tests {
             "Т = \"ВЫБРАТЬ\n|\tДокументТабличнаяЧасть.Ссылка КАК Ссылка\";",
             "Q = \"SELECT\n|\tCatalogTabularSection.Ref AS Item,\n|\tCatalogTabularSectionRow.Value\";",
             "Q = \"CASE WHEN VALUETYPE(CatalogTabularSection.Value) = &T THEN CatalogTabularSection.Value.Owner END\";",
+            "Т = \"ВЫБРАТЬ ДокументТабличнаяЧасть.Ссылка, документтабличнаячасть.Ссылка.Владелец\";",
         ] {
             assert!(
                 kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
