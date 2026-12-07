@@ -1,5 +1,6 @@
 use super::*;
 use code_index_core::storage::Storage;
+use std::collections::HashSet;
 use std::io::Write;
 use tempfile::TempDir;
 
@@ -7059,6 +7060,48 @@ const MV_FILES: &str = "CommonModules/Файлы/Ext/Module.bsl";
 const MV_COMMON: &str = "CommonModules/ОбщегоНазначения/Ext/Module.bsl";
 const MV_ASSIGN: &str = "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");";
 const MV_BARE_BRANCHES: &str = "CommonModules/ГолаяДвеВетки/Ext/Module.bsl";
+const MV_CLIENT: &str = "CommonModules/ОбщегоНазначенияКлиент/Ext/Module.bsl";
+const MV_BRANCH_IN_TEXT: &str = "CommonModules/ВеткаВТексте/Ext/Module.bsl";
+const MV_BRANCH_IN_ONE: &str = "CommonModules/ВеткаВОднойИзДвух/Ext/Module.bsl";
+const MV_BRANCH_UNDER_IF: &str = "CommonModules/ВеткаПодЕсли/Ext/Module.bsl";
+const MV_BRANCH_IN_REGION: &str = "CommonModules/ВеткаВОбласти/Ext/Module.bsl";
+const MV_BRANCH_AS_REGION_NAME: &str = "CommonModules/ВеткаИменемОбласти/Ext/Module.bsl";
+const MV_BRANCH_AS_PARAMETER: &str = "CommonModules/ВеткаИменемПараметра/Ext/Module.bsl";
+const MV_BRANCH_AS_VARIABLE: &str = "CommonModules/ВеткаИменемПеременной/Ext/Module.bsl";
+
+/// Серверная фабрика БСП: имя `"Вид.Имя"` отдаёт модуль менеджера.
+const MV_SERVER_FACTORY: &str = "Функция ОбщийМодуль(Имя) Экспорт\n\tЕсли СтрЧислоВхождений(Имя, \".\") = 1 Тогда\n\t\tВозврат СерверныйМодульМенеджера(Имя);\n\tКонецЕсли;\n\tВозврат Вычислить(Имя);\nКонецФункции";
+const MV_SERVER_FACTORY_EN: &str = "Function CommonModule(Name) Export\n\tIf StrOccurrenceCount(Name, \".\") = 1 Then\n\t\tReturn ServerManagerModule(Name);\n\tEndIf;\n\tReturn Eval(Name);\nEndFunction";
+/// Клиентская фабрика БСП: ветки модуля менеджера нет.
+const MV_CLIENT_FACTORY: &str =
+    "Функция ОбщийМодуль(Имя) Экспорт\n\tМодуль = Вычислить(Имя);\n\tВозврат Модуль;\nКонецФункции";
+const MV_CLIENT_FACTORY_EN: &str =
+    "Function CommonModule(Name) Export\n\tModule = Eval(Name);\n\tReturn Module;\nEndFunction";
+
+/// Английская фабрика — в модуле с `/Common` в имени (`Common`, `CommonClient`).
+fn mv_english_factory(path: &str) -> bool {
+    path.contains("/Common/") || path.contains("/CommonClient/")
+}
+
+/// Фабрика `ОбщийМодуль` / `CommonModule` с веткой модуля менеджера.
+fn mv_server_factory(conn: &rusqlite::Connection, path: &str) {
+    let (name, body) = if mv_english_factory(path) {
+        ("CommonModule", MV_SERVER_FACTORY_EN)
+    } else {
+        ("ОбщийМодуль", MV_SERVER_FACTORY)
+    };
+    set_func_body(conn, ensure_file(conn, path), name, "(Имя) Экспорт", body);
+}
+
+/// Фабрика `ОбщийМодуль` / `CommonModule` без ветки модуля менеджера.
+fn mv_client_factory(conn: &rusqlite::Connection, path: &str) {
+    let (name, body) = if mv_english_factory(path) {
+        ("CommonModule", MV_CLIENT_FACTORY_EN)
+    } else {
+        ("ОбщийМодуль", MV_CLIENT_FACTORY)
+    };
+    set_func_body(conn, ensure_file(conn, path), name, "(Имя) Экспорт", body);
+}
 
 /// Общие модули фикстуры правила (е): путь и экспортные процедуры.
 const MV_MODULES: [(&str, &[&str]); 10] = [
@@ -7084,10 +7127,106 @@ fn seed_module_variable_modules(conn: &rusqlite::Connection) {
             set_func(conn, id, p, "() Экспорт");
         }
     }
-    let common = ensure_file(conn, MV_COMMON);
-    set_func(conn, common, "ОбщийМодуль", "(Имя) Экспорт");
-    let en_common = ensure_file(conn, "CommonModules/Common/Ext/Module.bsl");
-    set_func(conn, en_common, "CommonModule", "(Name) Экспорт");
+    mv_server_factory(conn, MV_COMMON);
+    mv_server_factory(conn, "CommonModules/Common/Ext/Module.bsl");
+    mv_client_factory(conn, MV_CLIENT);
+    mv_client_factory(conn, "CommonModules/CommonClient/Ext/Module.bsl");
+    // Имя ветки менеджера только в комментарии и в строке.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_IN_TEXT),
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        "Функция ОбщийМодуль(Имя) Экспорт\n\t// Возврат СерверныйМодульМенеджера(Имя);\n\tТекст = \"СерверныйМодульМенеджера(Имя)\";\n\tВозврат Вычислить(Имя);\nКонецФункции",
+    );
+    // Одноимённые фабрики двух конфигураций: ветка менеджера только у одной.
+    mv_server_factory(conn, "cfgA/CommonModules/Фабрика3/Ext/Module.bsl");
+    mv_client_factory(conn, "cfgB/CommonModules/фабрика3/Ext/Module.bsl");
+    mv_client_factory(conn, "cfgA/CommonModules/Фабрика4/Ext/Module.bsl");
+    mv_server_factory(conn, "cfgB/CommonModules/фабрика4/Ext/Module.bsl");
+    // Ветка менеджера под `#Если Сервер`: у клиентского вызова не исполняется.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_UNDER_IF),
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        "Функция ОбщийМодуль(Имя) Экспорт
+#Если Сервер Тогда
+	Если СтрЧислоВхождений(Имя, \".\") = 1 Тогда
+		Возврат СерверныйМодульМенеджера(Имя);
+	КонецЕсли;
+#КонецЕсли
+	Возврат Вычислить(Имя);
+КонецФункции",
+    );
+    // Строки `#Область` / `#КонецОбласти` не директива: ветка внутри области
+    // засчитывается, а имя области кодом не считается.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_IN_REGION),
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        "Функция ОбщийМодуль(Имя) Экспорт
+#Область Менеджер
+	Если СтрЧислоВхождений(Имя, \".\") = 1 Тогда
+		Возврат СерверныйМодульМенеджера(Имя);
+	КонецЕсли;
+#КонецОбласти
+	Возврат Вычислить(Имя);
+КонецФункции",
+    );
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_AS_REGION_NAME),
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        "Функция ОбщийМодуль(Имя) Экспорт
+#Область СерверныйМодульМенеджера
+	Возврат Вычислить(Имя);
+#КонецОбласти
+КонецФункции",
+    );
+    // Имя ветки у параметра и переменной, вызова нет.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_AS_PARAMETER),
+        "ОбщийМодуль",
+        "(СерверныйМодульМенеджера) Экспорт",
+        "Функция ОбщийМодуль(СерверныйМодульМенеджера) Экспорт
+	Возврат Вычислить(СерверныйМодульМенеджера);
+КонецФункции",
+    );
+    // Имя ветки у локальной переменной: перед `=`, `)`, `.` и `;`, вызова нет.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_AS_VARIABLE),
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        "Функция ОбщийМодуль(Имя) Экспорт
+	СерверныйМодульМенеджера = Новый Структура(\"Имя\", Имя);
+	Модуль = Вычислить(СерверныйМодульМенеджера.Имя);
+	Если Модуль = Неопределено Тогда
+		Возврат СерверныйМодульМенеджера;
+	КонецЕсли;
+	Возврат Модуль;
+КонецФункции",
+    );
+    // Две функции под `#Если`: ветка менеджера только у второй.
+    let one_branch = ensure_file(conn, MV_BRANCH_IN_ONE);
+    set_func_body(
+        conn,
+        one_branch,
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        MV_CLIENT_FACTORY,
+    );
+    set_func_body(
+        conn,
+        one_branch,
+        "ОбщийМодуль",
+        "(Имя) Экспорт",
+        MV_SERVER_FACTORY,
+    );
     let two = ensure_file(conn, "CommonModules/ДваПараметра/Ext/Module.bsl");
     set_func(conn, two, "ОбщийМодуль", "(Имя, Подмена) Экспорт");
     let mixed = ensure_file(conn, "CommonModules/СмешанныйРегистр/Ext/Module.bsl");
@@ -7912,7 +8051,8 @@ fn module_variable_dependents_only_when_dependency_changed() {
     run_index_extras(&repo, &mut st).unwrap();
     for unchanged in [p.common, p.app] {
         assert_eq!(
-            module_variable_dependents(st.conn(), &[unchanged.to_string()]).unwrap(),
+            module_variable_dependents(st.conn(), &[unchanged.to_string()], &HashSet::new())
+                .unwrap(),
             Vec::<(String, String)>::new(),
             "{unchanged}: фабрика и глобальные переменные не менялись"
         );
@@ -7922,7 +8062,7 @@ fn module_variable_dependents_only_when_dependency_changed() {
         (p.form.to_string(), "А".to_string()),
     ];
     assert_eq!(
-        module_variable_dependents(st.conn(), &[p.files.to_string()]).unwrap(),
+        module_variable_dependents(st.conn(), &[p.files.to_string()], &HashSet::new()).unwrap(),
         both
     );
     // Новая глобальная переменная задевает только процедуры, где результат
@@ -7936,7 +8076,7 @@ fn module_variable_dependents_only_when_dependency_changed() {
             )
             .unwrap();
         assert_eq!(
-            module_variable_dependents(st.conn(), &[p.app.to_string()]).unwrap(),
+            module_variable_dependents(st.conn(), &[p.app.to_string()], &HashSet::new()).unwrap(),
             expected,
             "глобальная `{global}`"
         );
@@ -7947,9 +8087,9 @@ fn module_variable_dependents_only_when_dependency_changed() {
     let id = ensure_file(st.conn(), unparsed);
     set_func(st.conn(), id, "А", "()");
     set_calls(st.conn(), id, &[("А", "ОбщегоНазначения.ОбщийМодуль")]);
-    module_variable_dependents(st.conn(), &[unparsed.to_string()]).unwrap();
+    module_variable_dependents(st.conn(), &[unparsed.to_string()], &HashSet::new()).unwrap();
     assert!(
-        module_variable_dependents(st.conn(), &[p.files.to_string()])
+        module_variable_dependents(st.conn(), &[p.files.to_string()], &HashSet::new())
             .unwrap()
             .contains(&(unparsed.to_string(), "А".to_string()))
     );
@@ -8626,4 +8766,987 @@ fn issue_71_edt_modules_and_forms_ignore_project_parent_names() {
         );
         assert_eq!(matching_forms(&incremental), matching_forms(&full));
     }
+}
+
+/// Модули менеджера фикстуры: процедура `Открыть` экспортная у каждого.
+const MV_MANAGERS: [&str; 7] = [
+    "Catalogs/Организации/Ext/ManagerModule.bsl",
+    "Catalogs/Organizations/Ext/ManagerModule.bsl",
+    "InformationRegisters/Курсы/Ext/ManagerModule.bsl",
+    "src/Documents/Заказ/ManagerModule.bsl",
+    "Enums/Виды/Ext/ManagerModule.bsl",
+    "Catalogs/Двойной/Ext/ManagerModule.bsl",
+    "ext/Catalogs/Двойной/Ext/ManagerModule.bsl",
+];
+
+/// `М.Открыть` с адресом в модуле менеджера `path`.
+const fn manager(id: &'static str, body: &'static str, path: &'static str) -> MvCase {
+    MvCase {
+        expect: Some(path),
+        ..yes(id, body)
+    }
+}
+
+#[test]
+fn manager_variable_calls_get_address() {
+    let cases = [
+        manager(
+            "справочник",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+            "Catalogs/Организации/Ext/ManagerModule.bsl::Открыть",
+        ),
+        manager(
+            "регистр букв",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"справочники.ОРГАНИЗАЦИИ\");\nМ.Открыть();",
+            "Catalogs/Организации/Ext/ManagerModule.bsl::Открыть",
+        ),
+        manager(
+            "английская фабрика",
+            "М = Common.CommonModule(\"Catalogs.Organizations\");\nМ.Открыть();",
+            "Catalogs/Organizations/Ext/ManagerModule.bsl::Открыть",
+        ),
+        manager(
+            "регистр сведений",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"РегистрыСведений.Курсы\");\nМ.Открыть();",
+            "InformationRegisters/Курсы/Ext/ManagerModule.bsl::Открыть",
+        ),
+        manager(
+            "раскладка EDT",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Документы.Заказ\");\nМ.Открыть();",
+            "src/Documents/Заказ/ManagerModule.bsl::Открыть",
+        ),
+        // Модуль менеджера объекта не один (две конфигурации или расширение):
+        // какой из них вызывается, не понять, — как с общим модулем.
+        no(
+            "два модуля объекта",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Двойной\");\nМ.Открыть();",
+        ),
+        // Объект с этим именем есть, но другого вида.
+        no(
+            "чужой вид",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Курсы\");\nМ.Открыть();",
+        ),
+        // БСП бросает исключение: вид на другом языке, не из списка, лишняя
+        // часть имени, объекта нет.
+        no(
+            "английский вид у русской фабрики",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Catalogs.Организации\");\nМ.Открыть();",
+        ),
+        no(
+            "русский вид у английской фабрики",
+            "М = Common.CommonModule(\"Справочники.Organizations\");\nМ.Открыть();",
+        ),
+        no(
+            "перечисление",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Перечисления.Виды\");\nМ.Открыть();",
+        ),
+        no(
+            "три части",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации.Открыть\");\nМ.Открыть();",
+        ),
+        no(
+            "пустое имя объекта",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.\");\nМ.Открыть();",
+        ),
+        no(
+            "объекта нет",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Нет\");\nМ.Открыть();",
+        ),
+        no(
+            "два разных объекта",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\");\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"РегистрыСведений.Курсы\");\nКонецЕсли;\nМ.Открыть();",
+        ),
+        no(
+            "общий модуль и менеджер",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\");\nКонецЕсли;\nМ.Открыть();",
+        ),
+        // Вызов без переменной: получатель — сама фабрика.
+        MvCase {
+            callee: "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            ..manager(
+                "прямой вызов",
+                "ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть();",
+                "Catalogs/Организации/Ext/ManagerModule.bsl::Открыть",
+            )
+        },
+        MvCase {
+            callee: "().Common.CommonModule(\"Catalogs.Organizations\").Открыть",
+            ..manager(
+                "прямой вызов, английская фабрика",
+                "Common.CommonModule(\"Catalogs.Organizations\").Открыть();",
+                "Catalogs/Organizations/Ext/ManagerModule.bsl::Открыть",
+            )
+        },
+        MvCase {
+            callee: "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Двойной\").Открыть",
+            ..no(
+                "прямой вызов, два модуля объекта",
+                "ОбщегоНазначения.ОбщийМодуль(\"Справочники.Двойной\").Открыть();",
+            )
+        },
+        MvCase {
+            callee: "().ОбщегоНазначения.ОбщийМодуль(\"Catalogs.Организации\").Открыть",
+            ..no(
+                "прямой вызов, вид на чужом языке",
+                "ОбщегоНазначения.ОбщийМодуль(\"Catalogs.Организации\").Открыть();",
+            )
+        },
+    ];
+    let wrong = run_module_variable_cases_with(&MV_MANAGERS, &cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Имя прямого вызова в случаях выше — то, что пишет разбор BSL.
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+    let parsed = BslParser::new()
+        .parse(
+            "Процедура П()\n\tОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть();\nКонецПроцедуры",
+            TEST_FORM,
+        )
+        .unwrap();
+    let direct = cases
+        .iter()
+        .find(|c| c.id == "прямой вызов")
+        .unwrap()
+        .callee;
+    assert!(
+        parsed.calls.iter().any(|c| c.callee == direct),
+        "{:?}",
+        parsed.calls.iter().map(|c| &c.callee).collect::<Vec<_>>()
+    );
+}
+
+/// Модуль менеджера по `"Вид.Имя"` отдаёт только фабрика с веткой
+/// `СерверныйМодульМенеджера`: серверная — да, клиентская
+/// `ОбщегоНазначенияКлиент.ОбщийМодуль` — нет, через переменную и прямым вызовом,
+/// на обоих языках. Обычное имя общего модуля обе фабрики адресуют, как и раньше.
+#[test]
+fn manager_literal_only_from_factory_with_manager_branch() {
+    const ORGANIZATIONS: &str = "Catalogs/Организации/Ext/ManagerModule.bsl::Открыть";
+    const ORGANIZATIONS_EN: &str = "Catalogs/Organizations/Ext/ManagerModule.bsl::Открыть";
+    const FILES: &str = "CommonModules/Файлы/Ext/Module.bsl::Открыть";
+    let direct = |callee: &'static str, case: MvCase| MvCase { callee, ..case };
+    let cases = [
+        manager(
+            "сервер, переменная, менеджер",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+            ORGANIZATIONS,
+        ),
+        direct(
+            "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            manager(
+                "сервер, прямой, менеджер",
+                "ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть();",
+                ORGANIZATIONS,
+            ),
+        ),
+        no(
+            "клиент, переменная, менеджер",
+            "М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+        ),
+        direct(
+            "().ОбщегоНазначенияКлиент.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            no(
+                "клиент, прямой, менеджер",
+                "ОбщегоНазначенияКлиент.ОбщийМодуль(\"Справочники.Организации\").Открыть();",
+            ),
+        ),
+        manager(
+            "сервер, переменная, общий модуль",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            FILES,
+        ),
+        direct(
+            "().ОбщегоНазначения.ОбщийМодуль(\"Файлы\").Открыть",
+            manager(
+                "сервер, прямой, общий модуль",
+                "ОбщегоНазначения.ОбщийМодуль(\"Файлы\").Открыть();",
+                FILES,
+            ),
+        ),
+        manager(
+            "клиент, переменная, общий модуль",
+            "М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            FILES,
+        ),
+        direct(
+            "().ОбщегоНазначенияКлиент.ОбщийМодуль(\"Файлы\").Открыть",
+            manager(
+                "клиент, прямой, общий модуль",
+                "ОбщегоНазначенияКлиент.ОбщийМодуль(\"Файлы\").Открыть();",
+                FILES,
+            ),
+        ),
+        manager(
+            "английский сервер, переменная, менеджер",
+            "М = Common.CommonModule(\"Catalogs.Organizations\");\nМ.Открыть();",
+            ORGANIZATIONS_EN,
+        ),
+        no(
+            "английский клиент, переменная, менеджер",
+            "М = CommonClient.CommonModule(\"Catalogs.Organizations\");\nМ.Открыть();",
+        ),
+        direct(
+            "().CommonClient.CommonModule(\"Catalogs.Organizations\").Открыть",
+            no(
+                "английский клиент, прямой, менеджер",
+                "CommonClient.CommonModule(\"Catalogs.Organizations\").Открыть();",
+            ),
+        ),
+        manager(
+            "английский клиент, переменная, общий модуль",
+            "М = CommonClient.CommonModule(\"Файлы\");\nМ.Открыть();",
+            FILES,
+        ),
+        // Голая форма в модуле самой фабрики.
+        MvCase {
+            file: Some(MV_COMMON),
+            ..manager(
+                "голая форма в серверной фабрике",
+                "М = ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+                ORGANIZATIONS,
+            )
+        },
+        MvCase {
+            file: Some(MV_CLIENT),
+            ..no(
+                "голая форма в клиентской фабрике",
+                "М = ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+            )
+        },
+        // Ветка не подтверждена: имя только в комментарии и строке; ветка у
+        // одной из двух функций под `#Если` или у одной из одноимённых фабрик.
+        no(
+            "ветка в комментарии и строке",
+            "М = ВеткаВТексте.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+        ),
+        no(
+            "ветка у одной из двух функций",
+            "М = ВеткаВОднойИзДвух.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+        ),
+        no(
+            "ветка у одной из одноимённых фабрик",
+            "М = Фабрика3.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+        ),
+        no(
+            "ветка у одной из одноимённых фабрик, другой порядок",
+            "М = Фабрика4.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+        ),
+        no(
+            "ветка под #Если",
+            "М = ВеткаПодЕсли.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+        ),
+        manager(
+            "ветка под #Если, общий модуль",
+            "М = ВеткаПодЕсли.ОбщийМодуль(\"Файлы\");
+М.Открыть();",
+            FILES,
+        ),
+        manager(
+            "ветка внутри #Область",
+            "М = ВеткаВОбласти.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+            ORGANIZATIONS,
+        ),
+        no(
+            "имя ветки только в имени области",
+            "М = ВеткаИменемОбласти.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+        ),
+        no(
+            "имя ветки у параметра, без вызова",
+            "М = ВеткаИменемПараметра.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+        ),
+        no(
+            "имя ветки у переменной, без вызова",
+            "М = ВеткаИменемПеременной.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+        ),
+        manager(
+            "ветка у одной из двух функций, общий модуль",
+            "М = ВеткаВОднойИзДвух.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            FILES,
+        ),
+    ];
+    let wrong = run_module_variable_cases_with(&MV_MANAGERS, &cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Имена прямых вызовов выше — те, что пишет разбор BSL.
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+    for c in cases.iter().filter(|c| c.callee.starts_with("().")) {
+        let parsed = BslParser::new()
+            .parse(
+                &format!("Процедура П()\n\t{}\nКонецПроцедуры", c.body),
+                TEST_FORM,
+            )
+            .unwrap();
+        assert!(
+            parsed.calls.iter().any(|call| call.callee == c.callee),
+            "{}: {:?}",
+            c.id,
+            parsed
+                .calls
+                .iter()
+                .map(|call| &call.callee)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Сброс рёбер зависимых процедур в пачке не зависит от индекса
+/// `idx_def_source`: полный пересбор графа снимает его на время работы, и при
+/// обрыве пересбора индекса нет до следующего открытия базы. Запрос с
+/// подсказкой `INDEXED BY` без индекса падал бы.
+#[test]
+fn reset_dependent_edges_without_def_source_index() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    let caller = "Documents/Заказ/Ext/ObjectModule.bsl";
+    {
+        let conn = st.conn();
+        seed_module_variable_modules(conn);
+        let id = ensure_file(conn, caller);
+        set_func_body(
+            conn,
+            id,
+            "П",
+            "()",
+            &format!(
+                "Процедура П()
+{MV_ASSIGN}
+М.Открыть();
+КонецПроцедуры"
+            ),
+        );
+        set_calls(
+            conn,
+            id,
+            &[("П", "ОбщегоНазначения.ОбщийМодуль"), ("П", "М.Открыть")],
+        );
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    let before = snapshot_direct_keys(st.conn());
+    let conn = st.conn();
+    conn.execute_batch("DROP INDEX idx_def_source;").unwrap();
+    call_graph::reset_direct_edges_of_callers(conn, &[(caller.to_string(), "П".to_string())])
+        .unwrap();
+    let edges: Vec<String> = conn
+        .prepare(
+            "SELECT callee_proc_name FROM proc_call_graph \
+             WHERE caller_proc_key = ?1 AND call_type = 'direct' ORDER BY 1",
+        )
+        .unwrap()
+        .query_map(params![format!("{caller}::П")], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        edges,
+        vec![
+            "М.Открыть".to_string(),
+            "ОбщегоНазначения.ОбщийМодуль".to_string()
+        ]
+    );
+    assert!(!before.is_empty());
+}
+
+/// Сброс рёбер зависимых берёт их по файлу (`idx_def_source`) и со статистикой
+/// `ANALYZE`, и без неё; без индекса запрос строится без подсказки.
+#[test]
+fn reset_dependent_edges_plan_uses_def_source_index() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    {
+        let conn = st.conn();
+        seed_module_variable_modules(conn);
+        let id = ensure_file(conn, "Documents/Заказ/Ext/ObjectModule.bsl");
+        set_calls(conn, id, &[("П", "Открыть"), ("П", "Закрыть")]);
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    let conn = st.conn();
+    let plan = |conn: &rusqlite::Connection| -> String {
+        let sql = call_graph::reset_edges_sql(conn).unwrap();
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params![REPO_DEFAULT, "k", "f", "c"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("; ")
+    };
+    conn.execute_batch("ANALYZE;").unwrap();
+    assert!(
+        plan(conn).contains("idx_def_source"),
+        "со статистикой: {}",
+        plan(conn)
+    );
+    conn.execute_batch("DELETE FROM sqlite_stat1; ANALYZE sqlite_master;")
+        .unwrap();
+    assert!(
+        plan(conn).contains("idx_def_source"),
+        "без статистики: {}",
+        plan(conn)
+    );
+    conn.execute_batch("DROP INDEX idx_def_source;").unwrap();
+    assert!(
+        !plan(conn).contains("idx_def_source"),
+        "без индекса: {}",
+        plan(conn)
+    );
+}
+
+/// Все 16 видов, которые принимает `СерверныйМодульМенеджера` БСП: русское имя
+/// коллекции у `ОбщийМодуль`, английское у `CommonModule`, папка выгрузки —
+/// английское имя. Отдельный список, а не `MANAGER_FOLDERS` с общей таблицей видов:
+/// перепутанная пара или опечатка в них даёт здесь неверный адрес или его отсутствие.
+#[test]
+fn manager_variable_every_kind_on_both_languages() {
+    const KINDS: [(&str, &str); 16] = [
+        ("Константы", "Constants"),
+        ("РегистрыСведений", "InformationRegisters"),
+        ("РегистрыНакопления", "AccumulationRegisters"),
+        ("РегистрыБухгалтерии", "AccountingRegisters"),
+        ("РегистрыРасчета", "CalculationRegisters"),
+        ("Справочники", "Catalogs"),
+        ("Документы", "Documents"),
+        ("Отчеты", "Reports"),
+        ("Обработки", "DataProcessors"),
+        ("БизнесПроцессы", "BusinessProcesses"),
+        ("ЖурналыДокументов", "DocumentJournals"),
+        ("Задачи", "Tasks"),
+        ("ПланыСчетов", "ChartsOfAccounts"),
+        ("ПланыОбмена", "ExchangePlans"),
+        ("ПланыВидовХарактеристик", "ChartsOfCharacteristicTypes"),
+        ("ПланыВидовРасчета", "ChartsOfCalculationTypes"),
+    ];
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let mut modules = Vec::new();
+    let mut cases = Vec::new();
+    for (ru, en) in KINDS {
+        let path = leak(format!("{en}/Объект{en}/Ext/ManagerModule.bsl"));
+        modules.push(path);
+        let target = leak(format!("{path}::Открыть"));
+        cases.push(manager(
+            leak(format!("{en} рус")),
+            leak(format!(
+                "М = ОбщегоНазначения.ОбщийМодуль(\"{ru}.Объект{en}\");\nМ.Открыть();"
+            )),
+            target,
+        ));
+        cases.push(manager(
+            leak(format!("{en} англ")),
+            leak(format!(
+                "М = Common.CommonModule(\"{en}.Объект{en}\");\nМ.Открыть();"
+            )),
+            target,
+        ));
+    }
+    // Последовательность модуль менеджера имеет, но БСП её вид не принимает.
+    modules.push("Sequences/Порядок/Ext/ManagerModule.bsl");
+    cases.push(no(
+        "последовательность",
+        "М = ОбщегоНазначения.ОбщийМодуль(\"Последовательности.Порядок\");\nМ.Открыть();",
+    ));
+    let wrong = run_module_variable_cases_with(&modules, &cases);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Путь Конфигуратора `Catalogs/Tasks/Ext/ManagerModule.bsl` формально подходит
+/// и под раскладку EDT (задача `Ext` в папке `Tasks`). Адрес берёт прочтение
+/// Конфигуратора: справочник `Tasks`, а задачи `Ext` нет.
+#[test]
+fn manager_variable_path_read_as_configurator_first() {
+    let cases = [
+        manager(
+            "справочник Tasks",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Tasks\");\nМ.Открыть();",
+            "Catalogs/Tasks/Ext/ManagerModule.bsl::Открыть",
+        ),
+        no(
+            "задача Ext",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Задачи.Ext\");\nМ.Открыть();",
+        ),
+        // Папка вида в другом регистре — та же папка.
+        manager(
+            "папка строчными",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Строчные\");\nМ.Открыть();",
+            "catalogs/Строчные/Ext/ManagerModule.bsl::Открыть",
+        ),
+    ];
+    let wrong = run_module_variable_cases_with(
+        &[
+            "Catalogs/Tasks/Ext/ManagerModule.bsl",
+            "catalogs/Строчные/Ext/ManagerModule.bsl",
+        ],
+        &cases,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Модуль менеджера в пачке задевает только процедуры с литералом фабрики этого
+/// объекта, через переменную и прямой вызов; модуль менеджера другого объекта —
+/// только свои. Процедура с неразобранным вызовом фабрики (`*`) зависит от
+/// модуля менеджера любого из 16 видов; путь с двумя прочтениями задевает
+/// литералы обоих.
+#[test]
+fn manager_variable_dependents_only_for_that_object() {
+    let organizations = "Catalogs/Организации/Ext/ManagerModule.bsl";
+    let rates = "InformationRegisters/Курсы/Ext/ManagerModule.bsl";
+    let other = "Catalogs/Другой/Ext/ManagerModule.bsl";
+    let tasks = "Catalogs/Tasks/Ext/ManagerModule.bsl";
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    {
+        let conn = st.conn();
+        mv_server_factory(conn, MV_COMMON);
+        for path in [organizations, rates, other, tasks] {
+            set_func(conn, ensure_file(conn, path), "Открыть", "() Экспорт");
+        }
+        let callers = [
+            (
+                "Documents/Заказ/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Счёт/Ext/ObjectModule.bsl",
+                "ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть();",
+                "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            ),
+            (
+                "Documents/Акт/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"РегистрыСведений.Курсы\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Неразобранный/Ext/ObjectModule.bsl",
+                // Вызов фабрики в графе есть, а в теле не найден: `*`.
+                "М.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Справочник/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Tasks\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Задача/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Задачи.Ext\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+        ];
+        for (path, body, callee) in callers {
+            let id = ensure_file(conn, path);
+            set_func_body(
+                conn,
+                id,
+                "А",
+                "()",
+                &format!("Процедура А()\n{body}\nКонецПроцедуры"),
+            );
+            set_calls(
+                conn,
+                id,
+                &[("А", "ОбщегоНазначения.ОбщийМодуль"), ("А", callee)],
+            );
+        }
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+    let of = |path: &str| {
+        module_variable_dependents(st.conn(), &[path.to_string()], &HashSet::new()).unwrap()
+    };
+    let pair = |path: &str| (path.to_string(), "А".to_string());
+    let unparsed = pair("Documents/Неразобранный/Ext/ObjectModule.bsl");
+    assert_eq!(
+        of(organizations),
+        vec![
+            pair("Documents/Заказ/Ext/ObjectModule.bsl"),
+            unparsed.clone(),
+            pair("Documents/Счёт/Ext/ObjectModule.bsl"),
+        ]
+    );
+    assert_eq!(
+        of(rates),
+        vec![pair("Documents/Акт/Ext/ObjectModule.bsl"), unparsed.clone()]
+    );
+    assert_eq!(of(other), vec![unparsed.clone()]);
+    assert!(module_variable_dependents(
+        st.conn(),
+        &[organizations.to_string()],
+        &HashSet::from([organizations]),
+    )
+    .unwrap()
+    .is_empty());
+    assert_eq!(
+        of(tasks),
+        vec![
+            pair("Documents/Задача/Ext/ObjectModule.bsl"),
+            unparsed,
+            pair("Documents/Справочник/Ext/ObjectModule.bsl"),
+        ]
+    );
+    // Адрес определения в `get_callees` (`callee_path`) берётся из этой карты
+    // графа: через переменную и напрямую вызов ведёт в модуль менеджера.
+    let target = Some((organizations.to_string(), "Открыть".to_string()));
+    let bound = |path: &str, callee: &str| {
+        crate::qualified_callers::bound_callees(&st, path, "А")
+            .get(callee)
+            .cloned()
+    };
+    assert_eq!(
+        bound("Documents/Заказ/Ext/ObjectModule.bsl", "М.Открыть"),
+        target
+    );
+    assert_eq!(
+        bound(
+            "Documents/Счёт/Ext/ObjectModule.bsl",
+            "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Организации\").Открыть"
+        ),
+        target
+    );
+}
+
+#[test]
+fn legacy_factory_state_refreshes_dotted_names_only_once() {
+    let st = Storage::open_in_memory().unwrap();
+    st.apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    let conn = st.conn();
+    mv_server_factory(conn, MV_COMMON);
+    rebuild_exported_procs(conn).unwrap();
+    let legacy_key = "общегоназначения\tобщиймодуль";
+    conn.execute(
+        "INSERT INTO module_variable_state (repo, kind, key) VALUES (?1, 'factory', ?2)",
+        params![REPO_DEFAULT, legacy_key],
+    )
+    .unwrap();
+    let manager = "CommonModules/ВызовМенеджера/Ext/Module.bsl";
+    for (path, literal) in [
+        (manager, "справочники.items"),
+        ("CommonModules/ОбычныйВызов/Ext/Module.bsl", "файлы"),
+    ] {
+        conn.execute(
+            "INSERT INTO module_variable_users (repo, file, caller, qualifier, literal, variable) \
+             VALUES (?1, ?2, 'П', 'общегоназначения', ?3, 'м')",
+            params![REPO_DEFAULT, path, literal],
+        )
+        .unwrap();
+    }
+    let batch = [MV_COMMON.to_owned()];
+    assert_eq!(
+        module_variable_dependents(conn, &batch, &HashSet::new()).unwrap(),
+        [(manager.to_owned(), "П".to_owned())]
+    );
+    assert!(module_variable_dependents(conn, &batch, &HashSet::new())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn full_graph_resolves_manager_only_methods_through_the_factory() {
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+
+    let tmp = TempDir::new().unwrap();
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    let conn = storage.conn();
+    mv_server_factory(conn, MV_COMMON);
+    let manager = "Catalogs/Items/Ext/ManagerModule.bsl";
+    set_func(
+        conn,
+        ensure_file(conn, manager),
+        "ОсобыйМетод",
+        "() Экспорт",
+    );
+    let caller = "CommonModules/Вызов/Ext/Module.bsl";
+    let body = r#"Процедура П()
+    М = ОбщегоНазначения.ОбщийМодуль("Справочники.Items");
+    М.ОсобыйМетод();
+    ОбщегоНазначения.ОбщийМодуль("Справочники.Items").ОсобыйМетод();
+КонецПроцедуры"#;
+    let parsed = BslParser::new().parse(body, caller).unwrap();
+    let file = ensure_file(conn, caller);
+    set_func_body(conn, file, "П", "()", body);
+    let calls: Vec<_> = parsed
+        .calls
+        .iter()
+        .map(|edge| ("П", edge.callee.as_str()))
+        .collect();
+    set_calls(conn, file, &calls);
+    run_index_extras(tmp.path(), &mut storage).unwrap();
+    let addresses = crate::qualified_callers::bound_callees(&storage, caller, "П");
+    let expected = (manager.to_owned(), "ОсобыйМетод".to_owned());
+    assert_eq!(addresses.get("М.ОсобыйМетод"), Some(&expected));
+    assert_eq!(
+        addresses.get("().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Items\").ОсобыйМетод"),
+        Some(&expected)
+    );
+}
+
+#[test]
+fn manager_variable_callee_side_edit_matches_full_rebuild() {
+    // Правка только модуля менеджера: пачка не содержит вызывающих файлов, но
+    // их рёбра должны стать такими же, как при полном пересборе. Литерал у
+    // вызывающего в Конфигураторе русский и в другом регистре, в EDT
+    // английский; папка модуля — английская. Второй вызывающий — модуль формы:
+    // без адреса правила (е) его вызов берёт правило (д).
+    let not_exported: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "Открыть", "()");
+    let exported: CalleeSideFile =
+        |c, path| set_func(c, ensure_file(c, path), "Открыть", "() Экспорт");
+    let server: CalleeSideFile = mv_server_factory;
+    let client: CalleeSideFile = mv_client_factory;
+    let seed = |conn: &rusqlite::Connection,
+                [common, caller, manager, _, form, form_object]: [&str; 6],
+                changed: &str,
+                state: Option<CalleeSideFile>| {
+        let english = mv_english_factory(common);
+        if common != changed {
+            server(conn, common);
+        }
+        if manager != changed {
+            exported(conn, manager);
+        }
+        if let Some(fill) = state {
+            fill(conn, changed);
+        }
+        let (call, literal) = if english {
+            ("Common.CommonModule", "\"Catalogs.Организации\"")
+        } else {
+            (
+                "ОбщегоНазначения.ОбщийМодуль",
+                "\"СПРАВОЧНИКИ.организации\"",
+            )
+        };
+        // Через переменную и прямой вызов фабрики.
+        let assign = format!("М = {call}({literal});");
+        let direct = format!("().{call}({literal}).Открыть");
+        exported(conn, form_object);
+        for path in [caller, form] {
+            let id = ensure_file(conn, path);
+            set_func_body(
+                conn,
+                id,
+                "А",
+                "()",
+                &format!(
+                    "Процедура А()\n{assign}\nМ.Открыть();\n{call}({literal}).Открыть();\nКонецПроцедуры"
+                ),
+            );
+            set_calls(conn, id, &[("А", call), ("А", "М.Открыть"), ("А", &direct)]);
+        }
+    };
+    let cfg = [
+        MV_COMMON,
+        "Documents/Заказ/Ext/ObjectModule.bsl",
+        "Catalogs/Организации/Ext/ManagerModule.bsl",
+        "Addon/Catalogs/Организации/Ext/ManagerModule.bsl",
+        "Documents/Счёт/Forms/Форма/Ext/Form/Module.bsl",
+        "Documents/Счёт/Ext/ObjectModule.bsl",
+    ];
+    let edt = [
+        "src/CommonModules/Common/Module.bsl",
+        "src/Documents/Заказ/ObjectModule.bsl",
+        "src/Catalogs/Организации/ManagerModule.bsl",
+        "Ext1/src/Catalogs/Организации/ManagerModule.bsl",
+        "src/Documents/Счёт/Forms/Форма/Module.bsl",
+        "src/Documents/Счёт/ObjectModule.bsl",
+    ];
+    for (paths, is_edt) in [(cfg, false), (edt, true)] {
+        let (common, manager, ext) = (paths[0], paths[2], paths[3]);
+        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 8] = [
+            // Правка фабрики: ветка модуля менеджера пропала или появилась.
+            (
+                "фабрика без ветки менеджера",
+                common,
+                Some(server),
+                Some(client),
+            ),
+            (
+                "фабрика с веткой менеджера",
+                common,
+                Some(client),
+                Some(server),
+            ),
+            (
+                "Экспорт добавлен",
+                manager,
+                Some(not_exported),
+                Some(exported),
+            ),
+            ("Экспорт снят", manager, Some(exported), Some(not_exported)),
+            ("модуль удалён", manager, Some(exported), None),
+            ("модуль появился", manager, None, Some(exported)),
+            // Второй модуль менеджера объекта (расширение): адреса больше нет,
+            // и он возвращается, когда второй модуль удалён.
+            ("второй модуль добавлен", ext, None, Some(exported)),
+            ("второй модуль удалён", ext, Some(not_exported), None),
+        ];
+        for (name, changed, before, after) in cases {
+            let full = |state| {
+                let tmp = TempDir::new().unwrap();
+                let repo = tmp.path().join("repo");
+                std::fs::create_dir(&repo).unwrap();
+                let mut st = fresh_storage(&tmp);
+                seed(st.conn(), paths, changed, state);
+                run_index_extras(&repo, &mut st).unwrap();
+                snapshot_direct_keys(st.conn())
+            };
+            let truth = full(after);
+            assert_ne!(
+                full(before),
+                truth,
+                "{name}: сценарий не меняет граф (EDT: {is_edt})"
+            );
+
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let mut st = fresh_storage(&tmp);
+            seed(st.conn(), paths, changed, before);
+            run_index_extras(&repo, &mut st).unwrap();
+            callee_side_apply(st.conn(), changed, after);
+            let (changed_files, deleted_files) = match after {
+                Some(_) => (vec![repo.join(changed)], vec![]),
+                None => (vec![], vec![repo.join(changed)]),
+            };
+            if is_edt {
+                run_incremental_extras_edt(&repo, &mut st, &changed_files, &deleted_files).unwrap();
+            } else {
+                run_incremental_extras(&repo, &mut st, &changed_files, &deleted_files).unwrap();
+            }
+            assert_eq!(
+                snapshot_direct_keys(st.conn()),
+                truth,
+                "{name}: граф после пачки только с модулем менеджера != полному пересбору (EDT: {is_edt})"
+            );
+        }
+    }
+}
+
+#[test]
+fn manager_factory_must_return_the_manager_for_the_original_name() {
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+    const TARGET: &str = "Catalogs/Items/Ext/ManagerModule.bsl";
+    const COMMON: &str = "CommonModules/Файлы/Ext/Module.bsl";
+    let tmp = TempDir::new().unwrap();
+    let mut st = Storage::open_in_memory().unwrap();
+    st.apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    let conn = st.conn();
+    for path in [TARGET, COMMON] {
+        set_func(conn, ensure_file(conn, path), "Открыть", "() Экспорт");
+    }
+    let dotted = "Справочники.Items";
+    let guard = "Если СтрЧислоВхождений(Имя, \".\") = 1 Тогда";
+    let manager = "Возврат СерверныйМодульМенеджера(Имя);";
+    let guarded_body = |statement: &str| format!("{guard}\n{statement}\nКонецЕсли;");
+    let fixtures = [
+        ("Серверная", guarded_body(manager), dotted, TARGET, 2),
+        (
+            "СервернаяБСП",
+            format!("Если Метаданные.ОбщиеМодули.Найти(Имя) <> Неопределено Тогда\nЕсли Истина Тогда\nМодуль = Вычислить(Имя);\nКонецЕсли;\nИначе{guard}\n{manager}\nИначе\nМодуль = Неопределено;\nКонецЕсли;\nВозврат Модуль;"),
+            dotted,
+            TARGET,
+            2,
+        ),
+        ("Клиентская", "Возврат Вычислить(Имя);".to_owned(), dotted, TARGET, 0),
+        ("ОбычныйМодуль", "Возврат Вычислить(Имя);".to_owned(), "Файлы", COMMON, 2),
+        (
+            "ОтброшенныйРезультат",
+            guarded_body("СерверныйМодульМенеджера(Имя);\nВозврат Неопределено;"),
+            dotted,
+            TARGET,
+            0,
+        ),
+        (
+            "ДругоеИмя",
+            guarded_body("Возврат СерверныйМодульМенеджера(\"Справочники.Другой\");"),
+            dotted,
+            TARGET,
+            0,
+        ),
+        (
+            "ПодменаИмени",
+            guarded_body("Имя = \"Справочники.Другой\";\nВозврат СерверныйМодульМенеджера(Имя);"),
+            dotted,
+            TARGET,
+            0,
+        ),
+        (
+            "НедостижимаяВетка",
+            format!("Если Ложь Тогда\n{}\nКонецЕсли;\nВозврат Неопределено;", guarded_body(manager)),
+            dotted,
+            TARGET,
+            0,
+        ),
+        (
+            "ЧужойМетод",
+            guarded_body("Возврат ДругойМодуль.СерверныйМодульМенеджера(Имя);"),
+            dotted,
+            TARGET,
+            0,
+        ),
+    ];
+    let mut scenarios = Vec::new();
+    for (i, (factory, statements, literal, expected_path, expected_count)) in
+        fixtures.into_iter().enumerate()
+    {
+        let factory_path = format!("CommonModules/{factory}/Ext/Module.bsl");
+        let body = format!("Функция ОбщийМодуль(Имя) Экспорт\n{statements}\nКонецФункции");
+        set_func_body(
+            conn,
+            ensure_file(conn, &factory_path),
+            "ОбщийМодуль",
+            "(Имя) Экспорт",
+            &body,
+        );
+        let caller_path = format!("CommonModules/Проверка{i}/Ext/Module.bsl");
+        let body = format!("Процедура Проверить()\nМ = {factory}.ОбщийМодуль(\"{literal}\");\nМ.Открыть();\n{factory}.ОбщийМодуль(\"{literal}\").Открыть();\nКонецПроцедуры");
+        let parsed = BslParser::new().parse(&body, &caller_path).unwrap();
+        let caller_id = ensure_file(conn, &caller_path);
+        set_func_body(conn, caller_id, "Проверить", "()", &body);
+        let edges = parsed
+            .calls
+            .iter()
+            .map(|edge| ("Проверить", edge.callee.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            edges
+                .iter()
+                .filter(|(_, c)| c.ends_with(".Открыть"))
+                .count(),
+            2
+        );
+        set_calls(conn, caller_id, &edges);
+        scenarios.push((factory, literal, caller_path, expected_path, expected_count));
+    }
+    run_index_extras(tmp.path(), &mut st).unwrap();
+    let mut errors = Vec::new();
+    for (factory, literal, caller, expected_path, expected_count) in scenarios {
+        let bound = crate::qualified_callers::bound_callees(&st, &caller, "Проверить");
+        let mut edges = bound
+            .iter()
+            .filter(|(callee, (path, method))| {
+                callee.ends_with(".Открыть") && path == expected_path && method == "Открыть"
+            })
+            .collect::<Vec<_>>();
+        edges.sort_unstable_by_key(|(key, _)| *key);
+        eprintln!(
+            "{factory} {literal}: expected={expected_count}, observed={}, edges={edges:?}",
+            edges.len()
+        );
+        if edges.len() != expected_count {
+            errors.push((factory, literal, expected_count, edges.len()));
+        }
+    }
+    assert!(errors.is_empty(), "unexpected manager bindings: {errors:?}");
 }

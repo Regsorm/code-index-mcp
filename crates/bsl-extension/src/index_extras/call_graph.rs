@@ -611,7 +611,6 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
     // Общий с инкрементом хелпер: run_incremental_extras зовёт его же ОДИН раз
     // после пофайловой вставки рёбер батча → идентичность full↔incremental.
     resolve_and_prune_direct_edges(conn, EdgeScope::All, "tmp_pcg_direct")?;
-    rebuild_module_variable_index(conn)?;
 
     // Выжившие рёбра — в основную таблицу. Порядок вставки задан ключом
     // уникальности: строки ложатся в его дерево по возрастанию, а не вразнобой,
@@ -695,6 +694,7 @@ pub(crate) fn resolve_and_prune_direct_edges(
             n,
             t.elapsed().as_millis()
         );
+        rebuild_module_variable_index(conn)?;
     }
     // Времена шагов — на уровне отладки: по общей строке «граф вызовов» не
     // видно, какой именно шаг сколько занял.
@@ -710,12 +710,12 @@ pub(crate) fn resolve_and_prune_direct_edges(
         "резолв: адреса через менеджеры — {} мс",
         t.elapsed().as_millis()
     );
-    // Переменная с общим модулем — до правила (д): иначе вызов через неё из
+    // Переменная с общим модулем или модулем менеджера — до правила (д): иначе вызов через неё из
     // модуля формы привязался бы к одноимённому методу модуля объекта.
     let t = std::time::Instant::now();
     resolve_callee_keys_by_module_variable(conn, scope, edges)?;
     tracing::debug!(
-        "резолв: вызовы общих модулей через переменную — {} мс",
+        "резолв: вызовы модулей через фабрику — {} мс",
         t.elapsed().as_millis()
     );
     let t = std::time::Instant::now();
@@ -819,18 +819,41 @@ pub(crate) fn reset_direct_edges_of_callers(
         "DELETE FROM proc_call_graph \
          WHERE repo = ?1 AND caller_proc_key = ?2 AND call_type IN ('direct', 'platform')",
     )?;
-    let mut ins = conn.prepare(
-        "INSERT OR IGNORE INTO proc_call_graph \
-         (repo, caller_proc_key, callee_proc_name, call_type) \
-         SELECT ?1, ?2, callee, 'direct' FROM direct_edge_files \
-         WHERE repo = ?1 AND source_file = ?3 AND caller = ?4",
-    )?;
+    let mut ins = conn.prepare(reset_edges_sql(conn)?)?;
     for (file, caller) in callers {
         let key = format!("{file}::{caller}");
         del.execute(params![REPO_DEFAULT, key])?;
         ins.execute(params![REPO_DEFAULT, key, file, caller])?;
     }
     Ok(())
+}
+
+/// Запрос рёбер процедуры для [`reset_direct_edges_of_callers`]. Рёбра берутся
+/// по файлу: у файла их десятки, а у типового имени процедуры
+/// (`ПриСозданииНаСервере`) — сотни тысяч по всей конфигурации. Без подсказки
+/// планировщик выбирает покрывающий индекс `(repo, caller, …)` и на таких
+/// именах читает их все: средняя селективность из `ANALYZE` перекос не видит, а
+/// без статистики ни один индекс не выигрывает явно. Полный пересбор графа
+/// снимает `idx_def_source` на время работы (при обрыве — до следующего
+/// открытия базы); без индекса запрос с `INDEXED BY` падал бы, тогда отбор по
+/// имени, как раньше.
+pub(crate) fn reset_edges_sql(conn: &rusqlite::Connection) -> Result<&'static str> {
+    let by_file: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_def_source'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(if by_file > 0 {
+        "INSERT OR IGNORE INTO proc_call_graph \
+         (repo, caller_proc_key, callee_proc_name, call_type) \
+         SELECT ?1, ?2, callee, 'direct' FROM direct_edge_files INDEXED BY idx_def_source \
+         WHERE repo = ?1 AND source_file = ?3 AND caller = ?4"
+    } else {
+        "INSERT OR IGNORE INTO proc_call_graph \
+         (repo, caller_proc_key, callee_proc_name, call_type) \
+         SELECT ?1, ?2, callee, 'direct' FROM direct_edge_files \
+         WHERE repo = ?1 AND source_file = ?3 AND caller = ?4"
+    })
 }
 
 /// Добавить к области пакета процедуры `(путь, имя)` из других файлов: их

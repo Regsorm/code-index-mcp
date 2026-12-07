@@ -11,13 +11,21 @@ Versioning — [SemVer](https://semver.org/).
 
 - The daemon resolves direct calls to common and manager modules from other files again when an exported procedure is added, removed, or renamed (#70).
 - Designer and EDT indexing distinguish parent directory and object names from layout directories for modules, forms, and commands (#71).
-- Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 11).
+- The BSL graph resolves direct calls and calls through a variable to an exported manager method when the factory returns the manager for the original dotted name and the manager module is unambiguous (#72).
+- Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 12).
 
 ### Performance
 
 - When detecting EDT, the indexer checks candidate paths directly and skips scanning object directories that have no format marker.
 - Incremental call graph resolution uses existing SQLite indexes to look up manager methods and match procedure names case-insensitively.
 - Full call graph builds deduplicate calls before looking up file paths, and extension override resolution uses the call graph index.
+- Function definition lookup by Unicode-normalized name uses a SQLite index. This speeds up `get_callees` for calls without a definition in the project. The daemon adds the index when it opens an existing database.
+
+- Incremental call graph updates read dependent procedure edges by source file (#72).
+
+### Security
+
+- Updated `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#73).
 
 ## [1.19.11] - 2026-12-05
 

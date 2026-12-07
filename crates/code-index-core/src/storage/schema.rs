@@ -3,6 +3,7 @@ pub const INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_files_path         ON files(path);
 CREATE INDEX IF NOT EXISTS idx_files_hash         ON files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_functions_name     ON functions(name);
+CREATE INDEX IF NOT EXISTS idx_functions_name_nfc ON functions(unicode_nfc(name));
 CREATE INDEX IF NOT EXISTS idx_functions_qname    ON functions(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_functions_file     ON functions(file_id);
 CREATE INDEX IF NOT EXISTS idx_classes_name       ON classes(name);
@@ -332,7 +333,9 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// 11 — исправлены владельцы модулей и форм в обоих форматах выгрузки
 /// и пересчёт прямых вызовов при изменении экспортов. Для исправления
 /// существующих данных BSL нужен `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 11;
+/// 12 — граф BSL сохраняет приёмник и разрешает вызовы через фабрику
+/// менеджера. Для уже построенного графа требуется `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 12;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";
@@ -540,6 +543,7 @@ pub fn drop_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 
         -- Удаляем индексы на таблице functions
         DROP INDEX IF EXISTS idx_functions_name;
+        DROP INDEX IF EXISTS idx_functions_name_nfc;
         DROP INDEX IF EXISTS idx_functions_qname;
         DROP INDEX IF EXISTS idx_functions_file;
 

@@ -116,12 +116,13 @@ struct Export {
 }
 
 /// Обновить справочник и вернуть имена квалифицированных вызовов, у которых
-/// изменилась цель. Для удалённого файла строк в `functions` уже нет, но
-/// прежние объявления ещё можно прочитать из справочника.
+/// изменилась цель, и признак модуля менеджера с подтверждённым неизменным
+/// набором экспортов. Для удалённого файла строк в `functions` уже нет,
+/// но прежние объявления ещё можно прочитать из справочника.
 pub(crate) fn update_exported_procs_for_file(
     conn: &rusqlite::Connection,
     rel_path: &str,
-) -> Result<HashSet<String>> {
+) -> Result<(HashSet<String>, bool)> {
     let (kind, owner, folder) = classify_module(rel_path);
     let current: HashSet<Export> = {
         let mut st = conn.prepare_cached(
@@ -153,7 +154,9 @@ pub(crate) fn update_exported_procs_for_file(
         rows.collect::<rusqlite::Result<_>>()?
     };
     if current == previous {
-        return Ok(HashSet::new());
+        // Пустой набор не доказывает, что файл существовал: менеджер без
+        // экспортов тоже влияет на однозначность другого модуля того же объекта.
+        return Ok((HashSet::new(), kind == "manager" && !current.is_empty()));
     }
 
     let mut del = conn
@@ -198,7 +201,7 @@ pub(crate) fn update_exported_procs_for_file(
             _ => {}
         }
     }
-    Ok(affected)
+    Ok((affected, false))
 }
 
 /// Пуст ли справочник. База, проиндексированная прежней версией, справочника

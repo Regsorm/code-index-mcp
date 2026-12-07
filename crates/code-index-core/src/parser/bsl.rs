@@ -361,8 +361,9 @@ fn callee_of(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     Some(callee)
 }
 
-/// Сохраняет только непосредственную фабрику с одним именем модуля в строке.
-/// Её объявление и отсутствие подмены квалификатора проверяет граф BSL.
+/// Сохраняет только непосредственную фабрику с одним именем модуля в строке
+/// или с `"Вид.Имя"` модуля менеджера. Её объявление, отсутствие подмены
+/// квалификатора и вид проверяет граф BSL.
 fn module_factory_receiver(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     let (qualifier, call) = match node.named_child_count() {
         1 => (None, node.named_child(0)?),
@@ -401,7 +402,13 @@ fn module_factory_receiver(node: tree_sitter::Node, source: &[u8]) -> Option<Str
         .strip_suffix('"')?
         .nfc()
         .collect();
-    if module.is_empty() || !module.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    let word =
+        |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let named = match module.split_once('.') {
+        Some((kind, object)) => word(kind) && word(object),
+        None => word(&module),
+    };
+    if !named {
         return None;
     }
     Some(match qualifier {
@@ -982,6 +989,40 @@ mod tests {
             "Основные.ОбщийМодуль",
             "().Другой",
         ];
+        let names: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+        let structure = parse_structure(source);
+        let names: Vec<_> = structure.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+
+    /// Фабрика с `"Вид.Имя"` модуля менеджера сохраняется так же; строка из
+    /// пустой части, из трёх частей или с пробелом в части — нет.
+    #[test]
+    fn test_parse_bsl_manager_module_factory_receivers() {
+        let source = r#"Процедура Тест()
+    Основные.ОбщийМодуль("Справочники.Организации").Открыть();
+    CommonModule("Catalogs.Items").Open();
+    ОбщийМодуль("Справочники.").Пустой();
+    ОбщийМодуль("Справочники.Организации.Открыть").Лишний();
+    ОбщийМодуль(".Организации").БезВида();
+    ОбщийМодуль("Справочники.Имя Объекта").СПробелом();
+КонецПроцедуры"#;
+        let expected = [
+            "Основные.ОбщийМодуль",
+            "().Основные.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            "CommonModule",
+            "().CommonModule(\"Catalogs.Items\").Open",
+            "ОбщийМодуль",
+            "().Пустой",
+            "ОбщийМодуль",
+            "().Лишний",
+            "ОбщийМодуль",
+            "().БезВида",
+            "ОбщийМодуль",
+            "().СПробелом",
+        ];
+        let result = BslParser::new().parse(source, "test.bsl").unwrap();
         let names: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
         assert_eq!(names, expected);
         let structure = parse_structure(source);

@@ -213,7 +213,8 @@ fn register_sql_functions(conn: &Connection) -> Result<()> {
         "unicode_nfc",
         1,
         rusqlite::functions::FunctionFlags::SQLITE_UTF8
-            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
         |ctx| {
             let value: String = ctx.get(0)?;
             Ok(value.nfc().collect::<String>())
@@ -309,8 +310,8 @@ impl Storage {
     pub fn open_file(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("Не удалось открыть БД: {}", path.display()))?;
-        schema::initialize(&conn).context("Ошибка инициализации схемы БД")?;
         register_sql_functions(&conn)?;
+        schema::initialize(&conn).context("Ошибка инициализации схемы БД")?;
         set_stmt_cache(&conn);
         Ok(Self {
             conn,
@@ -400,8 +401,8 @@ impl Storage {
     /// Открыть базу данных в памяти (используется в тестах)
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("Не удалось создать in-memory БД")?;
-        schema::initialize(&conn).context("Ошибка инициализации схемы in-memory БД")?;
         register_sql_functions(&conn)?;
+        schema::initialize(&conn).context("Ошибка инициализации схемы in-memory БД")?;
         set_stmt_cache(&conn);
         Ok(Self {
             conn,
@@ -453,9 +454,14 @@ impl Storage {
                     // список отставал от `schema::initialize`, и база, поднятая
                     // этим путём, оставалась без таблиц содержимого — первая же
                     // запись падала с «no such table: file_contents».
+                    register_sql_functions(&memory_conn)?;
                     schema::apply_all_migrations(&memory_conn)
                         .context("Ошибка применения миграций (in-memory)")?;
-                    register_sql_functions(&memory_conn)?;
+                    if !schema::bulk_load_in_progress(&memory_conn) {
+                        memory_conn
+                            .execute_batch(schema::INDEXES_SQL)
+                            .context("Ошибка создания индексов (in-memory)")?;
+                    }
                     Ok(Self {
                         conn: memory_conn,
                         in_memory: true,
@@ -5318,6 +5324,18 @@ mod tests {
             storage.get_function_by_name("Второй").unwrap()[0].name,
             "Второи\u{306}"
         );
+        let plan: String = storage
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT name FROM functions WHERE unicode_nfc(name) = ?1",
+                ["ОтсутствующееИмя"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("idx_functions_name_nfc"),
+            "{plan}"
+        );
     }
 
     #[test]
@@ -8830,14 +8848,11 @@ mod tests {
     #[test]
     fn test_migrate_v4_idempotent() {
         use crate::storage::schema;
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-
-        // Создаём полную схему (включает migrate_v4 внутри)
-        schema::initialize(&conn).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let conn = storage.conn();
 
         // Повторный вызов не должен ломаться (CREATE TABLE IF NOT EXISTS)
-        schema::migrate_v4(&conn).unwrap();
+        schema::migrate_v4(conn).unwrap();
 
         // Убеждаемся что таблица рабочая после повторного вызова
         conn.execute(

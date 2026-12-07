@@ -448,8 +448,13 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
     let _ = conn.execute("ROLLBACK", []);
     let tx = conn.unchecked_transaction()?;
     let mut affected = std::collections::HashSet::new();
+    let mut unchanged_managers = std::collections::HashSet::new();
     for path in batch {
-        affected.extend(update_exported_procs_for_file(&tx, path)?);
+        let (changed, unchanged_manager) = update_exported_procs_for_file(&tx, path)?;
+        affected.extend(changed);
+        if unchanged_manager {
+            unchanged_managers.insert(path.as_str());
+        }
     }
     if exported_procs_empty(&tx) {
         tracing::info!("справочник экспортных процедур пуст — собираю целиком");
@@ -459,7 +464,7 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
 
     let t = std::time::Instant::now();
     create_batch_scope(&tx, batch)?;
-    let mut dependents = module_variable_dependents(&tx, batch)?;
+    let mut dependents = module_variable_dependents(&tx, batch, &unchanged_managers)?;
     if !affected.is_empty() {
         // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
         let mut callers = tx.prepare(

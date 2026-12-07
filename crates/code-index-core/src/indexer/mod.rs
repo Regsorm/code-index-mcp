@@ -2924,6 +2924,17 @@ class App:
         assert_eq!(stats.total_files, 20, "в БД должно быть 20 файлов");
         assert_eq!(stats.total_functions, 20, "по одной функции на файл");
 
+        let indexed_names: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM functions INDEXED BY idx_functions_name_nfc \
+                 WHERE unicode_nfc(name) BETWEEN 'fresh_func_0' AND 'fresh_func_9'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_names, 20);
+
         // Проверяем FTS-поиск после bulk rebuild
         let found_0 = storage.search_functions("fresh_func_0", 10, None).unwrap();
         assert!(
