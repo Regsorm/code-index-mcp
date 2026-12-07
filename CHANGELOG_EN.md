@@ -13,7 +13,7 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Changed
 
-- A daemon batch resets the edges of procedures that call the edited module through the `ОбщийМодуль` factory faster: a procedure's edges are read by its file, not by the procedure name across the whole configuration. On 1C:ERP Holding Management 3.3.4.7, an edit to the `УправлениеДоступом` common module resets the edges of 1,274 such procedures in 0.3–0.4 s instead of 1.2–1.6 s.
+- A daemon batch resets the edges of procedures that call the edited module through the `ОбщийМодуль` factory faster: a procedure's edges are read by its file, not by the procedure name across the whole configuration. On 1C:ERP Holding Management 3.3.4.7, an edit to the `УправлениеДоступом` common module resets the edges of 1,274 such procedures in 0.3–0.4 s instead of 1.6–3.1 s.
 
 ## [1.19.11] - 2026-12-05
 

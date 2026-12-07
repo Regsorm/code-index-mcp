@@ -495,18 +495,22 @@ const FACTORY_KEYS: [&str; 2] = ["общиймодуль", "commonmodule"];
 /// (ключи [`name_key`]): ветка `ОбщегоНазначения.ОбщийМодуль` БСП.
 const MANAGER_BRANCH_KEYS: [&str; 2] = ["серверныймодульменеджера", "servermanagermodule"];
 
-/// Отдаёт ли фабрика с телом `body` модуль менеджера: в коде тела есть
-/// `СерверныйМодульМенеджера` / `ServerManagerModule`. Клиентская
+/// Отдаёт ли фабрика с телом `body` модуль менеджера: в коде тела есть вызов
+/// `СерверныйМодульМенеджера(…)` / `ServerManagerModule(…)`. Клиентская
 /// `ОбщегоНазначенияКлиент.ОбщийМодуль` такой ветки не имеет, а фабрика,
 /// которая передаёт имя другой, — подтверждённой ветки; упоминание в
-/// комментарии или строке не в счёт. Директива препроцессора в теле (кроме
-/// строк `#Область` / `#КонецОбласти`) — отказ: ветка под `#Если Сервер Тогда`
-/// у клиентского вызова фабрики `КлиентСервер` не исполняется. Это проверка по
-/// лексемам, а не разбор исполнения: ветку под `Если Ложь Тогда` она засчитает.
+/// комментарии или строке не в счёт, как и параметр или переменная с этим
+/// именем (тело начинается с объявления). Директива препроцессора в теле
+/// (кроме строк `#Область` / `#КонецОбласти`) — отказ: ветка под
+/// `#Если Сервер Тогда` у клиентского вызова фабрики `КлиентСервер` не
+/// исполняется. Это проверка по лексемам, а не разбор исполнения: ветку под
+/// `Если Ложь Тогда` она засчитает.
 fn returns_manager_modules(body: &str) -> bool {
     let lx = lex(body);
     !(0..lx.len()).any(|k| sym(&lx, k, '#'))
-        && (0..lx.len()).any(|k| word(&lx, k).is_some_and(|w| MANAGER_BRANCH_KEYS.contains(&w)))
+        && (0..lx.len()).any(|k| {
+            word(&lx, k).is_some_and(|w| MANAGER_BRANCH_KEYS.contains(&w)) && sym(&lx, k + 1, '(')
+        })
 }
 
 /// Ключ (модуль или путь) → ключи функций `ОбщийМодуль` / `CommonModule` и
@@ -544,10 +548,13 @@ fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, Funct
             }
         }
     }
+    // Тело — отдельным запросом и только у самой фабрики: остальные функции
+    // модуля (сотни на модуль) его не требуют.
     let mut functions_of = conn.prepare(
-        "SELECT fn.name, fn.args, fn.body FROM files fl JOIN functions fn ON fn.file_id = fl.id \
+        "SELECT fn.id, fn.name, fn.args FROM files fl JOIN functions fn ON fn.file_id = fl.id \
          WHERE fl.path = ?1",
     )?;
+    let mut body_of = conn.prepare("SELECT body FROM functions WHERE id = ?1")?;
     // (один параметр, отдаёт модуль менеджера) — у каждой функции с этим ключом.
     let mut by_owner: HashMap<(String, String), (bool, bool)> = HashMap::new();
     let mut by_path = FunctionSets::new();
@@ -555,12 +562,10 @@ fn factory_functions(conn: &rusqlite::Connection) -> Result<(FunctionSets, Funct
         let mut traits: HashMap<String, (bool, bool)> = HashMap::new();
         let mut rows = functions_of.query(params![path])?;
         while let Some(r) = rows.next()? {
-            let (name, args): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            let (id, name, args): (i64, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let function = name_key(&name);
             if FACTORY_KEYS.contains(&function.as_str()) {
-                // Тело читается только у самой фабрики: остальные функции
-                // модуля (сотни на модуль) его не требуют.
-                let body: Option<String> = r.get(2)?;
+                let body: Option<String> = body_of.query_row(params![id], |b| b.get(0))?;
                 let (one, managers) = traits.entry(function).or_insert((true, true));
                 *one &= has_one_parameter(&args.unwrap_or_default());
                 *managers &= returns_manager_modules(&body.unwrap_or_default());

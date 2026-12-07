@@ -7065,6 +7065,7 @@ const MV_BRANCH_IN_ONE: &str = "CommonModules/ВеткаВОднойИзДвух
 const MV_BRANCH_UNDER_IF: &str = "CommonModules/ВеткаПодЕсли/Ext/Module.bsl";
 const MV_BRANCH_IN_REGION: &str = "CommonModules/ВеткаВОбласти/Ext/Module.bsl";
 const MV_BRANCH_AS_REGION_NAME: &str = "CommonModules/ВеткаИменемОбласти/Ext/Module.bsl";
+const MV_BRANCH_AS_PARAMETER: &str = "CommonModules/ВеткаИменемПараметра/Ext/Module.bsl";
 
 /// Серверная фабрика БСП: имя `"Вид.Имя"` отдаёт модуль менеджера.
 const MV_SERVER_FACTORY: &str = "Функция ОбщийМодуль(Имя) Экспорт\n\tЕсли СтрЧислоВхождений(Имя, \".\") = 1 Тогда\n\t\tВозврат СерверныйМодульМенеджера(Имя);\n\tКонецЕсли;\n\tВозврат Вычислить(Имя);\nКонецФункции";
@@ -7181,6 +7182,16 @@ fn seed_module_variable_modules(conn: &rusqlite::Connection) {
 #Область СерверныйМодульМенеджера
 	Возврат Вычислить(Имя);
 #КонецОбласти
+КонецФункции",
+    );
+    // Имя ветки у параметра и переменной, вызова нет.
+    set_func_body(
+        conn,
+        ensure_file(conn, MV_BRANCH_AS_PARAMETER),
+        "ОбщийМодуль",
+        "(СерверныйМодульМенеджера) Экспорт",
+        "Функция ОбщийМодуль(СерверныйМодульМенеджера) Экспорт
+	Возврат Вычислить(СерверныйМодульМенеджера);
 КонецФункции",
     );
     // Две функции под `#Если`: ветка менеджера только у второй.
@@ -8689,6 +8700,11 @@ fn manager_literal_only_from_factory_with_manager_branch() {
             "М = ВеткаИменемОбласти.ОбщийМодуль(\"Справочники.Организации\");
 М.Открыть();",
         ),
+        no(
+            "имя ветки у параметра, без вызова",
+            "М = ВеткаИменемПараметра.ОбщийМодуль(\"Справочники.Организации\");
+М.Открыть();",
+        ),
         manager(
             "ветка у одной из двух функций, общий модуль",
             "М = ВеткаВОднойИзДвух.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
@@ -8917,12 +8933,14 @@ fn manager_variable_path_read_as_configurator_first() {
 
 /// Модуль менеджера в пачке задевает только процедуры с литералом фабрики этого
 /// объекта, через переменную и прямой вызов; модуль менеджера другого объекта —
-/// только свои.
+/// только свои. Процедура с неразобранным вызовом фабрики (`*`) зависит от
+/// любого модуля менеджера; путь с двумя прочтениями задевает литералы обоих.
 #[test]
 fn manager_variable_dependents_only_for_that_object() {
     let organizations = "Catalogs/Организации/Ext/ManagerModule.bsl";
     let rates = "InformationRegisters/Курсы/Ext/ManagerModule.bsl";
     let other = "Catalogs/Другой/Ext/ManagerModule.bsl";
+    let tasks = "Catalogs/Tasks/Ext/ManagerModule.bsl";
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -8930,7 +8948,7 @@ fn manager_variable_dependents_only_for_that_object() {
     {
         let conn = st.conn();
         mv_server_factory(conn, MV_COMMON);
-        for path in [organizations, rates, other] {
+        for path in [organizations, rates, other, tasks] {
             set_func(conn, ensure_file(conn, path), "Открыть", "() Экспорт");
         }
         let callers = [
@@ -8947,6 +8965,22 @@ fn manager_variable_dependents_only_for_that_object() {
             (
                 "Documents/Акт/Ext/ObjectModule.bsl",
                 "М = ОбщегоНазначения.ОбщийМодуль(\"РегистрыСведений.Курсы\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Неразобранный/Ext/ObjectModule.bsl",
+                // Вызов фабрики в графе есть, а в теле не найден: `*`.
+                "М.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Справочник/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Tasks\");\nМ.Открыть();",
+                "М.Открыть",
+            ),
+            (
+                "Documents/Задача/Ext/ObjectModule.bsl",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Задачи.Ext\");\nМ.Открыть();",
                 "М.Открыть",
             ),
         ];
@@ -8969,15 +9003,28 @@ fn manager_variable_dependents_only_for_that_object() {
     run_index_extras(&repo, &mut st).unwrap();
     let of = |path: &str| module_variable_dependents(st.conn(), &[path.to_string()]).unwrap();
     let pair = |path: &str| (path.to_string(), "А".to_string());
+    let unparsed = pair("Documents/Неразобранный/Ext/ObjectModule.bsl");
     assert_eq!(
         of(organizations),
         vec![
             pair("Documents/Заказ/Ext/ObjectModule.bsl"),
+            unparsed.clone(),
             pair("Documents/Счёт/Ext/ObjectModule.bsl"),
         ]
     );
-    assert_eq!(of(rates), vec![pair("Documents/Акт/Ext/ObjectModule.bsl")]);
-    assert_eq!(of(other), Vec::<(String, String)>::new());
+    assert_eq!(
+        of(rates),
+        vec![pair("Documents/Акт/Ext/ObjectModule.bsl"), unparsed.clone()]
+    );
+    assert_eq!(of(other), vec![unparsed.clone()]);
+    assert_eq!(
+        of(tasks),
+        vec![
+            pair("Documents/Задача/Ext/ObjectModule.bsl"),
+            unparsed,
+            pair("Documents/Справочник/Ext/ObjectModule.bsl"),
+        ]
+    );
     // Адрес определения в `get_callees` (`callee_path`) берётся из этой карты
     // графа: через переменную и напрямую вызов ведёт в модуль менеджера.
     let target = Some((organizations.to_string(), "Открыть".to_string()));
