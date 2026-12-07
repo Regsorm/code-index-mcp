@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.12] - 2026-12-07
+
 ### Fixed
 
 - The daemon resolves direct calls to common and manager modules from other files again when an exported procedure is added, removed, or renamed (#70).
@@ -22,6 +24,7 @@ Versioning — [SemVer](https://semver.org/).
 - Function definition lookup by Unicode-normalized name uses a SQLite index. This speeds up `get_callees` for calls without a definition in the project. The daemon adds the index when it opens an existing database.
 
 - Incremental call graph updates read dependent procedure edges by source file (#72).
+- Full call graph builds read procedure bodies for manager-only methods when the caller uses a factory. A manager module body edit with unchanged exports preserves dependent call targets (#72).
 
 ### Security
 
