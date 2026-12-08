@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Performance
+
+- `grep_code` and `grep_text` decompress file contents in parallel, in chunks taken in path order; results, usage and stop reason are unchanged; no reindex is needed. A full pass over the "1C:ERP Holding Management" dump (76,602 code files) through `serve` takes about 3.6 s instead of 8.3.
+
 ## [1.19.13] - 2026-12-08
 
 ### Fixed
