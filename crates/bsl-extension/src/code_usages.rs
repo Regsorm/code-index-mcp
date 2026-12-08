@@ -66,7 +66,7 @@
 // Русские формы множественного числа/типов нерегулярны (РегистрСведений →
 // РегистрыСведений, Обработка → Обработки) — задаются явной таблицей, не правилом.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Одно обращение к объекту метаданных в коде.
@@ -400,10 +400,18 @@ const EN_REF_SUFFIXES: &[&str] = &[
     "RecordSet",
     "RecordKey",
     "Record",
-    "RecordManager",
-    "ValueManager",
-    "TabularSection",
-    "TabularSectionRow",
+];
+
+/// Суффиксы тип-ссылок, которые есть не у всех видов: английская форма
+/// (`InformationRegisterRecordManager`, `CatalogTabularSection`) попадает в
+/// карту только у вида, где в `reftypes` есть русская пара
+/// (`РегистрСведенийМенеджерЗаписи`). Иначе `DocumentRecordManager.Order` или
+/// `EnumValueManager.Color` в строке читались бы как ссылка.
+const EN_REF_SUFFIXES_BY_RU: &[(&str, &str)] = &[
+    ("МенеджерЗаписи", "RecordManager"),
+    ("МенеджерЗначения", "ValueManager"),
+    ("ТабличнаяЧасть", "TabularSection"),
+    ("ТабличнаяЧастьСтрока", "TabularSectionRow"),
 ];
 
 /// lower(множественная форма) → канонический префикс (только `manager`).
@@ -626,6 +634,15 @@ fn en_reftype_map() -> &'static HashMap<String, &'static str> {
                     f.canonical,
                 );
             }
+            for (ru_suf, en_suf) in EN_REF_SUFFIXES_BY_RU {
+                let ru = format!("{}{}", f.ru_singular, ru_suf);
+                if f.reftypes.contains(&ru.as_str()) {
+                    m.insert(
+                        format!("{}{}", f.en_singular, en_suf).to_lowercase(),
+                        f.canonical,
+                    );
+                }
+            }
         }
         m
     })
@@ -655,6 +672,21 @@ fn has_bare_pair(content: &str, pair: &str) -> bool {
         let joined = |c: Option<char>| matches!(c, Some(c) if is_word(c) || c == '.');
         !joined(before) && !joined(after)
     })
+}
+
+/// Слова после `КАК` / `AS` во всём тексте модуля, в нижнем регистре: имена
+/// псевдонимов таблиц в текстах запросов.
+fn declared_aliases(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !is_word(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .filter(|w| w[0] == "как" || w[0] == "as")
+        .map(|w| w[1].to_string())
+        .collect()
 }
 
 pub(crate) fn is_word(c: char) -> bool {
@@ -1191,6 +1223,8 @@ pub const QUERY_VIRTUAL_TABLES: &[&str] = &[
 pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
     let mut in_string = false;
+    let module_text = content;
+    let mut aliases: Option<HashSet<String>> = None;
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -1219,7 +1253,14 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                 // Пара без продолжения (`ДокументТабличнаяЧасть.Ссылка КАК …`) —
                 // псевдоним таблицы в тексте запроса, и тогда в том же литерале
                 // `…ТабличнаяЧасть.Значение.ПланСчетов` — его поле, а не тип.
-                if is_tabular_section_type(&low) && has_bare_pair(content, &format!("{g1}.{g2}")) {
+                // Так же читается имя, объявленное псевдонимом (`КАК …` / `AS …`)
+                // где-либо в модуле: строки запроса бывают в разных литералах.
+                if is_tabular_section_type(&low)
+                    && (has_bare_pair(content, &format!("{g1}.{g2}"))
+                        || aliases
+                            .get_or_insert_with(|| declared_aliases(module_text))
+                            .contains(&low))
+                {
                     continue;
                 }
                 if let Some(&canon) = ru_reftype_map().get(&low) {
@@ -1659,6 +1700,62 @@ mod tests {
                 "{src}: {:?}",
                 kinds(src)
             );
+        }
+    }
+
+    /// Псевдоним, объявленный через `AS` / `КАК`, и его поле через точку — не тип
+    /// табличной части, в том числе когда объявление в другой строке запроса.
+    #[test]
+    fn tabular_section_alias_declared_with_as_is_not_a_type() {
+        for src in [
+            "Q = \"SELECT CatalogTabularSection.Owner.Description FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT\n|\tCatalogTabularSection.Owner.Description\n|FROM\n|\tCatalog.Products AS CatalogTabularSection\";",
+            "Т = \"ВЫБРАТЬ\n|\tДокументТабличнаяЧасть.Ссылка.Дата\n|ИЗ\n|\tДокумент.Заказ.Товары КАК ДокументТабличнаяЧасть\";",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        assert_eq!(
+            kinds("T = Type(\"CatalogTabularSection.Products.Barcodes\");"),
+            vec![("Catalog.Products".to_string(), None, "ref_type")]
+        );
+    }
+
+    /// Английские суффиксы `RecordManager`, `ValueManager`, `TabularSection[Row]`
+    /// дают ссылку только у видов, где есть русская пара.
+    #[test]
+    fn en_partial_ref_suffixes_only_for_supported_kinds() {
+        for src in [
+            "T = Type(\"DocumentRecordManager.Order\");",
+            "T = Type(\"EnumValueManager.Color\");",
+            "T = Type(\"AccumulationRegisterTabularSection.Sales.Rows\");",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        assert_eq!(
+            kinds("T = Type(\"InformationRegisterRecordManager.Prices\");"),
+            vec![("InformationRegister.Prices".to_string(), None, "ref_type")]
+        );
+        for f in META_FORMS {
+            for (ru_suf, en_suf) in EN_REF_SUFFIXES_BY_RU {
+                let supported = f
+                    .reftypes
+                    .contains(&format!("{}{}", f.ru_singular, ru_suf).as_str());
+                let src = format!("T = Type(\"{}{}.Item.Part\");", f.en_singular, en_suf);
+                let expected = if supported {
+                    vec![(format!("{}.Item", f.canonical), None, "ref_type")]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(kinds(&src), expected, "{src}");
+            }
         }
     }
 
