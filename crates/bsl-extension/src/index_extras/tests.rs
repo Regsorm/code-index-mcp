@@ -9965,7 +9965,8 @@ fn manager_factory_must_return_the_manager_for_the_original_name() {
 
 /// Точечное обновление подписки выгрузки Конфигуратора переписывает признак
 /// заимствования: собственная подписка, ставшая заимствованной, получает
-/// `adopted = 1` (`ON CONFLICT … adopted = excluded.adopted`).
+/// `adopted = 1`. Прежняя строка удаляется до вставки, так что признак пишет
+/// сама вставка.
 #[test]
 fn incremental_xml_subscription_rewrites_adopted_flag() {
     let tmp = TempDir::new().unwrap();

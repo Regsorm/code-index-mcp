@@ -582,6 +582,9 @@ async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
         "{by_module}"
     );
     assert_eq!(by_module["complete"], false, "{by_module}");
+    let text = by_module["warnings"].to_string();
+    assert!(text.contains("several base configurations"), "{by_module}");
+    assert!(!text.contains("no base configuration"), "{by_module}");
 }
 
 /// Фильтр `handler_module` у заимствованной строки: короткое имя модуля находит
@@ -614,6 +617,36 @@ async fn adopted_subscription_module_filter_after_substitution() {
     .await;
     assert_eq!(foreign["total"], 0, "{foreign}");
     assert_eq!(foreign["complete"], true, "{foreign}");
+    // Хвост имени без точки модулем не считается: `Модуль1` — не `ОбщийМодуль1`.
+    let tail = query(&pool, json!({"repo":"default","handler_module":"Модуль1"})).await;
+    assert_eq!(tail["total"], 0, "{tail}");
+}
+
+/// Основная конфигурация в репозитории есть, но одноимённой подписки в ней
+/// нет: заимствованную строку фильтр проверить не может, и предупреждение
+/// говорит именно об этом, а не об отсутствии основы.
+#[tokio::test]
+async fn adopted_subscription_without_named_base_subscription_warns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf")), &root.join("cfe/Расширение1"));
+    let base_path = root.join("cf/EventSubscriptions/ПриЗаписиДокумента.xml");
+    let base_xml = std::fs::read_to_string(&base_path).unwrap().replace(
+        "<Name>ПриЗаписиДокумента</Name>",
+        "<Name>ДругаяПодписка</Name>",
+    );
+    std::fs::write(&base_path, base_xml).unwrap();
+    let pool = index_repo(&tmp, &root);
+    let found = query(&pool, json!({"repo":"default","event":"OnWrite"})).await;
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(found["subscriptions"][0]["name"], "ДругаяПодписка");
+    assert_eq!(found["complete"], false, "{found}");
+    assert!(
+        found["warnings"]
+            .to_string()
+            .contains("no base configuration in this repository has a subscription with this name"),
+        "{found}"
+    );
 }
 
 /// Одноимённая собственная подписка другого расширения основой не считается:
