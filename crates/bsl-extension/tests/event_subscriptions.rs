@@ -471,6 +471,17 @@ async fn adopted_subscription_matches_base_name_by_key() {
         )
         .await;
         assert_eq!(found["total"], 1, "{found}");
+        // Имя берётся из `<Name>`, а не из имени файла: у обеих строк оно своё.
+        assert_eq!(found["subscriptions"][0]["name"], extension_name.as_str());
+        let all = query(&pool, json!({"repo":"default"})).await;
+        assert!(
+            all["subscriptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == base_name.as_str() && s.get("adopted").is_none()),
+            "{all}"
+        );
         assert_eq!(
             found["subscriptions"][0]["inherited_from"], "src/cf",
             "{found}"
@@ -520,16 +531,20 @@ async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
             json!({"repo":"default","source":"Document.Расш1Документ"}),
         )
         .await;
+        assert_eq!(found["total"], 1, "{event} {handler}: {found}");
         let row = &found["subscriptions"][0];
-        assert!(row["event"].is_null(), "{event} {handler}: {found}");
+        assert_eq!(row["adopted"], true, "{event} {handler}: {found}");
+        for field in ["event", "handler_module", "handler_proc"] {
+            assert!(row[field].is_null(), "{field} {event} {handler}: {found}");
+        }
         assert_eq!(found["complete"], false, "{event} {handler}: {found}");
     }
-    // Те же событие и обработчик в обеих основах — подстановка есть, основа —
-    // область с меньшим именем.
+    // Те же событие и обработчик в обеих основах (запись в другом регистре —
+    // тот же обработчик) — подстановка есть, основа — область с меньшим именем.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
-    write_second_base(&root, "OnWrite", "ОбщийМодуль1.ПриЗаписиДокумента");
+    write_second_base(&root, "OnWrite", "общиймодуль1.приЗаписиДокумента");
     let pool = index_repo(&tmp, &root);
     let found = query(
         &pool,

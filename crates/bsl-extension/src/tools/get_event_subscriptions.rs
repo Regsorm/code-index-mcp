@@ -596,10 +596,13 @@ fn adopted_bases(
                 slot.insert(Some(base));
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
+                // Имена в 1С регистронезависимы: обработчик, записанный в
+                // основах в разном регистре, — один и тот же.
+                let key = crate::tools::name_key;
                 let same = slot.get().as_ref().is_some_and(|first| {
-                    first.event == base.event
-                        && first.module == base.module
-                        && first.proc_ == base.proc_
+                    key(&first.event) == key(&base.event)
+                        && key(&first.module) == key(&base.module)
+                        && key(&first.proc_) == key(&base.proc_)
                 });
                 if !same {
                     slot.insert(None);
@@ -749,8 +752,13 @@ mod tests {
             )
             .unwrap();
         }
-        let bases = super::adopted_bases(&conn).unwrap();
-        let base = bases[&crate::tools::name_key("Подписка")].as_ref().unwrap();
-        assert_eq!(base.owner, "cf1");
+        // Без ORDER BY порядок строк — дело SQLite: проверяем оба направления.
+        for reverse in ["OFF", "ON"] {
+            conn.execute_batch(&format!("PRAGMA reverse_unordered_selects = {reverse}"))
+                .unwrap();
+            let bases = super::adopted_bases(&conn).unwrap();
+            let base = bases[&crate::tools::name_key("Подписка")].as_ref().unwrap();
+            assert_eq!(base.owner, "cf1", "reverse_unordered_selects = {reverse}");
+        }
     }
 }

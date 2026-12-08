@@ -9982,15 +9982,24 @@ fn incremental_xml_subscription_rewrites_adopted_flag() {
     let storage = fresh_storage(&tmp);
     let scan = RepoScan::build(&repo);
     index_event_subscriptions(&scan, storage.conn()).unwrap();
-    let adopted = || {
+    let row = || {
         storage
             .conn()
-            .query_row("SELECT adopted FROM event_subscriptions", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT adopted, event, handler_module, handler_proc FROM event_subscriptions",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
             .unwrap()
     };
-    assert_eq!(adopted(), 0);
+    assert_eq!(row().0, 0);
     write(
         &sub,
         r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
@@ -9998,7 +10007,8 @@ fn incremental_xml_subscription_rewrites_adopted_flag() {
         <Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source></Properties></EventSubscription></MetaDataObject>"#,
     );
     update_event_subscription_for_file(&repo, storage.conn(), &sub).unwrap();
-    assert_eq!(adopted(), 1);
+    // Прежние событие и обработчик не остаются: по пустым полям ищется основа.
+    assert_eq!(row(), (1, String::new(), String::new(), String::new()));
 }
 
 /// Точечное обновление `.mdo` подписки в раскладке 1C:EDT пишет признак
@@ -10025,13 +10035,13 @@ fn edt_incremental_subscription_writes_adopted_flag() {
 </mdclass:EventSubscription>"#,
     );
     run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
-    let adopted: i64 = storage
+    let row: (i64, String, String) = storage
         .conn()
         .query_row(
-            "SELECT adopted FROM event_subscriptions WHERE name = 'Подписка'",
+            "SELECT adopted, event, handler_proc FROM event_subscriptions WHERE name = 'Подписка'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(adopted, 1);
+    assert_eq!(row, (1, String::new(), String::new()));
 }
