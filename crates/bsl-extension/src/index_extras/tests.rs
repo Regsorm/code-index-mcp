@@ -8672,6 +8672,18 @@ fn issue_71_reserved_names_in_designer_paths() {
             "HTTPServices.CommonForms",
         ),
         (
+            "Bots/Forms/Ext/Module.bsl",
+            "Bots/Forms.xml",
+            "Module",
+            "Bots.Forms",
+        ),
+        (
+            "IntegrationServices/CommonForms/Ext/Module.bsl",
+            "IntegrationServices/CommonForms.xml",
+            "Module",
+            "IntegrationServices.CommonForms",
+        ),
+        (
             "CommonForms/Forms/Ext/Form/Module.bsl",
             "CommonForms/Forms.xml",
             "FormModule",
@@ -8697,6 +8709,29 @@ fn issue_71_reserved_names_in_designer_paths() {
         }
         .unwrap();
         assert_eq!((actual_xml, actual_owner), (xml, owner.to_owned()));
+    }
+    // Та же выгрузка Конфигуратора внутри `src/<каталог>` репозитория.
+    let nested = tmp.path().join("proj").join("src").join("cf");
+    write(&nested.join("Configuration.xml"), "<Configuration/>");
+    for kind in [
+        "CommonModules",
+        "HTTPServices",
+        "WebServices",
+        "IntegrationServices",
+        "Bots",
+    ] {
+        let path = nested.join(format!("{kind}/Forms/Ext/Module.bsl"));
+        let xml = nested.join(format!("{kind}/Forms.xml"));
+        write(&xml, "<MetaDataObject/>");
+        assert_eq!(
+            modules::classify_module(&path, "Module").0,
+            "Module",
+            "{path:?}"
+        );
+        assert_eq!(
+            find_object_owner(&path).unwrap(),
+            (xml, format!("{kind}.Forms"))
+        );
     }
     for object in ["Forms", "CommonForms", "CommonModules"] {
         let dir = format!("Catalogs/{object}/Forms/Forms");
