@@ -25,7 +25,7 @@ enrichment = ["dep:reqwest"]
 
 [dependencies]
 # Ядро code-index — даёт типы LanguageProcessor / IndexTool / ToolContext.
-code-index-core = { path = "../code-index-core", version = "=1.19.12" }
+code-index-core = { path = "../code-index-core", version = "=1.19.13" }
 unicode-normalization = { workspace = true }
 
 # Парсинг исходников 1С. На Этапе 2 здесь только декларация — реальные
