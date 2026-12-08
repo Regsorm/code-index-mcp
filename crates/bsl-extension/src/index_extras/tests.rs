@@ -9962,3 +9962,75 @@ fn manager_factory_must_return_the_manager_for_the_original_name() {
     }
     assert!(errors.is_empty(), "unexpected manager bindings: {errors:?}");
 }
+
+/// Точечное обновление подписки выгрузки Конфигуратора переписывает признак
+/// заимствования: собственная подписка, ставшая заимствованной, получает
+/// `adopted = 1` (`ON CONFLICT … adopted = excluded.adopted`).
+#[test]
+fn incremental_xml_subscription_rewrites_adopted_flag() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(&repo.join("Configuration.xml"), "<Configuration/>");
+    let sub = repo.join("EventSubscriptions/Подписка.xml");
+    write(
+        &sub,
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
+        <Name>Подписка</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>OnWrite</Event><Handler>Модуль.Процедура</Handler></Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let storage = fresh_storage(&tmp);
+    let scan = RepoScan::build(&repo);
+    index_event_subscriptions(&scan, storage.conn()).unwrap();
+    let adopted = || {
+        storage
+            .conn()
+            .query_row("SELECT adopted FROM event_subscriptions", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(adopted(), 0);
+    write(
+        &sub,
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
+        <ObjectBelonging>Adopted</ObjectBelonging><Name>Подписка</Name>
+        <Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source></Properties></EventSubscription></MetaDataObject>"#,
+    );
+    update_event_subscription_for_file(&repo, storage.conn(), &sub).unwrap();
+    assert_eq!(adopted(), 1);
+}
+
+/// Точечное обновление `.mdo` подписки в раскладке 1C:EDT пишет признак
+/// заимствования, как и полный проход.
+#[test]
+fn edt_incremental_subscription_writes_adopted_flag() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    edt_stand(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let mdo = repo
+        .join("src")
+        .join("EventSubscriptions")
+        .join("Подписка")
+        .join("Подписка.mdo");
+    write(
+        &mdo,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="s" extendedConfigurationObject="b">
+  <name>Подписка</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <source><types>DocumentObject.Заказ</types></source>
+</mdclass:EventSubscription>"#,
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
+    let adopted: i64 = storage
+        .conn()
+        .query_row(
+            "SELECT adopted FROM event_subscriptions WHERE name = 'Подписка'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(adopted, 1);
+}

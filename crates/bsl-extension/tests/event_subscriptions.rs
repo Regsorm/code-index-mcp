@@ -434,31 +434,68 @@ async fn adopted_subscription_of_edt_extension_is_listed() {
 #[tokio::test]
 async fn adopted_subscription_matches_base_name_by_key() {
     use unicode_normalization::UnicodeNormalization;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    let extension = root.join("src/cfe/Расширение1");
-    write_adopted_pair(Some(&root.join("src/cf")), &extension);
-    let path = extension.join("EventSubscriptions/ПриЗаписиДокумента.xml");
-    let other_form: String = "приЗаписиДокумента".nfd().collect();
-    let xml = std::fs::read_to_string(&path).unwrap().replace(
-        "<Name>ПриЗаписиДокумента</Name>",
-        &format!("<Name>{other_form}</Name>"),
+    // Имя с «й»: в NFD она раскладывается на «и» и знак краткости. Основа и
+    // заимствование записаны в разном регистре и в разных формах — в обе стороны.
+    let nfc_upper = "ПриЗаписиДокументаЙ".to_string();
+    let nfc_lower = "приЗаписиДокументай".to_string();
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+    assert_ne!(nfd(&nfc_lower), nfc_lower, "NFD обязан менять запись");
+    for (base_name, extension_name) in [
+        (nfc_upper.clone(), nfd(&nfc_lower)),
+        (nfd(&nfc_upper), nfc_lower.clone()),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let extension = root.join("src/cfe/Расширение1");
+        write_adopted_pair(Some(&root.join("src/cf")), &extension);
+        for (path, name) in [
+            (
+                root.join("src/cf/EventSubscriptions/ПриЗаписиДокумента.xml"),
+                &base_name,
+            ),
+            (
+                extension.join("EventSubscriptions/ПриЗаписиДокумента.xml"),
+                &extension_name,
+            ),
+        ] {
+            let xml = std::fs::read_to_string(&path).unwrap().replace(
+                "<Name>ПриЗаписиДокумента</Name>",
+                &format!("<Name>{name}</Name>"),
+            );
+            std::fs::write(&path, xml).unwrap();
+        }
+        let pool = index_repo(&tmp, &root);
+        let found = query(
+            &pool,
+            json!({"repo":"default","source":"Document.Расш1Документ"}),
+        )
+        .await;
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(
+            found["subscriptions"][0]["inherited_from"], "src/cf",
+            "{found}"
+        );
+        assert_eq!(
+            found["subscriptions"][0]["handler_proc"],
+            "ПриЗаписиДокумента"
+        );
+    }
+}
+
+/// Вторая основная конфигурация с той же подпиской: событие и обработчик заданы.
+fn write_second_base(root: &Path, event: &str, handler: &str) {
+    write(
+        &root.join("cf2/Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
     );
-    std::fs::write(&path, xml).unwrap();
-    let pool = index_repo(&tmp, &root);
-    let found = query(
-        &pool,
-        json!({"repo":"default","source":"Document.Расш1Документ"}),
-    )
-    .await;
-    assert_eq!(found["total"], 1, "{found}");
-    assert_eq!(
-        found["subscriptions"][0]["inherited_from"], "src/cf",
-        "{found}"
-    );
-    assert_eq!(
-        found["subscriptions"][0]["handler_proc"],
-        "ПриЗаписиДокумента"
+    write(
+        &root.join("cf2/EventSubscriptions/ПриЗаписиДокумента.xml"),
+        &format!(
+            r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="3"><Properties>
+        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>{event}</Event><Handler>{handler}</Handler>
+        </Properties></EventSubscription></MetaDataObject>"#
+        ),
     );
 }
 
@@ -468,20 +505,47 @@ async fn adopted_subscription_matches_base_name_by_key() {
 /// ответ помечен неполным.
 #[tokio::test]
 async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
+    // Различие только в событии или только в процедуре — тоже неоднозначность.
+    for (event, handler) in [
+        ("BeforeWrite", "ОбщийМодуль1.ПриЗаписиДокумента"),
+        ("OnWrite", "ОбщийМодуль1.ДругаяПроцедура"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+        write_second_base(&root, event, handler);
+        let pool = index_repo(&tmp, &root);
+        let found = query(
+            &pool,
+            json!({"repo":"default","source":"Document.Расш1Документ"}),
+        )
+        .await;
+        let row = &found["subscriptions"][0];
+        assert!(row["event"].is_null(), "{event} {handler}: {found}");
+        assert_eq!(found["complete"], false, "{event} {handler}: {found}");
+    }
+    // Те же событие и обработчик в обеих основах — подстановка есть, основа —
+    // область с меньшим именем.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
-    write(
-        &root.join("cf2/Configuration.xml"),
-        r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+    write_second_base(&root, "OnWrite", "ОбщийМодуль1.ПриЗаписиДокумента");
+    let pool = index_repo(&tmp, &root);
+    let found = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(
+        found["subscriptions"][0]["inherited_from"], "cf1",
+        "{found}"
     );
-    write(
-        &root.join("cf2/EventSubscriptions/ПриЗаписиДокумента.xml"),
-        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="3"><Properties>
-        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
-        <Event>OnWrite</Event><Handler>ОбщийМодуль2.ПриЗаписиДокумента</Handler>
-        </Properties></EventSubscription></MetaDataObject>"#,
-    );
+    assert_eq!(found["complete"], true, "{found}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+    write_second_base(&root, "OnWrite", "ОбщийМодуль2.ПриЗаписиДокумента");
     let pool = index_repo(&tmp, &root);
 
     let by_source = query(
@@ -518,4 +582,66 @@ async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
         "{by_module}"
     );
     assert_eq!(by_module["complete"], false, "{by_module}");
+}
+
+/// Фильтр `handler_module` у заимствованной строки: короткое имя модуля находит
+/// полное `CommonModule.Имя` основы, чужой модуль строку не отдаёт.
+#[tokio::test]
+async fn adopted_subscription_module_filter_after_substitution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(
+        Some(&root.join("src/cf")),
+        &root.join("src/cfe/Расширение1"),
+    );
+    let base_path = root.join("src/cf/EventSubscriptions/ПриЗаписиДокумента.xml");
+    let base_xml = std::fs::read_to_string(&base_path).unwrap().replace(
+        "<Handler>ОбщийМодуль1.ПриЗаписиДокумента</Handler>",
+        "<Handler>CommonModule.ОбщийМодуль1.ПриЗаписиДокумента</Handler>",
+    );
+    std::fs::write(&base_path, base_xml).unwrap();
+    let pool = index_repo(&tmp, &root);
+    let short = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль1"}),
+    )
+    .await;
+    assert_eq!(short["total"], 2, "{short}");
+    let foreign = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль2"}),
+    )
+    .await;
+    assert_eq!(foreign["total"], 0, "{foreign}");
+    assert_eq!(foreign["complete"], true, "{foreign}");
+}
+
+/// Одноимённая собственная подписка другого расширения основой не считается:
+/// событие и обработчик берутся только у основной конфигурации.
+#[tokio::test]
+async fn adopted_subscription_ignores_other_extension_as_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(None, &root.join("cfe/Расширение1"));
+    write(
+        &root.join("cfe/Расширение2/Configuration.xml"),
+        r#"<MetaDataObject><Configuration><Properties><ObjectBelonging>Native</ObjectBelonging></Properties></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &root.join("cfe/Расширение2/EventSubscriptions/ПриЗаписиДокумента.xml"),
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="4"><Properties>
+        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>OnWrite</Event><Handler>Расш2Модуль.ПриЗаписиДокумента</Handler>
+        </Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let pool = index_repo(&tmp, &root);
+    let found = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(found["total"], 1, "{found}");
+    let row = &found["subscriptions"][0];
+    assert!(row["event"].is_null(), "{row}");
+    assert!(row.get("inherited_from").is_none(), "{row}");
 }

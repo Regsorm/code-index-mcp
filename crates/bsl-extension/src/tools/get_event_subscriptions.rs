@@ -357,6 +357,11 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 if resolver.is_some() && matched.is_none() {
                                     continue;
                                 }
+                                let scoped = if owner.is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{owner}/{name}")
+                                };
                                 let candidate = if adopted && module.is_empty() && proc_.is_empty()
                                 {
                                     bases.get(&crate::tools::name_key(&name))
@@ -366,7 +371,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 let base = candidate.and_then(Option::as_ref);
                                 if candidate.is_some() && base.is_none() {
                                     warnings.insert(format!(
-                                        "{owner}/{name}: adopted subscription: several base configurations \
+                                        "{scoped}: adopted subscription: several base configurations \
                                          in this repository define a subscription with this name and \
                                          different event or handler, so neither is taken"
                                     ));
@@ -379,7 +384,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 if adopted && (module_key.is_some() || event_key.is_some()) {
                                     if unresolved && candidate.is_none() {
                                         warnings.insert(format!(
-                                            "{owner}/{name}: adopted subscription: its event and handler \
+                                            "{scoped}: adopted subscription: its event and handler \
                                              are defined in the base configuration, which is not in this \
                                              repository, so the event/handler_module filter cannot be checked"
                                         ));
@@ -546,10 +551,11 @@ struct AdoptedBase {
 /// репозитория (выгрузка базы и расширений одним деревом), по ключу имени
 /// подписки ([`crate::tools::name_key`]: регистр и NFC). Имя у заимствованного
 /// объекта то же, что в основной конфигурации. Строка другого расширения
-/// основной не считается. Без заимствованных строк ничего не читается.
-/// Несколько основных конфигураций с одноимённой подпиской, у которых событие
-/// или обработчик различаются, дают `None`: какую заимствовало расширение,
-/// по выгрузке не определить.
+/// основной не считается. Строки основы читаются, только если в репозитории
+/// есть заимствованные подписки. Несколько основных конфигураций с одноимённой
+/// подпиской, у которых событие или обработчик различаются, дают `None`: какую
+/// заимствовало расширение, по выгрузке не определить. При совпадающих событии
+/// и обработчике основой считается область с меньшим именем.
 fn adopted_bases(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<std::collections::HashMap<String, Option<AdoptedBase>>> {
@@ -558,8 +564,7 @@ fn adopted_bases(
          FROM event_subscriptions b \
          WHERE b.repo = ?1 AND b.adopted = 0 AND b.handler_proc <> '' \
            AND EXISTS (SELECT 1 FROM event_subscriptions a \
-                       WHERE a.repo = ?1 AND a.adopted = 1) \
-         ORDER BY b.name, b.owner",
+                       WHERE a.repo = ?1 AND a.adopted = 1)",
     )?;
     let rows = stmt.query_map(["default"], |r| {
         Ok((
@@ -590,6 +595,12 @@ fn adopted_bases(
                 });
                 if !same {
                     slot.insert(None);
+                } else if slot
+                    .get()
+                    .as_ref()
+                    .is_some_and(|first| base.owner < first.owner)
+                {
+                    slot.insert(Some(base));
                 }
             }
         }
