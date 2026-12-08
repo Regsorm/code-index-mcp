@@ -307,20 +307,22 @@ impl DedupDelivery<'_> {
         let mut elided_fps = HashSet::new();
         let pending = self.pending.entry(scope.to_string()).or_default();
         let seen = &mut self.seen;
-        let max_rows = self.owner.max_rows_per_session;
+        let mut available = self.owner.max_rows_per_session.saturating_sub(seen.len());
         let elided = SessionDedup::rewrite_rows(obj, &mut |row| {
             let fp = fingerprint(scope, row);
             if seen.contains(&fp) {
                 elided_fps.insert(fp);
                 true
             } else {
-                if seen.len() < max_rows {
-                    seen.insert(fp);
-                    pending.fingerprints.insert(fp);
+                if available > 0 && pending.fingerprints.insert(fp) {
+                    available -= 1;
                 }
                 false
             }
         });
+        // All copies of a new row belong to the same delivery. Only subsequent
+        // responses may elide them.
+        seen.extend(pending.fingerprints.iter().copied());
         (elided, elided_fps)
     }
 
@@ -587,6 +589,30 @@ mod tests {
         let (out, elided) = d.process(Some("s1"), SCOPE, &p);
         assert_eq!(elided, 0);
         assert_eq!(rows_of(&out).len(), 2);
+    }
+
+    #[test]
+    fn copies_within_one_delivery_remain_in_both_payload_formats() {
+        let d = SessionDedup::new(true);
+        let rows = json!([["A", 1], ["A", 1], ["B", 2]]);
+        for result in [rows.clone(), json!({"rows": rows, "row_count": 3})] {
+            let scope = format!("{SCOPE}/{}", result.is_array());
+            let inner = json!({"result": result});
+            let payload = json!({
+                "content": [{"type": "text", "text": inner.to_string()}],
+                "structuredContent": inner,
+            })
+            .to_string();
+            let (first, elided) = d.process(Some("s1"), &scope, &payload);
+            assert_eq!(elided, 0);
+            assert_eq!(first, payload);
+            let (second, elided) = d.process(Some("s1"), &scope, &payload);
+            assert_eq!(elided, 3);
+            let outer: Value = serde_json::from_str(&second).unwrap();
+            let text: Value =
+                serde_json::from_str(outer["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, outer["structuredContent"]);
+        }
     }
 
     #[test]
