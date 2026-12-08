@@ -23,6 +23,7 @@ use rusqlite::params;
 mod call_graph;
 mod common;
 mod dcs;
+mod edt_forms;
 mod exported;
 mod full_scan;
 mod harvest;
@@ -259,6 +260,9 @@ fn run_index_extras_metadata_layer(
         phase("объекты (EDT)", "edt metadata layer", || {
             run_edt_metadata_layer(repo_root, src_root, conn)
         });
+        phase("формы (EDT)", "edt metadata_forms", || {
+            edt_forms::index(scan, src_root, conn)
+        });
         // Права ролей EDT лежат отдельными файлами и в общий проход по `.mdo`
         // не попадают — своя фаза, как у формата Конфигуратора (E-1).
         phase("права ролей (EDT)", "edt role_rights", || {
@@ -456,10 +460,6 @@ fn run_edt_metadata_layer(
         params![REPO_DEFAULT],
     )?;
     conn.execute(
-        "DELETE FROM metadata_forms WHERE repo = ?",
-        params![REPO_DEFAULT],
-    )?;
-    conn.execute(
         "DELETE FROM event_subscriptions WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
@@ -474,10 +474,6 @@ fn run_edt_metadata_layer(
          (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )?;
-    let mut ins_form = conn.prepare(
-        "INSERT OR IGNORE INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
-         VALUES (?, ?, ?, ?)",
-    )?;
     let mut ins_sub = conn.prepare(
         "INSERT OR IGNORE INTO event_subscriptions \
          (repo, name, event, handler_module, handler_proc, sources_json) \
@@ -487,7 +483,6 @@ fn run_edt_metadata_layer(
     let mut objects = 0usize;
     let mut links = 0usize;
     let mut cfg_links = 0usize;
-    let mut forms = 0usize;
     let mut subs = 0usize;
     let mut templates = 0usize;
     // Обходим ВСЕ папки типов в src/ (не только OBJECT_FOLDERS): meta_type берём
@@ -643,74 +638,10 @@ fn run_edt_metadata_layer(
                 }
                 Err(e) => tracing::warn!("edt data_links {}: {}", mdo.display(), e),
             }
-
-            // Общая форма — сама себе объект: `CommonForms/<Имя>/Form.form`,
-            // каталога `Forms` у неё нет (E-3).
-            if meta_type == "CommonForm" {
-                let form_file = obj_dir.join("Form.form");
-                if form_file.is_file() {
-                    match std::fs::read_to_string(&form_file) {
-                        Ok(fcontent) => {
-                            let handlers = edt_mdo::parse_mdo_form_handlers(&fcontent);
-                            let handlers_json = crate::xml::forms::handlers_to_json(&handlers)?;
-                            ins_form.execute(params![
-                                REPO_DEFAULT,
-                                &format!("CommonForms.{}", obj_name),
-                                &obj_name,
-                                &handlers_json,
-                            ])?;
-                            forms += 1;
-                        }
-                        Err(e) => tracing::warn!("edt common form {}: {}", form_file.display(), e),
-                    }
-                }
-            }
-
-            // Формы объекта: <obj>/Forms/<ФормаИмя>/Form.form. owner_full_name —
-            // в формате папки выгрузки '<PluralFolder>.<Имя>' (Documents.X), как у
-            // metadata_forms формата Конфигуратора.
-            let forms_dir = obj_dir.join("Forms");
-            if forms_dir.is_dir() {
-                let type_folder = type_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                let owner = format!("{}.{}", type_folder, obj_name);
-                if let Ok(fread) = std::fs::read_dir(&forms_dir) {
-                    for fe in fread.filter_map(|e| e.ok()) {
-                        let fdir = fe.path();
-                        if !fdir.is_dir() {
-                            continue;
-                        }
-                        let form_name = match fdir.file_name().and_then(|s| s.to_str()) {
-                            Some(s) => s.to_string(),
-                            None => continue,
-                        };
-                        let form_file = fdir.join("Form.form");
-                        if !form_file.is_file() {
-                            continue;
-                        }
-                        let fcontent = match std::fs::read_to_string(&form_file) {
-                            Ok(c) => c,
-                            Err(_) => continue,
-                        };
-                        let handlers = edt_mdo::parse_mdo_form_handlers(&fcontent);
-                        let handlers_json = crate::xml::forms::handlers_to_json(&handlers)?;
-                        ins_form.execute(params![
-                            REPO_DEFAULT,
-                            &owner,
-                            &form_name,
-                            &handlers_json,
-                        ])?;
-                        forms += 1;
-                    }
-                }
-            }
         }
     }
     drop(ins_obj);
     drop(ins_link);
-    drop(ins_form);
     drop(ins_sub);
     backfill_data_link_keys(conn)?;
     crate::schema::backfill_metadata_object_keys(conn)?;
@@ -718,11 +649,10 @@ fn run_edt_metadata_layer(
 
     tracing::info!(
         "edt metadata: {} объектов, {} рёбер data_links ({} конфигурационных), \
-         {} форм, {} подписок, {} макетов (src={})",
+         {} подписок, {} макетов (src={})",
         objects,
         links,
         cfg_links,
-        forms,
         subs,
         templates,
         src_root.display()

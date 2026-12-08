@@ -4912,6 +4912,7 @@ fn common_form_indexed_in_both_dump_formats() {
 
     // ── Формат EDT ──────────────────────────────────────────────────────
     let src = tmp.path().join("src");
+    edt_stand(tmp.path());
     write(
         &src.join("CommonForms")
             .join("ВыборПериода")
@@ -4935,7 +4936,7 @@ fn common_form_indexed_in_both_dump_formats() {
     );
 
     let st = fresh_storage(&tmp);
-    run_edt_metadata_layer(tmp.path(), &src, st.conn()).unwrap();
+    edt_forms::index(&RepoScan::build(tmp.path()), &src, st.conn()).unwrap();
 
     let (form_name, handlers): (String, String) = st
         .conn()
@@ -8546,6 +8547,168 @@ fn storage_in_memory_for_graph() -> Storage {
         .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
         .unwrap();
     storage
+}
+
+#[test]
+fn edt_shared_form_preserves_each_project_on_full_scan_and_watcher_updates() {
+    use rusqlite::OptionalExtension;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    edt_stand(repo);
+    edt_stand(&repo.join("extensions/Feature"));
+
+    let relative = "src/Catalogs/Товары/Forms/ItemForm/Form.form";
+    let extension_relative = format!("extensions/Feature/{relative}");
+    let base_form = repo.join(relative);
+    let extension_form = repo.join(&extension_relative);
+    let extension_object = repo.join("extensions/Feature/src/Catalogs/Товары/Товары.mdo");
+    let control = repo.join("src/Catalogs/Товары/Forms/Control/Form.form");
+    let write_form = |path: &Path, handler: &str| {
+        write(
+            path,
+            &format!(
+                r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+                    <handlers><event>OnOpen</event><name>{handler}</name></handlers>
+                </form:Form>"#
+            ),
+        );
+    };
+    write_form(&base_form, "SharedOpen");
+    write_form(&extension_form, "SharedOpen");
+    write_form(&control, "ControlOpen");
+    let orphan = repo.join("other").join(relative);
+    write_form(&orphan, "NotAnEdtProject");
+
+    let mut storage = storage_in_memory_for_graph();
+    let base_module = relative.replace("Form.form", "Module.bsl");
+    let extension_module = extension_relative.replace("Form.form", "Module.bsl");
+    for (module, handler) in [
+        (base_module.as_str(), "SharedOpen"),
+        (extension_module.as_str(), "SharedOpen"),
+        (extension_module.as_str(), "EditedOpen"),
+    ] {
+        let id = ensure_file(storage.conn(), module);
+        set_func(storage.conn(), id, handler, "()");
+    }
+
+    let handlers = |st: &Storage, name: &str| -> Vec<serde_json::Value> {
+        let json: Option<String> = st
+            .conn()
+            .query_row(
+                "SELECT handlers_json FROM metadata_forms WHERE owner_full_name = 'Catalogs.Товары' AND form_name = ?",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        json.map(|json| serde_json::from_str(&json).unwrap())
+            .unwrap_or_default()
+    };
+    let edges = |st: &Storage| -> Vec<Option<String>> {
+        st.conn()
+            .prepare(
+                "SELECT callee_proc_key FROM proc_call_graph WHERE call_type = 'form_event'
+                 AND caller_proc_key LIKE 'form::Catalogs.Товары::ItemForm::%' ORDER BY callee_proc_key",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let update = |st: &mut Storage, changed: &Path| {
+        run_incremental_extras(repo, st, &[changed.to_path_buf()], &[]).unwrap()
+    };
+    let remove = |st: &mut Storage, deleted: &Path| {
+        std::fs::remove_file(deleted).unwrap();
+        run_incremental_extras(repo, st, &[], &[deleted.to_path_buf()]).unwrap();
+    };
+
+    run_index_extras(repo, &mut storage).unwrap();
+    let full = handlers(&storage, "ItemForm");
+    let full_edges = edges(&storage);
+    let control_before = handlers(&storage, "Control");
+    write_form(&extension_form, "EditedOpen");
+    update(&mut storage, &extension_form);
+    update(&mut storage, &orphan);
+    let edited = handlers(&storage, "ItemForm");
+    let edited_edges = edges(&storage);
+    remove(&mut storage, &extension_form);
+    let after_form_removed = handlers(&storage, "ItemForm");
+    let after_form_removed_edges = edges(&storage);
+    write_form(&extension_form, "EditedOpen");
+    update(&mut storage, &extension_form);
+    let object_xml = std::fs::read_to_string(&extension_object).unwrap();
+    remove(&mut storage, &extension_object);
+    let after_object_removed = handlers(&storage, "ItemForm");
+    write(&extension_object, &object_xml);
+    update(&mut storage, &extension_object);
+    let after_object_restored = handlers(&storage, "ItemForm");
+    remove(&mut storage, &base_form);
+    let after_base_removed = handlers(&storage, "ItemForm");
+    let last_edges = edges(&storage);
+    remove(&mut storage, &extension_form);
+
+    let graph_keys = |extension_handler: &str| {
+        vec![
+            Some(format!("{extension_module}::{extension_handler}")),
+            Some(format!("{base_module}::SharedOpen")),
+        ]
+    };
+    assert_eq!(
+        (
+            full.len(),
+            edited.len(),
+            after_form_removed.len(),
+            after_object_removed.len()
+        ),
+        (2, 2, 1, 1),
+        "handler counts after full scan, edit, form deletion and object deletion"
+    );
+    assert!(full
+        .iter()
+        .any(|handler| handler["source_path"] == relative));
+    assert!(full
+        .iter()
+        .any(|handler| handler["source_path"] == extension_relative));
+    assert_eq!(full_edges, graph_keys("SharedOpen"));
+    assert_eq!(edited_edges, graph_keys("EditedOpen"));
+    assert_eq!(after_form_removed[0]["handler"], "SharedOpen");
+    assert_eq!(
+        after_form_removed_edges,
+        [Some(format!("{base_module}::SharedOpen"))]
+    );
+    assert_eq!(after_object_removed, after_form_removed);
+    assert_eq!(after_object_restored, edited);
+    assert_eq!(after_base_removed.len(), 1);
+    assert_eq!(after_base_removed[0]["source_path"], extension_relative);
+    assert_eq!(
+        last_edges,
+        [Some(format!("{extension_module}::EditedOpen"))]
+    );
+    assert!(handlers(&storage, "ItemForm").is_empty());
+    assert!(edges(&storage).is_empty());
+    assert_eq!(control_before.len(), 1);
+    assert!(control_before[0].get("source_path").is_none());
+    assert_eq!(handlers(&storage, "Control"), control_before);
+
+    // Маркер проекта может прийти позже формы или исчезнуть раньше неё.
+    let marker = repo.join("extensions/Feature/src/Configuration/Configuration.mdo");
+    let marker_xml = std::fs::read_to_string(&marker).unwrap();
+    remove(&mut storage, &marker);
+    write_form(&base_form, "SharedOpen");
+    write_form(&extension_form, "EditedOpen");
+    update(&mut storage, &base_form);
+    update(&mut storage, &extension_form);
+    assert_eq!(handlers(&storage, "ItemForm"), after_form_removed);
+    write(&marker, &marker_xml);
+    update(&mut storage, &marker);
+    assert_eq!(handlers(&storage, "ItemForm"), edited);
+    assert_eq!(edges(&storage), edited_edges);
+    run_index_extras(repo, &mut storage).unwrap();
+    assert_eq!(handlers(&storage, "ItemForm"), edited);
+    assert_eq!(edges(&storage), edited_edges);
 }
 
 #[test]

@@ -44,6 +44,9 @@ pub(crate) struct RepoScan {
     pub(crate) rights_files: Vec<PathBuf>,
     /// Файлы с именем `Form.xml`.
     pub(crate) form_xmls: Vec<PathBuf>,
+    /// Корни проектов EDT и описания их форм, собранные тем же обходом.
+    pub(crate) edt_roots: HashSet<PathBuf>,
+    pub(crate) edt_forms: Vec<PathBuf>,
     /// Описания форм `<...>/Forms/<Имя>.xml` (сосед папки формы) — источник
     /// UUID формы для перечня модулей, когда `Form.xml` лежит глубже.
     pub(crate) form_descriptors: Vec<PathBuf>,
@@ -70,6 +73,8 @@ impl RepoScan {
 
         // Конфигурации собираются тем же обходом, что остальные XML.
         let mut config_paths: Vec<PathBuf> = Vec::new();
+        let mut edt_roots = HashSet::new();
+        let mut edt_forms = Vec::new();
 
         // 3. Один полный обход: собираем только нужные расширения.
         let mut xml_all: Vec<PathBuf> = Vec::new();
@@ -84,8 +89,15 @@ impl RepoScan {
                 continue;
             }
             let path = entry.path();
-            if entry.file_name().to_str() == Some("Configuration.xml") {
-                config_paths.push(path.to_path_buf());
+            match entry.file_name().to_str() {
+                Some("Configuration.xml") => config_paths.push(path.to_path_buf()),
+                Some("Configuration.mdo") => {
+                    if let Some(src) = super::edt_forms::marker_root(path) {
+                        edt_roots.insert(src.to_path_buf());
+                    }
+                }
+                Some("Form.form") => edt_forms.push(path.to_path_buf()),
+                _ => {}
             }
             match path.extension().and_then(|e| e.to_str()) {
                 Some(ext) if ext.eq_ignore_ascii_case("xml") => xml_all.push(path.to_path_buf()),
@@ -138,6 +150,8 @@ impl RepoScan {
             functional_options: Vec::new(),
             rights_files: Vec::new(),
             form_xmls: Vec::new(),
+            edt_roots,
+            edt_forms,
             form_descriptors: Vec::new(),
             event_sub_xmls: Vec::new(),
             template_descriptors: Vec::new(),

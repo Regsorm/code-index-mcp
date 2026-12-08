@@ -300,7 +300,7 @@ pub(crate) fn update_metadata_forms_for_file(
         }
     }
     let merged = (!sources.is_empty())
-        .then(|| merged_form_handlers(sources))
+        .then(|| merged_form_handlers(sources, false))
         .transpose()?;
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -631,8 +631,14 @@ pub fn run_incremental_extras(
     // папки типа, имена `Rights.xml` / `Form.xml` / `ConfigDumpInfo.xml`), и для
     // EDT не срабатывала НИ ОДНА ветка: слой метаданных не обновлялся вовсе,
     // до полной переиндексации (E-4).
-    if crate::xml::edt_mdo::detect_edt_src(repo_root).is_some() {
-        return run_incremental_extras_edt(repo_root, storage, changed, deleted);
+    if let Some(primary) = crate::xml::edt_mdo::detect_edt_src(repo_root) {
+        return run_edt_batch(repo_root, Some(&primary), storage, changed, deleted);
+    }
+    if deleted
+        .iter()
+        .any(|path| super::edt_forms::marker_root(path).is_some())
+    {
+        return super::run_index_extras(repo_root, storage);
     }
     let mut bsl_paths: Vec<&std::path::PathBuf> = Vec::new();
     let mut dump_info_areas: Vec<std::path::PathBuf> = Vec::new();
@@ -1402,14 +1408,6 @@ fn edt_object_from_mdo(path: &Path) -> Option<(String, String)> {
     Some((folder.to_string(), stem.to_string()))
 }
 
-/// Владелец и имя формы по пути `Form.form`: форма объекта лежит в
-/// `<Папка типа>/<Объект>/Forms/<Форма>/Form.form`, общая форма — сама объект
-/// (`CommonForms/<Имя>/Form.form`).
-fn edt_form_owner(path: &Path) -> Option<(String, String)> {
-    let (owner, name) = form_owner_from_dir(path.parent()?)?;
-    Some((owner, name.to_owned()))
-}
-
 /// Имя роли по пути `Roles/<Имя>/Rights.rights`.
 fn edt_role_name(path: &Path) -> Option<String> {
     let role_dir = path.parent()?;
@@ -1590,8 +1588,8 @@ fn upsert_edt_object(
     Ok(())
 }
 
-/// Убрать объект EDT, чей `.mdo` исчез: строку перечня, его связи, формы,
-/// модули и подписку.
+/// Убрать объект EDT, чей `.mdo` исчез: строку перечня, его связи, модули и
+/// подписку. Формы обновляются отдельно по вкладам всех проектов.
 fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) -> Result<()> {
     let meta_type = match edt_meta_type_by_folder(folder) {
         Some(t) => t,
@@ -1621,10 +1619,6 @@ fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) 
     )?;
     // Строки схем компоновки объекта уходят вместе с объектом.
     delete_dcs_for_owner(conn, &full_name)?;
-    conn.execute(
-        "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ?",
-        params![REPO_DEFAULT, &owner_key],
-    )?;
     // Модули объекта: и собственные (`Catalogs.X.ObjectModule`), и модули его
     // форм и команд (`Catalogs.X.Form.Y.FormModule`).
     conn.execute(
@@ -1639,31 +1633,6 @@ fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) 
     }
     if meta_type == "Role" {
         clear_role_rights(conn, Some(obj_name))?;
-    }
-    conn.execute("COMMIT", [])?;
-    Ok(())
-}
-
-/// Обновить одну форму EDT по её `Form.form` (или убрать, если файл исчез).
-fn update_edt_form(conn: &rusqlite::Connection, form_path: &Path) -> Result<()> {
-    let (owner, form_name) = match edt_form_owner(form_path) {
-        Some(v) => v,
-        None => return Ok(()),
-    };
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
-        params![REPO_DEFAULT, &owner, &form_name],
-    )?;
-    if let Ok(content) = std::fs::read_to_string(form_path) {
-        let handlers = crate::xml::edt_mdo::parse_mdo_form_handlers(&content);
-        let handlers_json = crate::xml::forms::handlers_to_json(&handlers)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
-             VALUES (?, ?, ?, ?)",
-            params![REPO_DEFAULT, &owner, &form_name, &handlers_json],
-        )?;
     }
     conn.execute("COMMIT", [])?;
     Ok(())
@@ -1793,8 +1762,20 @@ fn update_dcs_for_edt_template(
 }
 
 /// Инкрементальное обновление extras для батча выгрузки 1C:EDT.
+#[cfg(test)]
 pub(crate) fn run_incremental_extras_edt(
     repo_root: &Path,
+    storage: &mut Storage,
+    changed: &[std::path::PathBuf],
+    deleted: &[std::path::PathBuf],
+) -> Result<()> {
+    let src = crate::xml::edt_mdo::detect_edt_src(repo_root);
+    run_edt_batch(repo_root, src.as_deref(), storage, changed, deleted)
+}
+
+fn run_edt_batch(
+    repo_root: &Path,
+    primary: Option<&Path>,
     storage: &mut Storage,
     changed: &[std::path::PathBuf],
     deleted: &[std::path::PathBuf],
@@ -1802,7 +1783,7 @@ pub(crate) fn run_incremental_extras_edt(
     let mut bsl_changed: Vec<&std::path::PathBuf> = Vec::new();
     let mut bsl_deleted: Vec<&std::path::PathBuf> = Vec::new();
     let mut objects: Vec<(&std::path::PathBuf, String, String)> = Vec::new();
-    let mut removed_objects: Vec<(String, String)> = Vec::new();
+    let mut removed_objects = Vec::new();
     let mut forms: Vec<&std::path::PathBuf> = Vec::new();
     let mut roles: Vec<&std::path::PathBuf> = Vec::new();
     // Файлы содержимого макетов (`<Тип>/<Объект>/Templates/<Имя>/Template.<ext>`).
@@ -1856,28 +1837,61 @@ pub(crate) fn run_incremental_extras_edt(
             ("form", _) => forms.push(p),
             ("rights", _) => roles.push(p),
             ("template", _) => templates.push(p),
-            ("object", Some((folder, name))) => removed_objects.push((folder, name)),
+            ("object", Some((folder, name))) => removed_objects.push((p, folder, name)),
             _ => {}
         }
     }
 
     let conn = storage.conn();
 
-    for (folder, name) in &removed_objects {
+    let in_primary = |path: &Path| {
+        primary.is_none_or(|src| {
+            path.strip_prefix(src).is_ok_and(|relative| {
+                let mut components = relative.components();
+                components.next().is_some_and(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .and_then(edt_meta_type_by_folder)
+                        .is_some()
+                })
+            })
+        })
+    };
+    for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
         if let Err(e) = delete_edt_object(conn, folder, name) {
-            tracing::warn!("edt delete {}.{}: {}", folder, name, e);
+            tracing::warn!("edt delete {}: {}", path.display(), e);
         }
     }
-    for (path, _folder, name) in &objects {
+    for (path, _folder, name) in objects.iter().filter(|(p, _, _)| in_primary(p)) {
         if let Err(e) = upsert_edt_object(repo_root, conn, path, name) {
             tracing::warn!("edt upsert {}: {}", path.display(), e);
         }
     }
-    for p in &forms {
-        if let Err(e) = update_edt_form(conn, p) {
-            tracing::warn!("edt form {}: {}", p.display(), e);
+    let form_rows_changed = if let Some(src) = primary {
+        if changed
+            .iter()
+            .chain(deleted)
+            .any(|p| super::edt_forms::marker_root(p).is_some())
+        {
+            super::edt_forms::index(&RepoScan::build(repo_root), src, conn)?;
+            true
+        } else if !forms.is_empty() || !objects.is_empty() || !removed_objects.is_empty() {
+            super::edt_forms::update(
+                repo_root,
+                src,
+                conn,
+                &forms,
+                objects
+                    .iter()
+                    .chain(&removed_objects)
+                    .map(|(p, folder, name)| (p.as_path(), folder.as_str(), name.as_str())),
+            )?
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
     for p in &roles {
         if let Err(e) = update_edt_role_rights(conn, p) {
             tracing::warn!("edt rights {}: {}", p.display(), e);
@@ -1928,7 +1942,12 @@ pub(crate) fn run_incremental_extras_edt(
         refresh_batch_call_graph(conn, &bsl_batch)?;
         rebuild_call_graph_extension_override(conn)?;
     }
-    if !forms.is_empty() {
+    if form_rows_changed
+        || bsl_changed.iter().chain(&bsl_deleted).any(|path| {
+            path.file_name().is_some_and(|name| name == "Module.bsl")
+                && path.with_file_name("Form.form").is_file()
+        })
+    {
         rebuild_call_graph_form_event(conn)?;
     }
     if !objects.is_empty() || !removed_objects.is_empty() {

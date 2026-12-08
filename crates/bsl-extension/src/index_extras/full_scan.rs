@@ -1298,7 +1298,7 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
     )?;
 
     for ((owner_full, form_name), sources) in forms {
-        let (handlers_json, source_paths_json) = merged_form_handlers(sources)?;
+        let (handlers_json, source_paths_json) = merged_form_handlers(sources, false)?;
         stmt.execute(params![
             REPO_DEFAULT,
             &owner_full,
@@ -1325,14 +1325,15 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
 /// binding so equal procedure names in different module copies stay distinct.
 pub(crate) fn merged_form_handlers(
     mut sources: Vec<(String, Vec<crate::xml::forms::FormHandler>)>,
+    scope_single: bool,
 ) -> Result<(String, String)> {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     sources.dedup_by(|a, b| a.0 == b.0);
-    let shared = sources.len() > 1;
+    let scoped = scope_single || sources.len() > 1;
     let handlers: Vec<_> = sources
         .iter()
         .flat_map(|(path, handlers)| {
-            crate::xml::forms::handler_values(handlers, shared.then_some(path.as_str()))
+            crate::xml::forms::handler_values(handlers, scoped.then_some(path.as_str()))
         })
         .collect();
     let paths: Vec<_> = sources.iter().map(|(path, _)| path).collect();

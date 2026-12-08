@@ -367,6 +367,20 @@ impl DirFilter {
             None => true,
         }
     }
+
+    pub(crate) fn allows_file_path(&self, repo_root: &Path, path: &Path) -> bool {
+        path.parent()
+            .and_then(|parent| parent.strip_prefix(repo_root).ok())
+            .is_some_and(|relative| {
+                relative.components().all(|part| {
+                    matches!(part, std::path::Component::Normal(_))
+                        && !part
+                            .as_os_str()
+                            .to_str()
+                            .is_some_and(|name| self.config.is_excluded_dir(name))
+                })
+            })
+    }
 }
 
 /// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml` на

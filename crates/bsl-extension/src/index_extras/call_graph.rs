@@ -174,9 +174,11 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
 }
 
 fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
-    let rows: Vec<(String, String, String)> = {
+    let rows: Vec<(String, String, String, Option<String>)> = {
         let mut stmt = conn.prepare(
-            "SELECT owner_full_name, form_name, handlers_json \
+            "SELECT owner_full_name, form_name, handlers_json,
+                    CASE WHEN source_paths_json LIKE '%/Form.form\"]'
+                         THEN json_extract(source_paths_json, '$[0]') END \
              FROM metadata_forms WHERE repo = ?",
         )?;
         let mapped = stmt
@@ -185,6 +187,7 @@ fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -203,7 +206,7 @@ fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
              WHERE f.path = ?1 AND lower(unicode_nfc(fn.name)) = ?2
              LIMIT 2",
         )?;
-        for (owner, form_name, handlers_json) in rows {
+        for (owner, form_name, handlers_json, edt_descriptor) in rows {
             let parsed: Vec<serde_json::Value> =
                 serde_json::from_str(&handlers_json).unwrap_or_default();
             for h in parsed {
@@ -213,12 +216,19 @@ fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
                     continue;
                 }
                 let mut caller_key = format!("form::{owner}::{form_name}::{event}");
-                let scoped = h.get("source_path").and_then(|value| value.as_str());
+                let scoped = h
+                    .get("source_path")
+                    .and_then(|value| value.as_str())
+                    .or(edt_descriptor.as_deref());
                 let callee_key = if let Some(descriptor) = scoped {
                     caller_key.push_str("::source=");
                     caller_key.push_str(descriptor);
-                    let dir = descriptor.strip_suffix("Form.xml").unwrap_or(descriptor);
-                    let module_path = format!("{dir}Form/Module.bsl");
+                    let module_path = if let Some(dir) = descriptor.strip_suffix("Form.form") {
+                        format!("{dir}Module.bsl")
+                    } else {
+                        let dir = descriptor.strip_suffix("Form.xml").unwrap_or(descriptor);
+                        format!("{dir}Form/Module.bsl")
+                    };
                     let mut keys =
                         target.query(params![module_path, crate::tools::name_key(handler)])?;
                     let key = keys
