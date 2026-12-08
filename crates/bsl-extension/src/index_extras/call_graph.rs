@@ -163,6 +163,17 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     conn.execute(DELETE_CALL_LAYER_SQL, params![REPO_DEFAULT, "form_event"])?;
+    let form_count = insert_form_event_edges(conn)?;
+    resolve_form_event_keys(conn)?;
+    conn.execute("COMMIT", [])?;
+    tracing::debug!(
+        "proc_call_graph form_event (slice-rebuild): {} рёбер",
+        form_count
+    );
+    Ok(())
+}
+
+fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
     let rows: Vec<(String, String, String)> = {
         let mut stmt = conn.prepare(
             "SELECT owner_full_name, form_name, handlers_json \
@@ -183,8 +194,14 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
     {
         let mut insert = conn.prepare(
             "INSERT OR IGNORE INTO proc_call_graph \
-             (repo, caller_proc_key, callee_proc_name, call_type) \
-             VALUES (?, ?, ?, 'form_event')",
+             (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
+             VALUES (?, ?, ?, ?, 'form_event')",
+        )?;
+        let mut target = conn.prepare(
+            "SELECT f.path || '::' || fn.name
+             FROM files f JOIN functions fn ON f.id = fn.file_id
+             WHERE f.path = ?1 AND lower(unicode_nfc(fn.name)) = ?2
+             LIMIT 2",
         )?;
         for (owner, form_name, handlers_json) in rows {
             let parsed: Vec<serde_json::Value> =
@@ -195,20 +212,34 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
                 if event.is_empty() || handler.is_empty() {
                     continue;
                 }
-                let caller_key = format!("form::{}::{}::{}", owner, form_name, event);
+                let mut caller_key = format!("form::{owner}::{form_name}::{event}");
+                let scoped = h.get("source_path").and_then(|value| value.as_str());
+                let callee_key = if let Some(descriptor) = scoped {
+                    caller_key.push_str("::source=");
+                    caller_key.push_str(descriptor);
+                    let dir = descriptor.strip_suffix("Form.xml").unwrap_or(descriptor);
+                    let module_path = format!("{dir}Form/Module.bsl");
+                    let mut keys =
+                        target.query(params![module_path, crate::tools::name_key(handler)])?;
+                    let key = keys
+                        .next()?
+                        .map(|row| row.get::<_, String>(0))
+                        .transpose()?;
+                    if keys.next()?.is_none() {
+                        key
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let callee_name = format!("{}::{}::{}", owner, form_name, handler);
-                insert.execute(params![REPO_DEFAULT, caller_key, callee_name])?;
+                insert.execute(params![REPO_DEFAULT, caller_key, callee_name, callee_key])?;
                 form_count += 1;
             }
         }
     }
-    resolve_form_event_keys(conn)?;
-    conn.execute("COMMIT", [])?;
-    tracing::debug!(
-        "proc_call_graph form_event (slice-rebuild): {} рёбер",
-        form_count
-    );
-    Ok(())
+    Ok(form_count)
 }
 
 /// Слой `extension_override` из `functions.override_*`. Выборка идёт по частичному
@@ -275,7 +306,8 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
         SET callee_proc_key = (
             SELECT k.callee_key FROM tmp_nd_form k
             WHERE k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
-        WHERE call_type = 'form_event' AND callee_proc_key IS NULL;
+        WHERE call_type = 'form_event' AND callee_proc_key IS NULL
+          AND instr(caller_proc_key, '::source=') = 0;
         DROP TABLE IF EXISTS tmp_nd_form;
         "#,
     )?;
@@ -530,54 +562,7 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
         params![REPO_DEFAULT, REPO_DEFAULT],
     )?;
 
-    // ── form_event: metadata_forms → ребра ───────────────────────────
-    // Каждый `(event, handler)` в handlers_json превращается в ребро.
-    // Source — `form::<owner_full_name>::<form_name>::<event>`,
-    // callee — `<owner_full_name>::<form_name>::<handler>`. Это
-    // не классические module.proc — просто стабильные ключи для графа.
-    //
-    // SQLite до 3.45 не имеет чистого parsed-JSON для array-iteration,
-    // поэтому обрабатываем построчно через rusqlite.
-    let mut form_count = 0usize;
-    let rows: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT owner_full_name, form_name, handlers_json \
-             FROM metadata_forms WHERE repo = ?",
-        )?;
-        let mapped = stmt
-            .query_map(params![REPO_DEFAULT], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        mapped
-    };
-
-    {
-        let mut insert = conn.prepare(
-            "INSERT OR IGNORE INTO proc_call_graph \
-             (repo, caller_proc_key, callee_proc_name, call_type) \
-             VALUES (?, ?, ?, 'form_event')",
-        )?;
-        for (owner, form_name, handlers_json) in rows {
-            let parsed: Vec<serde_json::Value> =
-                serde_json::from_str(&handlers_json).unwrap_or_default();
-            for h in parsed {
-                let event = h.get("event").and_then(|v| v.as_str()).unwrap_or("");
-                let handler = h.get("handler").and_then(|v| v.as_str()).unwrap_or("");
-                if event.is_empty() || handler.is_empty() {
-                    continue;
-                }
-                let caller_key = format!("form::{}::{}::{}", owner, form_name, event);
-                let callee_name = format!("{}::{}::{}", owner, form_name, handler);
-                insert.execute(params![REPO_DEFAULT, caller_key, callee_name])?;
-                form_count += 1;
-            }
-        }
-    }
+    let form_count = insert_form_event_edges(conn)?;
 
     // ── extension_override: перехваты расширений (&Перед/&После/&Вместо) ──
     // Данные уже в functions.override_type/override_target (заполняет парсер
@@ -1052,7 +1037,7 @@ pub(crate) fn build_common_module_methods(conn: &rusqlite::Connection) -> Result
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_cmeth;\n\
          CREATE TEMP TABLE tmp_pcg_cmeth AS\n\
-           SELECT owner AS mname, name AS method, path AS path\n\
+            SELECT lower(owner) AS mname, name AS method, path AS path\n\
            FROM exported_procs WHERE kind = 'common' AND owner IS NOT NULL;\n\
          CREATE INDEX tmp_pcg_cmeth_idx ON tmp_pcg_cmeth(mname, method);",
     )?;
@@ -1086,14 +1071,14 @@ pub(crate) fn resolve_callee_keys_by_qualifier(
             "UPDATE {edges} \
              SET callee_proc_key = ( \
                  SELECT MIN(cm.path || '::' || cm.method) FROM tmp_pcg_cmeth cm \
-                 WHERE cm.mname = substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1) \
+                  WHERE cm.mname = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
                    AND cm.method = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1)) \
              WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
                AND instr(callee_proc_name,'.') > 0 \
                AND instr(substr(callee_proc_name, instr(callee_proc_name,'.')+1), '.') = 0 \
                AND EXISTS ( \
                  SELECT 1 FROM tmp_pcg_cmeth cm \
-                 WHERE cm.mname = substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1) \
+                  WHERE cm.mname = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
                    AND cm.method = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1))"
         )
     } else {
@@ -1102,7 +1087,7 @@ pub(crate) fn resolve_callee_keys_by_qualifier(
              SET callee_proc_key = ( \
                  SELECT MIN(ep.path || '::' || ep.name) FROM exported_procs ep \
                  WHERE ep.repo = ?1 AND ep.kind = 'common' \
-                   AND ep.owner = substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1) \
+                    AND lower(ep.owner) = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
                    AND ep.name = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1)) \
              WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
                AND instr(callee_proc_name,'.') > 0 \
@@ -1110,7 +1095,7 @@ pub(crate) fn resolve_callee_keys_by_qualifier(
                AND EXISTS ( \
                  SELECT 1 FROM exported_procs ep \
                  WHERE ep.repo = ?1 AND ep.kind = 'common' \
-                   AND ep.owner = substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1) \
+                    AND lower(ep.owner) = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
                    AND ep.name = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1))"
         )
     };
@@ -1886,10 +1871,10 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
            AND {single_dot} \
            AND {edges}.callee_proc_name NOT GLOB ?2 \
            AND {form_of_caller} IN (SELECT form_path FROM tmp_pcg_formobj) \
-           AND {first} NOT IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL) \
+           AND lower({first}) NOT IN (SELECT lower(owner) FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL) \
            AND {first} NOT IN ({colls}) \
            AND {edges}.caller_proc_key NOT IN (SELECT k FROM tmp_pcg_formclient) \
-           AND NOT (({first} LIKE 'Модуль%' OR {first} LIKE 'Module%') AND substr({first}, 7) IN (SELECT owner FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL)) \
+           AND NOT ((lower({first}) LIKE 'модуль%' OR lower({first}) LIKE 'module%') AND lower(substr({first}, 7)) IN (SELECT lower(owner) FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL)) \
            AND {exists}"
     );
     sql.push_str(scope.clause());

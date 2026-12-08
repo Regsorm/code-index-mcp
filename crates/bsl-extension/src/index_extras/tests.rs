@@ -2140,6 +2140,52 @@ fn fills_metadata_forms_from_dump_layout() {
     assert!(row.2.contains("ПриОткрытии"));
 }
 
+#[test]
+fn shared_form_preserves_base_when_extension_changes_or_is_removed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = repo.join("base");
+    let extension = repo.join("extensions/nested/project/Feature");
+    write(&base.join("Configuration.xml"), "<Configuration/>");
+    write(&extension.join("Configuration.xml"), "<Configuration/>");
+    let relative = "Catalogs/Items/Forms/ItemForm/Ext/Form.xml";
+    write(
+        &base.join(relative),
+        r#"<Form><Event name="OnOpen">BaseOpen</Event></Form>"#,
+    );
+    write(
+        &extension.join(relative),
+        r#"<Form><Event name="OnOpen">ExtOpen</Event>
+        <BaseForm><Event name="OnOpen">BaseOpen</Event></BaseForm></Form>"#,
+    );
+    let storage = fresh_storage(&tmp);
+    let conn = storage.conn();
+    index_metadata_forms(&RepoScan::build(&repo), conn).unwrap();
+    let handlers = || {
+        let json: String = conn
+            .query_row("SELECT handlers_json FROM metadata_forms", [], |r| r.get(0))
+            .unwrap();
+        serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap()
+    };
+    let full = handlers();
+    assert_eq!(full.len(), 2);
+    assert_eq!(full[0]["handler"], "BaseOpen");
+    assert_eq!(full[1]["handler"], "ExtOpen");
+    assert_eq!(full[0]["source_path"], format!("base/{relative}"));
+    let roots = [base, extension.clone()];
+    write(
+        &extension.join(relative),
+        r#"<Form><Event name="OnOpen">ExtOpenAfterEdit</Event></Form>"#,
+    );
+    update_metadata_forms_for_file(&repo, conn, &roots, &extension.join(relative)).unwrap();
+    assert_eq!(handlers()[1]["handler"], "ExtOpenAfterEdit");
+    std::fs::remove_file(extension.join(relative)).unwrap();
+    update_metadata_forms_for_file(&repo, conn, &roots, &extension.join(relative)).unwrap();
+    let saved = handlers();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["handler"], "BaseOpen");
+}
+
 /// Макет объекта заводится в перечень отдельной строкой — с владельцем,
 /// синонимом и видом макета. До этого макетов объектов в перечне не было
 /// вовсе: файл на диске читался, а поиск по имени отвечал «ничего нет», и
@@ -6658,6 +6704,7 @@ fn qualified_callers_common_manager_and_form() {
             other,
             &[
                 ("А", "Общий.Проц"),
+                ("Е", "оБщий.Проц"),
                 ("Б", "Справочники.Товары.Проц"),
                 ("В", "Catalogs.Товары.Проц"),
                 ("Г", "Проц"),
@@ -6678,6 +6725,7 @@ fn qualified_callers_common_manager_and_form() {
             "ОбработкаОбъект.Проц",
             "Общий.Проц",
             "Справочники.Товары.Проц",
+            "оБщий.Проц",
         ],
         "ровно вызовы с квалификатором: без голого имени и платформенного метода"
     );
@@ -8536,6 +8584,7 @@ fn issue_70_direct_callers_follow_export_changes_in_both_layouts() {
                 id,
                 &[
                     ("Caller", "Mod1.Foo"),
+                    ("Caller", "mOD1.Foo"),
                     ("Caller", "Справочники.Cat.Bar"),
                     ("Caller", "Catalogs.Cat.Bar"),
                     ("Caller", "Control.Keep"),
@@ -8564,14 +8613,14 @@ fn issue_70_direct_callers_follow_export_changes_in_both_layouts() {
                 .filter(|(_, _, key)| !key.is_empty())
                 .count()
         };
-        assert_eq!(bound(&current), 4);
+        assert_eq!(bound(&current), 5);
 
         for (next_common, next_manager, expected_bound) in [
-            (Some(edited_body), Some(export_manager), 4),
+            (Some(edited_body), Some(export_manager), 5),
             (Some(no_export_common), Some(no_export_manager), 1),
-            (Some(export_common), Some(export_manager), 4),
+            (Some(export_common), Some(export_manager), 5),
             (Some(renamed_common), None, 1),
-            (Some(export_common), Some(export_manager), 4),
+            (Some(export_common), Some(export_manager), 5),
             (None, None, 1),
         ] {
             let mut changed = Vec::new();

@@ -185,7 +185,14 @@ pub fn form_event_to_russian(event: &str) -> &str {
 /// Формат общий для обоих форматов выгрузки; `element` опускается у
 /// обработчиков самой формы.
 pub fn handlers_to_json(handlers: &[FormHandler]) -> Result<String> {
-    let arr: Vec<serde_json::Value> = handlers
+    Ok(serde_json::to_string(&handler_values(handlers, None))?)
+}
+
+pub(crate) fn handler_values(
+    handlers: &[FormHandler],
+    source_path: Option<&str>,
+) -> Vec<serde_json::Value> {
+    handlers
         .iter()
         .map(|h| {
             let mut obj = serde_json::Map::new();
@@ -200,10 +207,12 @@ pub fn handlers_to_json(handlers: &[FormHandler]) -> Result<String> {
             if h.kind == "command" {
                 obj.insert("kind".to_string(), serde_json::json!("command"));
             }
+            if let Some(path) = source_path {
+                obj.insert("source_path".to_string(), serde_json::json!(path));
+            }
             serde_json::Value::Object(obj)
         })
-        .collect();
-    Ok(serde_json::to_string(&arr)?)
+        .collect()
 }
 
 /// Распарсить XML-описание формы.
@@ -229,6 +238,12 @@ pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let local = local_name(e.name().as_ref());
+                if local == "BaseForm" {
+                    let end = e.to_end().into_owned();
+                    reader.read_to_end_into(end.name(), &mut Vec::new())?;
+                    buf.clear();
+                    continue;
+                }
                 // Атрибут `name` есть и у тега события (там это имя события),
                 // и у тегов элементов формы (там это имя элемента).
                 let mut name_value: Option<String> = None;

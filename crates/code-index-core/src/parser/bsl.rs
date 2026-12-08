@@ -484,9 +484,7 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     // (с сохранением позиций), как в сканере методов `bsl-parse`: грамматика их не
     // знает, и маркер внутри многострочной строки под `#Если` ронял разбор модуля целиком.
     let stripped = bsl_parse::strip_extension_directives(source);
-    let for_parser = bsl_parse::normalize_for_parser(&stripped);
-
-    let tree = match ts_parser.parse(for_parser.as_ref(), None) {
+    let tree = match bsl_parse::parse_with_normalization(&mut ts_parser, &stripped) {
         Some(t) => t,
         None => return Ok(empty_parse_result(source)),
     };
@@ -618,8 +616,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
     #[allow(deprecated)]
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
     let stripped = bsl_parse::strip_extension_directives(source);
-    let for_parser = bsl_parse::normalize_for_parser(&stripped);
-    let Some(tree) = ts_parser.parse(for_parser.as_ref(), None) else {
+    let Some(tree) = bsl_parse::parse_with_normalization(&mut ts_parser, &stripped) else {
         return BslStructure::default();
     };
 
@@ -1151,6 +1148,27 @@ mod tests {
             .map(|f| (f.name.as_str(), f.line_start, f.line_end))
             .collect();
         assert_eq!(spans, [("А", 2, 4), ("Б", 7, 9)]);
+    }
+
+    #[test]
+    fn adjacent_literals_on_new_lines_keep_original_method_spans() {
+        let argument = "Функция Тест() Экспорт\n\tВозврат Ф(\"А,\"\n\"Б,\");\nКонецФункции\n\nФункция Следующая() Экспорт\n\tВозврат 1;\nКонецФункции";
+        let conditional = "#Если Сервер Тогда\nФункция Тест()\n\tВозврат\n\"A\"\n\"B:All functions\"\n\"C:All windows\";\nКонецФункции\n\nФункция Следующая() Экспорт\n\tВозврат 1;\nКонецФункции\n#КонецЕсли";
+        for (original, expected) in [
+            (argument, [("Тест", 1, 4), ("Следующая", 6, 8)]),
+            (conditional, [("Тест", 2, 7), ("Следующая", 9, 11)]),
+        ] {
+            for content in [original.to_string(), original.replace('\n', "\r\n")] {
+                let source = format!("\u{feff}{content}");
+                let result = BslParser::new().parse(&source, "Module.bsl").unwrap();
+                let spans: Vec<_> = result
+                    .functions
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.line_start, f.line_end))
+                    .collect();
+                assert_eq!(spans, expected, "{source}");
+            }
+        }
     }
 
     #[test]

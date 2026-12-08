@@ -201,9 +201,12 @@ fn bindings_of_form(conn: &Connection, form: &FormLocation, function_name: &str)
     handlers
         .iter()
         .filter(|h| {
-            h.get("handler")
-                .and_then(|v| v.as_str())
-                .is_some_and(|name| name.to_lowercase() == wanted)
+            h.get("source_path")
+                .and_then(Value::as_str)
+                .is_none_or(|path| path == form.descriptor_path)
+                && h.get("handler")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|name| name.to_lowercase() == wanted)
         })
         .map(|h| {
             let event = h.get("event").and_then(|v| v.as_str()).unwrap_or("");

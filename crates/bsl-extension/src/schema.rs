@@ -163,6 +163,7 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         owner_full_name TEXT NOT NULL,
         form_name TEXT NOT NULL,
         handlers_json TEXT,
+        source_paths_json TEXT NOT NULL DEFAULT '[]',
         UNIQUE(repo, owner_full_name, form_name)
     );
     ",
@@ -755,6 +756,12 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
 /// Безопасно на свежей БД (таблиц ещё нет — ALTER пропускается) и при повторе.
 pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     migrate_event_subscriptions(conn)?;
+    ensure_column(
+        conn,
+        "metadata_forms",
+        "source_paths_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     ensure_column(
         conn,
         "data_links",

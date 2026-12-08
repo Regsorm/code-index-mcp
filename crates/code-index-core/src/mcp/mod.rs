@@ -2696,6 +2696,19 @@ impl CodeIndexServer {
             }
         }
         let deps = meta.as_ref().map(meta_dependent_files).unwrap_or_default();
+        let tool = k.strip_prefix(repo).and_then(|tail| tail.split('|').nth(1));
+        if matches!(tool, Some("get_callers" | "get_call_tree" | "find_path"))
+            && self
+                .repos
+                .load()
+                .get(repo)
+                .is_some_and(|entry| entry.language.as_deref() == Some("bsl"))
+        {
+            // BSL graph resolution can change when a callee is edited or a new
+            // module appears. Neither file has to be in the cached answer.
+            self.cache.insert(k.clone(), Arc::new(s), repo, &[]);
+            return;
+        }
         if deps.is_empty() {
             // Ответ ни к одному файлу не привязан (пустой результат поиска,
             // обход графа вызовов) — обычной инвалидацией не вытесняется,
@@ -4829,6 +4842,44 @@ mod unknown_params_tests {
             assert_eq!(single["rows_elided_already_delivered"], 1);
             assert_eq!(server.cache.get(cache_key).unwrap(), cached);
         }
+    }
+
+    #[test]
+    fn bsl_graph_cache_is_invalidated_by_changes_outside_the_answer() {
+        let entry = |language: &str| RepoEntry {
+            root_path: None,
+            storage: None,
+            ip: LEGACY_OWN_IP.to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: Some(language.to_string()),
+            processor: None,
+            git_config: RepoGitConfig::default(),
+        };
+        let server = CodeIndexServer::with_repos(std::collections::BTreeMap::from([
+            ("bsl".to_string(), entry("bsl")),
+            ("rust".to_string(), entry("rust")),
+        ]));
+        let caller = "CommonModules/Caller/Ext/Module.bsl";
+        let callee = "CommonModules/Callee/Ext/Module.bsl";
+        let result = Ok(CallToolResult::structured(serde_json::json!({
+            "result": ["qualified call"],
+            "_meta": {"dependent_files": [caller]}
+        })));
+        for repo in ["bsl", "rust"] {
+            for tool in ["get_callers", "get_call_tree", "find_path", "get_callees"] {
+                let key = Some(format!("{repo}|{tool}|example"));
+                server.maybe_cache(&key, repo, &result, server.cache.epoch(repo));
+                assert!(server.cache.get(key.as_deref().unwrap()).is_some());
+            }
+        }
+        server.cache.mark_dirty("bsl", &[(callee.to_string(), 2)]);
+        server.cache.invalidate_files("bsl", &[callee.to_string()]);
+        for tool in ["get_callers", "get_call_tree", "find_path"] {
+            assert!(server.cache.get(&format!("bsl|{tool}|example")).is_none());
+            assert!(server.cache.get(&format!("rust|{tool}|example")).is_some());
+        }
+        assert!(server.cache.get("bsl|get_callees|example").is_some());
     }
 
     #[test]

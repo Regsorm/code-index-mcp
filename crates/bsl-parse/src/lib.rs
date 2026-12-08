@@ -88,6 +88,10 @@ pub struct AstFacts {
 /// потребитель этой грамматики (индексатор кода), иначе он унаследует все три
 /// дефекта.
 pub fn normalize_for_parser(source: &str) -> std::borrow::Cow<'_, str> {
+    normalize(source, &mut Vec::new())
+}
+
+fn normalize<'a>(source: &'a str, insertions: &mut Vec<usize>) -> std::borrow::Cow<'a, str> {
     let bytes = source.as_bytes();
     let has_yo = bytes
         .windows(2)
@@ -171,16 +175,67 @@ pub fn normalize_for_parser(source: &str) -> std::borrow::Cow<'_, str> {
 
     // ── 7. `"а" "б"` → `"а"+"б"`: позиции посчитаны по исходному тексту, а замены
     // выше сохраняют длину и не трогают кавычки, переводы строк и `//`.
-    for pos in adjacent {
-        out[pos] = b'+';
+    for (pos, insert) in adjacent {
+        if insert {
+            insertions.push(pos);
+        } else {
+            out[pos] = b'+';
+        }
     }
 
     std::borrow::Cow::Owned(String::from_utf8(out).expect("побайтные замены сохраняют UTF-8"))
 }
 
-/// Пробелы перед строковым литералом, который стоит вплотную за другим литералом
-/// (`"а" "б"`, через пробелы или табуляцию в той же строке). Возвращает позицию
-/// первого такого пробела у каждой пары.
+/// Разобрать исходник с нормализацией, сохраняя исходные координаты дерева.
+/// Перед голым LF для оператора требуется дополнительный байт. После разбора
+/// убираем только добавленные байты из координат дерева, сохраняя узлы.
+pub fn parse_with_normalization(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+) -> Option<tree_sitter::Tree> {
+    let mut insertions = Vec::new();
+    let normalized = normalize(source, &mut insertions);
+    if insertions.is_empty() {
+        return parser.parse(normalized.as_ref(), None);
+    }
+
+    let mut expanded = String::with_capacity(normalized.len() + insertions.len());
+    let mut edits = Vec::with_capacity(insertions.len());
+    let mut cursor = 0;
+    let (mut row, mut column) = (0, 0);
+    for offset in insertions {
+        let segment = &normalized[cursor..offset];
+        for byte in segment.bytes() {
+            if byte == b'\n' {
+                row += 1;
+                column = 0;
+            } else {
+                column += 1;
+            }
+        }
+        expanded.push_str(segment);
+        let pos = tree_sitter::Point::new(row, column);
+        edits.push(tree_sitter::InputEdit {
+            start_byte: expanded.len(),
+            old_end_byte: expanded.len() + 1,
+            new_end_byte: expanded.len(),
+            start_position: pos,
+            old_end_position: tree_sitter::Point::new(row, column + 1),
+            new_end_position: pos,
+        });
+        expanded.push('+');
+        cursor = offset;
+    }
+    expanded.push_str(&normalized[cursor..]);
+    let mut tree = parser.parse(&expanded, None)?;
+    for edit in edits.iter().rev() {
+        tree.edit(edit);
+    }
+    Some(tree)
+}
+
+/// Позиции оператора между соседними литералами. Для голого LF возвращаем
+/// позицию вставки, для горизонтального пробела или CR перед LF — замены.
 ///
 /// Сканер помнит, внутри ли он строки: `""` внутри литерала — экранированная
 /// кавычка, `//` вне литерала — комментарий до конца строки, `'…'` — дата. Многострочный
@@ -188,7 +243,7 @@ pub fn normalize_for_parser(source: &str) -> std::borrow::Cow<'_, str> {
 /// между продолжениями его не прерывают (1С это допускает). Любая другая строка
 /// значит, что литерал оборван, — сканер выходит из него, чтобы не потерять разметку
 /// остального модуля.
-fn adjacent_literal_gaps(bytes: &[u8]) -> Vec<usize> {
+fn adjacent_literal_gaps(bytes: &[u8]) -> Vec<(usize, bool)> {
     let is_blank = |b: u8| b == b' ' || b == b'\t';
     let mut out = Vec::new();
     let n = bytes.len();
@@ -241,11 +296,11 @@ fn adjacent_literal_gaps(bytes: &[u8]) -> Vec<usize> {
                 }
                 in_string = false;
                 let mut j = i + 1;
-                while j < n && is_blank(bytes[j]) {
+                while j < n && (is_blank(bytes[j]) || matches!(bytes[j], b'\r' | b'\n')) {
                     j += 1;
                 }
                 if j > i + 1 && j < n && bytes[j] == b'"' {
-                    out.push(i + 1);
+                    out.push((i + 1, bytes[i + 1] == b'\n'));
                 }
             }
             i += 1;
@@ -550,8 +605,7 @@ pub fn collect_facts(source: &str) -> AstFacts {
     parser.set_timeout_micros(10_000 * 1000);
 
     // Разбираем нормализованный текст, читаем — оригинальный: смещения совпадают.
-    let for_parser = normalize_for_parser(source);
-    let Some(tree) = parser.parse(for_parser.as_ref(), None) else {
+    let Some(tree) = parse_with_normalization(&mut parser, source) else {
         return AstFacts::default();
     };
 
@@ -989,8 +1043,7 @@ pub fn collect_methods(source: &str) -> MethodScan {
     // на середине). Затирание и нормализация сохраняют длину В БАЙТАХ, поэтому
     // тексты по-прежнему читаются из ОРИГИНАЛА по координатам дерева.
     let stripped = strip_extension_directives(source);
-    let for_parser = normalize_for_parser(&stripped);
-    let Some(tree) = parser.parse(for_parser.as_ref(), None) else {
+    let Some(tree) = parse_with_normalization(&mut parser, &stripped) else {
         return MethodScan::not_parsed();
     };
 
@@ -1277,7 +1330,9 @@ mod tests {
                    С = \"x\" \"y\";";
         let gaps = adjacent_literal_gaps(src.as_bytes());
         assert_eq!(gaps.len(), 1, "{gaps:?}");
-        assert_eq!(&src[gaps[0] - 3..gaps[0] + 4], "\"x\" \"y\"");
+        let (offset, insert) = gaps[0];
+        assert!(!insert);
+        assert_eq!(&src[offset - 3..offset + 4], "\"x\" \"y\"");
     }
 
     #[test]

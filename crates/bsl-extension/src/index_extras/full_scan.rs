@@ -1261,7 +1261,7 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
     // файлов — параллельно, запись — серийно.
     let repo_root = &scan.repo_root;
     use rayon::prelude::*;
-    let entries: Vec<(String, String, String)> = scan
+    let entries: Vec<_> = scan
         .form_xmls
         .par_iter()
         .filter_map(|path| {
@@ -1274,16 +1274,16 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
                     return None;
                 }
             };
-            let handlers_json = match crate::xml::forms::handlers_to_json(&handlers) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!("handlers_to_json({}): {}", path.display(), e);
-                    return None;
-                }
-            };
-            Some((owner_full, form_name, handlers_json))
+            Some((
+                (owner_full, form_name),
+                (rel_path(repo_root, path), handlers),
+            ))
         })
         .collect();
+    let mut forms = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (key, source) in entries {
+        forms.entry(key).or_default().push(source);
+    }
 
     let mut count = 0usize;
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
@@ -1293,20 +1293,18 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
         params![REPO_DEFAULT],
     )?;
     let mut stmt = conn.prepare(
-        // INSERT OR IGNORE — заимствованные формы (одинаковый owner+form_name
-        // в base/ и в extensions/<EF_X>/) дают UNIQUE-конфликт; считаем
-        // что приоритет за первой записью (обычно base, поскольку
-        // multi-config обход начинается от корня и base/ обычно идёт раньше).
-        "INSERT OR IGNORE INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
-         VALUES (?, ?, ?, ?)",
+        "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json, source_paths_json) \
+         VALUES (?, ?, ?, ?, ?)",
     )?;
 
-    for (owner_full, form_name, handlers_json) in entries {
+    for ((owner_full, form_name), sources) in forms {
+        let (handlers_json, source_paths_json) = merged_form_handlers(sources)?;
         stmt.execute(params![
             REPO_DEFAULT,
             &owner_full,
             &form_name,
-            &handlers_json,
+            handlers_json,
+            source_paths_json,
         ])?;
         count += 1;
     }
@@ -1321,6 +1319,27 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
     ));
     tracing::info!("metadata_forms: проиндексировано {} форм", count);
     Ok(())
+}
+
+/// One public row for a form. For a shared form, keep the descriptor of each
+/// binding so equal procedure names in different module copies stay distinct.
+pub(crate) fn merged_form_handlers(
+    mut sources: Vec<(String, Vec<crate::xml::forms::FormHandler>)>,
+) -> Result<(String, String)> {
+    sources.sort_by(|a, b| a.0.cmp(&b.0));
+    sources.dedup_by(|a, b| a.0 == b.0);
+    let shared = sources.len() > 1;
+    let handlers: Vec<_> = sources
+        .iter()
+        .flat_map(|(path, handlers)| {
+            crate::xml::forms::handler_values(handlers, shared.then_some(path.as_str()))
+        })
+        .collect();
+    let paths: Vec<_> = sources.iter().map(|(path, _)| path).collect();
+    Ok((
+        serde_json::to_string(&handlers)?,
+        serde_json::to_string(&paths)?,
+    ))
 }
 
 /// Макеты, принадлежащие объектам (`<Вид>/<Объект>/Templates/<Имя>.xml`), —

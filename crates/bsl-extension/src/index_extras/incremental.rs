@@ -10,7 +10,7 @@ use crate::xml::object_attributes::{
 };
 use anyhow::Result;
 use code_index_core::storage::Storage;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
@@ -241,36 +241,80 @@ pub(crate) fn upsert_metadata_object(
 pub(crate) fn update_metadata_forms_for_file(
     repo_root: &Path,
     conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
     form_xml_path: &Path,
 ) -> Result<()> {
     let (owner_full, form_name) = match decode_form_path(repo_root, form_xml_path) {
         Some(t) => t,
         None => return Ok(()),
     };
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
-        params![REPO_DEFAULT, &owner_full, &form_name],
-    )?;
-    if form_xml_path.is_file() {
-        match parse_form_file(form_xml_path) {
-            Ok(handlers) => {
-                let handlers_json = crate::xml::forms::handlers_to_json(&handlers)?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO metadata_forms \
-                     (repo, owner_full_name, form_name, handlers_json) VALUES (?, ?, ?, ?)",
-                    params![REPO_DEFAULT, &owner_full, &form_name, &handlers_json],
-                )?;
+    let mut paths = std::collections::BTreeSet::from([form_xml_path.to_path_buf()]);
+    let stored = conn
+        .query_row(
+            "SELECT source_paths_json FROM metadata_forms \
+             WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
+            params![REPO_DEFAULT, &owner_full, &form_name],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let known: Vec<String> = stored
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some((folder, object)) = owner_full.split_once('.').filter(|_| known.is_empty()) {
+        for root in roots {
+            let object = root.join(folder).join(object);
+            let dir = if folder == "CommonForms" {
+                object
+            } else {
+                object.join("Forms").join(&form_name)
+            };
+            for candidate in [dir.join("Form.xml"), dir.join("Ext/Form.xml")] {
+                if let Some(path) = equivalent_path(&candidate) {
+                    if decode_form_path(repo_root, &path)
+                        .is_some_and(|key| key.0 == owner_full && key.1 == form_name)
+                    {
+                        paths.insert(path);
+                    }
+                }
             }
-            Err(e) => tracing::warn!(
+        }
+    }
+    paths.extend(known.into_iter().filter_map(|path| {
+        let candidate = Path::new(&path);
+        candidate
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+            .then(|| repo_root.join(candidate))
+    }));
+    let mut sources = Vec::new();
+    for path in paths.into_iter().filter(|path| path.is_file()) {
+        match parse_form_file(&path) {
+            Ok(handlers) => sources.push((rel_path(repo_root, &path), handlers)),
+            Err(error) => tracing::warn!(
                 "update_metadata_forms_for_file {}: {}",
-                form_xml_path.display(),
-                e
+                path.display(),
+                error
             ),
         }
     }
-    conn.execute("COMMIT", [])?;
+    let merged = (!sources.is_empty())
+        .then(|| merged_form_handlers(sources))
+        .transpose()?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
+        params![REPO_DEFAULT, &owner_full, &form_name],
+    )?;
+    if let Some((handlers_json, source_paths_json)) = merged {
+        tx.execute(
+            "INSERT INTO metadata_forms \
+             (repo, owner_full_name, form_name, handlers_json, source_paths_json) VALUES (?, ?, ?, ?, ?)",
+            params![REPO_DEFAULT, &owner_full, &form_name, &handlers_json, source_paths_json],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -473,7 +517,8 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
                AND NOT EXISTS (SELECT 1 FROM tmp_pcg_keys k \
                                WHERE k.key = f.path || '::' || c.caller)",
         )?;
-        for callee in &affected {
+        let variants = common_module_spellings(&tx, &affected)?;
+        for callee in affected.iter().chain(&variants) {
             let rows = callers.query_map([callee], |r| Ok((r.get(0)?, r.get(1)?)))?;
             dependents.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
@@ -493,6 +538,65 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
     drop_batch_scope(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+fn common_module_spellings(
+    conn: &rusqlite::Connection,
+    affected: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut modules = std::collections::HashMap::<_, std::collections::HashSet<&str>>::new();
+    for callee in affected {
+        if let Some((module, method)) = callee
+            .split_once('.')
+            .filter(|(_, method)| !method.contains('.'))
+        {
+            modules
+                .entry(module.to_lowercase())
+                .or_default()
+                .insert(method);
+        }
+    }
+
+    // The covering callee index yields each spelling once. Match all changed
+    // methods of a module before fetching the actual calls.
+    let mut spellings = conn
+        .prepare_cached("SELECT DISTINCT callee FROM calls WHERE callee >= ?1 AND callee < ?2")?;
+    let mut variants = std::collections::HashSet::new();
+    for (module, methods) in modules {
+        for prefix in common_module_prefixes(&module) {
+            let upper = format!("{prefix}\u{10ffff}");
+            let mut rows = spellings.query(params![&prefix, &upper])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                if raw.split_once('.').is_some_and(|(owner, method)| {
+                    methods.contains(method) && owner.to_lowercase() == module
+                }) && !affected.contains(&raw)
+                {
+                    variants.insert(raw);
+                }
+            }
+        }
+    }
+    Ok(variants)
+}
+
+fn common_module_prefixes(owner: &str) -> std::collections::BTreeSet<String> {
+    let mut prefixes = std::collections::BTreeSet::from([String::new()]);
+    for ch in owner.chars().take(3) {
+        let lower = ch.to_lowercase().collect::<String>();
+        let upper = ch.to_uppercase().collect::<String>();
+        prefixes = prefixes
+            .into_iter()
+            .flat_map(|prefix| [format!("{prefix}{lower}"), format!("{prefix}{upper}")])
+            .collect();
+    }
+    if owner.chars().count() <= 3 {
+        prefixes = prefixes
+            .into_iter()
+            .map(|prefix| format!("{prefix}."))
+            .collect();
+    }
+    prefixes
 }
 
 /// Инкрементально обновить extras для файлов одного watcher-батча.
@@ -645,8 +749,10 @@ pub fn run_incremental_extras(
     // в пофайловые функции — иначе каждая пере-сборка объекта делала бы свой обход
     // (до трёх на объект). Ленивое: только когда есть объектные/описные события,
     // иначе пачка «только .bsl» не платила бы за лишний обход дерева.
-    let need_roots =
-        !dump_info_areas.is_empty() || !all_object_xmls.is_empty() || !object_xmls.is_empty();
+    let need_roots = !dump_info_areas.is_empty()
+        || !all_object_xmls.is_empty()
+        || !object_xmls.is_empty()
+        || !form_xmls.is_empty();
     let roots: Vec<std::path::PathBuf> = if need_roots {
         sub_config_roots(repo_root)
     } else {
@@ -710,7 +816,7 @@ pub fn run_incremental_extras(
     }
     for p in &form_xmls {
         let t = std::time::Instant::now();
-        update_metadata_forms_for_file(repo_root, conn, p)?;
+        update_metadata_forms_for_file(repo_root, conn, &roots, p)?;
         code_index_core::logging::stage_add("формы", t.elapsed());
     }
     for p in &template_xmls {
