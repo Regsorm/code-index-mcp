@@ -12,10 +12,10 @@ Versioning — [SemVer](https://semver.org/).
 ### Fixed
 
 - Adjacent BSL string literals on separate lines preserve procedure boundaries, including inside `#If` blocks (#79).
-- Calls to exported BSL procedures in common modules resolve independently of the case of the module name (#80). Rebuild older indexes to apply the change (index data version 14).
+- Calls to exported BSL procedures in common modules resolve independently of the case of the module name (#80). Rebuild older indexes to apply the change (index data version 15).
 - Session deduplication preserves identical rows in the first response. Subsequent responses report omissions consistently in text and structured output (#81).
 
-- Same-named Designer forms in the base configuration and extensions share one result. Editing or removing an extension form preserves the base handlers. Shared form handlers include `source_path`. The copy in `BaseForm` no longer adds duplicate handlers (#76, part of #75). Rebuild existing Designer indexes to apply the change (index data version 14).
+- Designer and EDT combine handlers from same-named forms in the base configuration and extensions. Editing or removing an extension form preserves the base handlers. The `source_path` field identifies the form descriptor, and the call graph links each handler to its own form module (#76). In Designer exports, the base copy in `BaseForm` no longer duplicates handlers (part of #75). Rebuild existing indexes to apply the change (index data version 15).
 - The cache for BSL `get_callers`, `get_call_tree`, and `find_path` is invalidated when the repository changes, including edits to the callee module (#77).
 - At depth 1, when the walk stops, `get_data_links` counts `<direction>_by_kind` over the whole link set rather than over the edges collected before the stop: the counters used to depend on `limit` and miss link kinds the hint points to. On 1C:ERP Holding Management 3.3.4.7 `Catalog.Организации` has 2 676 incoming links of nine kinds: `in_by_kind` used to sum to 1 000 (50 with `limit=5`) over three kinds, now it sums to 2 676 over all nine for any `limit`. No reindex is needed.
 
