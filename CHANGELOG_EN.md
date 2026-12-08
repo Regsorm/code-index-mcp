@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In Designer dumps, a bot or integration service named `Forms` or `CommonForms` is no longer read as a form module: its module is recorded in `metadata_modules`, and its procedures no longer get form handler conventions (follow-up to #71). The same holds for a common module, HTTP or web service, bot or integration service when the Designer dump sits in `src/<directory>` of the repository or the repository root is itself a `src/<name>` directory: such a path used to be read as an EDT form named `Ext`. An affected index is fixed by `index --force`.
+
 ## [1.19.13] - 2026-12-08
 
 ### Fixed
