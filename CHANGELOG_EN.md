@@ -9,7 +9,7 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
-- `get_event_subscriptions` lists a base configuration subscription adopted by an extension: having no event and handler in the extension dump, it was dropped, and a subscription on an extension object was not found by `source`. The row comes with `adopted: true`; the event and handler are taken from the base configuration subscription in the same repository (`inherited_from`), otherwise `null`.
+- `get_event_subscriptions` lists a base configuration subscription adopted by an extension: having no event and handler in the extension dump, it was dropped, and a subscription on an extension object was not found by `source`. The row comes with `adopted: true`; the event and handler are taken from the same-named base configuration subscription in the same repository (`inherited_from`) when it is unambiguous, otherwise `null`.
 - A compilation directive repeated before a method (`&AtClient` twice in a row) is written to the procedure description once instead of `procedure &AtClient &AtClient`.
 - `ref_type` recognises `InformationRegisterRecordManager`, `ConstantValueManager` and tabular section types (`…TabularSection[Row].<Object>.<Section>`) in both language variants; a table alias in query text (`CatalogTabularSection.Ref`) is not a usage.
 - Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 16).
