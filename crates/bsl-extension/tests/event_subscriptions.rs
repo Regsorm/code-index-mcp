@@ -544,7 +544,7 @@ async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
-    write_second_base(&root, "OnWrite", "общиймодуль1.приЗаписиДокумента");
+    write_second_base(&root, "приЗаписи", "общиймодуль1.приЗаписиДокумента");
     let pool = index_repo(&tmp, &root);
     let found = query(
         &pool,
