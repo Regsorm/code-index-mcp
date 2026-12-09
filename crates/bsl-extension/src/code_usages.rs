@@ -682,7 +682,8 @@ fn has_bare_pair(content: &str, pair: &str) -> bool {
 /// пробелы и переводы строки (комментарии `scan_line` уже вырезал), а строка
 /// препроцессора в `code` заменена символом своего вида ([`preprocessor_mark`]):
 /// аргумент может стоять в ветках `#Если … #Иначе … #КонецЕсли`, тогда имя
-/// типа — литерал каждой ветки, если вне веток к нему ничего не приписано.
+/// типа — литерал каждой ветки, если к нему ничего не приписано ни вне веток,
+/// ни в других блоках `#Если` того же аргумента.
 fn type_name_literals(code: &str) -> HashSet<usize> {
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
@@ -732,15 +733,21 @@ fn type_name_literals(code: &str) -> HashSet<usize> {
         j += 1;
         // Первые `typed_args` аргументов, каждый до `,` или `)` своего уровня;
         // `;` раньше закрывающей скобки — вызов не разобран. Строки
-        // препроцессора на этом уровне делят аргумент на части. Между концом
-        // имени и скобкой только пробелы: первый литерал аргументов — следующий
-        // по номеру после `i`.
+        // препроцессора на этом уровне делят аргумент на части; `,` или `)` в
+        // ветке — границы аргументов зависят от условия, вызов не разобран.
+        // Между концом имени и скобкой только пробелы: первый литерал
+        // аргументов — следующий по номеру после `i`.
         let mut ordinal = markers;
         let mut depth = 0usize;
         let mut level = 0usize;
+        // Номера блоков `#Если` и веток внутри вызова: ветки одного блока —
+        // альтернативы, разные блоки могут действовать вместе.
+        let mut block = 0usize;
+        let mut branch = 0usize;
         let mut arg = 1;
         let mut part = ArgPart::default();
         let mut parts: Vec<ArgPart> = Vec::new();
+        let mut found: Vec<usize> = Vec::new();
         // Внутри `#Удаление`: код не действует, литералы только считаются.
         let mut deleted = 0usize;
         while j < n {
@@ -757,6 +764,9 @@ fn type_name_literals(code: &str) -> HashSet<usize> {
             }
             let boundary = depth == 0 && matches!(c, ')' | ',' | ';' | PP_OPEN | PP_MID | PP_CLOSE);
             if boundary {
+                if level > 0 && matches!(c, ',' | ')') {
+                    break;
+                }
                 parts.push(std::mem::replace(
                     &mut part,
                     ArgPart {
@@ -765,21 +775,30 @@ fn type_name_literals(code: &str) -> HashSet<usize> {
                     },
                 ));
                 match c {
-                    PP_OPEN => level += 1,
+                    PP_OPEN => {
+                        level += 1;
+                        if level == 1 {
+                            block += 1;
+                        }
+                        branch += 1;
+                    }
                     PP_CLOSE => level = level.saturating_sub(1),
-                    PP_MID => {}
+                    PP_MID => branch += 1,
                     ',' if arg < typed_args => {
-                        out.extend(argument_type_names(&parts));
+                        found.extend(argument_type_names(&parts));
                         parts.clear();
                         arg += 1;
                     }
                     ';' => break,
                     _ => {
-                        out.extend(argument_type_names(&parts));
+                        found.extend(argument_type_names(&parts));
+                        out.extend(std::mem::take(&mut found));
                         break;
                     }
                 }
                 part.level = level;
+                part.block = block;
+                part.branch = branch;
             } else if c == STRING_MARKER {
                 part.literals.push(ordinal);
                 ordinal += 1;
@@ -799,32 +818,41 @@ fn type_name_literals(code: &str) -> HashSet<usize> {
 }
 
 /// Часть аргумента между строками препроцессора: глубина вложенности `#Если`
-/// внутри аргумента, номера литералов и признак, что в части есть что-то
-/// кроме литералов.
+/// внутри аргумента, номера блока `#Если` и ветки, номера литералов и признак,
+/// что в части есть что-то кроме литералов.
 #[derive(Default)]
 struct ArgPart {
     level: usize,
+    block: usize,
+    branch: usize,
     literals: Vec<usize>,
     other: bool,
 }
 
-/// Литералы аргумента, которые целиком и есть его значение: часть из одного
-/// литерала. Вне веток (`level == 0`) не должно быть ничего, кроме литерала, —
-/// иначе оно приписано к значению каждой ветки (`#КонецЕсли + Суффикс`); литерал
-/// вне веток — значение, только если и в ветках к нему ничего не приписано.
-/// `#Если`, вложенный в ветку внутри аргумента, не разбирается: значения нет.
+/// Литералы аргумента, которые целиком и есть его значение. Условия `#Если` не
+/// вычисляются, поэтому вместе с частью может действовать любая другая часть,
+/// кроме другой ветки того же блока: код вне веток и ветки других блоков.
+/// Литерал — значение, если его часть состоит из одного литерала, а все части,
+/// которые могут действовать вместе с ней, пусты. `#Если`, вложенный в ветку
+/// внутри аргумента, не разбирается: значения нет.
 fn argument_type_names(parts: &[ArgPart]) -> Vec<usize> {
-    if parts
-        .iter()
-        .any(|p| p.level > 1 || (p.level == 0 && p.other))
-    {
+    if parts.iter().any(|p| p.level > 1) {
         return Vec::new();
     }
-    let branch_other = parts.iter().any(|p| p.other);
+    let alternatives = |p: &ArgPart, q: &ArgPart| {
+        p.level == 1 && q.level == 1 && p.block == q.block && p.branch != q.branch
+    };
     parts
         .iter()
-        .filter(|p| p.literals.len() == 1 && !p.other && (p.level > 0 || !branch_other))
-        .map(|p| p.literals[0])
+        .enumerate()
+        .filter(|(i, p)| {
+            p.literals.len() == 1
+                && !p.other
+                && parts.iter().enumerate().all(|(k, q)| {
+                    k == *i || alternatives(p, q) || (q.literals.is_empty() && !q.other)
+                })
+        })
+        .map(|(_, p)| p.literals[0])
         .collect()
 }
 
@@ -2151,6 +2179,106 @@ mod tests {
                 kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
                 "{src}: {:?}",
                 kinds(src)
+            );
+        }
+    }
+
+    /// Сцепление в другом блоке `#Если` того же аргумента приписано к литералу
+    /// так же, как сцепление в его собственной ветке: условия блоков не
+    /// сравниваются. Одиночный литерал в ветке остаётся именем типа.
+    #[test]
+    fn concatenation_in_another_preprocessor_block_is_not_a_type() {
+        let head = "Procedure P()\n\
+                    Suffix = \"NamePart\";\n\
+                    Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n";
+        for body in [
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #If Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             + Suffix\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Граница аргумента в ветке: без `Server` первый аргумент —
+            // литерал со сцеплением.
+            "X = New TypeDescription(\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             , \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             );",
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             );\n\
+             #Else\n\
+             + Suffix);\n\
+             #EndIf",
+            // Вложенный `#If` в ветке литерала: аргумент не разбирается.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #If Client Then\n\
+             #EndIf\n\
+             + Suffix\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Литерал в другом блоке тоже стоит рядом с литералом.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #If Client Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+        ] {
+            let src = format!("{head}{body}\nEndProcedure");
+            assert!(
+                kinds(&src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(&src)
+            );
+        }
+        for body in [
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\" + Suffix\n\
+             #EndIf\n\
+             #If Server Then\n\
+             // no concatenation\n\
+             #EndIf\n\
+             );",
+        ] {
+            let src = format!("{head}{body}\nEndProcedure");
+            assert!(
+                kinds(&src)
+                    .iter()
+                    .any(|(name, _, kind)| name == "Catalog.Owner" && *kind == "ref_type"),
+                "{src}: {:?}",
+                kinds(&src)
             );
         }
     }
