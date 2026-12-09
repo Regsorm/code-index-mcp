@@ -674,8 +674,316 @@ fn has_bare_pair(content: &str, pair: &str) -> bool {
     })
 }
 
-/// Слова после `КАК` / `AS` во всём тексте модуля, в нижнем регистре: имена
-/// псевдонимов таблиц в текстах запросов.
+/// Ключевые слова блоков: каждое отделяет инструкцию до него от инструкции
+/// после. Перед `КонецПроцедуры`, `Иначе`, `КонецЕсли` и т. п. `;` можно не
+/// ставить, а условие `Если … Тогда` и заголовок цикла сами не кончаются на `;`.
+const BLOCK_WORDS: &[&str] = &[
+    "процедура",
+    "функция",
+    "конецпроцедуры",
+    "конецфункции",
+    "если",
+    "тогда",
+    "иначеесли",
+    "иначе",
+    "конецесли",
+    "для",
+    "пока",
+    "цикл",
+    "конеццикла",
+    "попытка",
+    "исключение",
+    "конецпопытки",
+    "procedure",
+    "function",
+    "endprocedure",
+    "endfunction",
+    "if",
+    "then",
+    "elsif",
+    "else",
+    "endif",
+    "for",
+    "while",
+    "do",
+    "enddo",
+    "try",
+    "except",
+    "endtry",
+];
+
+/// Разбор модуля на инструкции по строкам: номер текущей инструкции и то, что
+/// переходит со строки на строку (заголовок метода, точка перед словом).
+struct StatementCursor {
+    stmt: usize,
+    /// Последний выданный номер инструкции.
+    last: usize,
+    /// В текущей инструкции уже есть код: `#Если` посреди неё продолжает её
+    /// в каждой ветке.
+    open: bool,
+    /// Последний значащий символ кода: слово после точки — имя свойства.
+    prev: char,
+    /// Глубина скобок заголовка процедуры или функции, пока он не закрыт.
+    header_depth: Option<usize>,
+    /// Внутри `#Удаление` … `#КонецУдаления`: удалённые строки границей не служат.
+    in_delete: bool,
+    /// Открытые `#Если`. Ветки взаимоисключающие: каждая продолжает начатую
+    /// до `#Если` инструкцию, а инструкции, не законченные в ветках, после
+    /// `#КонецЕсли` продолжаются как одна.
+    branches: Vec<Branch>,
+    /// Пары номеров одной инструкции, разошедшейся по веткам `#Если`.
+    merges: Vec<(usize, usize)>,
+}
+
+/// Состояние одного `#Если` для [`StatementCursor`].
+struct Branch {
+    /// Инструкция и её признак `open` перед `#Если`.
+    start: usize,
+    start_open: bool,
+    /// Инструкции, не законченные к концу пройденных веток.
+    open_ends: Vec<usize>,
+    /// Была ветка `#Иначе`; без неё есть и пустая ветка, где инструкция
+    /// продолжается без изменений.
+    has_else: bool,
+}
+
+impl StatementCursor {
+    fn new() -> Self {
+        Self {
+            stmt: 0,
+            last: 0,
+            open: false,
+            prev: ' ',
+            header_depth: None,
+            in_delete: false,
+            branches: Vec::new(),
+            merges: Vec::new(),
+        }
+    }
+
+    /// Граница: дальше начинается новая инструкция.
+    fn boundary(&mut self) {
+        self.last += 1;
+        self.stmt = self.last;
+        self.open = false;
+    }
+
+    /// Конец ветки `#Если`: запомнить инструкцию, если она не закончена.
+    fn close_branch(&mut self) {
+        let (stmt, open) = (self.stmt, self.open);
+        if let Some(branch) = self.branches.last_mut() {
+            if open {
+                branch.open_ends.push(stmt);
+            }
+        }
+    }
+
+    fn end_word(&mut self, word: &mut String, after_dot: bool) {
+        if word.is_empty() {
+            return;
+        }
+        let low = word.to_lowercase();
+        // `Объект.Если` — имя свойства, а не ключевое слово.
+        if !after_dot && BLOCK_WORDS.contains(&low.as_str()) {
+            self.boundary();
+            if matches!(
+                low.as_str(),
+                "процедура" | "функция" | "procedure" | "function"
+            ) {
+                self.header_depth = Some(0);
+            }
+        } else if after_dot || !matches!(low.as_str(), "экспорт" | "export") {
+            // `Экспорт` стоит только после заголовка метода и в `Перем … ;`:
+            // инструкцию оно не начинает.
+            self.open = true;
+        }
+        word.clear();
+    }
+
+    /// Номер инструкции для каждого строкового литерала строки `code` от
+    /// [`scan_line`]. Инструкция кончается на `;` вне строк и на ключевом слове
+    /// блока ([`BLOCK_WORDS`]); заголовок процедуры или функции (со значениями
+    /// параметров по умолчанию) — на закрывающей скобке списка параметров.
+    /// Строки препроцессора (`#Если`, `#Вставка`) и строки, удалённые в
+    /// `#Удаление` … `#КонецУдаления`, границей не служат: они бывают внутри
+    /// выражения.
+    fn literal_statements(&mut self, code: &str) -> Vec<usize> {
+        let directive = code.trim_start().strip_prefix('#').map(|rest| {
+            rest.trim_start()
+                .split(|c: char| !is_word(c))
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+        });
+        let preprocessor = directive.is_some() || self.in_delete;
+        match directive.as_deref() {
+            Some("удаление" | "delete") => self.in_delete = true,
+            Some("конецудаления" | "enddelete") => self.in_delete = false,
+            // Удалённые директивы, как и удалённый код, ничего не меняют.
+            _ if self.in_delete => {}
+            Some("если" | "if") => self.branches.push(Branch {
+                start: self.stmt,
+                start_open: self.open,
+                open_ends: Vec::new(),
+                has_else: false,
+            }),
+            Some("иначеесли" | "elsif" | "иначе" | "else") => {
+                self.close_branch();
+                if let Some(branch) = self.branches.last_mut() {
+                    if matches!(directive.as_deref(), Some("иначе" | "else")) {
+                        branch.has_else = true;
+                    }
+                    if branch.start_open {
+                        self.stmt = branch.start;
+                        self.open = true;
+                    } else {
+                        self.boundary();
+                    }
+                }
+            }
+            Some("конецесли" | "endif") => {
+                self.close_branch();
+                if let Some(mut branch) = self.branches.pop() {
+                    if !branch.has_else && branch.start_open {
+                        branch.open_ends.push(branch.start);
+                    }
+                    match branch.open_ends.split_first() {
+                        Some((&first, rest)) => {
+                            self.merges.extend(rest.iter().map(|&id| (first, id)));
+                            self.stmt = first;
+                            self.open = true;
+                        }
+                        None => self.boundary(),
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut ids = Vec::new();
+        let mut word = String::new();
+        let mut after_dot = false;
+        // Метка `~Имя:` инструкцию не начинает.
+        let mut label = false;
+        for c in code.chars() {
+            if !preprocessor && c == '~' {
+                label = true;
+                continue;
+            }
+            if label && is_word(c) {
+                continue;
+            }
+            if label && !c.is_whitespace() {
+                label = false;
+                if c == ':' {
+                    continue;
+                }
+            }
+            if preprocessor {
+                if c == STRING_MARKER {
+                    ids.push(self.stmt);
+                }
+                continue;
+            }
+            // Символ сам закончил инструкцию: `;` или скобка конца заголовка.
+            let mut ends = false;
+            if is_word(c) {
+                if word.is_empty() {
+                    after_dot = self.prev == '.';
+                }
+                word.push(c);
+            } else {
+                self.end_word(&mut word, after_dot);
+                match c {
+                    STRING_MARKER => ids.push(self.stmt),
+                    ';' => {
+                        self.boundary();
+                        ends = true;
+                    }
+                    '(' => {
+                        if let Some(depth) = self.header_depth.as_mut() {
+                            *depth += 1;
+                        }
+                    }
+                    ')' => {
+                        if let Some(depth) = self.header_depth.as_mut() {
+                            *depth = depth.saturating_sub(1);
+                            if *depth == 0 {
+                                self.header_depth = None;
+                                self.boundary();
+                                ends = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !c.is_whitespace() {
+                self.prev = c;
+                if !ends && !is_word(c) {
+                    self.open = true;
+                }
+            }
+        }
+        self.end_word(&mut word, after_dot);
+        ids
+    }
+}
+
+/// Псевдонимы таблиц, объявленные в тексте запроса каждой инструкции модуля:
+/// текст запроса — литералы одной инструкции, в том числе строки многострочного
+/// литерала и части сцепления через `+`. Комментарии вне литералов и литералы
+/// других инструкций псевдоним не объявляют.
+fn statement_aliases(module_text: &str) -> Vec<HashSet<String>> {
+    let mut texts: Vec<String> = vec![String::new()];
+    let mut in_string = false;
+    let mut cursor = StatementCursor::new();
+    for raw in module_text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let (code, strings, carry) = scan_line(raw, in_string);
+        in_string = carry;
+        for (content, id) in strings.iter().zip(cursor.literal_statements(&code)) {
+            if texts.len() <= id {
+                texts.resize_with(id + 1, String::new);
+            }
+            texts[id].push_str(content);
+            texts[id].push('\n');
+        }
+    }
+    if cursor.merges.is_empty() {
+        return texts.iter().map(|text| declared_aliases(text)).collect();
+    }
+    // Инструкция, разошедшаяся по веткам `#Если`: текст запроса — литералы всех
+    // её частей.
+    texts.resize_with(texts.len().max(cursor.last + 1), String::new);
+    let mut root: Vec<usize> = (0..texts.len()).collect();
+    fn find(root: &mut [usize], mut id: usize) -> usize {
+        while root[id] != id {
+            root[id] = root[root[id]];
+            id = root[id];
+        }
+        id
+    }
+    for &(a, b) in &cursor.merges {
+        let (a, b) = (find(&mut root, a), find(&mut root, b));
+        if a != b {
+            root[b] = a;
+        }
+    }
+    for id in 0..texts.len() {
+        let r = find(&mut root, id);
+        if r != id {
+            let text = std::mem::take(&mut texts[id]);
+            texts[r].push_str(&text);
+        }
+    }
+    let sets: Vec<HashSet<String>> = texts.iter().map(|text| declared_aliases(text)).collect();
+    (0..sets.len())
+        .map(|id| sets[find(&mut root, id)].clone())
+        .collect()
+}
+
+/// Слова после `КАК` / `AS` в тексте запроса, в нижнем регистре: имена
+/// псевдонимов таблиц.
 fn declared_aliases(text: &str) -> HashSet<String> {
     let lower = text.to_lowercase();
     let words: Vec<&str> = lower
@@ -1224,13 +1532,15 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
     let mut in_string = false;
     let module_text = content;
-    let mut aliases: Option<HashSet<String>> = None;
+    let mut aliases: Option<Vec<HashSet<String>>> = None;
+    let mut cursor = StatementCursor::new();
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         let (code, strings, carry) = scan_line(raw, in_string);
         in_string = carry;
+        let literal_stmts = cursor.literal_statements(&code);
 
         // manager — только в реальном коде (строки/комментарии вырезаны).
         if code.contains('.') {
@@ -1242,7 +1552,7 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         }
 
         // ref_type / query — только внутри строковых литералов.
-        for content in &strings {
+        for (k, content) in strings.iter().enumerate() {
             if !content.contains('.') {
                 continue;
             }
@@ -1254,12 +1564,15 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                 // псевдоним таблицы в тексте запроса, и тогда в том же литерале
                 // `…ТабличнаяЧасть.Значение.ПланСчетов` — его поле, а не тип.
                 // Так же читается имя, объявленное псевдонимом (`КАК …` / `AS …`)
-                // где-либо в модуле: строки запроса бывают в разных литералах.
+                // в тексте того же запроса: в литералах той же инструкции.
                 if is_tabular_section_type(&low)
                     && (has_bare_pair(content, &format!("{g1}.{g2}"))
-                        || aliases
-                            .get_or_insert_with(|| declared_aliases(module_text))
-                            .contains(&low))
+                        || literal_stmts.get(k).is_some_and(|&id| {
+                            aliases
+                                .get_or_insert_with(|| statement_aliases(module_text))
+                                .get(id)
+                                .is_some_and(|declared| declared.contains(&low))
+                        }))
                 {
                     continue;
                 }
@@ -1722,6 +2035,159 @@ mod tests {
             kinds("T = Type(\"CatalogTabularSection.Products.Barcodes\");"),
             vec![("Catalog.Products".to_string(), None, "ref_type")]
         );
+        assert!(
+            kinds(
+                "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+                   + \"FROM Catalog.Products AS CatalogTabularSection\";"
+            )
+            .iter()
+            .all(|(_, _, kind)| *kind != "ref_type"),
+            "псевдоним объявлен в другой части сцепления того же запроса"
+        );
+        // Тот же запрос: тело на строке заголовка метода, перенос после точки,
+        // препроцессор и маркеры правки внутри сцепления.
+        for src in [
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #Delete\n\
+             + \" WHERE 1 = 1\";\n\
+             #EndDelete\n\
+             #Insert\n\
+             + \" WHERE CatalogTabularSection.Owner.Description = 1\";\n\
+             #EndInsert",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \" + Async + \
+             \" FROM Catalog.Products AS CatalogTabularSection\";",
+            "X = 1;\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 \"\n\
+             #Delete\n\
+             #Else\n\
+             Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #EndDelete\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #If Server Then\n\
+             \t+ \"FROM Catalog.Products AS X\";\n\
+             Q = \"SELECT 1 \"\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #If Server Then\n\
+             \t+ \" WHERE 1 = 1\";\n\
+             #Else\n\
+             \t+ \" WHERE CatalogTabularSection.Owner.Description = &Name\";\n\
+             #EndIf",
+            "#If Server Then\n\
+             X = 1;\n\
+             Q = \"SELECT 1 \"\n\
+             #Else\n\
+             Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Procedure P() Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";\n\
+             EndProcedure",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \" + Parts.\n\
+             \tIf + \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #If Server Then\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #EndIf\n\
+             \t;",
+            "Т = \"ВЫБРАТЬ ДокументТабличнаяЧасть.Ссылка.Дата \"\n\
+             #Вставка\n\
+             \t+ \"ИЗ Документ.Заказ.Товары КАК ДокументТабличнаяЧасть\"\n\
+             #КонецВставки\n\
+             \t;",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+    }
+
+    /// Псевдоним действует только в тексте своего запроса: настоящий тип в
+    /// отдельном литерале модуля остаётся ссылкой, даже если то же имя стоит
+    /// после `AS` в комментарии или в другом запросе.
+    #[test]
+    fn query_alias_does_not_hide_type_in_another_literal() {
+        let ty = vec![("Catalog.Products".to_string(), None, "ref_type")];
+        for src in [
+            "// The old query introduced it as CatalogTabularSection.\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+            // Последняя инструкция процедуры и инструкция в ветке `Иначе` - без `;`.
+            "Procedure A()\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             EndProcedure\n\
+             &AtServer\n\
+             Procedure B()\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndProcedure",
+            "If F Then\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             Else\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndIf;",
+            "If Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\" Then\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndIf;",
+            "If F Then Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\" \
+             Else T = Type(\"CatalogTabularSection.Products.Barcodes\") EndIf;",
+            "For Each R In Find(\"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Do\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndDo;",
+            "Function A(Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Export\n\
+             \tReturn Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             EndFunction",
+            "Function F(\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Export\n\
+             \tReturn Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             EndFunction",
+            "#If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             // Client: no query\n\
+             #EndIf\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "X = 1;\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf",
+            "X = 1;\n\
+             ~M:\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf",
+            "Procedure P() Export\n\
+             #If Server Then\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf\n\
+             EndProcedure",
+            "Процедура А()\n\
+             \tЗ = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК CatalogTabularSection\"\n\
+             КонецПроцедуры\n\
+             Процедура Б()\n\
+             \tТ = Тип(\"CatalogTabularSection.Products.Barcodes\")\n\
+             КонецПроцедуры",
+        ] {
+            let refs: Vec<_> = kinds(src)
+                .into_iter()
+                .filter(|(_, _, kind)| *kind == "ref_type")
+                .collect();
+            assert_eq!(refs, ty, "{src}");
+        }
     }
 
     /// Английские суффиксы `RecordManager`, `ValueManager`, `TabularSection[Row]`
