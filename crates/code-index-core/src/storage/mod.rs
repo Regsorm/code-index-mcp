@@ -284,14 +284,69 @@ fn frame_decoded_len(blob: &[u8], limit: usize) -> usize {
     }
 }
 
-/// Строка выборки grep до распаковки: путь, сжатое содержимое, признак oversize.
-type PrefetchRow = (String, Option<Vec<u8>>, bool);
+/// Строка выборки grep до распаковки.
+struct PrefetchRow {
+    path: String,
+    blob: Option<Vec<u8>>,
+    oversize: bool,
+    errors: RowFieldErrors,
+}
+
+/// Ошибки чтения полей строки. Строка читается заранее, а ошибка поднимается
+/// там же, где её поднимал последовательный проход: если бюджет кончился раньше,
+/// до этой строки он не доходил и ошибки не было.
+#[derive(Default)]
+struct RowFieldErrors {
+    /// Путь: сразу после проверок числа файлов и совпадений.
+    path: Option<anyhow::Error>,
+    /// Содержимое: после записи пути в `dependent_files`.
+    blob: Option<anyhow::Error>,
+    /// Признак oversize: после проверок сжатых и распакованных байт.
+    oversize: Option<anyhow::Error>,
+}
+
+impl RowFieldErrors {
+    fn any(&self) -> bool {
+        self.path.is_some() || self.blob.is_some() || self.oversize.is_some()
+    }
+}
+
+impl PrefetchRow {
+    fn read(row: &rusqlite::Row<'_>) -> Self {
+        let mut errors = RowFieldErrors::default();
+        let path = row.get::<_, String>(0).unwrap_or_else(|e| {
+            errors.path = Some(e.into());
+            String::new()
+        });
+        let blob = (|| -> Result<Option<Vec<u8>>> {
+            Ok(row.get_ref(1)?.as_blob_or_null()?.map(<[u8]>::to_vec))
+        })()
+        .unwrap_or_else(|e| {
+            errors.blob = Some(e);
+            None
+        });
+        let oversize = row.get::<_, i64>(2).map_or_else(
+            |e| {
+                errors.oversize = Some(e.into());
+                false
+            },
+            |v| v != 0,
+        );
+        Self {
+            path,
+            blob,
+            oversize,
+            errors,
+        }
+    }
+}
 
 /// Файл выборки grep, распакованный и проверенный regex заранее, до учёта бюджета.
 struct PrefetchedFile {
     path: String,
     compressed: usize,
     body: PrefetchedBody,
+    errors: RowFieldErrors,
 }
 
 enum PrefetchedBody {
@@ -411,15 +466,17 @@ fn decode_sized_frame(
 }
 
 impl PrefetchedFile {
-    fn decode(
-        path: String,
-        blob: Option<Vec<u8>>,
-        oversize: bool,
-        max_decoded: usize,
-        compiled: &regex::Regex,
-    ) -> Self {
+    fn decode(row: PrefetchRow, max_decoded: usize, compiled: &regex::Regex) -> Self {
         use std::io::Read;
+        let PrefetchRow {
+            path,
+            blob,
+            oversize,
+            errors,
+        } = row;
         let compressed = blob.as_ref().map_or(0, Vec::len);
+        // До содержимого строки с ошибкой чтения учёт не дойдёт.
+        let blob = blob.filter(|_| !errors.any());
         if let Some(body) = blob
             .as_deref()
             .filter(|_| !oversize)
@@ -429,6 +486,7 @@ impl PrefetchedFile {
                 path,
                 compressed,
                 body,
+                errors,
             };
         }
         let body = match blob {
@@ -463,6 +521,7 @@ impl PrefetchedFile {
             path,
             compressed,
             body,
+            errors,
         }
     }
 }
@@ -1482,9 +1541,9 @@ impl Storage {
         // поток распаковка всей выгрузки занимала большую часть времени
         // полного прохода. Учёт бюджета ниже повторяет последовательный проход
         // строка за строкой, поэтому выдача, причина остановки и расход те же.
-        // Ошибка чтения строки хранится в очереди и возвращается, только когда
-        // до этой строки доходит учёт: до строк после точки остановки
-        // последовательный проход не доходил вовсе.
+        // Ошибка перехода к строке хранится в очереди, ошибки чтения полей - в
+        // самой строке, и каждая возвращается на том шаге учёта, где её поднимал
+        // последовательный проход: до строк после точки остановки он не доходил.
         let mut prefetched: std::collections::VecDeque<Result<PrefetchedFile>> =
             std::collections::VecDeque::new();
         let mut rows_done = false;
@@ -1515,25 +1574,19 @@ impl Storage {
                             break;
                         }
                     };
-                    let item = (|| -> Result<PrefetchRow> {
-                        let path: String = row.get(0)?;
-                        let blob = row.get_ref(1)?.as_blob_or_null()?.map(<[u8]>::to_vec);
-                        Ok((path, blob, row.get::<_, i64>(2)? != 0))
-                    })();
-                    if let Ok((_, Some(blob), oversize)) = &item {
+                    let item = PrefetchRow::read(row);
+                    if let Some(blob) = &item.blob {
                         raw_bytes += blob.len();
-                        if !oversize {
+                        if !item.oversize {
                             raw_decoded += frame_decoded_len(blob, max_decoded);
                         }
                     }
-                    raw.push(item);
+                    raw.push(Ok(item));
                 }
                 prefetched.extend(
                     raw.into_par_iter()
                         .map(|item| {
-                            item.map(|(path, blob, oversize)| {
-                                PrefetchedFile::decode(path, blob, oversize, max_decoded, &compiled)
-                            })
+                            item.map(|row| PrefetchedFile::decode(row, max_decoded, &compiled))
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -1553,7 +1606,7 @@ impl Storage {
                         pending_stop = Some(SearchStop::Cancelled);
                         break;
                     }
-                    let Some(file) = next_file(&mut prefetched)? else {
+                    let Some(mut file) = next_file(&mut prefetched)? else {
                         exhausted = true;
                         break;
                     };
@@ -1565,7 +1618,13 @@ impl Storage {
                         pending_stop = Some(SearchStop::Matches);
                         break;
                     }
+                    if let Some(e) = file.errors.path.take() {
+                        return Err(e);
+                    }
                     usage.dependent_files.push(file.path.clone());
+                    if let Some(e) = file.errors.blob.take() {
+                        return Err(e);
+                    }
                     if file.compressed
                         > budget
                             .max_compressed_bytes
@@ -1583,6 +1642,9 @@ impl Storage {
                     }
                     usage.files += 1;
                     usage.compressed_bytes += file.compressed;
+                    if let Some(e) = file.errors.oversize.take() {
+                        return Err(e);
+                    }
                     let (decoded_len, content, has_match, failed_blob) = match file.body {
                         PrefetchedBody::Oversize => {
                             usage.oversize += 1;
@@ -8375,6 +8437,129 @@ mod tests {
         );
         assert_eq!(usage.dependent_files, vec!["/a.py".to_string()]);
         assert_eq!(usage.stopped, Some(SearchStop::UncompressedBytes));
+    }
+
+    /// Строка, поле которой не читается, даёт ошибку, только если учёт до неё
+    /// доходит: после точки остановки её как будто нет, как при чтении по одному.
+    #[test]
+    fn test_grep_code_unreadable_row_after_budget_stop() {
+        use search_support::{SearchBudget, SearchStop};
+        let storage = Storage::open_in_memory().unwrap();
+        for path in ["/a.py", "/b.py"] {
+            let id = storage
+                .upsert_file(&make_file_full(path, "python", 1))
+                .unwrap();
+            storage
+                .upsert_file_content(id, "needle = 1\n", 4096)
+                .unwrap();
+        }
+        let grep = |budget: SearchBudget| {
+            storage.grep_code_filtered_budgeted("needle", None, None, 10, 0, 1 << 20, budget)
+        };
+        let files = |n: usize| SearchBudget::new(n, usize::MAX, usize::MAX, usize::MAX);
+        let a_compressed = grep(files(1)).unwrap().3.compressed_bytes;
+        let corrupt = |sql: &str| {
+            storage
+                .conn()
+                .execute(
+                    &format!(
+                        "UPDATE file_contents SET {sql} WHERE file_id = \
+                         (SELECT id FROM files WHERE path = '/b.py')"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+
+        // Последний допустимый файл и конец выборки: проход завершён, не остановлен.
+        let (found, _, _, usage) = grep(files(2)).unwrap();
+        assert_eq!((found.len(), usage.files, usage.stopped), (2, 2, None));
+
+        corrupt("content_blob = 'not a blob'");
+        let (found, _, _, usage) = grep(files(1)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/a.py");
+        assert_eq!((usage.files, usage.stopped), (1, Some(SearchStop::Files)));
+        assert_eq!(usage.dependent_files, vec!["/a.py".to_string()]);
+        let err = grep(files(2)).unwrap_err().to_string();
+        assert!(
+            err.contains("Invalid type"),
+            "до строки дошли - ошибка: {err}"
+        );
+
+        // Признак oversize читается после проверки сжатых байт.
+        corrupt("content_blob = X'00010203', oversize = 'x'");
+        let (_, _, _, usage) = grep(SearchBudget::new(
+            usize::MAX,
+            a_compressed + 3,
+            usize::MAX,
+            usize::MAX,
+        ))
+        .unwrap();
+        assert_eq!(usage.stopped, Some(SearchStop::CompressedBytes));
+        assert!(grep(SearchBudget::UNLIMITED).is_err());
+        // ...и после проверки остатка распакованных байт.
+        let (_, _, _, usage) =
+            grep(SearchBudget::new(usize::MAX, usize::MAX, 0, usize::MAX)).unwrap();
+        assert_eq!(usage.stopped, Some(SearchStop::UncompressedBytes));
+    }
+
+    /// При ошибке чтения содержимого путь строки уже в `dependent_files`, при
+    /// ошибке чтения пути - ещё нет: по этому списку сбрасывается кеш ответов.
+    #[tokio::test]
+    async fn test_grep_code_unreadable_row_dependent_files() {
+        use search_support::{search_scope, SearchBudget};
+        let storage = Storage::open_in_memory().unwrap();
+        for path in ["/a.py", "/b.py"] {
+            let id = storage
+                .upsert_file(&make_file_full(path, "python", 1))
+                .unwrap();
+            storage
+                .upsert_file_content(id, "needle = 1\n", 4096)
+                .unwrap();
+        }
+        let scan = || async {
+            search_scope(
+                SearchBudget::UNLIMITED,
+                std::time::Duration::from_secs(60),
+                10,
+                async {
+                    storage.grep_code_filtered_budgeted(
+                        "needle",
+                        None,
+                        None,
+                        10,
+                        0,
+                        1 << 20,
+                        SearchBudget::UNLIMITED,
+                    )
+                },
+            )
+            .await
+        };
+        storage
+            .conn()
+            .execute(
+                "UPDATE file_contents SET content_blob = 'not a blob' WHERE file_id = \
+                 (SELECT id FROM files WHERE path = '/b.py')",
+                [],
+            )
+            .unwrap();
+        let (result, usage) = scan().await;
+        assert!(result.is_err());
+        assert_eq!(usage.files, 1);
+        assert_eq!(usage.dependent_files, vec!["/a.py", "/b.py"]);
+
+        storage
+            .conn()
+            .execute(
+                "UPDATE files SET path = X'2F622E7079' WHERE path = '/b.py'",
+                [],
+            )
+            .unwrap();
+        let (result, usage) = scan().await;
+        assert!(result.is_err());
+        assert_eq!(usage.dependent_files, vec!["/a.py"]);
     }
 
     /// M-10 для grep_code: то же на содержимом code-файла.
