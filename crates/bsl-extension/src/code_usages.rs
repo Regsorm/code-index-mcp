@@ -674,17 +674,27 @@ fn has_bare_pair(content: &str, pair: &str) -> bool {
     })
 }
 
-/// Номера литералов строки `code` от [`scan_line`], которые стоят аргументом
+/// Номера литералов модуля (по порядку маркеров в `code` — строках от
+/// [`scan_line`], соединённых переводом строки), которые стоят аргументом
 /// `Тип(…)` / `Type(…)` или первым аргументом `ОписаниеТипов(…)` /
 /// `TypeDescription(…)`: такой литерал — имя типа, а не текст запроса, и
-/// псевдоним из запроса его не скрывает.
-fn type_name_literals(code: &str) -> Vec<usize> {
+/// псевдоним из запроса его не скрывает. Между частями вызова допустимы любые
+/// пробелы и переводы строки (комментарии `scan_line` уже вырезал), а строка
+/// препроцессора в `code` заменена символом своего вида ([`preprocessor_mark`]):
+/// аргумент может стоять в ветках `#Если … #Иначе … #КонецЕсли`, тогда имя
+/// типа — литерал каждой ветки, если вне веток к нему ничего не приписано.
+fn type_name_literals(code: &str) -> HashSet<usize> {
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
+    // Маркеров левее `i`: номер литерала, на маркере которого стоит `i`.
+    let mut markers = 0usize;
     let mut i = 0usize;
     while i < n {
         if !is_word(chars[i]) {
+            if chars[i] == STRING_MARKER {
+                markers += 1;
+            }
             i += 1;
             continue;
         }
@@ -692,43 +702,168 @@ fn type_name_literals(code: &str) -> Vec<usize> {
         while i < n && is_word(chars[i]) {
             i += 1;
         }
-        // `Объект.Тип(…)` — метод объекта, а не тип.
-        if start > 0 && chars[start - 1] == '.' {
+        // `Объект.Тип(…)`, `Объект . Тип(…)`, `Объект.` с `Тип(…)` на следующей
+        // строке — метод объекта, а не тип. Строку препроцессора поиск точки не
+        // пересекает: `Объект.` в `#Удаление` или в другой ветке `#Если` к
+        // действующему вызову не относится.
+        if chars[..start]
+            .iter()
+            .rev()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(|c| *c == '.')
+        {
             continue;
         }
         let ident: String = chars[start..i].iter().collect();
-        if !matches!(
-            ident.to_lowercase().as_str(),
-            "тип" | "type" | "описаниетипов" | "typedescription"
-        ) {
-            continue;
-        }
+        // Сколько первых аргументов могут быть строкой типов: у `ОписаниеТипов`
+        // — типы, либо исходное описание, добавляемые и вычитаемые типы.
+        let typed_args = match ident.to_lowercase().as_str() {
+            "тип" | "type" => 1,
+            "описаниетипов" | "typedescription" => 3,
+            _ => continue,
+        };
         let mut j = i;
-        while j < n && is_space(chars[j]) {
+        while j < n && is_gap(chars[j]) {
             j += 1;
         }
         if j >= n || chars[j] != '(' {
             continue;
         }
         j += 1;
-        while j < n && is_space(chars[j]) {
+        // Первые `typed_args` аргументов, каждый до `,` или `)` своего уровня;
+        // `;` раньше закрывающей скобки — вызов не разобран. Строки
+        // препроцессора на этом уровне делят аргумент на части. Между концом
+        // имени и скобкой только пробелы: первый литерал аргументов — следующий
+        // по номеру после `i`.
+        let mut ordinal = markers;
+        let mut depth = 0usize;
+        let mut level = 0usize;
+        let mut arg = 1;
+        let mut part = ArgPart::default();
+        let mut parts: Vec<ArgPart> = Vec::new();
+        // Внутри `#Удаление`: код не действует, литералы только считаются.
+        let mut deleted = 0usize;
+        while j < n {
+            let c = chars[j];
+            if c == PP_DELETE || c == PP_END_DELETE || deleted > 0 {
+                match c {
+                    PP_DELETE => deleted += 1,
+                    PP_END_DELETE => deleted = deleted.saturating_sub(1),
+                    STRING_MARKER => ordinal += 1,
+                    _ => {}
+                }
+                j += 1;
+                continue;
+            }
+            let boundary = depth == 0 && matches!(c, ')' | ',' | ';' | PP_OPEN | PP_MID | PP_CLOSE);
+            if boundary {
+                parts.push(std::mem::replace(
+                    &mut part,
+                    ArgPart {
+                        level,
+                        ..ArgPart::default()
+                    },
+                ));
+                match c {
+                    PP_OPEN => level += 1,
+                    PP_CLOSE => level = level.saturating_sub(1),
+                    PP_MID => {}
+                    ',' if arg < typed_args => {
+                        out.extend(argument_type_names(&parts));
+                        parts.clear();
+                        arg += 1;
+                    }
+                    ';' => break,
+                    _ => {
+                        out.extend(argument_type_names(&parts));
+                        break;
+                    }
+                }
+                part.level = level;
+            } else if c == STRING_MARKER {
+                part.literals.push(ordinal);
+                ordinal += 1;
+            } else if c == '(' {
+                depth += 1;
+                part.other = true;
+            } else if c == ')' {
+                depth -= 1;
+                part.other = true;
+            } else if !is_gap(c) {
+                part.other = true;
+            }
             j += 1;
-        }
-        if j >= n || chars[j] != STRING_MARKER {
-            continue;
-        }
-        // Номер маркера = индекс литерала в `strings` этой строки.
-        let ordinal = chars[..j].iter().filter(|c| **c == STRING_MARKER).count();
-        j += 1;
-        // Литерал целиком — аргумент, а не часть сцепления.
-        while j < n && is_space(chars[j]) {
-            j += 1;
-        }
-        if j < n && (chars[j] == ')' || chars[j] == ',') {
-            out.push(ordinal);
         }
     }
     out
+}
+
+/// Часть аргумента между строками препроцессора: глубина вложенности `#Если`
+/// внутри аргумента, номера литералов и признак, что в части есть что-то
+/// кроме литералов.
+#[derive(Default)]
+struct ArgPart {
+    level: usize,
+    literals: Vec<usize>,
+    other: bool,
+}
+
+/// Литералы аргумента, которые целиком и есть его значение: часть из одного
+/// литерала. Вне веток (`level == 0`) не должно быть ничего, кроме литерала, —
+/// иначе оно приписано к значению каждой ветки (`#КонецЕсли + Суффикс`); литерал
+/// вне веток — значение, только если и в ветках к нему ничего не приписано.
+/// `#Если`, вложенный в ветку внутри аргумента, не разбирается: значения нет.
+fn argument_type_names(parts: &[ArgPart]) -> Vec<usize> {
+    if parts
+        .iter()
+        .any(|p| p.level > 1 || (p.level == 0 && p.other))
+    {
+        return Vec::new();
+    }
+    let branch_other = parts.iter().any(|p| p.other);
+    parts
+        .iter()
+        .filter(|p| p.literals.len() == 1 && !p.other && (p.level > 0 || !branch_other))
+        .map(|p| p.literals[0])
+        .collect()
+}
+
+/// Строки препроцессора в коде модуля, который собирает
+/// [`extract_code_usages`] для [`type_name_literals`]: `#Если`, следующая
+/// ветка (`#ИначеЕсли`, `#Иначе`), `#КонецЕсли`, начало и конец `#Удаление`.
+/// Ветки `#Если` — альтернативы; код `#Вставка` действует наравне с соседним,
+/// поэтому его строки ничего не делят.
+const PP_OPEN: char = '\u{1}';
+const PP_MID: char = '\u{2}';
+const PP_CLOSE: char = '\u{3}';
+const PP_DELETE: char = '\u{4}';
+const PP_END_DELETE: char = '\u{5}';
+
+/// Символ вида для строки препроцессора `line` (код строки начинается с `#`);
+/// `None` — строка не делит выражение (`#Вставка`, `#Область` и их концы).
+fn preprocessor_mark(line: &str) -> Option<char> {
+    let word: String = line
+        .trim_start()
+        .trim_start_matches('#')
+        .trim_start()
+        .chars()
+        .take_while(|c| is_word(*c))
+        .collect::<String>()
+        .to_lowercase();
+    match word.as_str() {
+        "если" | "if" => Some(PP_OPEN),
+        "иначеесли" | "elsif" | "иначе" | "else" => Some(PP_MID),
+        "конецесли" | "endif" => Some(PP_CLOSE),
+        "удаление" | "delete" => Some(PP_DELETE),
+        "конецудаления" | "enddelete" => Some(PP_END_DELETE),
+        _ => None,
+    }
+}
+
+/// Разделитель частей вызова в коде модуля: пробел, перевод строки, строка
+/// препроцессора.
+fn is_gap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, PP_OPEN | PP_MID | PP_CLOSE | PP_DELETE | PP_END_DELETE)
 }
 
 /// Слова после `КАК` / `AS` в тексте запроса, в нижнем регистре: имена
@@ -1284,9 +1419,14 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     // в нём (комментарии и код вне литералов не в счёт), а текст запроса,
     // собранный сцеплением или несколькими присваиваниями, читается целиком.
     let mut literal_text = String::new();
+    // Код модуля без литералов и комментариев, строки через перевод строки:
+    // вызов конструктора типа может быть перенесён на несколько строк.
+    let mut module_code = String::new();
+    // Литералов на предыдущих строках: номер литерала в модуле.
+    let mut literals_before = 0usize;
     // Строки `out` с полем через точку, имя которого может оказаться псевдонимом,
-    // объявленным ниже по модулю: решаются после прохода.
-    let mut pending: Vec<(usize, String)> = Vec::new();
+    // объявленным ниже по модулю, и номер литерала: решаются после прохода.
+    let mut pending: Vec<(usize, String, usize)> = Vec::new();
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -1303,8 +1443,15 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
             }
         }
 
+        if code.trim_start().starts_with('#') && !code.contains(STRING_MARKER) {
+            module_code.extend(preprocessor_mark(&code));
+        } else {
+            module_code.push_str(&code);
+        }
+        module_code.push('\n');
         // ref_type / query — только внутри строковых литералов.
-        let mut type_names: Option<Vec<usize>> = None;
+        let literal_base = literals_before;
+        literals_before += strings.len();
         for (k, content) in strings.iter().enumerate() {
             literal_text.push_str(content);
             literal_text.push('\n');
@@ -1325,13 +1472,9 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                 if tabular && has_bare_pair(content, &format!("{g1}.{g2}")) {
                     continue;
                 }
-                let pend = tabular
-                    && !type_names
-                        .get_or_insert_with(|| type_name_literals(&code))
-                        .contains(&k);
                 if let Some(&canon) = ru_reftype_map().get(&low) {
-                    if pend {
-                        pending.push((out.len(), low.clone()));
+                    if tabular {
+                        pending.push((out.len(), low.clone(), literal_base + k));
                     }
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                     continue;
@@ -1341,8 +1484,8 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                     continue;
                 }
                 if let Some(&canon) = en_reftype_map().get(&low) {
-                    if pend {
-                        pending.push((out.len(), low.clone()));
+                    if tabular {
+                        pending.push((out.len(), low.clone(), literal_base + k));
                     }
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                 }
@@ -1356,10 +1499,16 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     }
     if !pending.is_empty() {
         let aliases = declared_aliases(&literal_text);
+        let mut type_names: Option<HashSet<usize>> = None;
         let alias_rows: HashSet<usize> = pending
             .into_iter()
-            .filter(|(_, low)| aliases.contains(low))
-            .map(|(row, _)| row)
+            .filter(|(_, low, literal)| {
+                aliases.contains(low)
+                    && !type_names
+                        .get_or_insert_with(|| type_name_literals(&module_code))
+                        .contains(literal)
+            })
+            .map(|(row, _, _)| row)
             .collect();
         if !alias_rows.is_empty() {
             let mut row = 0;
@@ -1842,6 +1991,99 @@ mod tests {
              X = Factory.Type(\"CatalogTabularSection.Owner.Description\");",
             "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
              X = Type(\"CatalogTabularSection.Owner.Description\" + Suffix);",
+            // Метод объекта при любом форматировании.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory . Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory.\n\
+             Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory\n\
+             .Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory. // method\n\
+             Type(\"CatalogTabularSection.Owner.Description\");",
+            // Ветка препроцессора со сцеплением - не имя типа.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Owner.Description\" + Suffix\n\
+             #EndIf\n\
+             );",
+            // Многострочный литерал - не имя типа.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\n\
+             |Text\");",
+            // Четвёртый аргумент `TypeDescription` - квалификаторы, не типы.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = New TypeDescription(Base, , , \"CatalogTabularSection.Owner.Description\");",
+            // Сцепление после `#EndIf` и в `#Insert` приписано к литералу.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #Insert\n\
+             + Suffix\n\
+             #EndInsert\n\
+             );",
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #Insert\n\
+             + Suffix\n\
+             #EndInsert\n\
+             );",
+            // Сцепление в ветке приписано и к литералу вне веток.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // Запятая вложенного вызова не делит аргументы конструктора.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = New TypeDescription(F(A, \"CatalogTabularSection.Owner.Description\"));",
+            // Вложенный `#If` внутри аргумента не разбирается.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             #Else\n\
+             \"String\"\n\
+             #EndIf\n\
+             );",
+            // Литерал во вложенном вызове - не аргумент конструктора.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(Name(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             ));",
+            // Сцепление на следующей строке.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             + Suffix);",
         ] {
             assert!(
                 kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
@@ -2001,6 +2243,100 @@ mod tests {
              Процедура Б()\n\
              \tТ = Тип(\"CatalogTabularSection.Products.Barcodes\")\n\
              КонецПроцедуры",
+            // Вызов конструктора типа, перенесённый на несколько строк.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             \t\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\"\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type\n\
+             (\n\
+             \"CatalogTabularSection.Products.Barcodes\" // name\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type( // name\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
+            "З = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК CatalogTabularSection\";\n\
+             Т = Тип(\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(\n\
+             \t\"CatalogTabularSection.Products.Barcodes\",\n\
+             \t,\n\
+             \tQualifiers);",
+            "З = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК СправочникТабличнаяЧасть\";\n\
+             Т = Тип(\n\
+             \"СправочникТабличнаяЧасть.Products.Barcodes\");",
+            // Аргумент в ветках препроцессора: имя типа - литерал каждой ветки.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #EndIf\n\
+             );",
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #Else\n\
+             \"Number\" + Suffix\n\
+             #EndIf\n\
+             );",
+            // Добавляемые и вычитаемые типы `TypeDescription`.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(Base, \"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(Base, , \"CatalogTabularSection.Products.Barcodes\");",
+            // `Factory.` в удалённом коде к вызову не относится.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T =\n\
+             #Delete\n\
+             Factory.\n\
+             #EndDelete\n\
+             Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #ElsIf Client Then\n\
+             \"Number\"\n\
+             #Else\n\
+             Name\n\
+             #EndIf\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #Delete\n\
+             \"Number\" + \"\" +\n\
+             #EndDelete\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
+            // Удалённое сцепление к аргументу не относится.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\"\n\
+             #Delete\n\
+             + Suffix\n\
+             #EndDelete\n\
+             );",
+            // Многострочный литерал перед вызовом не сдвигает номер литерала.
+            "Q = \"SELECT 1\n\
+             |FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
         ] {
             let refs: Vec<_> = kinds(src)
                 .into_iter()
