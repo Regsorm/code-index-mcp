@@ -676,30 +676,30 @@ fn has_bare_pair(content: &str, pair: &str) -> bool {
 
 /// Номера литералов модуля (по порядку маркеров в `code` — строках от
 /// [`scan_line`], соединённых переводом строки), которые стоят аргументом
-/// `Тип(…)` / `Type(…)` или первым аргументом `ОписаниеТипов(…)` /
+/// `Тип(…)` / `Type(…)` или одним из первых трёх аргументов `ОписаниеТипов(…)` /
 /// `TypeDescription(…)`: такой литерал — имя типа, а не текст запроса, и
 /// псевдоним из запроса его не скрывает. Между частями вызова допустимы любые
 /// пробелы и переводы строки (комментарии `scan_line` уже вырезал), а строка
-/// препроцессора в `code` заменена символом своего вида ([`preprocessor_mark`]):
-/// аргумент может стоять в ветках `#Если … #Иначе … #КонецЕсли`, тогда
-/// аргумент разбирается в каждом варианте условий ([`argument_type_names`]).
+/// препроцессора в `code` заменена символом своего вида ([`preprocessor_mark`]).
+///
+/// Вызов разбирается так, как его видит платформа после препроцессора: в каждом
+/// варианте значений символов из условий блоков `#Если`, внутри которых стоят
+/// имя вызова и его аргументы ([`Preprocessor::call_type_names`]).
 /// `conditions` — условия строк `#Если` / `#ИначеЕсли` / `#Иначе` модуля по
 /// порядку их символов в `code`.
 fn type_name_literals(code: &str, conditions: &[Option<Condition>]) -> HashSet<usize> {
     let chars: Vec<char> = code.chars().collect();
+    let preprocessor = Preprocessor::new(&chars);
     let n = chars.len();
     let mut out = HashSet::new();
+    let mut calls: Vec<(usize, usize, usize, usize)> = Vec::new();
     // Маркеров левее `i`: номер литерала, на маркере которого стоит `i`.
     let mut markers = 0usize;
-    // Строк `#Если` / `#ИначеЕсли` / `#Иначе` левее `i`: номер условия.
-    let mut branches = 0usize;
     let mut i = 0usize;
     while i < n {
         if !is_word(chars[i]) {
             if chars[i] == STRING_MARKER {
                 markers += 1;
-            } else if matches!(chars[i], PP_OPEN | PP_MID) {
-                branches += 1;
             }
             i += 1;
             continue;
@@ -728,195 +728,405 @@ fn type_name_literals(code: &str, conditions: &[Option<Condition>]) -> HashSet<u
             "описаниетипов" | "typedescription" => 3,
             _ => continue,
         };
-        let mut j = i;
-        while j < n && is_gap(chars[j]) {
-            j += 1;
+        out.extend(preprocessor.call_type_names(&chars, conditions, start, i, markers, typed_args));
+        calls.push((start, i, markers, typed_args));
+    }
+    if !preprocessor.place.is_empty() {
+        let positions: Vec<usize> = (0..n).filter(|k| chars[*k] == STRING_MARKER).collect();
+        let semicolons: Vec<usize> = (0..n).filter(|k| chars[*k] == ';').collect();
+        let lines: Vec<usize> = (0..n)
+            .filter(|k| !chars[*k].is_whitespace() && is_gap(chars[*k]))
+            .collect();
+        out.retain(|literal| {
+            positions.get(*literal).is_some_and(|position| {
+                // Инструкция без строк препроцессора действует вся или не
+                // действует вовсе: разбора вызова достаточно.
+                let k = semicolons.partition_point(|s| s < position);
+                let from = if k == 0 { 0 } else { semicolons[k - 1] };
+                let to = semicolons.get(k).copied().unwrap_or(n);
+                let l = lines.partition_point(|s| *s < from);
+                lines.get(l).is_none_or(|line| *line > to)
+                    || preprocessor.literal_is_type(&chars, conditions, &calls, *literal, *position)
+            })
+        });
+    }
+    out
+}
+
+/// Блоки `#Если` модуля и место каждого символа `code` в них.
+struct Preprocessor {
+    /// Блок: номера условий его веток (в `conditions`) и ветка, в которой он
+    /// стоит (`0` — вне блоков, иначе номер в `branches` с единицы).
+    blocks: Vec<(Vec<usize>, usize)>,
+    /// Ветка: `(блок, номер ветки в блоке)`.
+    branches: Vec<(usize, usize)>,
+    /// Для каждого символа `code`: ветка, в которой он стоит (`0` — вне блоков),
+    /// `DELETED` — внутри `#Удаление`. Пусто, если строк препроцессора нет.
+    place: Vec<usize>,
+}
+
+const DELETED: usize = usize::MAX;
+
+/// Больше разных символов в условиях одного вызова не перебирается: значения
+/// нет. Перебор растёт как 2^n; в модулях ERP больше 8 разных символов во всём
+/// модуле не встречается почти никогда.
+const MAX_CONDITION_SYMBOLS: usize = 8;
+
+/// Исход разбора вызова в одном варианте препроцессора.
+enum CallVariant {
+    /// Имя вызова в этом варианте не действует.
+    Absent,
+    /// Литералы, которые целиком и есть значение типизированного аргумента, и
+    /// литералы, которые действуют в вызове, но значением не являются.
+    Parsed {
+        alone: Vec<usize>,
+        joined: Vec<usize>,
+    },
+    /// Нужны значения символов, которые ещё не перебираются.
+    Needs(Vec<String>),
+}
+
+impl Preprocessor {
+    fn new(chars: &[char]) -> Self {
+        let mut this = Preprocessor {
+            blocks: Vec::new(),
+            branches: Vec::new(),
+            place: Vec::new(),
+        };
+        if !chars.iter().any(|c| matches!(*c, PP_OPEN | PP_DELETE)) {
+            return this;
         }
-        if j >= n || chars[j] != '(' {
-            continue;
-        }
-        j += 1;
-        // Первые `typed_args` аргументов, каждый до `,` или `)` своего уровня;
-        // `;` раньше закрывающей скобки — вызов не разобран. Строки
-        // препроцессора на этом уровне делят аргумент на части; `,` или `)` в
-        // ветке — границы аргументов зависят от условия, вызов не разобран.
-        // Между концом имени и скобкой только пробелы: первый литерал
-        // аргументов — следующий по номеру после `i`.
-        let mut ordinal = markers;
-        let mut depth = 0usize;
-        let mut level = 0usize;
-        // Блоки `#Если` внутри вызова: номера условий их веток. Строки
-        // препроцессора между именем и скобкой тоже занимают номера.
-        let mut condition = branches
-            + chars[i..j]
-                .iter()
-                .filter(|c| matches!(**c, PP_OPEN | PP_MID))
-                .count();
-        let mut blocks: Vec<Vec<usize>> = Vec::new();
-        let mut arg = 1;
-        let mut part = ArgPart::default();
-        let mut parts: Vec<ArgPart> = Vec::new();
-        let mut found: Vec<usize> = Vec::new();
-        // Внутри `#Удаление`: код не действует, литералы только считаются.
+        this.place.reserve(chars.len());
+        // Открытые блоки: номер блока; текущая ветка — последняя у блока.
+        let mut open: Vec<usize> = Vec::new();
+        let mut current = 0usize;
         let mut deleted = 0usize;
-        while j < n {
-            let c = chars[j];
-            let branch_condition = condition;
-            if matches!(c, PP_OPEN | PP_MID) {
-                condition += 1;
-            }
-            if c == PP_DELETE || c == PP_END_DELETE || deleted > 0 {
-                match c {
-                    PP_DELETE => deleted += 1,
-                    PP_END_DELETE => deleted = deleted.saturating_sub(1),
-                    STRING_MARKER => ordinal += 1,
-                    _ => {}
+        let mut condition = 0usize;
+        for c in chars {
+            match *c {
+                PP_OPEN => {
+                    this.blocks.push((vec![condition], current));
+                    condition += 1;
+                    open.push(this.blocks.len() - 1);
+                    this.branches.push((this.blocks.len() - 1, 0));
+                    current = this.branches.len();
                 }
-                j += 1;
-                continue;
-            }
-            let boundary = depth == 0 && matches!(c, ')' | ',' | ';' | PP_OPEN | PP_MID | PP_CLOSE);
-            if boundary {
-                if level > 0 && matches!(c, ',' | ')') {
-                    break;
-                }
-                parts.push(std::mem::replace(
-                    &mut part,
-                    ArgPart {
-                        level,
-                        ..ArgPart::default()
-                    },
-                ));
-                match c {
-                    PP_OPEN => {
-                        level += 1;
-                        if level == 1 {
-                            blocks.push(vec![branch_condition]);
-                        }
+                PP_MID => {
+                    condition += 1;
+                    if let Some(&b) = open.last() {
+                        this.blocks[b].0.push(condition - 1);
+                        this.branches.push((b, this.blocks[b].0.len() - 1));
+                        current = this.branches.len();
                     }
-                    PP_CLOSE => level = level.saturating_sub(1),
-                    PP_MID => {
-                        if level == 1 {
-                            if let Some(b) = blocks.last_mut() {
-                                b.push(branch_condition);
+                }
+                PP_CLOSE => {
+                    if let Some(b) = open.pop() {
+                        current = this.blocks[b].1;
+                    }
+                }
+                PP_DELETE => deleted += 1,
+                PP_END_DELETE => deleted = deleted.saturating_sub(1),
+                _ => {}
+            }
+            this.place.push(if deleted > 0 { DELETED } else { current });
+        }
+        this
+    }
+
+    fn place(&self, position: usize) -> usize {
+        self.place.get(position).copied().unwrap_or(0)
+    }
+
+    /// Литералы аргументов вызова `chars[start..end]`, которые целиком и есть
+    /// значение аргумента во всех вариантах препроцессора, где вызов действует,
+    /// и хотя бы в одном. Символы условий блоков, через которые проходит вызов,
+    /// принимают все сочетания значений; в каждом блоке действует первая ветка с
+    /// истинным условием. Условие, которое не разобрано, — отдельный символ.
+    fn call_type_names(
+        &self,
+        chars: &[char],
+        conditions: &[Option<Condition>],
+        start: usize,
+        end: usize,
+        ordinal: usize,
+        typed_args: usize,
+    ) -> Vec<usize> {
+        let mut symbols: Vec<String> = Vec::new();
+        'enumerate: loop {
+            if symbols.len() > MAX_CONDITION_SYMBOLS {
+                return Vec::new();
+            }
+            let mut alone: Vec<usize> = Vec::new();
+            let mut joined: HashSet<usize> = HashSet::new();
+            for values in 0u32..(1 << symbols.len()) {
+                let value = |name: &str| {
+                    symbols
+                        .iter()
+                        .position(|s| s == name)
+                        .map(|k| values & (1 << k) != 0)
+                };
+                match self.call_variant(chars, conditions, start, end, ordinal, typed_args, &value)
+                {
+                    CallVariant::Absent => {}
+                    CallVariant::Parsed {
+                        alone: a,
+                        joined: j,
+                    } => {
+                        alone.extend(a);
+                        joined.extend(j);
+                    }
+                    CallVariant::Needs(more) => {
+                        for s in more {
+                            if !symbols.contains(&s) {
+                                symbols.push(s);
+                            }
+                        }
+                        continue 'enumerate;
+                    }
+                }
+            }
+            let mut out: Vec<usize> = alone.into_iter().filter(|l| !joined.contains(l)).collect();
+            out.sort_unstable();
+            out.dedup();
+            return out;
+        }
+    }
+
+    /// Действует ли символ `position` в варианте `value`: `selected` — ветки,
+    /// уже выбранные в блоках, `needs` — символы, значений которых не хватило.
+    fn active(
+        &self,
+        conditions: &[Option<Condition>],
+        value: &impl Fn(&str) -> Option<bool>,
+        selected: &mut HashMap<usize, Option<usize>>,
+        position: usize,
+        needs: &mut Vec<String>,
+    ) -> bool {
+        let mut branch = self.place(position);
+        if branch == DELETED {
+            return false;
+        }
+        while branch != 0 {
+            let (block, k) = self.branches[branch - 1];
+            let choice = *selected.entry(block).or_insert_with(|| {
+                self.blocks[block].0.iter().position(|index| {
+                    let mut names = Vec::new();
+                    match conditions.get(*index) {
+                        Some(Some(condition)) => condition.symbols(&mut names),
+                        _ => names.push(format!("#{index}")),
+                    }
+                    let missing: Vec<String> =
+                        names.into_iter().filter(|s| value(s).is_none()).collect();
+                    if !missing.is_empty() {
+                        needs.extend(missing);
+                        return false;
+                    }
+                    match conditions.get(*index) {
+                        Some(Some(condition)) => {
+                            condition.eval(&|name: &str| value(name).unwrap_or(false))
+                        }
+                        _ => value(&format!("#{index}")).unwrap_or(false),
+                    }
+                })
+            });
+            if choice != Some(k) {
+                return false;
+            }
+            branch = self.blocks[block].1;
+        }
+        true
+    }
+
+    /// Литерал номер `literal` на месте `position` — значение типизированного
+    /// аргумента во всех вариантах препроцессора, где он действует, и хотя бы в
+    /// одном: в каждом таком варианте его целиком составляет аргумент
+    /// какого-нибудь действующего вызова из `calls` (имя, конец имени, номер
+    /// первого литерала после имени, число типизированных аргументов). Так
+    /// литерал, который в другом варианте стоит в другом вызове или вне вызова,
+    /// именем типа не считается.
+    fn literal_is_type(
+        &self,
+        chars: &[char],
+        conditions: &[Option<Condition>],
+        calls: &[(usize, usize, usize, usize)],
+        literal: usize,
+        position: usize,
+    ) -> bool {
+        // Вызов кончается на `;`: вызовы до `;`, которая действует всегда, когда
+        // действует литерал (в его ветке или во внешней), его не содержат.
+        let mut outer = vec![self.place(position)];
+        while let Some(&branch) = outer.last().filter(|b| **b != 0 && **b != DELETED) {
+            outer.push(self.blocks[self.branches[branch - 1].0].1);
+        }
+        let statement = (0..position)
+            .rev()
+            .find(|k| chars[*k] == ';' && outer.contains(&self.place(*k)))
+            .map_or(0, |k| k + 1);
+        // Вызовы перечислены по порядку в модуле.
+        let nearby = &calls[calls.partition_point(|call| call.0 < statement)
+            ..calls.partition_point(|call| call.0 < position)];
+        let mut symbols: Vec<String> = Vec::new();
+        'enumerate: loop {
+            if symbols.len() > MAX_CONDITION_SYMBOLS {
+                return false;
+            }
+            let mut present = false;
+            for values in 0u32..(1 << symbols.len()) {
+                let value = |name: &str| {
+                    symbols
+                        .iter()
+                        .position(|s| s == name)
+                        .map(|k| values & (1 << k) != 0)
+                };
+                let mut needs = Vec::new();
+                let active = self.active(
+                    conditions,
+                    &value,
+                    &mut HashMap::new(),
+                    position,
+                    &mut needs,
+                );
+                let mut owned = false;
+                if active && needs.is_empty() {
+                    present = true;
+                    for &(start, end, ordinal, typed_args) in nearby.iter().rev() {
+                        match self.call_variant(
+                            chars, conditions, start, end, ordinal, typed_args, &value,
+                        ) {
+                            CallVariant::Absent => {}
+                            CallVariant::Parsed { alone, .. } => {
+                                if alone.contains(&literal) {
+                                    owned = true;
+                                    break;
+                                }
+                            }
+                            CallVariant::Needs(more) => {
+                                needs = more;
+                                break;
                             }
                         }
                     }
-                    ',' if arg < typed_args => {
-                        found.extend(argument_type_names(&parts, &blocks, conditions));
-                        parts.clear();
-                        blocks.clear();
-                        arg += 1;
-                    }
-                    ';' => break,
-                    _ => {
-                        found.extend(argument_type_names(&parts, &blocks, conditions));
-                        out.extend(std::mem::take(&mut found));
-                        break;
-                    }
                 }
-                part.level = level;
-                part.block = blocks.len();
-                part.branch = blocks.last().map_or(0, |b| b.len() - 1);
-            } else if c == STRING_MARKER {
-                part.literals.push(ordinal);
-                ordinal += 1;
-            } else if c == '(' {
-                depth += 1;
-                part.other = true;
-            } else if c == ')' {
-                depth -= 1;
-                part.other = true;
-            } else if !is_gap(c) {
-                part.other = true;
+                if !needs.is_empty() {
+                    for s in needs {
+                        if !symbols.contains(&s) {
+                            symbols.push(s);
+                        }
+                    }
+                    continue 'enumerate;
+                }
+                if active && !owned {
+                    return false;
+                }
             }
-            j += 1;
+            return present;
         }
     }
-    out
-}
 
-/// Часть аргумента между строками препроцессора: глубина вложенности `#Если`
-/// внутри аргумента, номер блока `#Если` (с 1; 0 — вне блоков) и ветки в нём,
-/// номера литералов и признак, что в части есть что-то кроме литералов.
-#[derive(Default)]
-struct ArgPart {
-    level: usize,
-    block: usize,
-    branch: usize,
-    literals: Vec<usize>,
-    other: bool,
-}
-
-/// Литералы аргумента, которые целиком и есть его значение. Аргумент
-/// разбирается в каждом варианте условий: символы препроцессора в условиях
-/// блоков (`blocks` — номера условий веток в `conditions`) принимают все
-/// сочетания значений, в каждом блоке действует первая ветка с истинным
-/// условием. Литерал — значение, если в каждом варианте, где действует его
-/// часть, аргумент состоит только из него, и такой вариант есть. Условие,
-/// которое не разобрано, — отдельный символ. `#Если`, вложенный в ветку внутри
-/// аргумента, не разбирается: значения нет.
-fn argument_type_names(
-    parts: &[ArgPart],
-    blocks: &[Vec<usize>],
-    conditions: &[Option<Condition>],
-) -> Vec<usize> {
-    if parts.iter().any(|p| p.level > 1) {
-        return Vec::new();
-    }
-    let mut symbols: Vec<String> = Vec::new();
-    for (b, block) in blocks.iter().enumerate() {
-        for (k, index) in block.iter().enumerate() {
-            match conditions.get(*index) {
-                Some(Some(condition)) => condition.symbols(&mut symbols),
-                _ => symbols.push(format!("#{b}.{k}")),
-            }
-        }
-    }
-    if symbols.len() > MAX_CONDITION_SYMBOLS {
-        return Vec::new();
-    }
-    let mut alone: Vec<usize> = Vec::new();
-    let mut joined: HashSet<usize> = HashSet::new();
-    for values in 0u32..(1 << symbols.len()) {
-        let value = |name: &str| {
-            symbols
-                .iter()
-                .position(|s| s == name)
-                .is_some_and(|k| values & (1 << k) != 0)
+    /// Разбор вызова в одном варианте: `value` — значение символа или `None`,
+    /// если символ ещё не перебирается.
+    #[allow(clippy::too_many_arguments)]
+    fn call_variant(
+        &self,
+        chars: &[char],
+        conditions: &[Option<Condition>],
+        start: usize,
+        end: usize,
+        mut ordinal: usize,
+        typed_args: usize,
+        value: &impl Fn(&str) -> Option<bool>,
+    ) -> CallVariant {
+        let mut needs: Vec<String> = Vec::new();
+        // Выбранная ветка блока в этом варианте; `None` — ни одна.
+        let mut selected: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut active = |position: usize, needs: &mut Vec<String>| {
+            self.active(conditions, value, &mut selected, position, needs)
         };
-        let selected: Vec<Option<usize>> = blocks
-            .iter()
-            .enumerate()
-            .map(|(b, block)| {
-                block
-                    .iter()
-                    .enumerate()
-                    .position(|(k, index)| match conditions.get(*index) {
-                        Some(Some(condition)) => condition.eval(&value),
-                        _ => value(&format!("#{b}.{k}")),
-                    })
-            })
-            .collect();
-        let active: Vec<&ArgPart> = parts
-            .iter()
-            .filter(|p| p.level == 0 || selected[p.block - 1] == Some(p.branch))
-            .filter(|p| p.other || !p.literals.is_empty())
-            .collect();
-        match active.as_slice() {
-            [only] if only.literals.len() == 1 && !only.other => alone.push(only.literals[0]),
-            _ => joined.extend(active.iter().flat_map(|p| p.literals.iter().copied())),
+        let present = active(start, &mut needs);
+        if !needs.is_empty() {
+            return CallVariant::Needs(needs);
         }
+        // Между именем и скобкой только пробелы и строки препроцессора: первый
+        // литерал аргументов — следующий по номеру после имени.
+        let n = chars.len();
+        let mut j = end;
+        let mut opened = false;
+        if !present {
+            return CallVariant::Absent;
+        }
+        let mut depth = 0usize;
+        let mut arg = 1usize;
+        let mut literals: Vec<usize> = Vec::new();
+        let mut other = false;
+        let mut alone: Vec<usize> = Vec::new();
+        let mut joined: Vec<usize> = Vec::new();
+        let mut closed = false;
+        // Литералы аргументов, которые действуют в этом варианте.
+        let mut seen: Vec<usize> = Vec::new();
+        while j < n {
+            let c = chars[j];
+            j += 1;
+            let is_literal = c == STRING_MARKER;
+            if is_literal {
+                ordinal += 1;
+            }
+            // Ветку блока, условию которой не хватило символа, `active` может
+            // пропустить и выбрать следующую: такой выбор не годится.
+            let acting = !is_gap(c) && active(j - 1, &mut needs);
+            if !needs.is_empty() {
+                return CallVariant::Needs(needs);
+            }
+            if !acting {
+                continue;
+            }
+            if !opened {
+                if c != '(' {
+                    return CallVariant::Absent;
+                }
+                opened = true;
+                continue;
+            }
+            if depth == 0 && matches!(c, ',' | ')' | ';') {
+                if c == ';' {
+                    break;
+                }
+                // Литерал в аргументе за типизированными значением не бывает:
+                // в другом варианте тот же литерал может стоять типизированным.
+                match literals.as_slice() {
+                    [only] if !other && arg <= typed_args => alone.push(*only),
+                    _ => joined.append(&mut literals),
+                }
+                literals.clear();
+                other = false;
+                arg += 1;
+                if c == ')' {
+                    closed = true;
+                    break;
+                }
+                continue;
+            }
+            if is_literal {
+                literals.push(ordinal - 1);
+                seen.push(ordinal - 1);
+                continue;
+            }
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            other = true;
+        }
+        if !closed {
+            // Вызов не закрыт до конца инструкции или модуля: значения нет.
+            return CallVariant::Parsed {
+                alone: Vec::new(),
+                joined: seen,
+            };
+        }
+        CallVariant::Parsed { alone, joined }
     }
-    let mut out: Vec<usize> = alone.into_iter().filter(|l| !joined.contains(l)).collect();
-    out.sort_unstable();
-    out.dedup();
-    out
 }
-
-/// Больше разных символов в условиях одного аргумента не перебирается: значения
-/// нет. У платформы 13 символов препроцессора.
-const MAX_CONDITION_SYMBOLS: usize = 16;
 
 /// Условие строки `#Если` / `#ИначеЕсли` (`#Иначе` — [`Condition::True`]):
 /// символы препроцессора, `НЕ`, `И`, `ИЛИ` и скобки. Русские имена символов
@@ -2389,11 +2599,12 @@ mod tests {
         }
     }
 
-    /// Аргумент разбирается в каждом варианте условий `#Если`: сцепление в
-    /// другом блоке, который может действовать вместе с литералом, приписано к
-    /// нему так же, как сцепление в его собственной ветке, а блоки со
-    /// взаимоисключающими условиями — те же ветки одного блока. Одиночный
-    /// литерал в ветке остаётся именем типа.
+    /// Аргумент разбирается в каждом варианте условий `#Если`, при котором
+    /// действует сам вызов: сцепление в другом блоке, который может действовать
+    /// вместе с литералом, приписано к нему так же, как сцепление в его
+    /// собственной ветке, а блоки со взаимоисключающими условиями — те же ветки
+    /// одного блока. Вариант, в котором блок вокруг вызова его исключает, не
+    /// считается. Одиночный литерал в ветке остаётся именем типа.
     #[test]
     fn concatenation_in_another_preprocessor_block_is_not_a_type() {
         let head = "Procedure P()\n\
@@ -2433,7 +2644,7 @@ mod tests {
              #Else\n\
              + Suffix);\n\
              #EndIf",
-            // Вложенный `#If` в ветке литерала: аргумент не разбирается.
+            // Вложенный `#If` в ветке литерала, сцепление после него.
             "X = Type(\n\
              #If Server Then\n\
              \"CatalogTabularSection.Owner.Description\"\n\
@@ -2475,6 +2686,54 @@ mod tests {
              \"CatalogTabularSection.Owner.Description\"\n\
              #EndIf\n\
              #If Not (Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // В другом варианте тот же литерал — четвёртый аргумент
+            // (квалификаторы), а не тип.
+            "X = New TypeDescription(\n\
+             #If Server Then\n\
+             Source, Added, Removed,\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             );",
+            // Имя конструктора только в одной ветке, скобка общая.
+            "#If Server Then\n\
+             X = Type\n\
+             #Else\n\
+             X = Format\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Скобки в ветках, литерал общий: в другом варианте он аргумент
+            // другого вызова.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             X = Format(\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Имя только в ветке: без `Server` остаются скобки-группировка.
+            "X =\n\
+             #If Server Then\n\
+             Type\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Пустая первая ветка, скобка сразу в `#Else`: с `Server` литерал
+            // сцеплен во втором блоке.
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             #Else\n\
+             )\n\
+             #EndIf\n\
+             #If Server Then\n\
+             + Suffix)\n\
+             #EndIf\n\
+             ;",
+            // Вызов не закрыт до конца инструкции.
+            "X = New TypeDescription(\"CatalogTabularSection.Owner.Description\",;",
+            // Без блока вокруг вызова сцепление достижимо.
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Not Server Then\n\
              + Suffix\n\
              #EndIf\n\
              );",
@@ -2547,6 +2806,64 @@ mod tests {
              \"Number\"\n\
              #EndIf\n\
              );",
+            // Блок вокруг вызова исключает ветку со сцеплением.
+            "#If Server Then\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Not Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );\n\
+             #EndIf",
+            // `;` в соседней ветке инструкцию с литералом не кончает.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             Z = 0;\n\
+             X = Type(\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Скобки в ветках, в обеих — конструктор типа.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             X = New TypeDescription(Base,\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // `#Insert` — обычный код, а не ветка.
+            "#Insert\n\
+             X = Type(\n\
+             #EndInsert\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Ближайший вызов — вложенный, литерал — аргумент внешнего.
+            "#If Server Then\n\
+             Y = 1;\n\
+             #EndIf\n\
+             X = New TypeDescription(Type(\"Number\"), \"CatalogTabularSection.Owner.Description\");",
+            // Имя конструктора в обеих ветках, скобка общая.
+            "#If Server Then\n\
+             X = Type\n\
+             #Else\n\
+             X = Тип\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Вложенный `#If` с тем же условием в ветке аргумента.
+            "X = Type(\n\
+             #If Server Then\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Условие, которое не разобрано, может быть ложным.
+            "X = Type(\n\
+             #If Not (Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             );",
             // Сцепление только там, где литерала нет.
             "X = Type(\n\
              #If Server Then\n\
@@ -2570,127 +2887,218 @@ mod tests {
         }
     }
 
-    /// Случайные расстановки `#If` внутри `Type(…)` против развёртки
-    /// препроцессора по всем значениям символов: литерал — имя типа, только
-    /// если в каждом варианте, где он есть, аргумент состоит из него одного, и
-    /// такой вариант есть.
+    /// Случайные модули с `#If` вокруг процедуры, вокруг оператора, между
+    /// `Type` и скобкой и внутри аргумента, в том числе вложенными, против
+    /// развёртки препроцессора всего модуля по всем значениям символов. Эталон
+    /// не знает правила: каждая развёртка (строки директив и выключенных веток
+    /// пусты, номера строк те же) разобрана `extract_code_usages`, где
+    /// препроцессора уже нет. Ссылка ожидается, если её дают все развёртки, в
+    /// которых есть её строка, и такая развёртка есть. Модули, где какая-то
+    /// развёртка — неверный BSL (два операнда подряд, `+` в начале аргумента),
+    /// пропускаются.
     #[test]
     fn type_argument_matches_preprocessor_expansion() {
-        const LITERAL: &str = "\"CatalogTabularSection.Owner.Description\"";
-        let atoms = [LITERAL, "\"Number\"", "+ Suffix", ""];
-        type Test = fn(bool, bool) -> bool;
-        let conditions: [(&str, Test); 6] = [
-            ("Server", |s, _| s),
-            ("Not Server", |s, _| !s),
-            ("Client", |_, c| c),
-            ("Не Клиент", |_, c| !c),
-            ("Server And Not Client", |s, c| s && !c),
-            ("НЕ (Сервер ИЛИ Клиент)", |s, c| !(s || c)),
+        const LITERAL: &str = "\"CatalogTabularSection.Products.Barcodes\"";
+        const ATOMS: [&str; 6] = [LITERAL, LITERAL, "\"Number\"", "+ Suffix", "+ \"Part\"", ""];
+        type Test = fn(&[bool; 3]) -> bool;
+        const CONDITIONS: [(&str, Test); 8] = [
+            ("Server", |v| v[0]),
+            ("Not Server", |v| !v[0]),
+            ("Клиент", |v| v[1]),
+            ("НЕ Клиент", |v| !v[1]),
+            ("ExternalConnection", |v| v[2]),
+            ("Server And Not Client", |v| v[0] && !v[1]),
+            ("Сервер ИЛИ ВнешнееСоединение", |v| v[0] || v[2]),
+            ("Not (Server Or Client)", |v| !(v[0] || v[1])),
         ];
-        let mut seed = 20_261_209u64;
-        let mut next = |m: usize| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as usize % m
-        };
-        for case in 0..500 {
-            let mut lines: Vec<String> = vec![
-                "Procedure P()".into(),
-                "Suffix = \"NamePart\";".into(),
-                "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";".into(),
-            ];
-            // Строки препроцессора до вызова и между `Type` и скобкой не
-            // относятся к аргументу.
-            if next(2) == 0 {
-                lines
-                    .extend(["#If Not Server Then", "Y = 1;", "#Else", "#EndIf"].map(String::from));
+        /// Строки модуля: текст и ветки `(блок, ветка)` вокруг строки
+        /// (`None` — строка препроцессора); условия веток блоков (`None` —
+        /// `#Else`).
+        type Guard = Vec<(usize, usize)>;
+        type Body<'a> = dyn FnMut(&mut Gen, &mut Module, &[(usize, usize)]) + 'a;
+        struct Module {
+            lines: Vec<(String, Option<Guard>)>,
+            blocks: Vec<Vec<Option<usize>>>,
+        }
+        struct Gen {
+            seed: u64,
+        }
+        impl Gen {
+            fn next(&mut self, m: usize) -> usize {
+                self.seed = self
+                    .seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.seed >> 33) as usize % m
             }
-            if next(2) == 0 {
-                lines.extend(
-                    [
-                        "X = Type",
-                        "#If Client Then",
-                        "#ElsIf Server Then",
-                        "#EndIf",
-                        "(",
-                    ]
-                    .map(String::from),
-                );
-            } else {
-                lines.push("X = Type(".into());
-            }
-            // Строка, блок (`None` — вне блоков), ветка и содержимое части.
-            let mut parts: Vec<(usize, Option<usize>, usize, &str)> = Vec::new();
-            // Условия веток блоков; `None` — `#Else`.
-            let mut blocks: Vec<Vec<Option<usize>>> = Vec::new();
-            for _ in 0..1 + next(4) {
-                if next(10) < 3 {
-                    let atom = atoms[next(atoms.len())];
-                    lines.push(atom.into());
-                    parts.push((lines.len(), None, 0, atom));
-                    continue;
-                }
-                let count = 1 + next(3);
-                let mut block = Vec::new();
+            /// Блок `#If` из 1–3 веток, содержимое каждой даёт `body`.
+            fn block(&mut self, m: &mut Module, guard: &[(usize, usize)], body: &mut Body) {
+                let id = m.blocks.len();
+                m.blocks.push(Vec::new());
+                let count = 1 + self.next(3);
                 for branch in 0..count {
-                    let condition = if branch > 0 && branch == count - 1 && next(2) == 0 {
+                    let condition = if branch > 0 && branch == count - 1 && self.next(2) == 0 {
                         None
                     } else {
-                        Some(next(conditions.len()))
+                        Some(self.next(CONDITIONS.len()))
                     };
-                    lines.push(match condition {
-                        None => "#Else".into(),
-                        Some(k) if branch == 0 => format!("#If {} Then", conditions[k].0),
-                        Some(k) => format!("#ElsIf {} Then", conditions[k].0),
-                    });
-                    let atom = atoms[next(atoms.len())];
-                    lines.push(atom.into());
-                    parts.push((lines.len(), Some(blocks.len()), branch, atom));
-                    block.push(condition);
+                    let line = match condition {
+                        None => "#Else".to_string(),
+                        Some(k) if branch == 0 => format!("#If {} Then", CONDITIONS[k].0),
+                        Some(k) => format!("#ElsIf {} Then", CONDITIONS[k].0),
+                    };
+                    m.lines.push((line, None));
+                    m.blocks[id].push(condition);
+                    let mut inner = guard.to_vec();
+                    inner.push((id, branch));
+                    body(self, m, &inner);
                 }
-                lines.push("#EndIf".into());
-                blocks.push(block);
+                m.lines.push(("#EndIf".into(), None));
             }
-            lines.push(");".into());
-            lines.push("EndProcedure".into());
-            let src = lines.join("\n");
-            let mut alone = HashSet::new();
-            let mut joined = HashSet::new();
-            for (server, client) in [(false, false), (false, true), (true, false), (true, true)] {
-                let selected: Vec<Option<usize>> = blocks
-                    .iter()
-                    .map(|block| {
-                        block.iter().position(|condition| {
-                            condition.is_none_or(|k| conditions[k].1(server, client))
-                        })
-                    })
-                    .collect();
-                let active: Vec<&(usize, Option<usize>, usize, &str)> = parts
-                    .iter()
-                    .filter(|(_, block, branch, atom)| {
-                        !atom.is_empty() && block.is_none_or(|b| selected[b] == Some(*branch))
-                    })
-                    .collect();
-                for (line, _, _, atom) in &active {
-                    if *atom == LITERAL {
-                        if active.len() == 1 {
-                            alone.insert(*line);
-                        } else {
-                            joined.insert(*line);
-                        }
+            fn argument(&mut self, m: &mut Module, guard: &[(usize, usize)], depth: usize) {
+                for _ in 0..1 + self.next(3) {
+                    if depth >= 2 || self.next(10) < 4 {
+                        let atom = ATOMS[self.next(ATOMS.len())];
+                        m.lines.push((atom.into(), Some(guard.to_vec())));
+                    } else {
+                        self.block(m, guard, &mut |g, m, inner| g.argument(m, inner, depth + 1));
                     }
                 }
             }
-            let mut want: Vec<usize> = alone.difference(&joined).copied().collect();
-            want.sort_unstable();
-            let got: Vec<usize> = extract_code_usages(&src)
-                .into_iter()
-                .filter(|u| u.usage_kind == "ref_type" && u.object_ref == "Catalog.Owner")
-                .map(|u| u.line)
-                .collect();
-            assert_eq!(got, want, "case {case}:\n{src}");
+            fn call(&mut self, m: &mut Module, guard: &[(usize, usize)]) {
+                let head = ["X = Type", "X = Тип"][self.next(2)];
+                m.lines.push((head.into(), Some(guard.to_vec())));
+                if self.next(5) == 0 {
+                    self.block(m, guard, &mut |_, m, inner| {
+                        m.lines.push(("// between".into(), Some(inner.to_vec())))
+                    });
+                }
+                m.lines.push(("(".into(), Some(guard.to_vec())));
+                self.argument(m, guard, 0);
+                m.lines.push((");".into(), Some(guard.to_vec())));
+            }
+            fn statements(&mut self, m: &mut Module, guard: &[(usize, usize)], depth: usize) {
+                for _ in 0..1 + self.next(2) {
+                    match self.next(4) {
+                        0 if depth < 2 => self.block(m, guard, &mut |g, m, inner| {
+                            g.statements(m, inner, depth + 1)
+                        }),
+                        1 => m.lines.push(("Y = 1;".into(), Some(guard.to_vec()))),
+                        _ => self.call(m, guard),
+                    }
+                }
+            }
+            fn procedure(&mut self, m: &mut Module, guard: &[(usize, usize)]) {
+                for line in [
+                    "Procedure P()",
+                    "Suffix = \"NamePart\";",
+                    "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+                ] {
+                    m.lines.push((line.into(), Some(guard.to_vec())));
+                }
+                self.statements(m, guard, 0);
+                m.lines.push(("EndProcedure".into(), Some(guard.to_vec())));
+            }
         }
+        let refs = |text: &str| -> HashSet<usize> {
+            extract_code_usages(text)
+                .into_iter()
+                .filter(|u| u.usage_kind == "ref_type" && u.object_ref == "Catalog.Products")
+                .map(|u| u.line)
+                .collect()
+        };
+        let mut generator = Gen { seed: 20_261_209 };
+        let mut checked = 0;
+        let mut expected_refs = 0;
+        while checked < 400 {
+            let mut m = Module {
+                lines: Vec::new(),
+                blocks: Vec::new(),
+            };
+            if generator.next(4) == 0 {
+                generator.block(&mut m, &[], &mut |g, m, inner| g.procedure(m, inner));
+            } else {
+                generator.procedure(&mut m, &[]);
+            }
+            let src: String = m.lines.iter().map(|(l, _)| format!("{l}\n")).collect();
+            let mut expansions: Vec<(String, HashSet<usize>)> = Vec::new();
+            let mut valid = true;
+            for values in 0..8u8 {
+                let v = [values & 1 != 0, values & 2 != 0, values & 4 != 0];
+                let selected: Vec<Option<usize>> = m
+                    .blocks
+                    .iter()
+                    .map(|b| b.iter().position(|c| c.is_none_or(|k| CONDITIONS[k].1(&v))))
+                    .collect();
+                let active = |guard: &Option<Guard>| {
+                    guard
+                        .as_ref()
+                        .is_some_and(|g| g.iter().all(|(b, k)| selected[*b] == Some(*k)))
+                };
+                let mut text = String::new();
+                let mut lines = HashSet::new();
+                // Аргумент вызова в развёртке: операнд, затем только `+ …`.
+                let mut argument: Option<Vec<&str>> = None;
+                for (no, (line, guard)) in m.lines.iter().enumerate() {
+                    if !active(guard) || line.is_empty() {
+                        text.push('\n');
+                        continue;
+                    }
+                    text.push_str(line);
+                    text.push('\n');
+                    lines.insert(no + 1);
+                    match line.as_str() {
+                        "(" => argument = Some(Vec::new()),
+                        ");" => {
+                            let atoms = argument.take().unwrap_or_default();
+                            valid &= atoms.first().is_some_and(|a| !a.starts_with('+'))
+                                && atoms[1..].iter().all(|a| a.starts_with('+'));
+                        }
+                        l if l.starts_with("//") => {}
+                        l => {
+                            if let Some(atoms) = argument.as_mut() {
+                                atoms.push(l);
+                            }
+                        }
+                    }
+                }
+                expansions.push((text, lines));
+            }
+            if !valid {
+                continue;
+            }
+            checked += 1;
+            let found: Vec<HashSet<usize>> = expansions.iter().map(|(t, _)| refs(t)).collect();
+            let live: HashSet<usize> = expansions
+                .iter()
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            let mut want: Vec<usize> = found
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|line| {
+                    expansions
+                        .iter()
+                        .zip(&found)
+                        .filter(|((_, lines), _)| lines.contains(line))
+                        .all(|(_, refs)| refs.contains(line))
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            want.sort_unstable();
+            expected_refs += want.len();
+            // Строки, которых нет ни в одной развёртке (мёртвый код), правило
+            // `Type()` не касается.
+            let mut got: Vec<usize> = refs(&src)
+                .into_iter()
+                .filter(|l| live.contains(l))
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "module:\n{src}");
+        }
+        assert!(expected_refs > 50, "{expected_refs}");
     }
 
     #[test]
