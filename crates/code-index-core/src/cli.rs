@@ -1335,7 +1335,7 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
     // даёт единый контракт «индексация» независимо от запуска.
     if let Some(reg) = registry.as_ref() {
         if let Some(proc) = reg.resolve(None, &abs_path) {
-            if let Err(e) = proc.migrate_schema(storage.conn()) {
+            if let Err(e) = proc.migrate_repo_index(&abs_path, storage.conn()) {
                 tracing::warn!("migrate_schema процессора '{}' упал: {}", proc.name(), e);
             }
             let exts = proc.schema_extensions();

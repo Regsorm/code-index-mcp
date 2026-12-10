@@ -150,17 +150,40 @@ impl FormLocation {
 pub(crate) fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
     let (dir, edt) = match parts {
         [dir @ .., "Ext", "Form", "Module.bsl"] => (dir, false),
-        [.., "src", _, _, "Forms", _, "Module.bsl"] => (&parts[..parts.len() - 1], true),
-        // Конфигуратор так выгружает общий модуль или сервис, названный как
-        // папка форм. У формы EDT собственное имя тоже может быть `Ext`.
-        [.., "CommonModules" | "HTTPServices" | "WebServices", "Forms" | "CommonForms", "Ext", "Module.bsl"] =>
+        // У формы EDT собственное имя тоже может быть `Ext`, а объект — называться
+        // как вид: `src/Catalogs/Bots/Forms/Ext/Module.bsl`. Слева от объекта тогда
+        // папка вида, а у модуля Конфигуратора — каталог выгрузки.
+        [.., "src", kind, "CommonModules" | "HTTPServices" | "WebServices" | "IntegrationServices" | "Bots", "Forms", "Ext", "Module.bsl"]
+            if is_object_folder(kind) =>
+        {
+            (&parts[..parts.len() - 1], true)
+        }
+        // Бот и сервис интеграции до исправления формой считались всегда: так
+        // остаются проект EDT, проиндексированный от `src`, и таблица внешнего
+        // источника (`.../Tables/Bots/Forms/Ext/Module.bsl`).
+        [.., kind, "IntegrationServices" | "Bots", "Forms", "Ext", "Module.bsl"]
+            if is_object_folder(kind)
+                || matches!(*kind, "Tables" | "Cubes" | "DimensionTables") =>
+        {
+            (&parts[..parts.len() - 1], true)
+        }
+        // Конфигуратор так выгружает общий модуль, сервис или бот, названный как
+        // папка форм, в том числе когда выгрузка лежит в `src/<каталог>`.
+        [.., "CommonModules" | "HTTPServices" | "WebServices" | "IntegrationServices" | "Bots", "Forms" | "CommonForms", "Ext", "Module.bsl"] =>
         {
             return None;
         }
+        [.., "src", _, _, "Forms", _, "Module.bsl"] => (&parts[..parts.len() - 1], true),
         [dir @ .., "Module.bsl"] => (dir, true),
         _ => return None,
     };
     matches!(dir, [.., "Forms" | "CommonForms", _]).then_some((dir, edt))
+}
+
+fn is_object_folder(name: &str) -> bool {
+    crate::index_extras::ALL_OBJECT_FOLDERS
+        .iter()
+        .any(|(folder, _)| *folder == name)
 }
 
 /// Путь — модуль формы объекта или общей формы, в раскладке Конфигуратора или
@@ -394,6 +417,36 @@ mod tests {
         for (root, owner) in [
             ("src/Catalogs/Products/Forms/Ext", "Catalogs.Products"),
             ("src/CommonForms/Ext", "CommonForms.Ext"),
+            ("src/Catalogs/Bots/Forms/Ext", "Catalogs.Bots"),
+            (
+                "src/Catalogs/CommonModules/Forms/Ext",
+                "Catalogs.CommonModules",
+            ),
+            (
+                "src/Catalogs/HTTPServices/Forms/Ext",
+                "Catalogs.HTTPServices",
+            ),
+            ("src/Catalogs/WebServices/Forms/Ext", "Catalogs.WebServices"),
+            (
+                "src/Catalogs/IntegrationServices/Forms/Ext",
+                "Catalogs.IntegrationServices",
+            ),
+            // Проект EDT, проиндексированный от каталога `src`.
+            ("Catalogs/Products/Forms/Ext", "Catalogs.Products"),
+            ("Catalogs/Bots/Forms/Ext", "Catalogs.Bots"),
+            (
+                "Catalogs/IntegrationServices/Forms/Ext",
+                "Catalogs.IntegrationServices",
+            ),
+            // Таблица внешнего источника данных.
+            (
+                "src/ExternalDataSources/Shop/Tables/Bots/Forms/Ext",
+                "Tables.Bots",
+            ),
+            (
+                "ExternalDataSources/Shop/Tables/IntegrationServices/Forms/Ext",
+                "Tables.IntegrationServices",
+            ),
         ] {
             let path = format!("{root}/Module.bsl");
             let loc = FormLocation::from_module_path(&path).expect("EDT form named Ext");
@@ -404,9 +457,22 @@ mod tests {
         }
         assert!(is_form_module_path("Forms/Ext/Module.bsl"));
         for path in [
+            // Как в v1.19.12: без `src` перед папкой вида общий модуль и сервисы
+            // с именем папки форм остаются модулями Конфигуратора.
+            "Catalogs/CommonModules/Forms/Ext/Module.bsl",
+            "Tables/HTTPServices/Forms/Ext/Module.bsl",
+            "CommonModules/Forms/Ext/Module.bsl",
+            "Bots/Forms/Ext/Module.bsl",
+            "IntegrationServices/CommonForms/Ext/Module.bsl",
             "base/CommonModules/Forms/Ext/Module.bsl",
             "base/HTTPServices/CommonForms/Ext/Module.bsl",
             "base/WebServices/Forms/Ext/Module.bsl",
+            "base/Bots/Forms/Ext/Module.bsl",
+            "base/IntegrationServices/CommonForms/Ext/Module.bsl",
+            "src/cf/CommonModules/Forms/Ext/Module.bsl",
+            "src/cf/HTTPServices/Forms/Ext/Module.bsl",
+            "src/cf/Bots/Forms/Ext/Module.bsl",
+            "src/cf/IntegrationServices/Forms/Ext/Module.bsl",
         ] {
             assert!(FormLocation::from_module_path(path).is_none(), "{path}");
             assert!(!is_form_module_path(path), "{path}");

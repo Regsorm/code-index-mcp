@@ -385,6 +385,7 @@ fn json_from_column(raw: Option<&str>) -> Value {
 
 /// Строка одного набора данных до сборки дерева.
 struct DsRow {
+    id: i64,
     name: String,
     kind: String,
     data_source: Option<String>,
@@ -392,6 +393,7 @@ struct DsRow {
     query: Option<String>,
     fields: Value,
     parent: String,
+    parent_id: Option<i64>,
 }
 
 /// Собрать наборы схемы в дерево: верхний уровень (`parent_set = ''`) и
@@ -404,8 +406,7 @@ fn load_datasets(
     with_fields: bool,
 ) -> Value {
     let mut stmt = match conn.prepare(
-        "SELECT data_set_name, kind, data_source, object_name, query_text, fields_json, parent_set \
-         FROM dcs_datasets WHERE repo = ?1 AND template_full_name = ?2 ORDER BY rowid",
+        "SELECT * FROM dcs_datasets WHERE repo = ?1 AND template_full_name = ?2 ORDER BY id",
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -413,15 +414,22 @@ fn load_datasets(
             return json!([]);
         }
     };
+    // У старой базы, открытой read-only до миграции, колонки parent_id нет.
+    let parent_id_column = stmt.column_index("parent_id").ok();
     let rows: Vec<DsRow> = match stmt.query_map(params![REPO, template_full_name], |r| {
         Ok(DsRow {
-            name: r.get(0)?,
-            kind: r.get(1)?,
-            data_source: r.get(2)?,
-            object_name: r.get(3)?,
-            query: r.get(4)?,
-            fields: json_from_column(r.get::<_, Option<String>>(5)?.as_deref()),
-            parent: r.get(6)?,
+            id: r.get("id")?,
+            name: r.get("data_set_name")?,
+            kind: r.get("kind")?,
+            data_source: r.get("data_source")?,
+            object_name: r.get("object_name")?,
+            query: r.get("query_text")?,
+            fields: json_from_column(r.get::<_, Option<String>>("fields_json")?.as_deref()),
+            parent: r.get("parent_set")?,
+            parent_id: parent_id_column
+                .map(|column| r.get::<_, Option<i64>>(column))
+                .transpose()?
+                .flatten(),
         })
     }) {
         Ok(rows) => rows.flatten().collect(),
@@ -441,12 +449,9 @@ fn load_datasets(
 }
 
 /// Рекурсивно собрать наборы под родителем `parent` (индекс строки; `None` —
-/// верхний уровень). Родитель задан только именем, а вложенный набор
-/// объединения может называться так же, как само объединение (типовой
-/// `Report.Запасы`: объединение `НаборДанных3` содержит запрос `НаборДанных3`).
-/// Поэтому каждая строка попадает в дерево ровно один раз (`used`), а дети
-/// ищутся только после родителя по порядку файла — иначе рекурсия по
-/// одноимённому набору бесконечна и роняет сервер переполнением стека.
+/// верхний уровень). Свежие строки ссылаются на id родителя. Для прежних
+/// строк сохраняем поиск по имени после родителя, используя каждую строку
+/// только один раз.
 fn build_sets(
     rows: &[DsRow],
     parent: Option<usize>,
@@ -461,7 +466,13 @@ fn build_sets(
     // Разобрать детей этого уровня целиком до спуска вглубь, чтобы одноимённый
     // вложенный набор не забрал себе соседей.
     let children: Vec<usize> = (start..rows.len())
-        .filter(|&i| !used[i] && rows[i].parent == parent_name)
+        .filter(|&i| {
+            !used[i]
+                && match rows[i].parent_id {
+                    Some(id) => parent.is_some_and(|p| rows[p].id == id),
+                    None => rows[i].parent == parent_name,
+                }
+        })
         .collect();
     for &i in &children {
         used[i] = true;
@@ -791,6 +802,7 @@ mod tests {
 
     fn ds(name: &str, kind: &str, parent: &str) -> DsRow {
         DsRow {
+            id: 0,
             name: name.into(),
             kind: kind.into(),
             data_source: None,
@@ -798,7 +810,39 @@ mod tests {
             query: None,
             fields: json!([]),
             parent: parent.into(),
+            parent_id: None,
         }
+    }
+
+    #[test]
+    fn одноимённые_объединения_сохраняют_своих_детей() {
+        let rows = [
+            DsRow {
+                id: 1,
+                ..ds("Общий", "union", "")
+            },
+            DsRow {
+                id: 2,
+                parent_id: Some(1),
+                ..ds("Первый", "query", "Общий")
+            },
+            DsRow {
+                id: 3,
+                ..ds("Общий", "union", "")
+            },
+            DsRow {
+                id: 4,
+                parent_id: Some(3),
+                ..ds("Второй", "query", "Общий")
+            },
+        ];
+        let mut used = [false; 4];
+        let result = build_sets(&rows, None, &mut used, true, true);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0]["items"][0]["name"], "Первый");
+        assert_eq!(result[1]["items"][0]["name"], "Второй");
+        assert_eq!(result[0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result[1]["items"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -108,6 +108,17 @@ pub trait LanguageProcessor: Send + Sync {
         Ok(())
     }
 
+    /// Миграция рабочего индекса, когда известен корень репозитория.
+    /// Процессор может восстановить из исходников строки, которые нельзя
+    /// восстановить только из старого индекса.
+    fn migrate_repo_index(
+        &self,
+        _repo_root: &Path,
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<()> {
+        self.migrate_schema(conn)
+    }
+
     /// Дополнительные MCP-инструменты, поставляемые этим процессором.
     /// Регистрируются в `tools/list` если хотя бы один репо имеет
     /// `language = self.name()`.

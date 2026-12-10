@@ -66,7 +66,7 @@
 // Русские формы множественного числа/типов нерегулярны (РегистрСведений →
 // РегистрыСведений, Обработка → Обработки) — задаются явной таблицей, не правилом.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Одно обращение к объекту метаданных в коде.
@@ -116,6 +116,8 @@ const META_FORMS: &[MetaForm] = &[
             "СправочникМенеджер",
             "СправочникСписок",
             "СправочникВыборка",
+            "СправочникТабличнаяЧасть",
+            "СправочникТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -130,6 +132,8 @@ const META_FORMS: &[MetaForm] = &[
             "ДокументМенеджер",
             "ДокументСписок",
             "ДокументВыборка",
+            "ДокументТабличнаяЧасть",
+            "ДокументТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -154,6 +158,7 @@ const META_FORMS: &[MetaForm] = &[
             "РегистрСведенийЗапись",
             "РегистрСведенийКлючЗаписи",
             "РегистрСведенийМенеджер",
+            "РегистрСведенийМенеджерЗаписи",
             "РегистрСведенийНаборЗаписей",
             "РегистрСведенийСписок",
             "РегистрСведенийВыборка",
@@ -216,6 +221,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовХарактеристикМенеджер",
             "ПланВидовХарактеристикСписок",
             "ПланВидовХарактеристикВыборка",
+            "ПланВидовХарактеристикТабличнаяЧасть",
+            "ПланВидовХарактеристикТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -230,6 +237,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланСчетовМенеджер",
             "ПланСчетовСписок",
             "ПланСчетовВыборка",
+            "ПланСчетовТабличнаяЧасть",
+            "ПланСчетовТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -244,6 +253,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланВидовРасчетаМенеджер",
             "ПланВидовРасчетаСписок",
             "ПланВидовРасчетаВыборка",
+            "ПланВидовРасчетаТабличнаяЧасть",
+            "ПланВидовРасчетаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -258,6 +269,8 @@ const META_FORMS: &[MetaForm] = &[
             "ПланОбменаМенеджер",
             "ПланОбменаСписок",
             "ПланОбменаВыборка",
+            "ПланОбменаТабличнаяЧасть",
+            "ПланОбменаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -272,6 +285,8 @@ const META_FORMS: &[MetaForm] = &[
             "БизнесПроцессМенеджер",
             "БизнесПроцессСписок",
             "БизнесПроцессВыборка",
+            "БизнесПроцессТабличнаяЧасть",
+            "БизнесПроцессТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -286,6 +301,8 @@ const META_FORMS: &[MetaForm] = &[
             "ЗадачаМенеджер",
             "ЗадачаСписок",
             "ЗадачаВыборка",
+            "ЗадачаТабличнаяЧасть",
+            "ЗадачаТабличнаяЧастьСтрока",
         ],
     },
     MetaForm {
@@ -294,7 +311,12 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Отчеты",
         en_singular: "Report",
         en_plural: "Reports",
-        reftypes: &["ОтчетОбъект", "ОтчетМенеджер"],
+        reftypes: &[
+            "ОтчетОбъект",
+            "ОтчетМенеджер",
+            "ОтчетТабличнаяЧасть",
+            "ОтчетТабличнаяЧастьСтрока",
+        ],
     },
     MetaForm {
         canonical: "DataProcessor",
@@ -302,7 +324,12 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Обработки",
         en_singular: "DataProcessor",
         en_plural: "DataProcessors",
-        reftypes: &["ОбработкаОбъект", "ОбработкаМенеджер"],
+        reftypes: &[
+            "ОбработкаОбъект",
+            "ОбработкаМенеджер",
+            "ОбработкаТабличнаяЧасть",
+            "ОбработкаТабличнаяЧастьСтрока",
+        ],
     },
     MetaForm {
         canonical: "Constant",
@@ -310,7 +337,7 @@ const META_FORMS: &[MetaForm] = &[
         ru_plural: "Константы",
         en_singular: "Constant",
         en_plural: "Constants",
-        reftypes: &["КонстантаМенеджер"],
+        reftypes: &["КонстантаМенеджер", "КонстантаМенеджерЗначения"],
     },
     MetaForm {
         canonical: "DocumentJournal",
@@ -373,6 +400,18 @@ const EN_REF_SUFFIXES: &[&str] = &[
     "RecordSet",
     "RecordKey",
     "Record",
+];
+
+/// Суффиксы тип-ссылок, которые есть не у всех видов: английская форма
+/// (`InformationRegisterRecordManager`, `CatalogTabularSection`) попадает в
+/// карту только у вида, где в `reftypes` есть русская пара
+/// (`РегистрСведенийМенеджерЗаписи`). Иначе `DocumentRecordManager.Order` или
+/// `EnumValueManager.Color` в строке читались бы как ссылка.
+const EN_REF_SUFFIXES_BY_RU: &[(&str, &str)] = &[
+    ("МенеджерЗаписи", "RecordManager"),
+    ("МенеджерЗначения", "ValueManager"),
+    ("ТабличнаяЧасть", "TabularSection"),
+    ("ТабличнаяЧастьСтрока", "TabularSectionRow"),
 ];
 
 /// lower(множественная форма) → канонический префикс (только `manager`).
@@ -595,9 +634,576 @@ fn en_reftype_map() -> &'static HashMap<String, &'static str> {
                     f.canonical,
                 );
             }
+            for (ru_suf, en_suf) in EN_REF_SUFFIXES_BY_RU {
+                let ru = format!("{}{}", f.ru_singular, ru_suf);
+                if f.reftypes.contains(&ru.as_str()) {
+                    m.insert(
+                        format!("{}{}", f.en_singular, en_suf).to_lowercase(),
+                        f.canonical,
+                    );
+                }
+            }
         }
         m
     })
+}
+
+/// `low` — тип табличной части или её строки (`…ТабличнаяЧасть[Строка]`,
+/// `…TabularSection[Row]`), в нижнем регистре.
+fn is_tabular_section_type(low: &str) -> bool {
+    [
+        "табличнаячасть",
+        "табличнаячастьстрока",
+        "tabularsection",
+        "tabularsectionrow",
+    ]
+    .iter()
+    .any(|suffix| low.ends_with(suffix))
+}
+
+/// В `content` есть `pair` (`Тип.Имя`) отдельным словом, без продолжения через точку.
+/// Без учёта регистра, как и распознавание типа.
+fn has_bare_pair(content: &str, pair: &str) -> bool {
+    let content = content.to_lowercase();
+    let pair = pair.to_lowercase();
+    content.match_indices(pair.as_str()).any(|(at, _)| {
+        let before = content[..at].chars().next_back();
+        let after = content[at + pair.len()..].chars().next();
+        let joined = |c: Option<char>| matches!(c, Some(c) if is_word(c) || c == '.');
+        !joined(before) && !joined(after)
+    })
+}
+
+/// Positions needed to tell a query alias from a type constructor argument.
+/// The caller builds this index only when a literal uses a declared alias.
+struct TypeArguments<'a> {
+    chars: Vec<char>,
+    conditions: &'a [Option<Condition>],
+    preprocessor: Preprocessor,
+    literals: Vec<usize>,
+    semicolons: Vec<usize>,
+    calls: Vec<TypeCall>,
+}
+
+struct TypeCall {
+    start: usize,
+    end: usize,
+    typed_args: usize,
+}
+
+impl<'a> TypeArguments<'a> {
+    fn new(code: &str, conditions: &'a [Option<Condition>]) -> Self {
+        let chars: Vec<_> = code.chars().collect();
+        let preprocessor = Preprocessor::new(&chars);
+        let mut literals = Vec::new();
+        let mut semicolons = Vec::new();
+        let mut calls = Vec::new();
+        let mut i = 0;
+        while let Some(&c) = chars.get(i) {
+            if !is_word(c) {
+                match c {
+                    STRING_MARKER => literals.push(i),
+                    ';' => semicolons.push(i),
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while chars.get(i).is_some_and(|c| is_word(*c)) {
+                i += 1;
+            }
+            // Avoid casing and allocating for unrelated identifiers.
+            if !matches!(i - start, 3 | 4 | 13 | 15) {
+                continue;
+            }
+            let name: String = chars[start..i].iter().collect();
+            let typed_args = match name.to_lowercase().as_str() {
+                "тип" | "type" => 1,
+                "описаниетипов" | "typedescription" => 3,
+                _ => continue,
+            };
+            calls.push(TypeCall {
+                start,
+                end: i,
+                typed_args,
+            });
+        }
+        Self {
+            chars,
+            conditions,
+            preprocessor,
+            literals,
+            semicolons,
+            calls,
+        }
+    }
+
+    /// The literal must be a complete constructor argument in every
+    /// preprocessor variant where it survives, and survive at least once.
+    fn contains(&self, ordinal: usize) -> bool {
+        let Some(&literal) = self.literals.get(ordinal) else {
+            return false;
+        };
+        let branch = self.preprocessor.place(literal);
+        if branch == DELETED {
+            return false;
+        }
+        let mut enclosing = vec![branch];
+        while let Some(&branch) = enclosing.last().filter(|&&branch| branch != 0) {
+            enclosing.push(self.preprocessor.parent(branch));
+        }
+        // A semicolon in the literal's branch or an ancestor always ends
+        // the earlier statement when the literal is active.
+        let before = self.semicolons.partition_point(|&p| p < literal);
+        let start = self.semicolons[..before]
+            .iter()
+            .rev()
+            .find(|&&p| enclosing.contains(&self.preprocessor.place(p)))
+            .map_or(0, |p| p + 1);
+        let calls = &self.calls[self.calls.partition_point(|call| call.start < start)
+            ..self.calls.partition_point(|call| call.start < literal)];
+        if calls.is_empty() {
+            return false;
+        }
+
+        let mut assignments = Vec::new();
+        let mut present = false;
+        for _ in 0..MAX_VARIANT_STATES {
+            let mut variant = Variant {
+                preprocessor: &self.preprocessor,
+                conditions: self.conditions,
+                assignments: &assignments,
+                active_branches: HashMap::new(),
+            };
+            match self.literal_variant(literal, calls, &mut variant) {
+                Ok(LiteralVariant::OutsideConstructor) => return false,
+                Ok(LiteralVariant::ConstructorArgument) => present = true,
+                Ok(LiteralVariant::Absent) => {}
+                Err(symbol) => {
+                    // Visit only decisions needed by this variant. A resolved
+                    // condition can leave the other symbols unassigned.
+                    assignments.push((symbol, false));
+                    continue;
+                }
+            }
+            while assignments.last().is_some_and(|&(_, value)| value) {
+                assignments.pop();
+            }
+            let Some((_, value)) = assignments.last_mut() else {
+                return present;
+            };
+            *value = true;
+        }
+        // Exhausting the state budget leaves the ownership unproven.
+        false
+    }
+
+    fn literal_variant(
+        &self,
+        literal: usize,
+        calls: &[TypeCall],
+        variant: &mut Variant<'a, '_>,
+    ) -> Result<LiteralVariant, ConditionSymbol<'a>> {
+        if !variant.active(literal)? {
+            return Ok(LiteralVariant::Absent);
+        }
+        for call in calls.iter().rev() {
+            if self.call_owns_literal(call, literal, variant)? {
+                return Ok(LiteralVariant::ConstructorArgument);
+            }
+        }
+        Ok(LiteralVariant::OutsideConstructor)
+    }
+
+    fn call_owns_literal(
+        &self,
+        call: &TypeCall,
+        literal: usize,
+        variant: &mut Variant<'a, '_>,
+    ) -> Result<bool, ConditionSymbol<'a>> {
+        if !variant.active(call.start)? {
+            return Ok(false);
+        }
+        for i in (0..call.start).rev() {
+            let c = self.chars[i];
+            if !is_gap(c) && variant.active(i)? {
+                if c == '.' {
+                    return Ok(false);
+                }
+                break;
+            }
+        }
+
+        let mut opened = false;
+        let mut depth = 0usize;
+        let mut arg = 1;
+        let mut other = false;
+        let mut owns_literal = false;
+        for (i, &c) in self.chars.iter().enumerate().skip(call.end) {
+            if is_gap(c) || !variant.active(i)? {
+                continue;
+            }
+            if !opened {
+                if c != '(' {
+                    return Ok(false);
+                }
+                opened = true;
+                continue;
+            }
+            if depth == 0 && matches!(c, ',' | ')' | ';') {
+                if c == ';' {
+                    break;
+                }
+                if i > literal && !owns_literal {
+                    if other || arg > call.typed_args {
+                        return Ok(false);
+                    }
+                    owns_literal = true;
+                }
+                if c == ')' {
+                    return Ok(owns_literal);
+                }
+                if i < literal && arg == call.typed_args {
+                    return Ok(false);
+                }
+                arg += 1;
+                other = false;
+                continue;
+            }
+            other |= i != literal;
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Bound the work on expressions with genuinely independent decisions. This
+/// can visit a full binary tree for 16 symbols, or far more short-circuited ones.
+const MAX_VARIANT_STATES: usize = (1 << 17) - 1;
+
+enum LiteralVariant {
+    Absent,
+    ConstructorArgument,
+    OutsideConstructor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConditionSymbol<'a> {
+    Named(&'a str),
+    Unparsed(usize),
+}
+
+struct Variant<'a, 'p> {
+    preprocessor: &'p Preprocessor,
+    conditions: &'a [Option<Condition>],
+    assignments: &'p [(ConditionSymbol<'a>, bool)],
+    active_branches: HashMap<usize, bool>,
+}
+
+impl<'a> Variant<'a, '_> {
+    fn active(&mut self, position: usize) -> Result<bool, ConditionSymbol<'a>> {
+        let branch = self.preprocessor.place(position);
+        if branch == DELETED {
+            return Ok(false);
+        }
+        let mut current = branch;
+        let mut pending = Vec::new();
+        let mut active = loop {
+            if current == 0 {
+                break true;
+            }
+            if let Some(&active) = self.active_branches.get(&current) {
+                break active;
+            }
+            pending.push(current);
+            current = self.preprocessor.parent(current);
+        };
+        for branch in pending.into_iter().rev() {
+            // Conditions under a disabled parent cannot affect this variant.
+            if active {
+                active = self.selected(branch)?;
+            }
+            self.active_branches.insert(branch, active);
+        }
+        Ok(active)
+    }
+
+    fn selected(&self, branch: usize) -> Result<bool, ConditionSymbol<'a>> {
+        let (block, candidate) = self.preprocessor.branches[branch - 1];
+        for (i, &condition) in self.preprocessor.blocks[block].0[..=candidate]
+            .iter()
+            .enumerate()
+        {
+            let value = match self.conditions.get(condition) {
+                Some(Some(condition)) => condition.eval(&|symbol| self.value(symbol)),
+                _ => self.value(ConditionSymbol::Unparsed(condition)),
+            }?;
+            if value {
+                return Ok(i == candidate);
+            }
+        }
+        Ok(false)
+    }
+
+    fn value(&self, symbol: ConditionSymbol<'a>) -> Result<bool, ConditionSymbol<'a>> {
+        self.assignments
+            .iter()
+            .find_map(|&(key, value)| (key == symbol).then_some(value))
+            .ok_or(symbol)
+    }
+}
+
+/// Блоки `#Если` модуля и место каждого символа `code` в них.
+struct Preprocessor {
+    /// Блок: номера условий его веток (в `conditions`) и ветка, в которой он
+    /// стоит (`0` — вне блоков, иначе номер в `branches` с единицы).
+    blocks: Vec<(Vec<usize>, usize)>,
+    /// Ветка: `(блок, номер ветки в блоке)`.
+    branches: Vec<(usize, usize)>,
+    /// Для каждого символа `code`: ветка, в которой он стоит (`0` — вне блоков),
+    /// `DELETED` — внутри `#Удаление`. Пусто, если строк препроцессора нет.
+    place: Vec<usize>,
+}
+
+const DELETED: usize = usize::MAX;
+
+impl Preprocessor {
+    fn new(chars: &[char]) -> Self {
+        let mut this = Preprocessor {
+            blocks: Vec::new(),
+            branches: Vec::new(),
+            place: Vec::new(),
+        };
+        if !chars.iter().any(|c| matches!(*c, PP_OPEN | PP_DELETE)) {
+            return this;
+        }
+        this.place.reserve(chars.len());
+        // Открытые блоки: номер блока; текущая ветка — последняя у блока.
+        let mut open: Vec<usize> = Vec::new();
+        let mut current = 0usize;
+        let mut deleted = 0usize;
+        let mut condition = 0usize;
+        for c in chars {
+            match *c {
+                PP_OPEN => {
+                    this.blocks.push((vec![condition], current));
+                    condition += 1;
+                    open.push(this.blocks.len() - 1);
+                    this.branches.push((this.blocks.len() - 1, 0));
+                    current = this.branches.len();
+                }
+                PP_MID => {
+                    condition += 1;
+                    if let Some(&b) = open.last() {
+                        this.blocks[b].0.push(condition - 1);
+                        this.branches.push((b, this.blocks[b].0.len() - 1));
+                        current = this.branches.len();
+                    }
+                }
+                PP_CLOSE => {
+                    if let Some(b) = open.pop() {
+                        current = this.blocks[b].1;
+                    }
+                }
+                PP_DELETE => deleted += 1,
+                PP_END_DELETE => deleted = deleted.saturating_sub(1),
+                _ => {}
+            }
+            this.place.push(if deleted > 0 { DELETED } else { current });
+        }
+        this
+    }
+
+    fn place(&self, position: usize) -> usize {
+        self.place.get(position).copied().unwrap_or(0)
+    }
+
+    fn parent(&self, branch: usize) -> usize {
+        self.blocks[self.branches[branch - 1].0].1
+    }
+}
+
+/// Условие строки `#Если` / `#ИначеЕсли` (`#Иначе` — [`Condition::True`]):
+/// символы препроцессора, `НЕ`, `И`, `ИЛИ` и скобки. Русские имена символов
+/// приведены к английским.
+#[derive(Debug, PartialEq)]
+enum Condition {
+    True,
+    Symbol(String),
+    Not(Box<Condition>),
+    And(Box<Condition>, Box<Condition>),
+    Or(Box<Condition>, Box<Condition>),
+}
+
+impl Condition {
+    fn eval<'a>(
+        &'a self,
+        value: &impl Fn(ConditionSymbol<'a>) -> Result<bool, ConditionSymbol<'a>>,
+    ) -> Result<bool, ConditionSymbol<'a>> {
+        Ok(match self {
+            Condition::True => true,
+            Condition::Symbol(name) => value(ConditionSymbol::Named(name))?,
+            Condition::Not(c) => !c.eval(value)?,
+            Condition::And(a, b) => a.eval(value)? && b.eval(value)?,
+            Condition::Or(a, b) => a.eval(value)? || b.eval(value)?,
+        })
+    }
+}
+
+/// Условие строки препроцессора `line` с `#Если`, `#ИначеЕсли` или `#Иначе`;
+/// `None` — условие не разобрано.
+fn preprocessor_condition(line: &str) -> Option<Condition> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut chars = line.trim_start().trim_start_matches('#').chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if is_word(c) {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek().filter(|c| is_word(**c)) {
+                word.push(c);
+                chars.next();
+            }
+            tokens.push(word.to_lowercase());
+        } else if c == '(' || c == ')' {
+            tokens.push(c.to_string());
+            chars.next();
+        } else if c.is_whitespace() {
+            chars.next();
+        } else {
+            return None;
+        }
+    }
+    let (keyword, rest) = tokens.split_first()?;
+    if matches!(keyword.as_str(), "иначе" | "else") {
+        return rest.is_empty().then_some(Condition::True);
+    }
+    let (then, expression) = rest.split_last()?;
+    if !matches!(then.as_str(), "тогда" | "then") {
+        return None;
+    }
+    let mut position = 0;
+    let condition = parse_or(expression, &mut position)?;
+    (position == expression.len()).then_some(condition)
+}
+
+fn parse_or(tokens: &[String], position: &mut usize) -> Option<Condition> {
+    let mut left = parse_and(tokens, position)?;
+    while tokens
+        .get(*position)
+        .is_some_and(|t| t == "или" || t == "or")
+    {
+        *position += 1;
+        left = Condition::Or(Box::new(left), Box::new(parse_and(tokens, position)?));
+    }
+    Some(left)
+}
+
+fn parse_and(tokens: &[String], position: &mut usize) -> Option<Condition> {
+    let mut left = parse_not(tokens, position)?;
+    while tokens
+        .get(*position)
+        .is_some_and(|t| t == "и" || t == "and")
+    {
+        *position += 1;
+        left = Condition::And(Box::new(left), Box::new(parse_not(tokens, position)?));
+    }
+    Some(left)
+}
+
+fn parse_not(tokens: &[String], position: &mut usize) -> Option<Condition> {
+    let token = tokens.get(*position)?;
+    *position += 1;
+    match token.as_str() {
+        "не" | "not" => Some(Condition::Not(Box::new(parse_not(tokens, position)?))),
+        "(" => {
+            let inner = parse_or(tokens, position)?;
+            (tokens.get(*position)? == ")").then(|| {
+                *position += 1;
+                inner
+            })
+        }
+        ")" | "и" | "and" | "или" | "or" => None,
+        name => Some(Condition::Symbol(
+            match name {
+                "клиент" => "client",
+                "сервер" => "server",
+                "наклиенте" => "atclient",
+                "насервере" => "atserver",
+                "тонкийклиент" => "thinclient",
+                "вебклиент" => "webclient",
+                "внешнеесоединение" => "externalconnection",
+                "толстыйклиентобычноеприложение" => {
+                    "thickclientordinaryapplication"
+                }
+                "толстыйклиентуправляемоеприложение" => {
+                    "thickclientmanagedapplication"
+                }
+                "мобильныйклиент" => "mobileclient",
+                "мобильноеприложениеклиент" => "mobileappclient",
+                "мобильноеприложениесервер" => "mobileappserver",
+                "мобильныйавтономныйсервер" => "mobilestandaloneserver",
+                other => other,
+            }
+            .to_string(),
+        )),
+    }
+}
+
+/// Строки препроцессора в коде модуля, который собирает
+/// [`extract_code_usages`] для [`TypeArguments`]: `#Если`, следующая
+/// ветка (`#ИначеЕсли`, `#Иначе`), `#КонецЕсли`, начало и конец `#Удаление`.
+/// Ветки `#Если` — альтернативы; код `#Вставка` действует наравне с соседним,
+/// поэтому его строки ничего не делят.
+const PP_OPEN: char = '\u{1}';
+const PP_MID: char = '\u{2}';
+const PP_CLOSE: char = '\u{3}';
+const PP_DELETE: char = '\u{4}';
+const PP_END_DELETE: char = '\u{5}';
+
+/// Символ вида для строки препроцессора `line` (код строки начинается с `#`);
+/// `None` — строка не делит выражение (`#Вставка`, `#Область` и их концы).
+fn preprocessor_mark(line: &str) -> Option<char> {
+    let word: String = line
+        .trim_start()
+        .trim_start_matches('#')
+        .trim_start()
+        .chars()
+        .take_while(|c| is_word(*c))
+        .collect::<String>()
+        .to_lowercase();
+    match word.as_str() {
+        "если" | "if" => Some(PP_OPEN),
+        "иначеесли" | "elsif" | "иначе" | "else" => Some(PP_MID),
+        "конецесли" | "endif" => Some(PP_CLOSE),
+        "удаление" | "delete" => Some(PP_DELETE),
+        "конецудаления" | "enddelete" => Some(PP_END_DELETE),
+        _ => None,
+    }
+}
+
+/// Разделитель частей вызова в коде модуля: пробел, перевод строки, строка
+/// препроцессора.
+fn is_gap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, PP_OPEN | PP_MID | PP_CLOSE | PP_DELETE | PP_END_DELETE)
+}
+
+/// Слова после `КАК` / `AS` в тексте запроса, в нижнем регистре: имена
+/// псевдонимов таблиц.
+fn declared_aliases(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !is_word(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .filter(|w| w[0] == "как" || w[0] == "as")
+        .map(|w| w[1].to_string())
+        .collect()
 }
 
 pub(crate) fn is_word(c: char) -> bool {
@@ -1134,6 +1740,11 @@ pub const QUERY_VIRTUAL_TABLES: &[&str] = &[
 pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
     let mut in_string = false;
+    // Литералов на предыдущих строках: номер литерала в модуле.
+    let mut literals_before = 0usize;
+    // Строки `out` с полем через точку, имя которого может оказаться псевдонимом,
+    // объявленным ниже по модулю, и номер литерала: решаются после прохода.
+    let mut pending: Vec<(usize, String, usize)> = Vec::new();
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -1151,13 +1762,30 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         }
 
         // ref_type / query — только внутри строковых литералов.
-        for content in &strings {
+        let literal_base = literals_before;
+        literals_before += strings.len();
+        for (k, content) in strings.iter().enumerate() {
             if !content.contains('.') {
                 continue;
             }
             for (g1, g2, g3) in path_triples(content) {
                 let low = g1.to_lowercase();
+                // У типа табличной части за объектом всегда идёт имя табличной
+                // части, хотя бы шаблоном (`…ТабличнаяЧастьСтрока.Объект.%1`).
+                // Пара без продолжения (`ДокументТабличнаяЧасть.Ссылка КАК …`) —
+                // псевдоним таблицы в тексте запроса, и тогда в том же литерале
+                // `…ТабличнаяЧасть.Значение.ПланСчетов` — его поле, а не тип.
+                // Так же читается имя, объявленное псевдонимом (`КАК …` / `AS …`)
+                // в литералах модуля, если сам литерал не аргумент конструктора
+                // типа (`Тип("…ТабличнаяЧасть.Объект.Имя")`).
+                let tabular = is_tabular_section_type(&low);
+                if tabular && has_bare_pair(content, &format!("{g1}.{g2}")) {
+                    continue;
+                }
                 if let Some(&canon) = ru_reftype_map().get(&low) {
+                    if tabular {
+                        pending.push((out.len(), low.clone(), literal_base + k));
+                    }
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                     continue;
                 }
@@ -1166,6 +1794,9 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                     continue;
                 }
                 if let Some(&canon) = en_reftype_map().get(&low) {
+                    if tabular {
+                        pending.push((out.len(), low.clone(), literal_base + k));
+                    }
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                 }
             }
@@ -1175,6 +1806,62 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         // `ПолучитьМакет`, `ОбщийМодуль("Имя")`, «библиотеки» картинок и стиля)
         // живут в [`extract_extra_usages`]; индексатор собирает оба набора
         // через [`extract_code_usages_for_index`].
+    }
+    if !pending.is_empty() {
+        // Псевдоним может быть объявлен в другом литерале модуля, в том числе
+        // в запросе из нескольких присваиваний. Повторно собираем литералы и
+        // код только в модулях, где есть потенциальная ссылка на тип ТЧ.
+        let mut in_string = false;
+        let mut literal_text = String::new();
+        let mut module_code = String::new();
+        let mut conditions = Vec::new();
+        for raw in content.split('\n') {
+            let raw = raw.strip_suffix('\r').unwrap_or(raw);
+            let (code, strings, carry) = scan_line(raw, in_string);
+            in_string = carry;
+            if code.trim_start().starts_with('#') && !code.contains(STRING_MARKER) {
+                let mark = preprocessor_mark(&code);
+                if matches!(mark, Some(PP_OPEN | PP_MID)) {
+                    conditions.push(preprocessor_condition(&code));
+                }
+                module_code.extend(mark);
+            } else {
+                module_code.push_str(&code);
+            }
+            module_code.push('\n');
+            for literal in strings {
+                literal_text.push_str(&literal);
+                literal_text.push('\n');
+            }
+        }
+        let aliases = declared_aliases(&literal_text);
+        let mut type_args = None;
+        let mut resolved: Option<(usize, bool)> = None;
+        let alias_rows: HashSet<usize> = pending
+            .into_iter()
+            .filter(|(_, low, literal)| {
+                if !aliases.contains(low) {
+                    return false;
+                }
+                // Rows for one literal are consecutive.
+                if let Some((_, is_type)) = resolved.filter(|&(ordinal, _)| ordinal == *literal) {
+                    return !is_type;
+                }
+                let is_type = type_args
+                    .get_or_insert_with(|| TypeArguments::new(&module_code, &conditions))
+                    .contains(*literal);
+                resolved = Some((*literal, is_type));
+                !is_type
+            })
+            .map(|(row, _, _)| row)
+            .collect();
+        if !alias_rows.is_empty() {
+            let mut row = 0;
+            out.retain(|_| {
+                row += 1;
+                !alias_rows.contains(&(row - 1))
+            });
+        }
     }
     out
 }
@@ -1524,6 +2211,1120 @@ mod tests {
                 vec![(expected.to_string(), None, "ref_type")],
                 "{src}"
             );
+        }
+    }
+
+    /// Менеджер записи регистра сведений, менеджер значения константы и типы
+    /// табличных частей — в русском и английском вариантах. У типа табличной части
+    /// объект — второй сегмент, имя табличной части в ссылку не идёт.
+    #[test]
+    fn ref_type_record_manager_value_manager_and_tabular_sections() {
+        for (src, expected) in [
+            (
+                "Т = Тип(\"РегистрСведенийМенеджерЗаписи.Цены\");",
+                "InformationRegister.Цены",
+            ),
+            (
+                "T = Type(\"InformationRegisterRecordManager.Prices\");",
+                "InformationRegister.Prices",
+            ),
+            (
+                "Т = Тип(\"КонстантаМенеджерЗначения.ВалютаУчета\");",
+                "Constant.ВалютаУчета",
+            ),
+            (
+                "T = Type(\"ConstantValueManager.Currency\");",
+                "Constant.Currency",
+            ),
+            (
+                "Т = Тип(\"ДокументТабличнаяЧастьСтрока.Заказ.Товары\");",
+                "Document.Заказ",
+            ),
+            (
+                "Т = Тип(\"СправочникТабличнаяЧасть.Товары.Штрихкоды\");",
+                "Catalog.Товары",
+            ),
+            (
+                "Т = Тип(\"ОбработкаТабличнаяЧастьСтрока.Загрузка.Строки\");",
+                "DataProcessor.Загрузка",
+            ),
+            (
+                "T = Type(\"CatalogTabularSectionRow.Products.Barcodes\");",
+                "Catalog.Products",
+            ),
+            (
+                "T = Type(\"DocumentTabularSection.Order.Goods\");",
+                "Document.Order",
+            ),
+            (
+                "Шаблон = \"ОбработкаТабличнаяЧастьСтрока.Загрузка.%1\";",
+                "DataProcessor.Загрузка",
+            ),
+        ] {
+            assert_eq!(
+                kinds(src),
+                vec![(expected.to_string(), None, "ref_type")],
+                "{src}"
+            );
+        }
+        // Псевдоним таблицы в тексте запроса, названный как тип табличной
+        // части, и его поле через точку — не обращение к объекту
+        // `Ссылка`/`Ref`/`Value`.
+        for src in [
+            "Т = \"ВЫБРАТЬ\n|\tДокументТабличнаяЧасть.Ссылка КАК Ссылка\";",
+            "Q = \"SELECT\n|\tCatalogTabularSection.Ref AS Item,\n|\tCatalogTabularSectionRow.Value\";",
+            "Q = \"CASE WHEN VALUETYPE(CatalogTabularSection.Value) = &T THEN CatalogTabularSection.Value.Owner END\";",
+            "Т = \"ВЫБРАТЬ ДокументТабличнаяЧасть.Ссылка, документтабличнаячасть.Ссылка.Владелец\";",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_argument_survives_long_preprocessor_conditions() {
+        let alias = "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";";
+        let target = "\"CatalogTabularSection.Products.Barcodes\"";
+        for count in [8, 9, 32] {
+            for operator in [" Or ", " And "] {
+                let condition = (0..count)
+                    .map(|symbol| format!("Flag{symbol}"))
+                    .collect::<Vec<_>>()
+                    .join(operator);
+                let src = format!(
+                    "{alias}\nX = Type(\n#If {condition} Then\n{target}\n#Else\n\"Number\"\n#EndIf\n);"
+                );
+                let refs: Vec<_> = kinds(&src)
+                    .into_iter()
+                    .filter(|(_, _, kind)| *kind == "ref_type")
+                    .collect();
+                assert_eq!(
+                    refs,
+                    [("Catalog.Products".to_string(), None, "ref_type")],
+                    "{condition}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn type_constructor_receiver_is_checked_after_preprocessing() {
+        let alias = "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";";
+        let target = "\"CatalogTabularSection.Products.Barcodes\"";
+        for (prefix, has_type) in [
+            ("Factory.\n#If Server Then\n#EndIf", false),
+            ("#If Server Then\nFactory.\n#EndIf", false),
+            ("Factory.\n#Delete\nUnused\n#EndDelete", false),
+            ("#Delete\nFactory.\n#EndDelete", true),
+            (
+                "#If Server Then\n#If Not Server Then\nFactory.\n#EndIf\n#EndIf",
+                true,
+            ),
+            (
+                "Factory.\n#If Server Then\nType(\"Number\");\n#EndIf",
+                false,
+            ),
+        ] {
+            let src = format!("{alias}\nX =\n{prefix}\nType({target});");
+            let refs: Vec<_> = kinds(&src)
+                .into_iter()
+                .filter(|(_, _, kind)| *kind == "ref_type")
+                .collect();
+            assert_eq!(refs.len(), usize::from(has_type), "{src}: {refs:?}");
+        }
+    }
+
+    /// Псевдоним, объявленный через `AS` / `КАК`, и его поле через точку — не тип
+    /// табличной части, в том числе когда объявление в другой строке запроса.
+    #[test]
+    fn tabular_section_alias_declared_with_as_is_not_a_type() {
+        for src in [
+            "Q = \"SELECT CatalogTabularSection.Owner.Description FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT\n|\tCatalogTabularSection.Owner.Description\n|FROM\n|\tCatalog.Products AS CatalogTabularSection\";",
+            "Т = \"ВЫБРАТЬ\n|\tДокументТабличнаяЧасть.Ссылка.Дата\n|ИЗ\n|\tДокумент.Заказ.Товары КАК ДокументТабличнаяЧасть\";",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        assert_eq!(
+            kinds("T = Type(\"CatalogTabularSection.Products.Barcodes\");"),
+            vec![("Catalog.Products".to_string(), None, "ref_type")]
+        );
+        assert!(
+            kinds(
+                "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+                   + \"FROM Catalog.Products AS CatalogTabularSection\";"
+            )
+            .iter()
+            .all(|(_, _, kind)| *kind != "ref_type"),
+            "псевдоним объявлен в другой части сцепления того же запроса"
+        );
+        // Запрос, собранный несколькими присваиваниями: поле псевдонима до его
+        // объявления и после.
+        for src in [
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \";\n\
+             Q = Q + \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Текст = \"ВЫБРАТЬ 1 ИЗ Документ.Заказ.Товары КАК ДокументТабличнаяЧасть\";\n\
+             Текст = Текст + \" ГДЕ ДокументТабличнаяЧасть.Ссылка.Дата > &Дата\";",
+            // Литерал из одних имён - тоже часть текста запроса, а не тип.
+            "Q = \"SELECT \";\n\
+             Q = Q + \"CatalogTabularSection.Owner.Description\";\n\
+             Q = Q + \" FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT \" + \"CatalogTabularSection.Owner.Description, CatalogTabularSection.Owner.Code\" \
+             + \" FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = StrTemplate(\"SELECT %1 FROM Catalog.Products AS CatalogTabularSection\", \
+             \"CatalogTabularSection.Owner.Description\");",
+            "F = New DataCompositionField(\"CatalogTabularSection.Owner.Description\");\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+            // Псевдоним в литерале без точки.
+            "Q = \"SELECT CatalogTabularSection.Owner.Description FROM \" + Table + \" AS CatalogTabularSection\";",
+            // Метод объекта и литерал, продолженный сцеплением, - не имя типа.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory.Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\" + Suffix);",
+            // Метод объекта при любом форматировании.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory . Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory.\n\
+             Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory\n\
+             .Type(\"CatalogTabularSection.Owner.Description\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Factory. // method\n\
+             Type(\"CatalogTabularSection.Owner.Description\");",
+            // Ветка препроцессора со сцеплением - не имя типа.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Owner.Description\" + Suffix\n\
+             #EndIf\n\
+             );",
+            // Многострочный литерал - не имя типа.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\n\
+             |Text\");",
+            // Четвёртый аргумент `TypeDescription` - квалификаторы, не типы.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = New TypeDescription(Base, , , \"CatalogTabularSection.Owner.Description\");",
+            // Сцепление после `#EndIf` и в `#Insert` приписано к литералу.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #Insert\n\
+             + Suffix\n\
+             #EndInsert\n\
+             );",
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #Insert\n\
+             + Suffix\n\
+             #EndInsert\n\
+             );",
+            // Сцепление в ветке приписано и к литералу вне веток.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // Запятая вложенного вызова не делит аргументы конструктора.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = New TypeDescription(F(A, \"CatalogTabularSection.Owner.Description\"));",
+            // Вложенный `#If` внутри аргумента не разбирается.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\n\
+             #If Server Then\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             #Else\n\
+             \"String\"\n\
+             #EndIf\n\
+             );",
+            // Литерал во вложенном вызове - не аргумент конструктора.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(Name(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             ));",
+            // Сцепление на следующей строке.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             + Suffix);",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        // Тот же запрос: тело на строке заголовка метода, перенос после точки,
+        // препроцессор и маркеры правки внутри сцепления.
+        for src in [
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #Delete\n\
+             + \" WHERE 1 = 1\";\n\
+             #EndDelete\n\
+             #Insert\n\
+             + \" WHERE CatalogTabularSection.Owner.Description = 1\";\n\
+             #EndInsert",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \" + Async + \
+             \" FROM Catalog.Products AS CatalogTabularSection\";",
+            "X = 1;\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 \"\n\
+             #Delete\n\
+             #Else\n\
+             Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #EndDelete\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #If Server Then\n\
+             \t+ \"FROM Catalog.Products AS X\";\n\
+             Q = \"SELECT 1 \"\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #If Server Then\n\
+             \t+ \" WHERE 1 = 1\";\n\
+             #Else\n\
+             \t+ \" WHERE CatalogTabularSection.Owner.Description = &Name\";\n\
+             #EndIf",
+            "#If Server Then\n\
+             X = 1;\n\
+             Q = \"SELECT 1 \"\n\
+             #Else\n\
+             Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #EndIf\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Procedure P() Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\";\n\
+             EndProcedure",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \" + Parts.\n\
+             \tIf + \"FROM Catalog.Products AS CatalogTabularSection\";",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description \"\n\
+             #If Server Then\n\
+             \t+ \"FROM Catalog.Products AS CatalogTabularSection\"\n\
+             #EndIf\n\
+             \t;",
+            "Т = \"ВЫБРАТЬ ДокументТабличнаяЧасть.Ссылка.Дата \"\n\
+             #Вставка\n\
+             \t+ \"ИЗ Документ.Заказ.Товары КАК ДокументТабличнаяЧасть\"\n\
+             #КонецВставки\n\
+             \t;",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+    }
+
+    /// Аргумент разбирается в каждом варианте условий `#Если`, при котором
+    /// действует сам вызов: сцепление в другом блоке, который может действовать
+    /// вместе с литералом, приписано к нему так же, как сцепление в его
+    /// собственной ветке, а блоки со взаимоисключающими условиями — те же ветки
+    /// одного блока. Вариант, в котором блок вокруг вызова его исключает, не
+    /// считается. Одиночный литерал в ветке остаётся именем типа.
+    #[test]
+    fn concatenation_in_another_preprocessor_block_is_not_a_type() {
+        let head = "Procedure P()\n\
+                    Suffix = \"NamePart\";\n\
+                    Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n";
+        for body in [
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #If Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             + Suffix\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Граница аргумента в ветке: без `Server` первый аргумент —
+            // литерал со сцеплением.
+            "X = New TypeDescription(\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             , \"Number\"\n\
+             #EndIf\n\
+             + Suffix\n\
+             );",
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             );\n\
+             #Else\n\
+             + Suffix);\n\
+             #EndIf",
+            // Вложенный `#If` в ветке литерала, сцепление после него.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #If Client Then\n\
+             #EndIf\n\
+             + Suffix\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Строки препроцессора между `Type` и скобкой не сдвигают условия
+            // блоков внутри вызова.
+            "X = Type\n\
+             #If Not Server Then\n\
+             #Else\n\
+             #EndIf\n\
+             (\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #If Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // Независимые символы: оба блока могут действовать вместе.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #If Not Client Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // Условие, которое не разобрано, — отдельный символ.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #If Not (Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // В другом варианте тот же литерал — четвёртый аргумент
+            // (квалификаторы), а не тип.
+            "X = New TypeDescription(\n\
+             #If Server Then\n\
+             Source, Added, Removed,\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             );",
+            // Имя конструктора только в одной ветке, скобка общая.
+            "#If Server Then\n\
+             X = Type\n\
+             #Else\n\
+             X = Format\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Скобки в ветках, литерал общий: в другом варианте он аргумент
+            // другого вызова.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             X = Format(\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Имя только в ветке: без `Server` остаются скобки-группировка.
+            "X =\n\
+             #If Server Then\n\
+             Type\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Пустая первая ветка, скобка сразу в `#Else`: с `Server` литерал
+            // сцеплен во втором блоке.
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Server Then\n\
+             #Else\n\
+             )\n\
+             #EndIf\n\
+             #If Server Then\n\
+             + Suffix)\n\
+             #EndIf\n\
+             ;",
+            // Вызов не закрыт до конца инструкции.
+            "X = New TypeDescription(\"CatalogTabularSection.Owner.Description\",;",
+            // Без блока вокруг вызова сцепление достижимо.
+            "X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Not Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+            // Литерал в другом блоке тоже стоит рядом с литералом.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #If Client Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+        ] {
+            let src = format!("{head}{body}\nEndProcedure");
+            assert!(
+                kinds(&src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(&src)
+            );
+        }
+        for body in [
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #Else\n\
+             \"Number\" + Suffix\n\
+             #EndIf\n\
+             #If Server Then\n\
+             // no concatenation\n\
+             #EndIf\n\
+             );",
+            // Условия первого аргумента не относятся ко второму.
+            "X = New TypeDescription(\n\
+             #If A1 Or A2 Or A3 Or A4 Or A5 Or A6 Or A7 Or A8 Or A9 Or A10 \
+             Or A11 Or A12 Or A13 Or A14 Or A15 Or A16 Or A17 Then\n\
+             #EndIf\n\
+             \"String\",\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             );",
+            // `#If … #Else`, разбитый на два блока со взаимоисключающими
+            // условиями, в любом порядке блоков.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #If Not Server Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #If Not Server Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             );",
+            "X = Type(\n\
+             #Если Сервер Или ВнешнееСоединение Тогда\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #КонецЕсли\n\
+             #If Not Server And Not ExternalConnection Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Блок вокруг вызова исключает ветку со сцеплением.
+            "#If Server Then\n\
+             X = Type(\"CatalogTabularSection.Owner.Description\"\n\
+             #If Not Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );\n\
+             #EndIf",
+            // `;` в соседней ветке инструкцию с литералом не кончает.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             Z = 0;\n\
+             X = Type(\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Скобки в ветках, в обеих — конструктор типа.
+            "#If Server Then\n\
+             X = Type(\n\
+             #Else\n\
+             X = New TypeDescription(Base,\n\
+             #EndIf\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // `#Insert` — обычный код, а не ветка.
+            "#Insert\n\
+             X = Type(\n\
+             #EndInsert\n\
+             \"CatalogTabularSection.Owner.Description\");",
+            // Ближайший вызов — вложенный, литерал — аргумент внешнего.
+            "#If Server Then\n\
+             Y = 1;\n\
+             #EndIf\n\
+             X = New TypeDescription(Type(\"Number\"), \"CatalogTabularSection.Owner.Description\");",
+            // Имя конструктора в обеих ветках, скобка общая.
+            "#If Server Then\n\
+             X = Type\n\
+             #Else\n\
+             X = Тип\n\
+             #EndIf\n\
+             (\"CatalogTabularSection.Owner.Description\");",
+            // Вложенный `#If` с тем же условием в ветке аргумента.
+            "X = Type(\n\
+             #If Server Then\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            // Условие, которое не разобрано, может быть ложным.
+            "X = Type(\n\
+             #If Not (Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #EndIf\n\
+             );",
+            // Сцепление только там, где литерала нет.
+            "X = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Owner.Description\"\n\
+             #ElsIf Client Then\n\
+             \"Number\"\n\
+             #EndIf\n\
+             #If Not Server Then\n\
+             + Suffix\n\
+             #EndIf\n\
+             );",
+        ] {
+            let src = format!("{head}{body}\nEndProcedure");
+            assert!(
+                kinds(&src)
+                    .iter()
+                    .any(|(name, _, kind)| name == "Catalog.Owner" && *kind == "ref_type"),
+                "{src}: {:?}",
+                kinds(&src)
+            );
+        }
+    }
+
+    /// Случайные модули с `#If` вокруг процедуры, вокруг оператора, между
+    /// `Type` и скобкой и внутри аргумента, в том числе вложенными, против
+    /// развёртки препроцессора всего модуля по всем значениям символов. Эталон
+    /// не знает правила: каждая развёртка (строки директив и выключенных веток
+    /// пусты, номера строк те же) разобрана `extract_code_usages`, где
+    /// препроцессора уже нет. Ссылка ожидается, если её дают все развёртки, в
+    /// которых есть её строка, и такая развёртка есть. Модули, где какая-то
+    /// развёртка — неверный BSL (два операнда подряд, `+` в начале аргумента),
+    /// пропускаются.
+    #[test]
+    fn type_argument_matches_preprocessor_expansion() {
+        const LITERAL: &str = "\"CatalogTabularSection.Products.Barcodes\"";
+        const ATOMS: [&str; 6] = [LITERAL, LITERAL, "\"Number\"", "+ Suffix", "+ \"Part\"", ""];
+        type Test = fn(&[bool; 3]) -> bool;
+        const CONDITIONS: [(&str, Test); 8] = [
+            ("Server", |v| v[0]),
+            ("Not Server", |v| !v[0]),
+            ("Клиент", |v| v[1]),
+            ("НЕ Клиент", |v| !v[1]),
+            ("ExternalConnection", |v| v[2]),
+            ("Server And Not Client", |v| v[0] && !v[1]),
+            ("Сервер ИЛИ ВнешнееСоединение", |v| v[0] || v[2]),
+            ("Not (Server Or Client)", |v| !(v[0] || v[1])),
+        ];
+        /// Строки модуля: текст и ветки `(блок, ветка)` вокруг строки
+        /// (`None` — строка препроцессора); условия веток блоков (`None` —
+        /// `#Else`).
+        type Guard = Vec<(usize, usize)>;
+        type Body<'a> = dyn FnMut(&mut Gen, &mut Module, &[(usize, usize)]) + 'a;
+        struct Module {
+            lines: Vec<(String, Option<Guard>)>,
+            blocks: Vec<Vec<Option<usize>>>,
+        }
+        struct Gen {
+            seed: u64,
+        }
+        impl Gen {
+            fn next(&mut self, m: usize) -> usize {
+                self.seed = self
+                    .seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.seed >> 33) as usize % m
+            }
+            /// Блок `#If` из 1–3 веток, содержимое каждой даёт `body`.
+            fn block(&mut self, m: &mut Module, guard: &[(usize, usize)], body: &mut Body) {
+                let id = m.blocks.len();
+                m.blocks.push(Vec::new());
+                let count = 1 + self.next(3);
+                for branch in 0..count {
+                    let condition = if branch > 0 && branch == count - 1 && self.next(2) == 0 {
+                        None
+                    } else {
+                        Some(self.next(CONDITIONS.len()))
+                    };
+                    let line = match condition {
+                        None => "#Else".to_string(),
+                        Some(k) if branch == 0 => format!("#If {} Then", CONDITIONS[k].0),
+                        Some(k) => format!("#ElsIf {} Then", CONDITIONS[k].0),
+                    };
+                    m.lines.push((line, None));
+                    m.blocks[id].push(condition);
+                    let mut inner = guard.to_vec();
+                    inner.push((id, branch));
+                    body(self, m, &inner);
+                }
+                m.lines.push(("#EndIf".into(), None));
+            }
+            fn argument(&mut self, m: &mut Module, guard: &[(usize, usize)], depth: usize) {
+                for _ in 0..1 + self.next(3) {
+                    if depth >= 2 || self.next(10) < 4 {
+                        let atom = ATOMS[self.next(ATOMS.len())];
+                        m.lines.push((atom.into(), Some(guard.to_vec())));
+                    } else {
+                        self.block(m, guard, &mut |g, m, inner| g.argument(m, inner, depth + 1));
+                    }
+                }
+            }
+            fn call(&mut self, m: &mut Module, guard: &[(usize, usize)]) {
+                let head = ["X = Type", "X = Тип"][self.next(2)];
+                m.lines.push((head.into(), Some(guard.to_vec())));
+                if self.next(5) == 0 {
+                    self.block(m, guard, &mut |_, m, inner| {
+                        m.lines.push(("// between".into(), Some(inner.to_vec())))
+                    });
+                }
+                m.lines.push(("(".into(), Some(guard.to_vec())));
+                self.argument(m, guard, 0);
+                m.lines.push((");".into(), Some(guard.to_vec())));
+            }
+            fn statements(&mut self, m: &mut Module, guard: &[(usize, usize)], depth: usize) {
+                for _ in 0..1 + self.next(2) {
+                    match self.next(4) {
+                        0 if depth < 2 => self.block(m, guard, &mut |g, m, inner| {
+                            g.statements(m, inner, depth + 1)
+                        }),
+                        1 => m.lines.push(("Y = 1;".into(), Some(guard.to_vec()))),
+                        _ => self.call(m, guard),
+                    }
+                }
+            }
+            fn procedure(&mut self, m: &mut Module, guard: &[(usize, usize)]) {
+                for line in [
+                    "Procedure P()",
+                    "Suffix = \"NamePart\";",
+                    "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+                ] {
+                    m.lines.push((line.into(), Some(guard.to_vec())));
+                }
+                self.statements(m, guard, 0);
+                m.lines.push(("EndProcedure".into(), Some(guard.to_vec())));
+            }
+        }
+        let refs = |text: &str| -> HashSet<usize> {
+            extract_code_usages(text)
+                .into_iter()
+                .filter(|u| u.usage_kind == "ref_type" && u.object_ref == "Catalog.Products")
+                .map(|u| u.line)
+                .collect()
+        };
+        let mut generator = Gen { seed: 20_261_209 };
+        let mut checked = 0;
+        let mut expected_refs = 0;
+        while checked < 400 {
+            let mut m = Module {
+                lines: Vec::new(),
+                blocks: Vec::new(),
+            };
+            if generator.next(4) == 0 {
+                generator.block(&mut m, &[], &mut |g, m, inner| g.procedure(m, inner));
+            } else {
+                generator.procedure(&mut m, &[]);
+            }
+            let src: String = m.lines.iter().map(|(l, _)| format!("{l}\n")).collect();
+            let mut expansions: Vec<(String, HashSet<usize>)> = Vec::new();
+            let mut valid = true;
+            for values in 0..8u8 {
+                let v = [values & 1 != 0, values & 2 != 0, values & 4 != 0];
+                let selected: Vec<Option<usize>> = m
+                    .blocks
+                    .iter()
+                    .map(|b| b.iter().position(|c| c.is_none_or(|k| CONDITIONS[k].1(&v))))
+                    .collect();
+                let active = |guard: &Option<Guard>| {
+                    guard
+                        .as_ref()
+                        .is_some_and(|g| g.iter().all(|(b, k)| selected[*b] == Some(*k)))
+                };
+                let mut text = String::new();
+                let mut lines = HashSet::new();
+                // Аргумент вызова в развёртке: операнд, затем только `+ …`.
+                let mut argument: Option<Vec<&str>> = None;
+                for (no, (line, guard)) in m.lines.iter().enumerate() {
+                    if !active(guard) || line.is_empty() {
+                        text.push('\n');
+                        continue;
+                    }
+                    text.push_str(line);
+                    text.push('\n');
+                    lines.insert(no + 1);
+                    match line.as_str() {
+                        "(" => argument = Some(Vec::new()),
+                        ");" => {
+                            let atoms = argument.take().unwrap_or_default();
+                            valid &= atoms.first().is_some_and(|a| !a.starts_with('+'))
+                                && atoms[1..].iter().all(|a| a.starts_with('+'));
+                        }
+                        l if l.starts_with("//") => {}
+                        l => {
+                            if let Some(atoms) = argument.as_mut() {
+                                atoms.push(l);
+                            }
+                        }
+                    }
+                }
+                expansions.push((text, lines));
+            }
+            if !valid {
+                continue;
+            }
+            checked += 1;
+            let found: Vec<HashSet<usize>> = expansions.iter().map(|(t, _)| refs(t)).collect();
+            let live: HashSet<usize> = expansions
+                .iter()
+                .flat_map(|(_, l)| l.iter().copied())
+                .collect();
+            let mut want: Vec<usize> = found
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|line| {
+                    expansions
+                        .iter()
+                        .zip(&found)
+                        .filter(|((_, lines), _)| lines.contains(line))
+                        .all(|(_, refs)| refs.contains(line))
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            want.sort_unstable();
+            expected_refs += want.len();
+            // Строки, которых нет ни в одной развёртке (мёртвый код), правило
+            // `Type()` не касается.
+            let mut got: Vec<usize> = refs(&src)
+                .into_iter()
+                .filter(|l| live.contains(l))
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "module:\n{src}");
+        }
+        assert!(expected_refs > 50, "{expected_refs}");
+    }
+
+    #[test]
+    fn preprocessor_condition_parses_operators_and_russian_names() {
+        let sym = |name: &str| Box::new(Condition::Symbol(name.to_string()));
+        assert_eq!(
+            preprocessor_condition("#Если НЕ (Сервер ИЛИ Клиент) И ВебКлиент Тогда"),
+            Some(Condition::And(
+                Box::new(Condition::Not(Box::new(Condition::Or(
+                    sym("server"),
+                    sym("client")
+                )))),
+                sym("webclient"),
+            ))
+        );
+        assert_eq!(
+            preprocessor_condition("#If Server Or Client And WebClient Then"),
+            Some(Condition::Or(
+                sym("server"),
+                Box::new(Condition::And(sym("client"), sym("webclient"))),
+            ))
+        );
+        assert_eq!(preprocessor_condition("#Else"), Some(Condition::True));
+        assert_eq!(preprocessor_condition("#If Not (Server Then"), None);
+        assert_eq!(preprocessor_condition("#If Server"), None);
+    }
+
+    /// Псевдоним скрывает только поле в тексте запроса: литерал, который целиком
+    /// равен имени типа, остаётся ссылкой, даже если то же имя стоит после `AS`
+    /// в комментарии, в другом запросе или в соседнем аргументе.
+    #[test]
+    fn query_alias_does_not_hide_type_in_another_literal() {
+        let ty = vec![("Catalog.Products".to_string(), None, "ref_type")];
+        for src in [
+            "// The old query introduced it as CatalogTabularSection.\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT CatalogTabularSection.Owner.Description FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+            // Последняя инструкция процедуры и инструкция в ветке `Иначе` - без `;`.
+            "Procedure A()\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             EndProcedure\n\
+             &AtServer\n\
+             Procedure B()\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndProcedure",
+            "If F Then\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\"\n\
+             Else\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndIf;",
+            "If Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\" Then\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndIf;",
+            "If F Then Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\" \
+             Else T = Type(\"CatalogTabularSection.Products.Barcodes\") EndIf;",
+            "For Each R In Find(\"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Do\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\")\n\
+             EndDo;",
+            "Function A(Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Export\n\
+             \tReturn Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             EndFunction",
+            "Function F(\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\") Export\n\
+             \tReturn Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             EndFunction",
+            "#If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             // Client: no query\n\
+             #EndIf\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "X = 1;\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf",
+            "X = 1;\n\
+             ~M:\n\
+             #If Server Then\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf",
+            "Procedure P() Export\n\
+             #If Server Then\n\
+             \tQ = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             #Else\n\
+             \tT = Type(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf\n\
+             EndProcedure",
+            // Запрос и тип - аргументы одного вызова.
+            "Process(\"SELECT CatalogTabularSection.Owner.Description FROM Catalog.Products AS CatalogTabularSection\", \
+             Type(\"CatalogTabularSection.Products.Barcodes\"));",
+            // Запрос и тип - в разных ветках одного присваивания.
+            "Result =\n\
+             #If Server Then\n\
+             \tQuery(\"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\");\n\
+             #Else\n\
+             \tType(\"CatalogTabularSection.Products.Barcodes\");\n\
+             #EndIf",
+            // Тип в списке типов, в том числе с квалификаторами.
+            "D = New TypeDescription(\"String, CatalogTabularSection.Products.Barcodes\");\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+            "D = New TypeDescription(\"CatalogTabularSection.Products.Barcodes\", , Qualifiers);\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";",
+            "Процедура А()\n\
+             \tЗ = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК CatalogTabularSection\"\n\
+             КонецПроцедуры\n\
+             Процедура Б()\n\
+             \tТ = Тип(\"CatalogTabularSection.Products.Barcodes\")\n\
+             КонецПроцедуры",
+            // Вызов конструктора типа, перенесённый на несколько строк.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             \t\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\"\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type\n\
+             (\n\
+             \"CatalogTabularSection.Products.Barcodes\" // name\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type( // name\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
+            "З = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК CatalogTabularSection\";\n\
+             Т = Тип(\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(\n\
+             \t\"CatalogTabularSection.Products.Barcodes\",\n\
+             \t,\n\
+             \tQualifiers);",
+            "З = \"ВЫБРАТЬ 1 ИЗ Справочник.Products КАК СправочникТабличнаяЧасть\";\n\
+             Т = Тип(\n\
+             \"СправочникТабличнаяЧасть.Products.Barcodes\");",
+            // Аргумент в ветках препроцессора: имя типа - литерал каждой ветки.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #Else\n\
+             \"Number\"\n\
+             #EndIf\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"Number\"\n\
+             #Else\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #EndIf\n\
+             );",
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #Else\n\
+             \"Number\" + Suffix\n\
+             #EndIf\n\
+             );",
+            // Добавляемые и вычитаемые типы `TypeDescription`.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(Base, \"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             D = New TypeDescription(Base, , \"CatalogTabularSection.Products.Barcodes\");",
+            // `Factory.` в удалённом коде к вызову не относится.
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T =\n\
+             #Delete\n\
+             Factory.\n\
+             #EndDelete\n\
+             Type(\"CatalogTabularSection.Products.Barcodes\");",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #If Server Then\n\
+             \"CatalogTabularSection.Products.Barcodes\"\n\
+             #ElsIf Client Then\n\
+             \"Number\"\n\
+             #Else\n\
+             Name\n\
+             #EndIf\n\
+             );",
+            "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             #Delete\n\
+             \"Number\" + \"\" +\n\
+             #EndDelete\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
+            // Удалённое сцепление к аргументу не относится.
+            "Suffix = \"\";\n\
+             Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\"CatalogTabularSection.Products.Barcodes\"\n\
+             #Delete\n\
+             + Suffix\n\
+             #EndDelete\n\
+             );",
+            // Многострочный литерал перед вызовом не сдвигает номер литерала.
+            "Q = \"SELECT 1\n\
+             |FROM Catalog.Products AS CatalogTabularSection\";\n\
+             T = Type(\n\
+             \"CatalogTabularSection.Products.Barcodes\");",
+        ] {
+            let refs: Vec<_> = kinds(src)
+                .into_iter()
+                .filter(|(_, _, kind)| *kind == "ref_type")
+                .collect();
+            assert_eq!(refs, ty, "{src}");
+        }
+    }
+
+    /// Псевдоним объявляют только литералы: комментарий поле не скрывает. Поле
+    /// с именем, похожим на тип табличной части, но без ссылки по нему, не
+    /// снимает соседние строки при отсечении псевдонимов.
+    #[test]
+    fn query_alias_declared_only_in_literals() {
+        assert_eq!(
+            kinds(
+                "// FROM Catalog.Products AS CatalogTabularSection\n\
+                 Q = \"SELECT CatalogTabularSection.Owner.Description FROM \" + T;"
+            ),
+            vec![("Catalog.Owner".to_string(), None, "ref_type")]
+        );
+        let src = "Q = \"ВЫБРАТЬ МояТабличнаяЧасть.Поле.Под, Справочник.Товары.Состав.Ссылка \
+                   ИЗ Справочник.Товары.Состав КАК МояТабличнаяЧасть\";";
+        let found = kinds(src);
+        assert_eq!(
+            found.iter().filter(|(_, _, kind)| *kind == "query").count(),
+            2,
+            "{found:?}"
+        );
+    }
+
+    /// Английские суффиксы `RecordManager`, `ValueManager`, `TabularSection[Row]`
+    /// дают ссылку только у видов, где есть русская пара.
+    #[test]
+    fn en_partial_ref_suffixes_only_for_supported_kinds() {
+        for src in [
+            "T = Type(\"DocumentRecordManager.Order\");",
+            "T = Type(\"EnumValueManager.Color\");",
+            "T = Type(\"AccumulationRegisterTabularSection.Sales.Rows\");",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind != "ref_type"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        assert_eq!(
+            kinds("T = Type(\"InformationRegisterRecordManager.Prices\");"),
+            vec![("InformationRegister.Prices".to_string(), None, "ref_type")]
+        );
+        for f in META_FORMS {
+            for (ru_suf, en_suf) in EN_REF_SUFFIXES_BY_RU {
+                let supported = f
+                    .reftypes
+                    .contains(&format!("{}{}", f.ru_singular, ru_suf).as_str());
+                let src = format!("T = Type(\"{}{}.Item.Part\");", f.en_singular, en_suf);
+                let expected = if supported {
+                    vec![(format!("{}.Item", f.canonical), None, "ref_type")]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(kinds(&src), expected, "{src}");
+            }
         }
     }
 

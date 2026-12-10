@@ -269,3 +269,427 @@ async fn unresolved_cyclic_and_unknown_sources_warn_even_when_omitted() {
     let old = query(&pool, json!({"repo":"default","source":"Document.Заказ"})).await;
     assert!(old["warnings"].to_string().contains("reindex_required"));
 }
+
+/// Подписка основной конфигурации и её заимствование расширением: расширение
+/// добавляет в источники свой документ, событие и обработчик в его выгрузке не
+/// повторяются.
+fn write_adopted_pair(base: Option<&Path>, extension: &Path) {
+    if let Some(base) = base {
+        write(
+            &base.join("Configuration.xml"),
+            r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+        );
+        write(
+            &base.join("EventSubscriptions/ПриЗаписиДокумента.xml"),
+            r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="1"><Properties>
+            <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+            <Event>OnWrite</Event><Handler>ОбщийМодуль1.ПриЗаписиДокумента</Handler>
+            </Properties></EventSubscription></MetaDataObject>"#,
+        );
+    }
+    write(
+        &extension.join("Configuration.xml"),
+        r#"<MetaDataObject><Configuration><Properties><ObjectBelonging>Native</ObjectBelonging></Properties><ChildObjects><Document>Расш1Документ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &extension.join("EventSubscriptions/ПриЗаписиДокумента.xml"),
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="2"><InternalInfo/><Properties>
+        <ObjectBelonging>Adopted</ObjectBelonging><Name>ПриЗаписиДокумента</Name><Comment/>
+        <ExtendedConfigurationObject>1</ExtendedConfigurationObject>
+        <Source><v8:Type>cfg:DocumentObject.Расш1Документ</v8:Type></Source>
+        </Properties></EventSubscription></MetaDataObject>"#,
+    );
+}
+
+fn index_repo(tmp: &tempfile::TempDir, root: &Path) -> Arc<StoragePool> {
+    let mut storage = Storage::open_file(&tmp.path().join("adopted.db")).unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    run_index_extras(root, &mut storage).unwrap();
+    storage
+        .conn()
+        .execute(
+            "INSERT OR REPLACE INTO index_state(key,value) VALUES('index_data_version',?1)",
+            [code_index_core::storage::schema::INDEX_DATA_VERSION.to_string()],
+        )
+        .unwrap();
+    StoragePool::single(storage)
+}
+
+/// Выгрузка основной конфигурации и расширения одним деревом: заимствованная
+/// подписка находится по источнику, который добавило расширение, и несёт
+/// событие и обработчик основной конфигурации. Раньше строка расширения
+/// отбрасывалась при разборе, и подписка на документ расширения терялась.
+#[tokio::test]
+async fn adopted_subscription_found_by_extension_source_with_base_handler() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(
+        Some(&root.join("src/cf")),
+        &root.join("src/cfe/Расширение1"),
+    );
+    let pool = index_repo(&tmp, &root);
+
+    let by_source = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(by_source["total"], 1, "{by_source}");
+    assert_eq!(by_source["complete"], true, "{by_source}");
+    let row = &by_source["subscriptions"][0];
+    assert_eq!(row["name"], "ПриЗаписиДокумента");
+    assert_eq!(row["adopted"], true);
+    assert_eq!(row["event"], "ПриЗаписи");
+    assert_eq!(row["handler_module"], "ОбщийМодуль1");
+    assert_eq!(row["handler_proc"], "ПриЗаписиДокумента");
+    assert_eq!(row["inherited_from"], "src/cf");
+    assert_eq!(row["extension"], "src/cfe/Расширение1");
+
+    // Фильтры по событию и модулю видят обе строки — подписку основной
+    // конфигурации и её заимствование.
+    for args in [
+        json!({"repo":"default","event":"OnWrite"}),
+        json!({"repo":"default","handler_module":"ОбщийМодуль1"}),
+    ] {
+        let found = query(&pool, args.clone()).await;
+        assert_eq!(found["total"], 2, "{args}: {found}");
+    }
+    let other = query(&pool, json!({"repo":"default","event":"BeforeWrite"})).await;
+    assert_eq!(other["total"], 0, "{other}");
+    assert_eq!(other["complete"], true, "{other}");
+}
+
+/// Отдельная выгрузка расширения: основной конфигурации в репозитории нет,
+/// поэтому событие и обработчик неизвестны — строка отдаётся с null, а фильтр
+/// по событию честно сообщает, что проверить её не может.
+#[tokio::test]
+async fn adopted_subscription_of_standalone_extension_is_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(None, &root);
+    let pool = index_repo(&tmp, &root);
+
+    let all = query(&pool, json!({"repo":"default"})).await;
+    assert_eq!(all["total"], 1, "{all}");
+    let row = &all["subscriptions"][0];
+    assert_eq!(row["adopted"], true);
+    assert!(
+        row["event"].is_null() && row["handler_proc"].is_null(),
+        "{row}"
+    );
+    assert_eq!(row["sources"], json!(["cfg:DocumentObject.Расш1Документ"]));
+
+    let by_source = query(&pool, json!({"repo":"default","source":"Расш1Документ"})).await;
+    assert_eq!(by_source["total"], 1, "{by_source}");
+
+    let by_event = query(&pool, json!({"repo":"default","event":"OnWrite"})).await;
+    assert_eq!(by_event["total"], 0, "{by_event}");
+    assert_eq!(by_event["complete"], false, "{by_event}");
+    assert!(
+        by_event["warnings"]
+            .to_string()
+            .contains("adopted subscription"),
+        "{by_event}"
+    );
+}
+
+/// То же в раскладке 1C:EDT: заимствованная подписка (`objectBelonging`) без
+/// события и обработчика попадает в индекс и находится по источнику.
+#[tokio::test]
+async fn adopted_subscription_of_edt_extension_is_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("repo/src");
+    write(
+        &src.join("Configuration/Configuration.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="c">
+  <name>Расширение1</name>
+  <objectBelonging>Adopted</objectBelonging>
+</mdclass:Configuration>"#,
+    );
+    write(
+        &src.join("EventSubscriptions/ПриЗаписиДокумента/ПриЗаписиДокумента.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="2" extendedConfigurationObject="1">
+  <name>ПриЗаписиДокумента</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <source><types>DocumentObject.Расш1Документ</types></source>
+</mdclass:EventSubscription>"#,
+    );
+    let pool = index_repo(&tmp, &tmp.path().join("repo"));
+    let by_source = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(by_source["total"], 1, "{by_source}");
+    let row = &by_source["subscriptions"][0];
+    assert_eq!(row["name"], "ПриЗаписиДокумента");
+    assert_eq!(row["adopted"], true);
+    assert!(row["event"].is_null(), "{row}");
+}
+
+/// Подписку основной конфигурации заимствованная строка находит по имени без
+/// учёта регистра и формы Unicode — по тому же ключу, что и фильтры инструмента.
+#[tokio::test]
+async fn adopted_subscription_matches_base_name_by_key() {
+    use unicode_normalization::UnicodeNormalization;
+    // Имя с «й»: в NFD она раскладывается на «и» и знак краткости. Основа и
+    // заимствование записаны в разном регистре и в разных формах — в обе стороны.
+    let nfc_upper = "ПриЗаписиДокументаЙ".to_string();
+    let nfc_lower = "приЗаписиДокументай".to_string();
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+    assert_ne!(nfd(&nfc_lower), nfc_lower, "NFD обязан менять запись");
+    for (base_name, extension_name) in [
+        (nfc_upper.clone(), nfd(&nfc_lower)),
+        (nfd(&nfc_upper), nfc_lower.clone()),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let extension = root.join("src/cfe/Расширение1");
+        write_adopted_pair(Some(&root.join("src/cf")), &extension);
+        for (path, name) in [
+            (
+                root.join("src/cf/EventSubscriptions/ПриЗаписиДокумента.xml"),
+                &base_name,
+            ),
+            (
+                extension.join("EventSubscriptions/ПриЗаписиДокумента.xml"),
+                &extension_name,
+            ),
+        ] {
+            let xml = std::fs::read_to_string(&path).unwrap().replace(
+                "<Name>ПриЗаписиДокумента</Name>",
+                &format!("<Name>{name}</Name>"),
+            );
+            std::fs::write(&path, xml).unwrap();
+        }
+        let pool = index_repo(&tmp, &root);
+        let found = query(
+            &pool,
+            json!({"repo":"default","source":"Document.Расш1Документ"}),
+        )
+        .await;
+        assert_eq!(found["total"], 1, "{found}");
+        // Имя берётся из `<Name>`, а не из имени файла: у обеих строк оно своё.
+        assert_eq!(found["subscriptions"][0]["name"], extension_name.as_str());
+        let all = query(&pool, json!({"repo":"default"})).await;
+        assert!(
+            all["subscriptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == base_name.as_str() && s.get("adopted").is_none()),
+            "{all}"
+        );
+        assert_eq!(
+            found["subscriptions"][0]["inherited_from"], "src/cf",
+            "{found}"
+        );
+        assert_eq!(
+            found["subscriptions"][0]["handler_proc"],
+            "ПриЗаписиДокумента"
+        );
+    }
+}
+
+/// Вторая основная конфигурация с той же подпиской: событие и обработчик заданы.
+fn write_second_base(root: &Path, event: &str, handler: &str) {
+    write(
+        &root.join("cf2/Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &root.join("cf2/EventSubscriptions/ПриЗаписиДокумента.xml"),
+        &format!(
+            r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="3"><Properties>
+        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>{event}</Event><Handler>{handler}</Handler>
+        </Properties></EventSubscription></MetaDataObject>"#
+        ),
+    );
+}
+
+/// Две основные конфигурации в одном репозитории определяют одноимённую
+/// подписку с разными обработчиками: какую из них заимствовало расширение, по
+/// выгрузке не определить, поэтому событие и обработчик не подставляются, а
+/// ответ помечен неполным.
+#[tokio::test]
+async fn adopted_subscription_with_ambiguous_base_is_not_resolved() {
+    // Различие только в событии или только в процедуре — тоже неоднозначность.
+    for (event, handler) in [
+        ("BeforeWrite", "ОбщийМодуль1.ПриЗаписиДокумента"),
+        ("OnWrite", "ОбщийМодуль1.ДругаяПроцедура"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+        write_second_base(&root, event, handler);
+        let pool = index_repo(&tmp, &root);
+        let found = query(
+            &pool,
+            json!({"repo":"default","source":"Document.Расш1Документ"}),
+        )
+        .await;
+        assert_eq!(found["total"], 1, "{event} {handler}: {found}");
+        let row = &found["subscriptions"][0];
+        assert_eq!(row["adopted"], true, "{event} {handler}: {found}");
+        for field in ["event", "handler_module", "handler_proc"] {
+            assert!(row[field].is_null(), "{field} {event} {handler}: {found}");
+        }
+        assert_eq!(found["complete"], false, "{event} {handler}: {found}");
+    }
+    // Те же событие и обработчик в обеих основах (запись в другом регистре —
+    // тот же обработчик) — подстановка есть, основа — область с меньшим именем.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+    write_second_base(&root, "приЗаписи", "общиймодуль1.приЗаписиДокумента");
+    let pool = index_repo(&tmp, &root);
+    let found = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(
+        found["subscriptions"][0]["inherited_from"], "cf1",
+        "{found}"
+    );
+    assert_eq!(found["complete"], true, "{found}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf1")), &root.join("cfe/Расширение1"));
+    write_second_base(&root, "OnWrite", "ОбщийМодуль2.ПриЗаписиДокумента");
+    let pool = index_repo(&tmp, &root);
+
+    let by_source = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(by_source["total"], 1, "{by_source}");
+    let row = &by_source["subscriptions"][0];
+    assert_eq!(row["adopted"], true, "{row}");
+    assert!(
+        row["event"].is_null() && row["handler_module"].is_null(),
+        "{row}"
+    );
+    assert!(row.get("inherited_from").is_none(), "{row}");
+    assert_eq!(by_source["complete"], false, "{by_source}");
+    assert!(
+        by_source["warnings"]
+            .to_string()
+            .contains("several base configurations"),
+        "{by_source}"
+    );
+
+    // Фильтр по модулю одной из основ находит её подписку, но не строку
+    // расширения: проверить, к какой основе она относится, нечем.
+    let by_module = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль2"}),
+    )
+    .await;
+    assert_eq!(by_module["total"], 1, "{by_module}");
+    assert!(
+        by_module["subscriptions"][0].get("adopted").is_none(),
+        "{by_module}"
+    );
+    assert_eq!(by_module["complete"], false, "{by_module}");
+    let text = by_module["warnings"].to_string();
+    assert!(text.contains("several base configurations"), "{by_module}");
+    assert!(!text.contains("no base configuration"), "{by_module}");
+}
+
+/// Фильтр `handler_module` у заимствованной строки: короткое имя модуля находит
+/// полное `CommonModule.Имя` основы, чужой модуль строку не отдаёт.
+#[tokio::test]
+async fn adopted_subscription_module_filter_after_substitution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(
+        Some(&root.join("src/cf")),
+        &root.join("src/cfe/Расширение1"),
+    );
+    let base_path = root.join("src/cf/EventSubscriptions/ПриЗаписиДокумента.xml");
+    let base_xml = std::fs::read_to_string(&base_path).unwrap().replace(
+        "<Handler>ОбщийМодуль1.ПриЗаписиДокумента</Handler>",
+        "<Handler>CommonModule.ОбщийМодуль1.ПриЗаписиДокумента</Handler>",
+    );
+    std::fs::write(&base_path, base_xml).unwrap();
+    let pool = index_repo(&tmp, &root);
+    let short = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль1"}),
+    )
+    .await;
+    assert_eq!(short["total"], 2, "{short}");
+    let foreign = query(
+        &pool,
+        json!({"repo":"default","handler_module":"ОбщийМодуль2"}),
+    )
+    .await;
+    assert_eq!(foreign["total"], 0, "{foreign}");
+    assert_eq!(foreign["complete"], true, "{foreign}");
+    // Хвост имени без точки модулем не считается: `Модуль1` — не `ОбщийМодуль1`.
+    let tail = query(&pool, json!({"repo":"default","handler_module":"Модуль1"})).await;
+    assert_eq!(tail["total"], 0, "{tail}");
+}
+
+/// Основная конфигурация в репозитории есть, но одноимённой подписки в ней
+/// нет: заимствованную строку фильтр проверить не может, и предупреждение
+/// говорит именно об этом, а не об отсутствии основы.
+#[tokio::test]
+async fn adopted_subscription_without_named_base_subscription_warns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(Some(&root.join("cf")), &root.join("cfe/Расширение1"));
+    let base_path = root.join("cf/EventSubscriptions/ПриЗаписиДокумента.xml");
+    let base_xml = std::fs::read_to_string(&base_path).unwrap().replace(
+        "<Name>ПриЗаписиДокумента</Name>",
+        "<Name>ДругаяПодписка</Name>",
+    );
+    std::fs::write(&base_path, base_xml).unwrap();
+    let pool = index_repo(&tmp, &root);
+    let found = query(&pool, json!({"repo":"default","event":"OnWrite"})).await;
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(found["subscriptions"][0]["name"], "ДругаяПодписка");
+    assert_eq!(found["complete"], false, "{found}");
+    assert!(
+        found["warnings"]
+            .to_string()
+            .contains("no base configuration in this repository has a subscription with this name"),
+        "{found}"
+    );
+}
+
+/// Одноимённая собственная подписка другого расширения основой не считается:
+/// событие и обработчик берутся только у основной конфигурации.
+#[tokio::test]
+async fn adopted_subscription_ignores_other_extension_as_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write_adopted_pair(None, &root.join("cfe/Расширение1"));
+    write(
+        &root.join("cfe/Расширение2/Configuration.xml"),
+        r#"<MetaDataObject><Configuration><Properties><ObjectBelonging>Native</ObjectBelonging></Properties></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &root.join("cfe/Расширение2/EventSubscriptions/ПриЗаписиДокумента.xml"),
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription uuid="4"><Properties>
+        <Name>ПриЗаписиДокумента</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>OnWrite</Event><Handler>Расш2Модуль.ПриЗаписиДокумента</Handler>
+        </Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let pool = index_repo(&tmp, &root);
+    let found = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Расш1Документ"}),
+    )
+    .await;
+    assert_eq!(found["total"], 1, "{found}");
+    let row = &found["subscriptions"][0];
+    assert!(row["event"].is_null(), "{row}");
+    assert!(row.get("inherited_from").is_none(), "{row}");
+}

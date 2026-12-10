@@ -30,6 +30,9 @@ use crate::xml::dcs::{self, DcsDataSet, DcsSchema};
 use super::common::{like_escape, rel_path, sub_config_roots, REPO_DEFAULT};
 use super::full_scan::template_content_in_dir;
 
+/// Крупный макет может быть печатной формой, а не схемой.
+const MAX_DCS_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Макет-схема компоновки, подлежащий разбору.
 pub(crate) struct DcsTarget {
     /// Полное имя макета как строка перечня: `<Владелец>.Template.<Имя>` для
@@ -183,8 +186,8 @@ pub(crate) fn dcs_targets(
 
 /// Пересобрать строки одной схемы компоновки: снести прежние строки и рёбра
 /// этой схемы, разобрать файл заново и записать. Возвращает
-/// `(число наборов, число рёбер)`. Транзакцию НЕ ведёт — её ведёт вызывающий
-/// (как `insert_template_row`).
+/// `(число наборов, число рёбер)`. Точка сохранения защищает и одиночную
+/// запись, и запись внутри транзакции вызывающего.
 ///
 /// Файл больше 16 МБ, нечитаемый или неразборный → предупреждение и `(0, 0)`:
 /// ошибка одной схемы не должна ронять весь проход.
@@ -192,10 +195,6 @@ pub(crate) fn rebuild_dcs_schema(
     conn: &rusqlite::Connection,
     target: &DcsTarget,
 ) -> Result<(usize, usize)> {
-    /// Предел размера файла содержимого: схемы типовых отчётов — десятки
-    /// килобайт, 16 МБ отсекает заведомо не-схемы (случайный большой макет).
-    const MAX_DCS_BYTES: u64 = 16 * 1024 * 1024;
-
     let meta = match std::fs::metadata(&target.content_abs) {
         Ok(m) => m,
         Err(e) => {
@@ -237,40 +236,112 @@ pub(crate) fn rebuild_dcs_schema(
         }
     };
 
+    with_dcs_savepoint(conn, || write_dcs_schema(conn, target, &schema))
+}
+
+/// Обновить схему по событию на файле содержимого. При ошибке чтения, разбора
+/// или записи прежняя схема целиком остаётся в индексе.
+pub(crate) fn update_dcs_content(conn: &rusqlite::Connection, target: &DcsTarget) -> Result<()> {
+    let content = match std::fs::metadata(&target.content_abs) {
+        Ok(metadata) if metadata.len() <= MAX_DCS_BYTES => {
+            std::fs::read_to_string(&target.content_abs)?
+        }
+        Ok(_) => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if dcs::is_dcs_content(&content) {
+        let schema = dcs::parse_dcs(&content)?;
+        with_dcs_savepoint(conn, || write_dcs_schema(conn, target, &schema))?;
+    } else {
+        with_dcs_savepoint(conn, || {
+            delete_dcs_for_template(conn, &target.template_full_name)
+        })?;
+    }
+    Ok(())
+}
+
+/// Восстановить схемы, которые старая запись оборвала между наборами и
+/// строкой схемы. Здоровые макеты и остальной индекс не перестраиваем.
+pub(crate) fn repair_partial_dcs_schemas(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('dcs_schemas', 'dcs_datasets')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables != 2 {
+        return Ok(());
+    }
+    let mut broken = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT d.template_full_name FROM dcs_datasets d
+             WHERE d.repo = ?1 AND NOT EXISTS (
+               SELECT 1 FROM dcs_schemas s
+               WHERE s.repo = d.repo AND s.template_full_name = d.template_full_name
+             )",
+        )?;
+        let rows = stmt.query_map([REPO_DEFAULT], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    };
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let edt_src = crate::xml::edt_mdo::detect_edt_src(repo_root);
+    for target in dcs_targets(repo_root, edt_src.as_deref(), conn) {
+        if broken.remove(&target.template_full_name) {
+            update_dcs_content(conn, &target)?;
+        }
+    }
+    for name in broken {
+        with_dcs_savepoint(conn, || delete_dcs_for_template(conn, &name))?;
+    }
+    Ok(())
+}
+
+fn with_dcs_savepoint<T>(
+    conn: &rusqlite::Connection,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    conn.execute_batch("SAVEPOINT write_dcs")?;
+    let outcome = write().and_then(|value| {
+        conn.execute_batch("RELEASE write_dcs")?;
+        Ok(value)
+    });
+    if outcome.is_err() {
+        if let Err(error) = conn.execute_batch("ROLLBACK TO write_dcs; RELEASE write_dcs") {
+            tracing::warn!("откат записи СКД не удался: {}", error);
+        }
+    }
+    outcome
+}
+
+fn write_dcs_schema(
+    conn: &rusqlite::Connection,
+    target: &DcsTarget,
+    schema: &DcsSchema,
+) -> Result<(usize, usize)> {
     delete_dcs_for_template(conn, &target.template_full_name)?;
-
-    // Наборы — плоским списком; вложенные (части объединения) ссылаются на
-    // родителя через `parent_set`.
-    let mut flat: Vec<(&DcsDataSet, String)> = Vec::new();
-    flatten_sets(&schema.data_sets, "", &mut flat);
-
-    let mut fields_total = 0usize;
-    {
+    let (datasets_count, fields_total) = {
         let mut ins = conn.prepare(
             "INSERT INTO dcs_datasets \
              (repo, template_full_name, data_set_name, kind, data_source, object_name, \
-              query_text, fields_json, parent_set) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+              query_text, fields_json, parent_set, parent_id) \
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
-        for (ds, parent) in &flat {
-            fields_total += ds.fields.len();
-            let fields_json = serde_json::to_string(&ds.fields)?;
-            ins.execute(params![
-                REPO_DEFAULT,
-                &target.template_full_name,
-                &ds.name,
-                &ds.kind,
-                &ds.data_source,
-                &ds.object_name,
-                &ds.query,
-                &fields_json,
-                parent,
-            ])?;
-        }
-    }
+        insert_datasets(
+            &mut ins,
+            &target.template_full_name,
+            &schema.data_sets,
+            "",
+            None,
+        )?
+    };
 
     let (_, template_name) = split_template_full_name(&target.template_full_name);
-    let edges = dcs_query_edges(&schema, &template_name);
+    let edges = dcs_query_edges(schema, &template_name);
 
     conn.execute(
         "INSERT INTO dcs_schemas \
@@ -292,7 +363,7 @@ pub(crate) fn rebuild_dcs_schema(
             &serde_json::to_string(&schema.parameters)?,
             &serde_json::to_string(&schema.variants)?,
             schema.templates_count as i64,
-            flat.len() as i64,
+            datasets_count as i64,
             fields_total as i64,
             schema.links.len() as i64,
             schema.calculated_fields.len() as i64,
@@ -325,15 +396,40 @@ pub(crate) fn rebuild_dcs_schema(
         }
     }
 
-    Ok((flat.len(), edge_count))
+    Ok((datasets_count, edge_count))
 }
 
-/// Плоский список наборов: набор + имя родителя (пустая строка у верхнего).
-fn flatten_sets<'a>(sets: &'a [DcsDataSet], parent: &str, out: &mut Vec<(&'a DcsDataSet, String)>) {
+/// Записать наборы в порядке XML; дочерние наборы ссылаются на строку
+/// объединения, даже если на том же уровне есть одноимённое объединение.
+fn insert_datasets(
+    ins: &mut rusqlite::Statement<'_>,
+    template: &str,
+    sets: &[DcsDataSet],
+    parent_name: &str,
+    parent_id: Option<i64>,
+) -> Result<(usize, usize)> {
+    let mut count = 0;
+    let mut fields = 0;
     for ds in sets {
-        out.push((ds, parent.to_string()));
-        flatten_sets(&ds.items, &ds.name, out);
+        let fields_json = serde_json::to_string(&ds.fields)?;
+        let id = ins.insert(params![
+            REPO_DEFAULT,
+            template,
+            &ds.name,
+            &ds.kind,
+            &ds.data_source,
+            &ds.object_name,
+            &ds.query,
+            fields_json,
+            parent_name,
+            parent_id
+        ])?;
+        let (children, child_fields) =
+            insert_datasets(ins, template, &ds.items, &ds.name, Some(id))?;
+        count += 1 + children;
+        fields += ds.fields.len() + child_fields;
     }
+    Ok((count, fields))
 }
 
 /// Копия наборов БЕЗ текстов запросов: в `dcs_schemas.data_sets_json` тексты
@@ -429,7 +525,7 @@ pub(crate) fn index_dcs_schemas(
     conn: &rusqlite::Connection,
 ) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
+    let tx = conn.unchecked_transaction()?;
     conn.execute(
         "DELETE FROM dcs_schemas WHERE repo = ?1",
         params![REPO_DEFAULT],
@@ -460,7 +556,7 @@ pub(crate) fn index_dcs_schemas(
         params![REPO_DEFAULT],
         |r| r.get(0),
     )?;
-    conn.execute("COMMIT", [])?;
+    tx.commit()?;
 
     code_index_core::logging::stage_detail(code_index_core::logging::plural(
         schemas as u64,
@@ -532,6 +628,121 @@ pub(crate) fn rebuild_dcs_for_config_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_dataset_table_migrates_without_losing_rows() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        let conn = storage.conn();
+        conn.execute_batch(
+            "CREATE TABLE dcs_datasets (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, template_full_name TEXT NOT NULL,
+               data_set_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'query', data_source TEXT,
+               object_name TEXT, query_text TEXT, fields_json TEXT, parent_set TEXT NOT NULL DEFAULT '',
+               UNIQUE(repo, template_full_name, data_set_name, parent_set)
+             );
+             INSERT INTO dcs_datasets (id, repo, template_full_name, data_set_name, query_text)
+             VALUES (17, 'default', 'Report.Test.Template.Schema', 'Repeated', 'select previous');",
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            crate::schema::migrate_extensions(conn).unwrap();
+        }
+        let preserved = conn
+            .query_row(
+                "SELECT id, query_text, parent_id FROM dcs_datasets",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(preserved, (17, "select previous".to_string(), None));
+        conn.execute(
+            "INSERT INTO dcs_datasets (repo, template_full_name, data_set_name)
+             VALUES ('default', 'Report.Test.Template.Schema', 'Repeated')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rebuild_preserves_repeated_dataset_names_and_rolls_back_on_insert_error() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let conn = storage.conn();
+        let target = DcsTarget {
+            template_full_name: "Report.Test.Template.Schema".into(),
+            owner_full_name: "Report.Test".into(),
+            content_abs: "Template.xml".into(),
+            content_rel: "Template.xml".into(),
+        };
+        let union = |query: &str| DcsDataSet {
+            name: "Repeated".into(),
+            kind: "union".into(),
+            items: vec![DcsDataSet {
+                name: "Item".into(),
+                kind: "query".into(),
+                query: Some(query.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let old = DcsSchema {
+            data_sets: vec![
+                union("ВЫБРАТЬ X ИЗ Справочник.Первый"),
+                union("ВЫБРАТЬ X ИЗ Справочник.Второй"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            with_dcs_savepoint(conn, || write_dcs_schema(conn, &target, &old)).unwrap(),
+            (4, 2)
+        );
+        let rows = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let parents = rows("SELECT CAST(parent_id AS TEXT) FROM dcs_datasets WHERE parent_id IS NOT NULL ORDER BY id");
+        assert_eq!(parents.len(), 2);
+        assert_ne!(parents[0], parents[1]);
+        let query_sql =
+            "SELECT query_text FROM dcs_datasets WHERE query_text IS NOT NULL ORDER BY id";
+        let previous = rows(query_sql);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_dcs_schema BEFORE INSERT ON dcs_schemas
+             BEGIN SELECT RAISE(ABORT, 'regression: reject schema row'); END;",
+        )
+        .unwrap();
+        let replacement = DcsSchema {
+            data_sets: vec![union("ВЫБРАТЬ X ИЗ Справочник.Третий")],
+            ..Default::default()
+        };
+        let error =
+            with_dcs_savepoint(conn, || write_dcs_schema(conn, &target, &replacement)).unwrap_err();
+        assert!(error.to_string().contains("reject schema row"));
+        assert_eq!(rows(query_sql), previous);
+        assert_eq!(
+            rows("SELECT CAST(data_sets_count AS TEXT) FROM dcs_schemas"),
+            ["4"]
+        );
+        assert_eq!(
+            rows(
+                "SELECT to_object FROM data_links WHERE link_kind = 'dcs_query' ORDER BY to_object"
+            ),
+            ["Catalog.Второй", "Catalog.Первый"]
+        );
+    }
 
     #[test]
     fn split_template_full_name_object_and_common() {

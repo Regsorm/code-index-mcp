@@ -24,6 +24,10 @@ pub const EVENT_SUBSCRIPTIONS_DDL: &str = "
         source_path TEXT NOT NULL DEFAULT '',
         type_sets_json TEXT NOT NULL DEFAULT '[]',
         warnings_json TEXT NOT NULL DEFAULT '[]',
+        -- 1 — подписка основной конфигурации, заимствованная расширением
+        -- (ObjectBelonging=Adopted): строка несёт добавленные расширением
+        -- источники, событие и обработчик пусты — их задаёт основная конфигурация.
+        adopted INTEGER NOT NULL DEFAULT 0,
         UNIQUE(repo, owner, name)
     );";
 
@@ -721,16 +725,15 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     где он хранится (в `dcs_schemas.data_sets_json` его нет).
     //   * `fields_json` — поля набора (имя, представление, тип, роль, папка);
     //     поля из папок лежат в том же плоском списке с `is_folder`.
-    //   * `parent_set` — имя набора-родителя для вложенного набора объединения.
-    //     ПУСТАЯ СТРОКА (а не NULL) у наборов верхнего уровня: в SQLite NULL-ы
-    //     в UNIQUE считаются различными, и с NULL заявленный
-    //     `UNIQUE(repo, template_full_name, data_set_name, parent_set)` не
-    //     защищал бы от дублей наборов верхнего уровня.
-    //
-    // UNIQUE защищает от дублей при повторном проходе; строки макета
-    // сносятся по `template_full_name` перед вставкой.
-    "
-    CREATE TABLE IF NOT EXISTS dcs_datasets (
+    //   * `parent_set` — имя родителя для SQL-клиентов; `parent_id` —
+    //     идентификатор его строки. В XML имена наборов могут повторяться.
+    // Перед записью строки макета удаляются целиком в той же транзакции.
+    DCS_DATASETS_DDL,
+    DCS_DATASETS_INDEX,
+];
+
+const DCS_DATASETS_DDL: &str = "
+     CREATE TABLE IF NOT EXISTS dcs_datasets (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         repo TEXT NOT NULL,
         template_full_name TEXT NOT NULL,
@@ -740,13 +743,40 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         object_name TEXT,
         query_text TEXT,
         fields_json TEXT,
-        parent_set TEXT NOT NULL DEFAULT '',
-        UNIQUE(repo, template_full_name, data_set_name, parent_set)
+         parent_set TEXT NOT NULL DEFAULT '',
+         parent_id INTEGER
     );
-    ",
-    // idx_dcs_ds_template — выборка наборов одной схемы (дерево ответа инструмента).
-    "CREATE INDEX IF NOT EXISTS idx_dcs_ds_template ON dcs_datasets(repo, template_full_name);",
-];
+     ";
+const DCS_DATASETS_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_dcs_ds_template ON dcs_datasets(repo, template_full_name);";
+
+fn migrate_dcs_datasets(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let columns = conn
+        .prepare("PRAGMA table_info(dcs_datasets)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if columns.is_empty() || columns.iter().any(|name| name == "parent_id") {
+        return Ok(());
+    }
+
+    // SQLite не позволяет снять табличный UNIQUE через ALTER. Сохраняем id
+    // и порядок старых строк; старое дерево читается по parent_set.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE dcs_datasets RENAME TO dcs_datasets_previous;")?;
+    tx.execute_batch(DCS_DATASETS_DDL)?;
+    tx.execute_batch(
+        "INSERT INTO dcs_datasets
+         (id, repo, template_full_name, data_set_name, kind, data_source, object_name,
+          query_text, fields_json, parent_set)
+         SELECT id, repo, template_full_name, data_set_name, kind, data_source, object_name,
+                query_text, fields_json, parent_set
+         FROM dcs_datasets_previous;
+         DROP TABLE dcs_datasets_previous;",
+    )?;
+    tx.execute_batch(DCS_DATASETS_INDEX)?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// Идемпотентная миграция существующей БД до текущей схемы расширений.
 /// Догоняет `*_key`-колонки, добавленные позже создания таблиц: `CREATE TABLE
@@ -755,7 +785,15 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
 /// `apply_schema_extensions`. Вызывать ДО применения `SCHEMA_EXTENSIONS`.
 /// Безопасно на свежей БД (таблиц ещё нет — ALTER пропускается) и при повторе.
 pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    migrate_dcs_datasets(conn)?;
     migrate_event_subscriptions(conn)?;
+    // Признак подписки, заимствованной расширением.
+    ensure_column(
+        conn,
+        "event_subscriptions",
+        "adopted",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(
         conn,
         "metadata_forms",
@@ -1420,6 +1458,36 @@ mod tests {
             rusqlite::params!["ut", "Catalog.Контрагенты", "Catalog", "Контрагенты"],
         );
         assert!(dup.is_err(), "UNIQUE-ограничение должно сработать");
+    }
+
+    /// Таблица подписок прежней версии (с владельцем, без признака
+    /// заимствования) получает колонку `adopted`, строки остаются на месте.
+    #[test]
+    fn subscription_migration_adds_adopted_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE event_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, name TEXT NOT NULL,
+            event TEXT NOT NULL, handler_module TEXT NOT NULL, handler_proc TEXT NOT NULL,
+            sources_json TEXT, owner TEXT NOT NULL DEFAULT '',
+            source_path TEXT NOT NULL DEFAULT '', type_sets_json TEXT NOT NULL DEFAULT '[]',
+            warnings_json TEXT NOT NULL DEFAULT '[]', UNIQUE(repo, owner, name));
+            INSERT INTO event_subscriptions(repo,name,event,handler_module,handler_proc)
+            VALUES('default','Подписка','ПриЗаписи','Модуль','Обработчик');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "event_subscriptions", "adopted"));
+        super::migrate_extensions(&conn).unwrap();
+        super::migrate_extensions(&conn).unwrap();
+        assert!(column_exists(&conn, "event_subscriptions", "adopted"));
+        let adopted: i64 = conn
+            .query_row(
+                "SELECT adopted FROM event_subscriptions WHERE name='Подписка'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(adopted, 0);
     }
 
     #[test]

@@ -103,6 +103,15 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::schema::migrate_extensions(conn)
     }
 
+    fn migrate_repo_index(
+        &self,
+        repo_root: &Path,
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<()> {
+        self.migrate_schema(conn)?;
+        crate::index_extras::repair_partial_dcs_schemas(repo_root, conn)
+    }
+
     /// MCP-tools, специфичные для конфигураций 1С. Регистрируются в
     /// MCP `tools/list` только если хотя бы у одного репо
     /// `language = "bsl"` (conditional registration этапа 1.5).

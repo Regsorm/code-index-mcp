@@ -628,6 +628,12 @@ mod tests {
         for path in [
             "base/CommonModules/Forms/Ext/Module.bsl",
             "base/HTTPServices/Forms/Ext/Module.bsl",
+            "base/Bots/Forms/Ext/Module.bsl",
+            "base/Bots/CommonForms/Ext/Module.bsl",
+            "base/IntegrationServices/Forms/Ext/Module.bsl",
+            "base/IntegrationServices/CommonForms/Ext/Module.bsl",
+            "src/cf/CommonModules/Forms/Ext/Module.bsl",
+            "src/cf/Bots/Forms/Ext/Module.bsl",
             "src/CommonModules/Forms/Module.bsl",
         ] {
             assert_eq!(convention(path, "ПриОткрытии"), None, "{path}");

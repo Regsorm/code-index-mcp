@@ -370,10 +370,6 @@ pub(crate) fn update_object_template_for_file(
 /// (`<…>/Templates/<Имя>/Ext/Template.<ext>`). Имя макета — папка-прародитель
 /// (`<Имя>`), владелец — из восстановленного пути описания
 /// `<…>/Templates/<Имя>.xml`.
-///
-/// Своя транзакция; прежние строки макета сносятся ВСЕГДА (файл мог быть
-/// удалён или перестать быть схемой), новая заводится при наличии содержимого
-/// и корня `DataCompositionSchema`.
 fn update_dcs_for_config_template(
     repo_root: &Path,
     conn: &rusqlite::Connection,
@@ -406,24 +402,15 @@ fn update_dcs_for_config_template(
     } else {
         format!("{}.Template.{}", owner, name)
     };
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    delete_dcs_for_template(conn, &template_full)?;
-    if path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if crate::xml::dcs::is_dcs_content(&content) {
-                let target = DcsTarget {
-                    template_full_name: template_full,
-                    owner_full_name: owner,
-                    content_rel: rel_path(repo_root, path),
-                    content_abs: path.to_path_buf(),
-                };
-                rebuild_dcs_schema(conn, &target)?;
-            }
-        }
-    }
-    conn.execute("COMMIT", [])?;
-    Ok(())
+    update_dcs_content(
+        conn,
+        &DcsTarget {
+            template_full_name: template_full,
+            owner_full_name: owner,
+            content_rel: rel_path(repo_root, path),
+            content_abs: path.to_path_buf(),
+        },
+    )
 }
 
 /// Per-file обновление строки `event_subscriptions` по её XML. Слой
@@ -1570,15 +1557,21 @@ fn upsert_edt_object(
             "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
             params![REPO_DEFAULT, obj_name],
         )?;
-        if let Some((nm, ev, module, proc_, sources)) =
-            edt_mdo::parse_mdo_event_subscription(&content)
-        {
-            let sources_json = serde_json::to_string(&sources)?;
+        if let Some(sub) = edt_mdo::parse_mdo_event_subscription(&content) {
+            let sources_json = serde_json::to_string(&sub.sources)?;
             conn.execute(
                 "INSERT OR IGNORE INTO event_subscriptions \
-                 (repo, name, event, handler_module, handler_proc, sources_json) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![REPO_DEFAULT, &nm, &ev, &module, &proc_, &sources_json],
+                 (repo, name, event, handler_module, handler_proc, sources_json, adopted) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    REPO_DEFAULT,
+                    &sub.name,
+                    &sub.event,
+                    &sub.handler_module,
+                    &sub.handler_proc,
+                    &sources_json,
+                    sub.adopted
+                ],
             )?;
         }
     }
@@ -1728,10 +1721,7 @@ fn edt_template_ident(path: &Path) -> Option<(String, String)> {
     Some((format!("{}.{}", meta_type, obj_name), template_name))
 }
 
-/// Пересобрать `dcs_*` макета EDT по файлу его содержимого: своя транзакция,
-/// прежние строки макета сносятся ВСЕГДА, а новая заводится только если файл
-/// на месте и действительно является схемой компоновки (проверка по корню —
-/// вид макета из раскладки тут не виден).
+/// Пересобрать `dcs_*` макета EDT по файлу его содержимого.
 fn update_dcs_for_edt_template(
     repo_root: &Path,
     conn: &rusqlite::Connection,
@@ -1741,24 +1731,15 @@ fn update_dcs_for_edt_template(
         return Ok(());
     };
     let template_full = format!("{}.Template.{}", owner, template_name);
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    delete_dcs_for_template(conn, &template_full)?;
-    if path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if crate::xml::dcs::is_dcs_content(&content) {
-                let target = DcsTarget {
-                    template_full_name: template_full,
-                    owner_full_name: owner,
-                    content_rel: rel_path(repo_root, path),
-                    content_abs: path.to_path_buf(),
-                };
-                rebuild_dcs_schema(conn, &target)?;
-            }
-        }
-    }
-    conn.execute("COMMIT", [])?;
-    Ok(())
+    update_dcs_content(
+        conn,
+        &DcsTarget {
+            template_full_name: template_full,
+            owner_full_name: owner,
+            content_rel: rel_path(repo_root, path),
+            content_abs: path.to_path_buf(),
+        },
+    )
 }
 
 /// Инкрементальное обновление extras для батча выгрузки 1C:EDT.

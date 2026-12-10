@@ -70,7 +70,13 @@ impl IndexTool for GetEventSubscriptionsTool {
          Учитывает TypeSet, определяемые типы и расширения; Document.X включает \
          Object/Manager/RecordSet, явный суффикс ограничивает вид. exact_only=true \
          оставляет явные источники. matched_via объясняет совпадение, owner — область. \
-         complete=false и warnings показывают нераскрытые источники/старый индекс. \
+         adopted=true — подписка основной конфигурации, заимствованная расширением: \
+         её sources — источники, добавленные расширением, а event и handler_* берутся \
+         у подписки основной конфигурации (inherited_from — её область) либо null, \
+         если ни одна основная конфигурация репозитория такой подписки не определяет \
+         или их несколько и событие либо обработчик у них различаются. \
+         complete=false и warnings показывают нераскрытые источники, старый индекс \
+         и заимствованные подписки, которые фильтр event/handler_module не может проверить. \
          Выдача ПОСТРАНИЧНАЯ: в ответе subscriptions_shown/_total/_offset/_has_more, \
          а в hint — готовый следующий вызов с offset. Размер страницы ограничен \
          бюджетом ответа ([mcp].max_response_bytes, либо параметр max_response_bytes \
@@ -222,20 +228,33 @@ impl IndexTool for GetEventSubscriptionsTool {
             let mut warnings = BTreeSet::new();
             let built = code_index_core::storage::schema::index_data_version(conn);
             if built < code_index_core::storage::schema::INDEX_DATA_VERSION {
-                warnings.insert("reindex_required: source sets and configuration owners may be missing; rebuild the index with index --force".to_string());
+                warnings.insert("reindex_required: source sets, configuration owners and subscriptions adopted by extensions may be missing; rebuild the index with index --force".to_string());
             }
 
             // Динамический WHERE для опциональных фильтров.
-            let mut where_parts: Vec<&str> = vec!["repo = ?"];
+            let mut filter_parts: Vec<&str> = Vec::new();
             if module_key.is_some() {
-                where_parts.push(
+                filter_parts.push(
                     "(lower(unicode_nfc(handler_module)) = ? OR lower(unicode_nfc(handler_module)) LIKE ?)",
                 );
             }
             if event_key.is_some() {
-                where_parts.push("lower(unicode_nfc(event)) = ?");
+                filter_parts.push("lower(unicode_nfc(event)) = ?");
             }
-            let where_sql = where_parts.join(" AND ");
+            // Заимствованная подписка хранит событие и обработчик пустыми — их
+            // задаёт основная конфигурация. Фильтр по ним проверяется ниже, после
+            // того как строка получит событие и обработчик основной конфигурации.
+            let where_sql = if filter_parts.is_empty() {
+                "repo = ?".to_string()
+            } else {
+                format!(
+                    "repo = ? AND (({}) OR adopted = 1)",
+                    filter_parts.join(" AND ")
+                )
+            };
+            // Подписки основы для заимствованных строк читаются по первой такой
+            // строке выборки: без заимствований ответ их не касается.
+            let mut bases: Option<std::collections::HashMap<String, Option<AdoptedBase>>> = None;
 
             // Базовые параметры WHERE (без LIMIT) — пересобираются для data и count
             // запросов (Vec<&dyn ToSql> не клонируется). Замыкание захватывает
@@ -259,7 +278,7 @@ impl IndexTool for GetEventSubscriptionsTool {
             let lim_plus: i64 = -1;
             let data_sql = format!(
                 "SELECT name, event, handler_module, handler_proc, sources_json, \
-                 owner, source_path, type_sets_json, warnings_json \
+                 owner, source_path, type_sets_json, warnings_json, adopted \
                  FROM event_subscriptions WHERE {} ORDER BY name, owner LIMIT ?",
                 where_sql
             );
@@ -285,6 +304,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, bool>(9)?,
                 ))
             });
 
@@ -303,6 +323,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 source_path,
                                 sets,
                                 source_warnings,
+                                adopted,
                             )) => {
                                 let types = (|| -> serde_json::Result<SourceTypes> {
                                     Ok(SourceTypes {
@@ -333,20 +354,96 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 if resolver.is_some() && matched.is_none() {
                                     continue;
                                 }
+                                let scoped = if owner.is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{owner}/{name}")
+                                };
+                                let candidate = if adopted && module.is_empty() && proc_.is_empty()
+                                {
+                                    if bases.is_none() {
+                                        match adopted_bases(conn) {
+                                            Ok(b) => bases = Some(b),
+                                            Err(e) => {
+                                                return crate::tools::wrap_error(json!({
+                                                    "error": format!("adopted subscriptions: {e}")
+                                                }))
+                                            }
+                                        }
+                                    }
+                                    bases
+                                        .as_ref()
+                                        .and_then(|b| b.get(&crate::tools::name_key(&name)))
+                                } else {
+                                    None
+                                };
+                                let base = candidate.and_then(Option::as_ref);
+                                if candidate.is_some() && base.is_none() {
+                                    warnings.insert(format!(
+                                        "{scoped}: adopted subscription: several base configurations \
+                                         in this repository define a subscription with this name and \
+                                         different event or handler, so neither is taken"
+                                    ));
+                                }
+                                let (event, module, proc_) = match base {
+                                    Some(b) => (b.event.clone(), b.module.clone(), b.proc_.clone()),
+                                    None => (event, module, proc_),
+                                };
+                                let unresolved = adopted && module.is_empty() && proc_.is_empty();
+                                if adopted && (module_key.is_some() || event_key.is_some()) {
+                                    if unresolved && candidate.is_none() {
+                                        warnings.insert(format!(
+                                            "{scoped}: adopted subscription: its event and handler \
+                                             are defined in the base configuration, and no base configuration \
+                                             in this repository has a subscription with this name, so the \
+                                             event/handler_module filter cannot be checked"
+                                        ));
+                                        continue;
+                                    }
+                                    if unresolved {
+                                        continue;
+                                    }
+                                    let module_ok = module_key.as_ref().is_none_or(|key| {
+                                        let m = crate::tools::name_key(&module);
+                                        m == *key || m.ends_with(&format!(".{key}"))
+                                    });
+                                    let event_ok = event_key
+                                        .as_ref()
+                                        .is_none_or(|key| crate::tools::name_key(&event) == *key);
+                                    if !(module_ok && event_ok) {
+                                        continue;
+                                    }
+                                }
                                 // При заданном source полный список источников НЕ печатаем:
                                 // мы уже знаем, что запрошенный объект в нём есть, а у глобальных
                                 // подписок (ПередЗаписью, ПриЗаписи…) sources — до сотен типов;
                                 // эхопечать раздувала ответ (80К+ → срыв лимита вывода). Отдаём
                                 // только размер. Без фильтра — полный sources, как раньше.
-                                let mut entry = json!({
-                                    "name": name,
-                                    "event": event,
-                                    "handler_module": module,
-                                    "handler_proc": proc_,
-                                    "owner": owner,
-                                });
+                                let mut entry = if unresolved {
+                                    json!({
+                                        "name": name,
+                                        "event": Value::Null,
+                                        "handler_module": Value::Null,
+                                        "handler_proc": Value::Null,
+                                        "owner": owner,
+                                    })
+                                } else {
+                                    json!({
+                                        "name": name,
+                                        "event": event,
+                                        "handler_module": module,
+                                        "handler_proc": proc_,
+                                        "owner": owner,
+                                    })
+                                };
                                 if is_extension(&owner) {
                                     entry["extension"] = json!(owner);
+                                }
+                                if adopted {
+                                    entry["adopted"] = json!(true);
+                                }
+                                if let Some(b) = base {
+                                    entry["inherited_from"] = json!(b.owner);
                                 }
                                 if let Some(matched) = matched {
                                     let n = types.sources.len() + types.type_sets.len();
@@ -449,6 +546,77 @@ impl IndexTool for GetEventSubscriptionsTool {
             crate::tools::wrap_with_meta("get_event_subscriptions", result, Vec::new())
         })
     }
+}
+
+/// Событие и обработчик подписки основной конфигурации, которую заимствовало
+/// расширение.
+struct AdoptedBase {
+    owner: String,
+    event: String,
+    module: String,
+    proc_: String,
+}
+
+/// Подписки основной конфигурации, заимствованные расширениями того же
+/// репозитория (выгрузка базы и расширений одним деревом), по ключу имени
+/// подписки ([`crate::tools::name_key`]: регистр и NFC). Имя у заимствованного
+/// объекта то же, что в основной конфигурации. Строка другого расширения
+/// основной не считается. Вызывается один раз за ответ, на первой
+/// заимствованной строке выборки. Несколько основных конфигураций с одноимённой
+/// подпиской, у которых событие или обработчик различаются, дают `None`: какую
+/// заимствовало расширение, по выгрузке не определить. При совпадающих событии
+/// и обработчике основой считается область с меньшим именем.
+fn adopted_bases(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::collections::HashMap<String, Option<AdoptedBase>>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.name, b.owner, b.event, b.handler_module, b.handler_proc \
+         FROM event_subscriptions b \
+         WHERE b.repo = ?1 AND b.adopted = 0 AND b.handler_proc <> ''",
+    )?;
+    let rows = stmt.query_map(["default"], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            AdoptedBase {
+                owner: r.get(1)?,
+                event: r.get(2)?,
+                module: r.get(3)?,
+                proc_: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (name, base) = row?;
+        if is_extension(&base.owner) {
+            continue;
+        }
+        match out.entry(crate::tools::name_key(&name)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(base));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                // Имена в 1С регистронезависимы: обработчик, записанный в
+                // основах в разном регистре, — один и тот же.
+                let key = crate::tools::name_key;
+                let same = slot.get().as_ref().is_some_and(|first| {
+                    key(&first.event) == key(&base.event)
+                        && key(&first.module) == key(&base.module)
+                        && key(&first.proc_) == key(&base.proc_)
+                });
+                if !same {
+                    slot.insert(None);
+                } else if slot
+                    .get()
+                    .as_ref()
+                    .is_some_and(|first| base.owner < first.owner)
+                {
+                    slot.insert(Some(base));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -565,5 +733,32 @@ mod tests {
         assert!(!source_matches(&json!(null), "ЗаказКлиента"));
         // Имя — подстрока, а не точное совпадение → не матчится.
         assert!(!source_matches(&sources, "Заказ"));
+    }
+
+    /// Одинаковые основы: выбор не зависит от порядка строк в таблице. Точечное
+    /// обновление переписывает строку подписки, и основа с меньшим именем может
+    /// оказаться позже второй.
+    #[test]
+    fn identical_bases_choose_smaller_scope_in_any_row_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for ddl in crate::schema::SCHEMA_EXTENSIONS {
+            conn.execute_batch(ddl).unwrap();
+        }
+        for owner in ["cf2", "cf1"] {
+            conn.execute(
+                "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, owner) \
+                 VALUES ('default', 'Подписка', 'ПриЗаписи', 'Модуль', 'Процедура', ?1)",
+                [owner],
+            )
+            .unwrap();
+        }
+        // Без ORDER BY порядок строк — дело SQLite: проверяем оба направления.
+        for reverse in ["OFF", "ON"] {
+            conn.execute_batch(&format!("PRAGMA reverse_unordered_selects = {reverse}"))
+                .unwrap();
+            let bases = super::adopted_bases(&conn).unwrap();
+            let base = bases[&crate::tools::name_key("Подписка")].as_ref().unwrap();
+            assert_eq!(base.owner, "cf1", "reverse_unordered_selects = {reverse}");
+        }
     }
 }

@@ -5108,6 +5108,15 @@ fn dcs_schema_indexed_in_configurator_format() {
     run_index_extras(&repo, &mut storage).unwrap();
     let conn = storage.conn();
 
+    // Состояние рабочего индекса после старого сбоя: наборы записаны,
+    // но родительской строки схемы нет.
+    conn.execute(
+        "DELETE FROM dcs_schemas WHERE template_full_name = 'Report.Отчет.Template.Схема'",
+        [],
+    )
+    .unwrap();
+    repair_partial_dcs_schemas(&repo, conn).unwrap();
+
     let (owner, dss): (String, i64) = conn
         .query_row(
             "SELECT owner_full_name, data_sets_count FROM dcs_schemas \
@@ -8835,6 +8844,18 @@ fn issue_71_reserved_names_in_designer_paths() {
             "HTTPServices.CommonForms",
         ),
         (
+            "Bots/Forms/Ext/Module.bsl",
+            "Bots/Forms.xml",
+            "Module",
+            "Bots.Forms",
+        ),
+        (
+            "IntegrationServices/CommonForms/Ext/Module.bsl",
+            "IntegrationServices/CommonForms.xml",
+            "Module",
+            "IntegrationServices.CommonForms",
+        ),
+        (
             "CommonForms/Forms/Ext/Form/Module.bsl",
             "CommonForms/Forms.xml",
             "FormModule",
@@ -8860,6 +8881,29 @@ fn issue_71_reserved_names_in_designer_paths() {
         }
         .unwrap();
         assert_eq!((actual_xml, actual_owner), (xml, owner.to_owned()));
+    }
+    // Та же выгрузка Конфигуратора внутри `src/<каталог>` репозитория.
+    let nested = tmp.path().join("proj").join("src").join("cf");
+    write(&nested.join("Configuration.xml"), "<Configuration/>");
+    for kind in [
+        "CommonModules",
+        "HTTPServices",
+        "WebServices",
+        "IntegrationServices",
+        "Bots",
+    ] {
+        let path = nested.join(format!("{kind}/Forms/Ext/Module.bsl"));
+        let xml = nested.join(format!("{kind}/Forms.xml"));
+        write(&xml, "<MetaDataObject/>");
+        assert_eq!(
+            modules::classify_module(&path, "Module").0,
+            "Module",
+            "{path:?}"
+        );
+        assert_eq!(
+            find_object_owner(&path).unwrap(),
+            (xml, format!("{kind}.Forms"))
+        );
     }
     for object in ["Forms", "CommonForms", "CommonModules"] {
         let dir = format!("Catalogs/{object}/Forms/Forms");
@@ -9961,4 +10005,87 @@ fn manager_factory_must_return_the_manager_for_the_original_name() {
         }
     }
     assert!(errors.is_empty(), "unexpected manager bindings: {errors:?}");
+}
+
+/// Точечное обновление подписки выгрузки Конфигуратора переписывает признак
+/// заимствования: собственная подписка, ставшая заимствованной, получает
+/// `adopted = 1`. Прежняя строка удаляется до вставки, так что признак пишет
+/// сама вставка.
+#[test]
+fn incremental_xml_subscription_rewrites_adopted_flag() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(&repo.join("Configuration.xml"), "<Configuration/>");
+    let sub = repo.join("EventSubscriptions/Подписка.xml");
+    write(
+        &sub,
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
+        <Name>Подписка</Name><Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source>
+        <Event>OnWrite</Event><Handler>Модуль.Процедура</Handler></Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let storage = fresh_storage(&tmp);
+    let scan = RepoScan::build(&repo);
+    index_event_subscriptions(&scan, storage.conn()).unwrap();
+    let row = || {
+        storage
+            .conn()
+            .query_row(
+                "SELECT adopted, event, handler_module, handler_proc FROM event_subscriptions",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(row().0, 0);
+    write(
+        &sub,
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
+        <ObjectBelonging>Adopted</ObjectBelonging><Name>Подписка</Name>
+        <Source><v8:Type>cfg:DocumentObject.Заказ</v8:Type></Source></Properties></EventSubscription></MetaDataObject>"#,
+    );
+    update_event_subscription_for_file(&repo, storage.conn(), &sub).unwrap();
+    // Прежние событие и обработчик не остаются: по пустым полям ищется основа.
+    assert_eq!(row(), (1, String::new(), String::new(), String::new()));
+}
+
+/// Точечное обновление `.mdo` подписки в раскладке 1C:EDT пишет признак
+/// заимствования, как и полный проход.
+#[test]
+fn edt_incremental_subscription_writes_adopted_flag() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    edt_stand(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let mdo = repo
+        .join("src")
+        .join("EventSubscriptions")
+        .join("Подписка")
+        .join("Подписка.mdo");
+    write(
+        &mdo,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="s" extendedConfigurationObject="b">
+  <name>Подписка</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <source><types>DocumentObject.Заказ</types></source>
+</mdclass:EventSubscription>"#,
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
+    let row: (i64, String, String) = storage
+        .conn()
+        .query_row(
+            "SELECT adopted, event, handler_proc FROM event_subscriptions WHERE name = 'Подписка'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (1, String::new(), String::new()));
 }

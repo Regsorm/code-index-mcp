@@ -266,6 +266,266 @@ pub struct DataVersionStatus {
     pub stale: bool,
 }
 
+/// Сколько строк выборки grep читает за раз перед параллельной распаковкой.
+const PREFETCH_ROWS: usize = 256;
+/// Потолок сжатых байт одной такой порции.
+const PREFETCH_COMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// Потолок распакованных байт порции: распакованный текст всей порции
+/// держится в памяти до учёта, а хорошо сжимаемые файлы не упираются в
+/// потолок сжатых байт.
+const PREFETCH_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Размер распакованного содержимого по шапке кадра zstd, не больше `limit`.
+/// Без размера в шапке — `limit`: такая строка закрывает порцию.
+fn frame_decoded_len(blob: &[u8], limit: usize) -> usize {
+    match zstd::zstd_safe::get_frame_content_size(blob) {
+        Ok(Some(size)) => usize::try_from(size).unwrap_or(usize::MAX).min(limit),
+        _ => limit,
+    }
+}
+
+/// Строка выборки grep до распаковки.
+struct PrefetchRow {
+    path: String,
+    blob: Option<Vec<u8>>,
+    oversize: bool,
+    errors: RowFieldErrors,
+}
+
+/// Ошибки чтения полей строки. Строка читается заранее, а ошибка поднимается
+/// там же, где её поднимал последовательный проход: если бюджет кончился раньше,
+/// до этой строки он не доходил и ошибки не было.
+#[derive(Default)]
+struct RowFieldErrors {
+    /// Путь: сразу после проверок числа файлов и совпадений.
+    path: Option<anyhow::Error>,
+    /// Содержимое: после записи пути в `dependent_files`.
+    blob: Option<anyhow::Error>,
+    /// Признак oversize: после проверок сжатых и распакованных байт.
+    oversize: Option<anyhow::Error>,
+}
+
+impl RowFieldErrors {
+    fn any(&self) -> bool {
+        self.path.is_some() || self.blob.is_some() || self.oversize.is_some()
+    }
+}
+
+impl PrefetchRow {
+    fn read(row: &rusqlite::Row<'_>) -> Self {
+        let mut errors = RowFieldErrors::default();
+        let path = row.get::<_, String>(0).unwrap_or_else(|e| {
+            errors.path = Some(e.into());
+            String::new()
+        });
+        let blob = (|| -> Result<Option<Vec<u8>>> {
+            Ok(row.get_ref(1)?.as_blob_or_null()?.map(<[u8]>::to_vec))
+        })()
+        .unwrap_or_else(|e| {
+            errors.blob = Some(e);
+            None
+        });
+        let oversize = row.get::<_, i64>(2).map_or_else(
+            |e| {
+                errors.oversize = Some(e.into());
+                false
+            },
+            |v| v != 0,
+        );
+        Self {
+            path,
+            blob,
+            oversize,
+            errors,
+        }
+    }
+}
+
+/// Файл выборки grep, распакованный и проверенный regex заранее, до учёта бюджета.
+struct PrefetchedFile {
+    path: String,
+    compressed: usize,
+    body: PrefetchedBody,
+    errors: RowFieldErrors,
+}
+
+enum PrefetchedBody {
+    /// Файл сверх лимита размера: содержимого в индексе нет.
+    Oversize,
+    /// В строке нет сжатого содержимого.
+    Missing,
+    Decoded {
+        /// Сколько байт выдал декодер (не больше потолка распаковки).
+        decoded_len: usize,
+        /// Длина без BOM до замены переводов строк и сам текст; `None` — файл не читается.
+        /// Текст нужен только файлу с совпадением: у остальных он может быть пустым.
+        content: Option<(usize, String)>,
+        has_match: bool,
+        /// Сжатое содержимое, если распаковать его не удалось.
+        failed_blob: Option<Vec<u8>>,
+    },
+}
+
+/// Сколько байт отдаёт декодер с пределом `limit`, в том числе до ошибки.
+fn decoded_prefix_len(blob: &[u8], limit: usize) -> usize {
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    if let Ok(decoder) = zstd::stream::read::Decoder::new(blob) {
+        let _ = decoder.take(limit as u64).read_to_end(&mut decoded);
+    }
+    decoded.len()
+}
+
+/// Буферы потока распаковки grep крупнее этого не держатся до следующего файла.
+const GREP_DECODE_KEEP_BYTES: usize = 1024 * 1024;
+
+/// Контекст zstd и буферы одного потока Rayon, общие для всех файлов, которые
+/// он распаковывает.
+struct GrepDecodeState {
+    decompressor: zstd::bulk::Decompressor<'static>,
+    decoded: Vec<u8>,
+    text: String,
+}
+
+thread_local! {
+    static GREP_DECODE: std::cell::RefCell<Option<GrepDecodeState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Распаковка кадра, в шапке которого записан размер содержимого, в буферы
+/// потока. Новый контекст zstd и новые буферы на каждый файл в десятке потоков
+/// разом упирались в кучу процесса: проход замедлялся от вызова к вызову.
+/// Текст наружу копируется, только если в нём есть совпадение.
+/// `None` — размер не записан или не меньше потолка, либо кадр не распаковался:
+/// такой файл идёт потоковым декодером, от которого зависит и расход бюджета
+/// на повреждённом содержимом.
+fn decode_sized_frame(
+    blob: &[u8],
+    max_decoded: usize,
+    compiled: &regex::Regex,
+) -> Option<PrefetchedBody> {
+    let size = usize::try_from(zstd::zstd_safe::get_frame_content_size(blob).ok()??).ok()?;
+    if size >= max_decoded {
+        return None;
+    }
+    GREP_DECODE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.is_none() {
+            *state = Some(GrepDecodeState {
+                decompressor: zstd::bulk::Decompressor::new().ok()?,
+                decoded: Vec::new(),
+                text: String::new(),
+            });
+        }
+        let GrepDecodeState {
+            decompressor,
+            decoded,
+            text,
+        } = state.as_mut()?;
+        decoded.clear();
+        decoded.reserve(size);
+        let body = decompressor
+            .decompress_to_buffer(blob, decoded)
+            .ok()
+            .filter(|_| decoded.len() < max_decoded)
+            .map(|_| {
+                let mut has_match = false;
+                let content = std::str::from_utf8(decoded).ok().map(|raw| {
+                    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+                    text.clear();
+                    let mut rest = raw;
+                    while let Some(at) = rest.find("\r\n") {
+                        text.push_str(&rest[..at]);
+                        text.push('\n');
+                        rest = &rest[at + 2..];
+                    }
+                    text.push_str(rest);
+                    has_match = compiled.is_match(text);
+                    let text = if has_match {
+                        text.clone()
+                    } else {
+                        String::new()
+                    };
+                    (raw.len(), text)
+                });
+                PrefetchedBody::Decoded {
+                    decoded_len: decoded.len(),
+                    content,
+                    has_match,
+                    failed_blob: None,
+                }
+            });
+        if decoded.capacity() > GREP_DECODE_KEEP_BYTES {
+            *decoded = Vec::new();
+        }
+        if text.capacity() > GREP_DECODE_KEEP_BYTES {
+            *text = String::new();
+        }
+        body
+    })
+}
+
+impl PrefetchedFile {
+    fn decode(row: PrefetchRow, max_decoded: usize, compiled: &regex::Regex) -> Self {
+        use std::io::Read;
+        let PrefetchRow {
+            path,
+            blob,
+            oversize,
+            errors,
+        } = row;
+        let compressed = blob.as_ref().map_or(0, Vec::len);
+        // До содержимого строки с ошибкой чтения учёт не дойдёт.
+        let blob = blob.filter(|_| !errors.any());
+        if let Some(body) = blob
+            .as_deref()
+            .filter(|_| !oversize)
+            .and_then(|blob| decode_sized_frame(blob, max_decoded, compiled))
+        {
+            return Self {
+                path,
+                compressed,
+                body,
+                errors,
+            };
+        }
+        let body = match blob {
+            _ if oversize => PrefetchedBody::Oversize,
+            None => PrefetchedBody::Missing,
+            Some(blob) => {
+                let mut decoded = Vec::new();
+                let decoded_ok = match zstd::stream::read::Decoder::new(blob.as_slice()) {
+                    Ok(decoder) => decoder
+                        .take(max_decoded as u64)
+                        .read_to_end(&mut decoded)
+                        .is_ok(),
+                    Err(_) => false,
+                };
+                let decoded_len = decoded.len();
+                let content = (decoded_ok && decoded_len < max_decoded)
+                    .then(|| text_without_bom(decoded).ok())
+                    .flatten()
+                    .map(|text| (text.len(), text.replace("\r\n", "\n")));
+                let has_match = content
+                    .as_ref()
+                    .is_some_and(|(_, text)| compiled.is_match(text));
+                PrefetchedBody::Decoded {
+                    decoded_len,
+                    content,
+                    has_match,
+                    failed_blob: (!decoded_ok).then_some(blob),
+                }
+            }
+        };
+        Self {
+            path,
+            compressed,
+            body,
+            errors,
+        }
+    }
+}
+
 impl Storage {
     /// Resolve a user-supplied path without changing stored or on-disk names.
     /// Exact paths take precedence; ambiguous canonical equivalents are rejected.
@@ -1253,7 +1513,6 @@ impl Storage {
         use crate::storage::search_support::{
             deadline_expired, record_usage, remaining_budget, SearchStop, SearchUsage,
         };
-        use std::io::Read;
         let budget = remaining_budget(budget);
         let limit = limit.max(1).min(budget.max_matches);
         let sql = format!(
@@ -1271,25 +1530,83 @@ impl Storage {
             .collect();
         let mut rows = stmt.query(params_refs.as_slice())?;
         use rayon::prelude::*;
+        let max_decoded = Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES.saturating_add(1);
         let mut results = Vec::new();
         let mut total_bytes = 0usize;
         let mut usage = SearchUsage::new();
         let mut chunk_cap = 64usize;
         let mut exhausted = false;
+        // Строки выборки читаются по порядку, а распаковка, проверка UTF-8 и
+        // regex-отсев идут параллельно по заранее прочитанной порции: в один
+        // поток распаковка всей выгрузки занимала большую часть времени
+        // полного прохода. Учёт бюджета ниже повторяет последовательный проход
+        // строка за строкой, поэтому выдача, причина остановки и расход те же.
+        // Ошибка перехода к строке хранится в очереди, ошибки чтения полей - в
+        // самой строке, и каждая возвращается на том шаге учёта, где её поднимал
+        // последовательный проход: до строк после точки остановки он не доходил.
+        let mut prefetched: std::collections::VecDeque<Result<PrefetchedFile>> =
+            std::collections::VecDeque::new();
+        let mut rows_done = false;
+        let mut next_file = |prefetched: &mut std::collections::VecDeque<
+            Result<PrefetchedFile>,
+        >|
+         -> Result<Option<PrefetchedFile>> {
+            if prefetched.is_empty() && !rows_done {
+                let mut raw: Vec<Result<PrefetchRow>> = Vec::new();
+                let mut raw_bytes = 0usize;
+                let mut raw_decoded = 0usize;
+                while raw.len() < PREFETCH_ROWS
+                    && raw_bytes < PREFETCH_COMPRESSED_BYTES
+                    && raw_decoded < PREFETCH_DECODED_BYTES
+                {
+                    if !raw.is_empty() && deadline_expired() {
+                        break;
+                    }
+                    let row = match rows.next() {
+                        Ok(Some(row)) => row,
+                        Ok(None) => {
+                            rows_done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            raw.push(Err(e.into()));
+                            rows_done = true;
+                            break;
+                        }
+                    };
+                    let item = PrefetchRow::read(row);
+                    if let Some(blob) = &item.blob {
+                        raw_bytes += blob.len();
+                        if !item.oversize {
+                            raw_decoded += frame_decoded_len(blob, max_decoded);
+                        }
+                    }
+                    raw.push(Ok(item));
+                }
+                prefetched.extend(
+                    raw.into_par_iter()
+                        .map(|item| {
+                            item.map(|row| PrefetchedFile::decode(row, max_decoded, &compiled))
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            prefetched.pop_front().transpose()
+        };
         let scan = (|| -> Result<()> {
             while !exhausted && usage.stopped.is_none() {
-                let mut chunk: Vec<(String, String)> = Vec::new();
+                let mut chunk: Vec<(String, String, bool)> = Vec::new();
                 let mut chunk_bytes = 0usize;
                 let mut pending_stop = None;
-                // Расход и резерв распаковки определяются до передачи порции Rayon.
-                // Размер шапки zstd не предполагается известным: декодер ограничен
-                // фактическим остатком, а каждый файл распаковывается только один раз.
+                // Расход и резерв распаковки определяются до слияния порции.
+                // Размер шапки zstd не предполагается известным: расход файла
+                // ограничен фактическим остатком, как у декодера с `take`.
                 while chunk.len() < chunk_cap && chunk_bytes < 8 * 1024 * 1024 {
                     if deadline_expired() {
                         pending_stop = Some(SearchStop::Cancelled);
                         break;
                     }
-                    let Some(row) = rows.next()? else {
+                    let Some(mut file) = next_file(&mut prefetched)? else {
                         exhausted = true;
                         break;
                     };
@@ -1301,11 +1618,14 @@ impl Storage {
                         pending_stop = Some(SearchStop::Matches);
                         break;
                     }
-                    let path: String = row.get(0)?;
-                    usage.dependent_files.push(path.clone());
-                    let blob = row.get_ref(1)?.as_blob_or_null()?;
-                    let compressed = blob.map_or(0, <[u8]>::len);
-                    if compressed
+                    if let Some(e) = file.errors.path.take() {
+                        return Err(e);
+                    }
+                    usage.dependent_files.push(file.path.clone());
+                    if let Some(e) = file.errors.blob.take() {
+                        return Err(e);
+                    }
+                    if file.compressed
                         > budget
                             .max_compressed_bytes
                             .saturating_sub(usage.compressed_bytes)
@@ -1321,47 +1641,50 @@ impl Storage {
                         break;
                     }
                     usage.files += 1;
-                    usage.compressed_bytes += compressed;
-                    if row.get::<_, i64>(2)? != 0 {
-                        usage.oversize += 1;
-                        continue;
+                    usage.compressed_bytes += file.compressed;
+                    if let Some(e) = file.errors.oversize.take() {
+                        return Err(e);
                     }
-                    let Some(blob) = blob else {
-                        usage.unreadable += 1;
-                        continue;
+                    let (decoded_len, content, has_match, failed_blob) = match file.body {
+                        PrefetchedBody::Oversize => {
+                            usage.oversize += 1;
+                            continue;
+                        }
+                        PrefetchedBody::Missing => {
+                            usage.unreadable += 1;
+                            continue;
+                        }
+                        PrefetchedBody::Decoded {
+                            decoded_len,
+                            content,
+                            has_match,
+                            failed_blob,
+                        } => (decoded_len, content, has_match, failed_blob),
                     };
-                    let mut decoded = Vec::new();
-                    let decoded_ok =
-                        match zstd::stream::read::Decoder::new(blob) {
-                            Ok(decoder) => decoder
-                                .take(remaining.min(
-                                    Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES.saturating_add(1),
-                                ) as u64)
-                                .read_to_end(&mut decoded)
-                                .is_ok(),
-                            Err(_) => false,
-                        };
-                    usage.uncompressed_bytes += decoded.len();
-                    if decoded.len() >= remaining {
+                    // Сколько байт отдаст повреждённый кадр до ошибки, зависит
+                    // от предела чтения, поэтому при остатке меньше потолка он
+                    // распаковывается заново с тем же пределом, что раньше.
+                    let charged = match failed_blob {
+                        Some(blob) if remaining < max_decoded => {
+                            decoded_prefix_len(&blob, remaining)
+                        }
+                        _ => decoded_len.min(remaining.min(max_decoded)),
+                    };
+                    usage.uncompressed_bytes += charged;
+                    if charged >= remaining {
                         pending_stop = Some(SearchStop::UncompressedBytes);
                         break;
                     }
-                    if !decoded_ok || decoded.len() > Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES {
-                        usage.unreadable += 1;
-                        continue;
-                    }
-                    let Ok(content) = text_without_bom(decoded) else {
+
+                    let Some((raw_len, content)) = content else {
                         usage.unreadable += 1;
                         continue;
                     };
-                    chunk_bytes += content.len();
-                    chunk.push((path, content.replace("\r\n", "\n")));
+                    chunk_bytes += raw_len;
+                    chunk.push((file.path, content, has_match));
                 }
-                let flags: Vec<bool> = chunk
-                    .par_iter()
-                    .map(|(_, content)| compiled.is_match(content))
-                    .collect();
-                'merge: for ((path, content), has_match) in chunk.iter().zip(flags) {
+                'merge: for (path, content, has_match) in chunk.iter() {
+                    let has_match = *has_match;
                     if deadline_expired() {
                         usage.stopped = Some(SearchStop::Cancelled);
                         break;
@@ -7961,6 +8284,282 @@ mod tests {
             .grep_code_filtered(r"return 1", Some("/good.py"), None, 100, 0, 1_000_000)
             .unwrap();
         assert_eq!(none_bad, 0);
+    }
+
+    /// Бюджет grep считается по файлам в порядке пути, как при чтении по одному,
+    /// и на наборе больше одной порции распаковки: остановка по числу файлов,
+    /// по распакованным байтам внутри файла и по числу совпадений; файлы
+    /// сверх лимита размера, с испорченным содержимым, с BOM и `\r\n`.
+    #[test]
+    fn test_grep_code_budget_stops_match_sequential_scan() {
+        use search_support::{SearchBudget, SearchStop};
+        let storage = Storage::open_in_memory().unwrap();
+        let mut sizes = Vec::new();
+        for i in 0..600usize {
+            let mut text = String::new();
+            if i % 7 == 0 {
+                text.push('\u{feff}');
+            }
+            let eol = if i % 3 == 0 { "\r\n" } else { "\n" };
+            for line in 0..4 {
+                text.push_str(&format!("value_{i}_{line} = {line}{eol}"));
+            }
+            if i % 50 == 0 {
+                text.push_str(&format!("needle = {i}{eol}"));
+            }
+            let id = storage
+                .upsert_file(&make_file_full(&format!("/f{i:04}.py"), "python", 5))
+                .unwrap();
+            let max_size = if i == 101 || i == 501 { 8 } else { 1 << 20 };
+            storage.upsert_file_content(id, &text, max_size).unwrap();
+            if max_size == 8 {
+                sizes.push(0);
+            } else if i == 290 || i == 410 {
+                storage
+                    .conn()
+                    .execute(
+                        "UPDATE file_contents SET content_blob = X'00010203' WHERE file_id = ?1",
+                        params![id],
+                    )
+                    .unwrap();
+                sizes.push(0);
+            } else {
+                sizes.push(text.len());
+            }
+        }
+        let grep = |limit: usize, budget: SearchBudget| {
+            storage
+                .grep_code_filtered_budgeted("needle", None, None, limit, 0, 1 << 20, budget)
+                .unwrap()
+        };
+        let lines = |found: &[GrepTextMatch]| -> Vec<String> {
+            found.iter().map(|m| m.content.clone()).collect()
+        };
+        let needles = |upto: usize| -> Vec<String> {
+            (0..upto)
+                .step_by(50)
+                .map(|i| format!("needle = {i}"))
+                .collect()
+        };
+
+        let (found, _, unreadable, usage) = grep(100, SearchBudget::UNLIMITED);
+        assert_eq!(lines(&found), needles(600));
+        assert_eq!((unreadable, usage.oversize), (2, 2));
+        assert_eq!((usage.files, usage.stopped), (600, None));
+        assert_eq!(usage.uncompressed_bytes, sizes.iter().sum::<usize>());
+
+        let (found, _, _, _) = storage
+            .grep_code_filtered_budgeted(
+                r"^value_\d+_0 = 0$",
+                None,
+                None,
+                1000,
+                0,
+                1 << 20,
+                SearchBudget::UNLIMITED,
+            )
+            .unwrap();
+        assert_eq!(
+            found.len(),
+            596,
+            "BOM снят и переводы строк заменены во всех читаемых файлах"
+        );
+
+        let (found, _, unreadable, usage) = grep(
+            100,
+            SearchBudget::new(300, usize::MAX, usize::MAX, usize::MAX),
+        );
+        assert_eq!(lines(&found), needles(300));
+        assert_eq!((unreadable, usage.oversize, usage.files), (1, 1, 300));
+        assert_eq!(usage.dependent_files.len(), 300);
+        assert_eq!(usage.stopped, Some(SearchStop::Files));
+
+        let cap = sizes[..400].iter().sum::<usize>() + 10;
+        let (found, _, unreadable, usage) = grep(
+            100,
+            SearchBudget::new(usize::MAX, usize::MAX, cap, usize::MAX),
+        );
+        assert_eq!(lines(&found), needles(400));
+        assert_eq!((unreadable, usage.oversize, usage.files), (1, 1, 401));
+        assert_eq!(usage.uncompressed_bytes, cap);
+        assert_eq!(usage.stopped, Some(SearchStop::UncompressedBytes));
+
+        let (found, _, _, usage) = grep(5, SearchBudget::UNLIMITED);
+        assert_eq!(lines(&found), needles(250));
+        assert_eq!(usage.stopped, Some(SearchStop::Matches));
+    }
+
+    /// Потолок порции по распакованным байтам берёт размер из шапки кадра,
+    /// который пишет `compress_content`, и не превышает предела.
+    #[test]
+    fn test_frame_decoded_len_reads_content_size() {
+        let text = "Процедура Тест()\n".repeat(4096);
+        let blob = Storage::compress_content(&text).unwrap();
+        assert!(blob.len() * 10 < text.len());
+        assert_eq!(frame_decoded_len(&blob, usize::MAX), text.len());
+        assert_eq!(frame_decoded_len(&blob, 1000), 1000);
+        assert_eq!(frame_decoded_len(b"not a zstd frame", 77), 77);
+    }
+
+    /// Повреждённый кадр zstd отдаёт до ошибки разное число байт в зависимости
+    /// от предела чтения: расход считается с пределом по остатку бюджета.
+    #[test]
+    fn test_grep_code_byte_budget_inside_corrupted_blob() {
+        use search_support::{SearchBudget, SearchStop};
+        let storage = Storage::open_in_memory().unwrap();
+        let mut blob = Storage::compress_content("needle = 1\n").unwrap();
+        blob[6] = 0x10;
+        let a = storage
+            .upsert_file(&make_file_full("/a.py", "python", 1))
+            .unwrap();
+        storage.upsert_file_content_blob(a, Some(&blob)).unwrap();
+        let b = storage
+            .upsert_file(&make_file_full("/b.py", "python", 1))
+            .unwrap();
+        storage
+            .upsert_file_content(b, "needle = 2\n", 4096)
+            .unwrap();
+        let (found, _, unreadable, usage) = storage
+            .grep_code_filtered_budgeted(
+                "needle",
+                None,
+                None,
+                10,
+                0,
+                1 << 20,
+                SearchBudget::new(usize::MAX, usize::MAX, 1, usize::MAX),
+            )
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(
+            (unreadable, usage.files, usage.uncompressed_bytes),
+            (0, 1, 1)
+        );
+        assert_eq!(usage.dependent_files, vec!["/a.py".to_string()]);
+        assert_eq!(usage.stopped, Some(SearchStop::UncompressedBytes));
+    }
+
+    /// Строка, поле которой не читается, даёт ошибку, только если учёт до неё
+    /// доходит: после точки остановки её как будто нет, как при чтении по одному.
+    #[test]
+    fn test_grep_code_unreadable_row_after_budget_stop() {
+        use search_support::{SearchBudget, SearchStop};
+        let storage = Storage::open_in_memory().unwrap();
+        for path in ["/a.py", "/b.py"] {
+            let id = storage
+                .upsert_file(&make_file_full(path, "python", 1))
+                .unwrap();
+            storage
+                .upsert_file_content(id, "needle = 1\n", 4096)
+                .unwrap();
+        }
+        let grep = |budget: SearchBudget| {
+            storage.grep_code_filtered_budgeted("needle", None, None, 10, 0, 1 << 20, budget)
+        };
+        let files = |n: usize| SearchBudget::new(n, usize::MAX, usize::MAX, usize::MAX);
+        let a_compressed = grep(files(1)).unwrap().3.compressed_bytes;
+        let corrupt = |sql: &str| {
+            storage
+                .conn()
+                .execute(
+                    &format!(
+                        "UPDATE file_contents SET {sql} WHERE file_id = \
+                         (SELECT id FROM files WHERE path = '/b.py')"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+
+        // Последний допустимый файл и конец выборки: проход завершён, не остановлен.
+        let (found, _, _, usage) = grep(files(2)).unwrap();
+        assert_eq!((found.len(), usage.files, usage.stopped), (2, 2, None));
+
+        corrupt("content_blob = 'not a blob'");
+        let (found, _, _, usage) = grep(files(1)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/a.py");
+        assert_eq!((usage.files, usage.stopped), (1, Some(SearchStop::Files)));
+        assert_eq!(usage.dependent_files, vec!["/a.py".to_string()]);
+        let err = grep(files(2)).unwrap_err().to_string();
+        assert!(
+            err.contains("Invalid type"),
+            "до строки дошли - ошибка: {err}"
+        );
+
+        // Признак oversize читается после проверки сжатых байт.
+        corrupt("content_blob = X'00010203', oversize = 'x'");
+        let (_, _, _, usage) = grep(SearchBudget::new(
+            usize::MAX,
+            a_compressed + 3,
+            usize::MAX,
+            usize::MAX,
+        ))
+        .unwrap();
+        assert_eq!(usage.stopped, Some(SearchStop::CompressedBytes));
+        assert!(grep(SearchBudget::UNLIMITED).is_err());
+        // ...и после проверки остатка распакованных байт.
+        let (_, _, _, usage) =
+            grep(SearchBudget::new(usize::MAX, usize::MAX, 0, usize::MAX)).unwrap();
+        assert_eq!(usage.stopped, Some(SearchStop::UncompressedBytes));
+    }
+
+    /// При ошибке чтения содержимого путь строки уже в `dependent_files`, при
+    /// ошибке чтения пути - ещё нет: по этому списку сбрасывается кеш ответов.
+    #[tokio::test]
+    async fn test_grep_code_unreadable_row_dependent_files() {
+        use search_support::{search_scope, SearchBudget};
+        let storage = Storage::open_in_memory().unwrap();
+        for path in ["/a.py", "/b.py"] {
+            let id = storage
+                .upsert_file(&make_file_full(path, "python", 1))
+                .unwrap();
+            storage
+                .upsert_file_content(id, "needle = 1\n", 4096)
+                .unwrap();
+        }
+        let scan = || async {
+            search_scope(
+                SearchBudget::UNLIMITED,
+                std::time::Duration::from_secs(60),
+                10,
+                async {
+                    storage.grep_code_filtered_budgeted(
+                        "needle",
+                        None,
+                        None,
+                        10,
+                        0,
+                        1 << 20,
+                        SearchBudget::UNLIMITED,
+                    )
+                },
+            )
+            .await
+        };
+        storage
+            .conn()
+            .execute(
+                "UPDATE file_contents SET content_blob = 'not a blob' WHERE file_id = \
+                 (SELECT id FROM files WHERE path = '/b.py')",
+                [],
+            )
+            .unwrap();
+        let (result, usage) = scan().await;
+        assert!(result.is_err());
+        assert_eq!(usage.files, 1);
+        assert_eq!(usage.dependent_files, vec!["/a.py", "/b.py"]);
+
+        storage
+            .conn()
+            .execute(
+                "UPDATE files SET path = X'2F622E7079' WHERE path = '/b.py'",
+                [],
+            )
+            .unwrap();
+        let (result, usage) = scan().await;
+        assert!(result.is_err());
+        assert_eq!(usage.dependent_files, vec!["/a.py"]);
     }
 
     /// M-10 для grep_code: то же на содержимом code-файла.

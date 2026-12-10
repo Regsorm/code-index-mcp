@@ -24,15 +24,17 @@ pub(crate) fn insert_event_subscription(
     let source_path = rel_path(repo_root, path);
     conn.execute(
         "INSERT INTO event_subscriptions
-         (repo,name,event,handler_module,handler_proc,sources_json,owner,source_path,type_sets_json,warnings_json)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         (repo,name,event,handler_module,handler_proc,sources_json,owner,source_path,type_sets_json,warnings_json,adopted)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(repo,owner,name) DO UPDATE SET event=excluded.event,
          handler_module=excluded.handler_module,handler_proc=excluded.handler_proc,
          sources_json=excluded.sources_json,source_path=excluded.source_path,
-         type_sets_json=excluded.type_sets_json,warnings_json=excluded.warnings_json",
+         type_sets_json=excluded.type_sets_json,warnings_json=excluded.warnings_json,
+         adopted=excluded.adopted",
         params![REPO_DEFAULT, sub.name,sub.event,sub.handler_module,sub.handler_proc,
             serde_json::to_string(&sub.sources)?,owner,source_path,
-            serde_json::to_string(&sub.type_sets)?,serde_json::to_string(&sub.source_warnings)?],
+            serde_json::to_string(&sub.type_sets)?,serde_json::to_string(&sub.source_warnings)?,
+            sub.adopted],
     )?;
     Ok(())
 }

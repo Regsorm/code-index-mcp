@@ -359,9 +359,13 @@ impl<'a> Indexer<'a> {
         }
         crate::logging::stage_begin("обход дерева и сверка файлов");
         let candidates_start = std::time::Instant::now();
-        let (entries, seen_paths, walk_cancelled) =
-            self.collect_entries(root, &mut result, stop)?;
-        if walk_cancelled {
+        let FileWalk {
+            entries,
+            seen_paths,
+            oversized_paths,
+            cancelled,
+        } = self.collect_entries(root, &mut result, stop)?;
+        if cancelled {
             result.elapsed_ms = start.elapsed().as_millis() as u64;
             return Ok(result);
         }
@@ -798,13 +802,18 @@ impl<'a> Indexer<'a> {
         // seen_paths уже собран в Этапе 1 — повторный обход дерева не нужен
         let cleanup_start = std::time::Instant::now();
 
-        // Удаляем из БД файлы, которых больше нет на диске — в одной транзакции
+        // Удаляем записи пропавших файлов и текста, превысившего лимит.
         self.storage.begin_batch()?;
         for (path, (id, _, _, _)) in &existing_files {
             if !seen_paths.contains(path) {
                 self.storage.delete_file(*id)?;
                 result.files_deleted += 1;
-                result.note_deleted(path);
+                if oversized_paths.contains(path) {
+                    // Для надстроек исходный файл по-прежнему существует.
+                    result.note_changed(path);
+                } else {
+                    result.note_deleted(path);
+                }
             }
         }
         self.storage.commit_batch()?;
@@ -1250,14 +1259,14 @@ impl<'a> Indexer<'a> {
     /// Первый проход: обойти директорию и собрать список файлов — пути,
     /// категорию, время изменения и размер. Содержимое НЕ читается.
     ///
-    /// Возвращает (entries, seen_paths, cancelled). seen_paths используется для
-    /// очистки удалённых файлов без повторного обхода дерева.
+    /// Отдельно запоминает слишком большие файлы: они исчезают из текстового
+    /// поиска, но для надстройки остаются изменёнными файлами на диске.
     fn collect_entries(
         &self,
         root: &Path,
         result: &mut IndexResult,
         stop: Option<&AtomicBool>,
-    ) -> Result<(Vec<FileEntry>, HashSet<String>, bool)> {
+    ) -> Result<FileWalk> {
         let config_for_filter = self.config.clone();
         let file_matcher = self.config.build_file_exclude_matcher();
 
@@ -1272,6 +1281,7 @@ impl<'a> Indexer<'a> {
 
         let mut entries: Vec<FileEntry> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut oversized_paths: HashSet<String> = HashSet::new();
 
         let mut cancelled = false;
         for entry in walker.filter_map(|e| e.ok()) {
@@ -1329,10 +1339,7 @@ impl<'a> Indexer<'a> {
             if let Some(ref m) = meta {
                 if !file_types::size_allowed(path, &category, m.len(), self.config.max_file_size) {
                     result.files_not_indexable += 1;
-                    // На диске файл есть, он просто не индексируется — в список
-                    // виденных путь всё равно заносим. Иначе этап уборки считает
-                    // файл исчезнувшим и удаляет его запись при каждом запуске.
-                    seen_paths.insert(rel_path);
+                    oversized_paths.insert(rel_path);
                     continue;
                 }
             }
@@ -1357,7 +1364,12 @@ impl<'a> Indexer<'a> {
             });
         }
 
-        Ok((entries, seen_paths, cancelled))
+        Ok(FileWalk {
+            entries,
+            seen_paths,
+            oversized_paths,
+            cancelled,
+        })
     }
 
     /// Быстрая фильтрация по времени изменения и размеру — без чтения файлов.
@@ -1465,6 +1477,13 @@ impl<'a> Indexer<'a> {
 
         candidates
     }
+}
+
+struct FileWalk {
+    entries: Vec<FileEntry>,
+    seen_paths: HashSet<String>,
+    oversized_paths: HashSet<String>,
+    cancelled: bool,
 }
 
 /// Один файл, найденный обходом дерева: путь и сведения о нём. Содержимое ещё
@@ -1827,7 +1846,7 @@ struct WriteJob<'p> {
 /// батче половину его строк (`upsert_file` прошёл, символы — нет). Накопленные
 /// в [`crate::storage::WriteAccum`] строки откатывает вызывающий — по
 /// [`crate::storage::WriteAccumCheckpoint`].
-fn with_file_savepoint<T>(
+pub(crate) fn with_file_savepoint<T>(
     storage: &crate::storage::Storage,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
@@ -2641,14 +2660,11 @@ class App:
         assert_eq!(r.files_skipped, 0, "неизменившихся файлов здесь нет");
     }
 
-    /// Регресс: файл, пропущенный по размеру, не попадал в список виденных, и
-    /// этап уборки считал его исчезнувшим с диска. Запись, оставшуюся от
-    /// прежнего пути слежения, он удалял при каждом запуске — а на записях
-    /// огромных файлов удаление ещё и падало, унося индексацию всей папки.
     #[test]
-    fn пропущенный_по_размеру_файл_не_считается_исчезнувшим() {
+    fn файл_переставший_укладываться_в_лимит_исчезает_из_текстового_поиска() {
         let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("big.txt"), "y".repeat(4096)).unwrap();
+        let file = tmp.path().join("target.txt");
+        fs::write(&file, "oldmarker").unwrap();
 
         let mut storage = Storage::open_in_memory().unwrap();
         let config = IndexConfig {
@@ -2656,31 +2672,36 @@ class App:
             ..Default::default()
         };
 
-        // След прежнего поведения: запись файла, который нынешнее правило
-        // приёма в индекс не пустило бы.
-        {
-            let indexer = Indexer::with_config(&mut storage, config.clone());
-            indexer
-                .write_text_to_db(TextWriteParams {
-                    rel_path: "big.txt",
-                    content_hash: "hash",
-                    lines_total: 1,
-                    content: "y",
-                    skip_delete: false,
-                    mtime: Some(0),
-                    file_size: Some(4096),
-                })
-                .unwrap();
-        }
-
-        let mut indexer = Indexer::with_config(&mut storage, config);
-        let r = indexer.full_reindex(tmp.path(), false).unwrap();
-
-        assert_eq!(
-            r.files_deleted, 0,
-            "файл на диске есть — удалять его запись как исчезнувшего нельзя"
+        Indexer::with_config(&mut storage, config.clone())
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+        fs::write(&file, "x".repeat(4096)).unwrap();
+        let result = Indexer::with_config(&mut storage, config.clone())
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert_eq!(result.files_deleted, 1);
+        assert_eq!(result.files_not_indexable, 1);
+        assert_eq!(result.changed_paths, ["target.txt"]);
+        assert!(
+            result.deleted_paths.is_empty(),
+            "для надстройки файл не удалён"
         );
-        assert_eq!(r.files_not_indexable, 1, "он именно не индексируется");
+        assert!(storage.get_file_by_path("target.txt").unwrap().is_none());
+        assert!(storage
+            .search_text("oldmarker", 10, None)
+            .unwrap()
+            .is_empty());
+
+        fs::write(&file, "newmarker").unwrap();
+        Indexer::with_config(&mut storage, config)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert_eq!(storage.search_text("newmarker", 10, None).unwrap().len(), 1);
+        assert!(storage
+            .search_text("oldmarker", 10, None)
+            .unwrap()
+            .is_empty());
     }
 
     /// Файлы выгрузки 1С, по которым реально ищут (оглавление конфигурации,

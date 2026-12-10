@@ -993,7 +993,7 @@ pub(crate) fn run_worker(
         // 5a-0. Догнать схему существующей БД (idempotent ALTER) ДО
         //       apply_schema_extensions: иначе CREATE INDEX по новой колонке
         //       рвёт DDL-батч на БД, созданной старым бинарником.
-        if let Err(e) = proc.migrate_schema(storage.conn()) {
+        if let Err(e) = proc.migrate_repo_index(&path, storage.conn()) {
             tracing::warn!(
                 "[{}] миграция схемы процессора «{}» упала: {}",
                 path.display(),
@@ -1918,6 +1918,29 @@ mod tests {
             storage.get_file_by_path("big.json").unwrap().is_none(),
             "файл сверх лимита в индекс попадать не должен"
         );
+
+        let changed = root.join("small.json");
+        let needle = "yyyyyyyyyyyyyyyy";
+        assert_eq!(storage.search_text(needle, 10, None).unwrap().len(), 1);
+        std::fs::write(&changed, "x".repeat(4096)).unwrap();
+        assert_eq!(
+            apply_event(
+                &mut storage,
+                &FileEvent::Modified(changed.clone()),
+                &apply_ctx
+            ),
+            ApplyOutcome::Applied
+        );
+        assert!(storage.get_file_by_path("small.json").unwrap().is_none());
+        assert!(storage.search_text(needle, 10, None).unwrap().is_empty());
+
+        std::fs::write(&changed, "newmarker").unwrap();
+        assert_eq!(
+            apply_event(&mut storage, &FileEvent::Modified(changed), &apply_ctx),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(storage.search_text("newmarker", 10, None).unwrap().len(), 1);
+        assert!(storage.search_text(needle, 10, None).unwrap().is_empty());
     }
 
     /// Регресс: демон индексирует с отложенным полнотекстом (`defer_fts`), а
@@ -2575,9 +2598,33 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                     meta.len(),
                     max_file_size,
                 ) {
-                    // Не ошибка: обход дерева такой файл тоже пропускает,
-                    // просто считая его неиндексируемым.
-                    return ApplyOutcome::Applied;
+                    let rel_path = abs
+                        .strip_prefix(root)
+                        .unwrap_or(abs)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    // Убираем старый текст вместе с его токенами FTS.
+                    // Исходный файл остаётся доступен надстройке.
+                    let result = storage.get_file_by_path(&rel_path).and_then(|file| {
+                        if let Some(id) = file.and_then(|file| file.id) {
+                            crate::indexer::with_file_savepoint(storage, || {
+                                storage.delete_file(id)
+                            })?;
+                        }
+                        Ok(())
+                    });
+                    return match result {
+                        Ok(()) => ApplyOutcome::Applied,
+                        Err(error) => {
+                            tracing::warn!(
+                                "[{}] удаление из индекса файла сверх лимита {}: {}",
+                                root.display(),
+                                rel_path,
+                                error
+                            );
+                            ApplyOutcome::Failed
+                        }
+                    };
                 }
             }
 
