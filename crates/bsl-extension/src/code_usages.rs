@@ -681,7 +681,7 @@ struct TypeArguments<'a> {
     conditions: &'a [Option<Condition>],
     preprocessor: Preprocessor,
     literals: Vec<usize>,
-    semicolons: Vec<usize>,
+    statement_boundaries: Vec<usize>,
     calls: Vec<TypeCall>,
 }
 
@@ -696,14 +696,14 @@ impl<'a> TypeArguments<'a> {
         let chars: Vec<_> = code.chars().collect();
         let preprocessor = Preprocessor::new(&chars);
         let mut literals = Vec::new();
-        let mut semicolons = Vec::new();
+        let mut statement_boundaries = Vec::new();
         let mut calls = Vec::new();
         let mut i = 0;
         while let Some(&c) = chars.get(i) {
             if !is_word(c) {
                 match c {
                     STRING_MARKER => literals.push(i),
-                    ';' => semicolons.push(i),
+                    ';' => statement_boundaries.push(i),
                     _ => {}
                 }
                 i += 1;
@@ -714,13 +714,19 @@ impl<'a> TypeArguments<'a> {
                 i += 1;
             }
             // Avoid casing and allocating for unrelated identifiers.
-            if !matches!(i - start, 3 | 4 | 13 | 15) {
+            if !matches!(i - start, 3 | 4 | 11..=15) {
                 continue;
             }
             let name: String = chars[start..i].iter().collect();
             let typed_args = match name.to_lowercase().as_str() {
                 "тип" | "type" => 1,
                 "описаниетипов" | "typedescription" => 3,
+                "конецпроцедуры" | "endprocedure" | "конецфункции" | "endfunction" =>
+                {
+                    // The last statement of a routine may omit its semicolon.
+                    statement_boundaries.push(start);
+                    continue;
+                }
                 _ => continue,
             };
             calls.push(TypeCall {
@@ -734,38 +740,20 @@ impl<'a> TypeArguments<'a> {
             conditions,
             preprocessor,
             literals,
-            semicolons,
+            statement_boundaries,
             calls,
         }
     }
 
-    /// The literal must be a complete constructor argument in every
-    /// preprocessor variant where it survives, and survive at least once.
-    fn contains(&self, ordinal: usize) -> bool {
+    /// Keep a reference if it survives preprocessing and is valid in every
+    /// variant where it appears. Only a live alias requires a constructor.
+    fn is_reference(&self, ordinal: usize, declarations: &[(usize, usize)]) -> bool {
         let Some(&literal) = self.literals.get(ordinal) else {
             return false;
         };
-        let branch = self.preprocessor.place(literal);
-        if branch == DELETED {
-            return false;
-        }
-        let mut enclosing = vec![branch];
-        while let Some(&branch) = enclosing.last().filter(|&&branch| branch != 0) {
-            enclosing.push(self.preprocessor.parent(branch));
-        }
-        // A semicolon in the literal's branch or an ancestor always ends
-        // the earlier statement when the literal is active.
-        let before = self.semicolons.partition_point(|&p| p < literal);
-        let start = self.semicolons[..before]
-            .iter()
-            .rev()
-            .find(|&&p| enclosing.contains(&self.preprocessor.place(p)))
-            .map_or(0, |p| p + 1);
-        let calls = &self.calls[self.calls.partition_point(|call| call.start < start)
-            ..self.calls.partition_point(|call| call.start < literal)];
-        if calls.is_empty() {
-            return false;
-        }
+        let calls = &self.calls[..self.calls.partition_point(|call| call.start < literal)];
+        let boundaries = &self.statement_boundaries
+            [..self.statement_boundaries.partition_point(|&p| p < literal)];
 
         let mut assignments = Vec::new();
         let mut present = false;
@@ -776,9 +764,9 @@ impl<'a> TypeArguments<'a> {
                 assignments: &assignments,
                 active_branches: HashMap::new(),
             };
-            match self.literal_variant(literal, calls, &mut variant) {
-                Ok(LiteralVariant::OutsideConstructor) => return false,
-                Ok(LiteralVariant::ConstructorArgument) => present = true,
+            match self.literal_variant(literal, declarations, calls, boundaries, &mut variant) {
+                Ok(LiteralVariant::Alias) => return false,
+                Ok(LiteralVariant::Reference) => present = true,
                 Ok(LiteralVariant::Absent) => {}
                 Err(symbol) => {
                     // Visit only decisions needed by this variant. A resolved
@@ -802,18 +790,37 @@ impl<'a> TypeArguments<'a> {
     fn literal_variant(
         &self,
         literal: usize,
+        declarations: &[(usize, usize)],
         calls: &[TypeCall],
+        boundaries: &[usize],
         variant: &mut Variant<'a, '_>,
     ) -> Result<LiteralVariant, ConditionSymbol<'a>> {
         if !variant.active(literal)? {
             return Ok(LiteralVariant::Absent);
         }
-        for call in calls.iter().rev() {
-            if self.call_owns_literal(call, literal, variant)? {
-                return Ok(LiteralVariant::ConstructorArgument);
+        for &(keyword, name) in declarations {
+            if variant.active(self.literals[keyword])? && variant.active(self.literals[name])? {
+                // Stop at the first statement terminator in this expansion.
+                // Earlier calls in sibling blocks cannot own this literal.
+                let mut separators = boundaries.iter().rev().peekable();
+                for call in calls.iter().rev() {
+                    while let Some(&&separator) = separators.peek() {
+                        if separator < call.start {
+                            break;
+                        }
+                        separators.next();
+                        if variant.active(separator)? {
+                            return Ok(LiteralVariant::Alias);
+                        }
+                    }
+                    if self.call_owns_literal(call, literal, variant)? {
+                        return Ok(LiteralVariant::Reference);
+                    }
+                }
+                return Ok(LiteralVariant::Alias);
             }
         }
-        Ok(LiteralVariant::OutsideConstructor)
+        Ok(LiteralVariant::Reference)
     }
 
     fn call_owns_literal(
@@ -888,8 +895,8 @@ const MAX_VARIANT_STATES: usize = (1 << 17) - 1;
 
 enum LiteralVariant {
     Absent,
-    ConstructorArgument,
-    OutsideConstructor,
+    Reference,
+    Alias,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1189,21 +1196,6 @@ fn preprocessor_mark(line: &str) -> Option<char> {
 /// препроцессора.
 fn is_gap(c: char) -> bool {
     c.is_whitespace() || matches!(c, PP_OPEN | PP_MID | PP_CLOSE | PP_DELETE | PP_END_DELETE)
-}
-
-/// Слова после `КАК` / `AS` в тексте запроса, в нижнем регистре: имена
-/// псевдонимов таблиц.
-fn declared_aliases(text: &str) -> HashSet<String> {
-    let lower = text.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !is_word(c))
-        .filter(|w| !w.is_empty())
-        .collect();
-    words
-        .windows(2)
-        .filter(|w| w[0] == "как" || w[0] == "as")
-        .map(|w| w[1].to_string())
-        .collect()
 }
 
 pub(crate) fn is_word(c: char) -> bool {
@@ -1812,9 +1804,11 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         // в запросе из нескольких присваиваний. Повторно собираем литералы и
         // код только в модулях, где есть потенциальная ссылка на тип ТЧ.
         let mut in_string = false;
-        let mut literal_text = String::new();
         let mut module_code = String::new();
         let mut conditions = Vec::new();
+        let mut aliases: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut last_keyword = None;
+        let mut ordinal = 0;
         for raw in content.split('\n') {
             let raw = raw.strip_suffix('\r').unwrap_or(raw);
             let (code, strings, carry) = scan_line(raw, in_string);
@@ -1830,28 +1824,31 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
             }
             module_code.push('\n');
             for literal in strings {
-                literal_text.push_str(&literal);
-                literal_text.push('\n');
+                let lower = literal.to_lowercase();
+                for word in lower.split(|c| !is_word(c)).filter(|w| !w.is_empty()) {
+                    // A query assembled across literals needs both the
+                    // keyword's fragment and the name's fragment to be active.
+                    if let Some(keyword) = last_keyword {
+                        aliases
+                            .entry(word.to_owned())
+                            .or_default()
+                            .push((keyword, ordinal));
+                    }
+                    last_keyword = matches!(word, "как" | "as").then_some(ordinal);
+                }
+                ordinal += 1;
             }
         }
-        let aliases = declared_aliases(&literal_text);
         let mut type_args = None;
-        let mut resolved: Option<(usize, bool)> = None;
         let alias_rows: HashSet<usize> = pending
             .into_iter()
             .filter(|(_, low, literal)| {
-                if !aliases.contains(low) {
+                let Some(declarations) = aliases.get(low) else {
                     return false;
-                }
-                // Rows for one literal are consecutive.
-                if let Some((_, is_type)) = resolved.filter(|&(ordinal, _)| ordinal == *literal) {
-                    return !is_type;
-                }
-                let is_type = type_args
+                };
+                !type_args
                     .get_or_insert_with(|| TypeArguments::new(&module_code, &conditions))
-                    .contains(*literal);
-                resolved = Some((*literal, is_type));
-                !is_type
+                    .is_reference(*literal, declarations)
             })
             .map(|(row, _, _)| row)
             .collect();
@@ -3053,6 +3050,33 @@ mod tests {
             assert_eq!(got, want, "module:\n{src}");
         }
         assert!(expected_refs > 50, "{expected_refs}");
+    }
+
+    #[test]
+    fn tabular_type_alias_is_scoped_to_its_preprocessor_variants() {
+        const QUERY: &str = "Q = \"SELECT 1 FROM Catalog.Products AS CatalogTabularSection\";";
+        const TYPE: &str = "X = \"CatalogTabularSection.Products.Barcodes\";";
+        for (src, expected) in [
+            (format!("#Delete\n{QUERY}\n#EndDelete\n{TYPE}"), vec![4]),
+            (format!("#If Server Then\n{QUERY}\n#Else\n{TYPE}\n#EndIf"), vec![4]),
+            (format!("#If Server And Not Server Then\n{QUERY}\n#EndIf\n{TYPE}"), vec![4]),
+            (format!("#If Server Then\n{QUERY}\n#EndIf\n{TYPE}"), vec![]),
+            (
+                format!("#If Server Then\n{QUERY}\nX = Type(\"CatalogTabularSection.Products.Barcodes\");\n#Else\n{TYPE}\n#EndIf"),
+                vec![3, 5],
+            ),
+            (
+                format!("#If Server Then\nQ = \"SELECT 1 FROM Catalog.Products AS\";\n#Else\nQ = Q + \"CatalogTabularSection\";\n{TYPE}\n#EndIf"),
+                vec![5],
+            ),
+        ] {
+            let actual: Vec<_> = extract_code_usages(&src)
+                .into_iter()
+                .filter(|row| row.usage_kind == "ref_type" && row.object_ref == "Catalog.Products")
+                .map(|row| row.line)
+                .collect();
+            assert_eq!(actual, expected, "{src}");
+        }
     }
 
     #[test]
