@@ -1,3 +1,4 @@
+mod code_trigrams;
 /// Модуль хранилища — SQLite через rusqlite (bundled)
 pub mod memory;
 pub mod models;
@@ -226,6 +227,7 @@ fn register_sql_functions(conn: &Connection) -> Result<()> {
 /// Основная структура хранилища — обёртка над SQLite-соединением
 pub struct Storage {
     conn: Connection,
+    code_trigrams_enabled: bool,
     /// База собрана в оперативной памяти и на диске её ещё нет.
     ///
     /// От этого зависит, нужен ли сброс на диск в конце работы. Для базы,
@@ -505,7 +507,7 @@ impl PrefetchedFile {
                 let content = (decoded_ok && decoded_len < max_decoded)
                     .then(|| text_without_bom(decoded).ok())
                     .flatten()
-                    .map(|text| (text.len(), text.replace("\r\n", "\n")));
+                    .map(|text| (text.len(), normalize_grep_line_endings(text)));
                 let has_match = content
                     .as_ref()
                     .is_some_and(|(_, text)| compiled.is_match(text));
@@ -524,6 +526,10 @@ impl PrefetchedFile {
             errors,
         }
     }
+}
+
+fn normalize_grep_line_endings(text: String) -> String {
+    text.replace("\r\n", "\n")
 }
 
 impl Storage {
@@ -574,6 +580,7 @@ impl Storage {
         schema::initialize(&conn).context("Ошибка инициализации схемы БД")?;
         set_stmt_cache(&conn);
         Ok(Self {
+            code_trigrams_enabled: code_trigrams::ready_for_writes(&conn),
             conn,
             in_memory: false,
         })
@@ -653,6 +660,7 @@ impl Storage {
         schema::initialize_readonly(&conn).context("Ошибка инициализации readonly-схемы")?;
         register_sql_functions(&conn)?;
         Ok(Self {
+            code_trigrams_enabled: false,
             conn,
             in_memory: false,
         })
@@ -665,6 +673,7 @@ impl Storage {
         schema::initialize(&conn).context("Ошибка инициализации схемы in-memory БД")?;
         set_stmt_cache(&conn);
         Ok(Self {
+            code_trigrams_enabled: false,
             conn,
             in_memory: true,
         })
@@ -723,6 +732,7 @@ impl Storage {
                             .context("Ошибка создания индексов (in-memory)")?;
                     }
                     Ok(Self {
+                        code_trigrams_enabled: code_trigrams::ready_for_writes(&memory_conn),
                         conn: memory_conn,
                         in_memory: true,
                     })
@@ -1261,14 +1271,7 @@ impl Storage {
         max_size_bytes: usize,
     ) -> Result<()> {
         if content.len() > max_size_bytes {
-            self.conn
-                .execute(
-                    "INSERT OR REPLACE INTO file_contents (file_id, content_blob, oversize)
-                     VALUES (?1, NULL, 1)",
-                    params![file_id],
-                )
-                .context("upsert_file_content: INSERT oversize")?;
-            return Ok(());
+            return self.upsert_file_content_blob(file_id, None);
         }
         let blob = Self::compress_content(content).context("upsert_file_content: zstd encode")?;
         self.upsert_file_content_blob(file_id, Some(&blob))
@@ -1293,6 +1296,23 @@ impl Storage {
     /// Записать УЖЕ сжатый content. `None` — файл крупнее лимита: пишется
     /// oversize-запись без blob (тот же контракт, что у `upsert_file_content`).
     pub fn upsert_file_content_blob(&self, file_id: i64, blob: Option<&[u8]>) -> Result<()> {
+        if !self.code_trigrams_enabled {
+            return self.replace_file_content_blob(file_id, blob);
+        }
+        let transaction = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        self.replace_file_content_blob(file_id, blob)?;
+        code_trigrams::store(&self.conn, file_id, blob)?;
+        if let Some(transaction) = transaction {
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+
+    fn replace_file_content_blob(&self, file_id: i64, blob: Option<&[u8]>) -> Result<()> {
         match blob {
             Some(b) => self
                 .conn
@@ -1312,6 +1332,20 @@ impl Storage {
                 .context("upsert_file_content_blob: INSERT oversize")?,
         };
         Ok(())
+    }
+
+    pub(crate) fn configure_code_trigrams(
+        &mut self,
+        enabled: bool,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<usize>> {
+        let built = code_trigrams::configure(&mut self.conn, enabled, stop)?;
+        self.code_trigrams_enabled = enabled && code_trigrams::ready_for_writes(&self.conn);
+        Ok(built)
+    }
+
+    pub(crate) fn code_trigrams_enabled(&self) -> bool {
+        self.code_trigrams_enabled
     }
 
     /// Получить только id файла по пути. Лёгкая альтернатива `get_file_by_path`,
@@ -1511,9 +1545,30 @@ impl Storage {
             params_dyn.push(Box::new(l.to_string()));
         }
         use crate::storage::search_support::{
-            deadline_expired, record_usage, remaining_budget, SearchStop, SearchUsage,
+            deadline_expired, record_usage, remaining_budget, SearchBudget, SearchStop, SearchUsage,
         };
         let budget = remaining_budget(budget);
+        // Keep finite budgets and scoped requests on the original ordered scan.
+        // The FTS lookup and file reads must stay in the same SQLite snapshot.
+        let candidates = if alias == "fc"
+            && path_glob.is_none()
+            && language.is_none()
+            && budget == SearchBudget::UNLIMITED
+        {
+            match code_trigrams::candidates(&self.conn, regex_pattern) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::debug!(%error, "grep_code trigram lookup failed; scanning files");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(candidates) = &candidates {
+            conds.push("fc.file_id IN (SELECT value FROM json_each(?))".to_string());
+            params_dyn.push(Box::new(serde_json::to_string(&candidates.ids)?));
+        }
         let limit = limit.max(1).min(budget.max_matches);
         let sql = format!(
             "SELECT fi.path, {alias}.content_blob, {alias}.oversize
@@ -1534,6 +1589,7 @@ impl Storage {
         let mut results = Vec::new();
         let mut total_bytes = 0usize;
         let mut usage = SearchUsage::new();
+        usage.trigram_prefilter = candidates.is_some();
         let mut chunk_cap = 64usize;
         let mut exhausted = false;
         // Строки выборки читаются по порядку, а распаковка, проверка UTF-8 и
@@ -1621,7 +1677,9 @@ impl Storage {
                     if let Some(e) = file.errors.path.take() {
                         return Err(e);
                     }
-                    usage.dependent_files.push(file.path.clone());
+                    if !usage.trigram_prefilter {
+                        usage.dependent_files.push(file.path.clone());
+                    }
                     if let Some(e) = file.errors.blob.take() {
                         return Err(e);
                     }
@@ -8284,6 +8342,206 @@ mod tests {
             .grep_code_filtered(r"return 1", Some("/good.py"), None, 100, 0, 1_000_000)
             .unwrap();
         assert_eq!(none_bad, 0);
+    }
+
+    #[test]
+    fn grep_code_trigrams_keep_unicode_order_and_unsearchable_files() {
+        use search_support::SearchBudget;
+        use std::sync::atomic::AtomicBool;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let files = [
+            ("/c.py", "ненужный файл", 4096),
+            ("/b.py", "\u{1c80}ызов\r\nВЫЗОВ", 4096),
+            ("/a.py", "\u{feff}вызов", 4096),
+            ("/d.py", "вызов\0", 4096),
+            ("/e.py", "oversize", 0),
+        ];
+        for (path, text, limit) in files {
+            let id = storage
+                .upsert_file(&make_file_full(path, "python", 2))
+                .unwrap();
+            storage.upsert_file_content(id, text, limit).unwrap();
+        }
+        let bad = storage
+            .upsert_file(&make_file_full("/broken.py", "python", 1))
+            .unwrap();
+        storage
+            .upsert_file_content_blob(bad, Some(&[1, 2, 3]))
+            .unwrap();
+        let grep = |storage: &Storage, pattern, budget| {
+            storage
+                .grep_code_filtered_budgeted(pattern, None, None, 50, 1, 1 << 20, budget)
+                .unwrap()
+        };
+        let hits = |matches: &[GrepTextMatch]| {
+            matches
+                .iter()
+                .map(|m| (m.path.clone(), m.line, m.content.clone()))
+                .collect::<Vec<_>>()
+        };
+        let baseline = grep(&storage, "(?i)вызов", SearchBudget::UNLIMITED);
+        assert_eq!(hits(&baseline.0).len(), 4);
+        assert_eq!(
+            storage
+                .configure_code_trigrams(true, &AtomicBool::new(true))
+                .unwrap(),
+            None
+        );
+        assert!(
+            !grep(&storage, "(?i)вызов", SearchBudget::UNLIMITED)
+                .3
+                .trigram_prefilter
+        );
+        assert_eq!(
+            storage
+                .configure_code_trigrams(true, &AtomicBool::new(false))
+                .unwrap(),
+            Some(6)
+        );
+        let optimized = grep(&storage, "(?i)вызов", SearchBudget::UNLIMITED);
+        assert!(optimized.3.trigram_prefilter);
+        assert!(optimized.3.dependent_files.is_empty());
+        assert_eq!(hits(&optimized.0), hits(&baseline.0));
+        assert_eq!((optimized.3.oversize, optimized.3.unreadable), (1, 1));
+        assert_eq!(optimized.3.files, 5);
+        assert!(
+            !grep(&storage, "(?i)вызов|x", SearchBudget::UNLIMITED)
+                .3
+                .trigram_prefilter
+        );
+        assert!(
+            !grep(&storage, "(?i)вызов", SearchBudget::other_category())
+                .3
+                .trigram_prefilter
+        );
+        storage
+            .configure_code_trigrams(false, &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            !grep(&storage, "(?i)вызов", SearchBudget::UNLIMITED)
+                .3
+                .trigram_prefilter
+        );
+    }
+
+    #[test]
+    fn grep_code_trigrams_track_writes_and_fall_back_for_common_queries() {
+        use search_support::SearchBudget;
+        use std::sync::atomic::AtomicBool;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/a.py", "python", 1))
+            .unwrap();
+        storage.upsert_file_content(id, "old_text", 4096).unwrap();
+        storage
+            .configure_code_trigrams(true, &AtomicBool::new(false))
+            .unwrap();
+        let grep = |storage: &Storage, pattern| {
+            storage
+                .grep_code_filtered_budgeted(
+                    pattern,
+                    None,
+                    None,
+                    5,
+                    0,
+                    1 << 20,
+                    SearchBudget::UNLIMITED,
+                )
+                .unwrap()
+        };
+        assert!(grep(&storage, "new_text").0.is_empty());
+        storage.upsert_file_content(id, "new_text", 4096).unwrap();
+        assert!(grep(&storage, "old_text").0.is_empty());
+        let matched = grep(&storage, "old_text|new_text");
+        assert!(matched.3.trigram_prefilter);
+        assert_eq!(matched.0[0].content, "new_text");
+        // A writer that knows only about file_contents still leaves the file
+        // visible to grep; the triggers move it to the ordinary scan.
+        storage
+            .conn()
+            .execute(
+                "UPDATE file_contents SET content_blob = ?1 WHERE file_id = ?2",
+                params![Storage::compress_content("external_update").unwrap(), id],
+            )
+            .unwrap();
+        assert!(grep(&storage, "new_text").0.is_empty());
+        let raw_update = grep(&storage, "external_update");
+        assert!(raw_update.3.trigram_prefilter);
+        assert_eq!(raw_update.0[0].path, "/a.py");
+        assert_eq!(
+            storage
+                .configure_code_trigrams(true, &AtomicBool::new(false))
+                .unwrap(),
+            Some(1)
+        );
+        storage
+            .conn()
+            .execute("DELETE FROM files WHERE id = ?1", [id])
+            .unwrap();
+        let deleted = grep(&storage, "external_update");
+        assert!(deleted.0.is_empty());
+        assert_eq!(deleted.3.files, 0);
+
+        storage.begin_batch().unwrap();
+        for i in 0..300 {
+            let id = storage
+                .upsert_file(&make_file_full(&format!("/common_{i:03}.py"), "python", 1))
+                .unwrap();
+            storage
+                .upsert_file_content(id, "common_text", 4096)
+                .unwrap();
+        }
+        storage.commit_batch().unwrap();
+        let common = grep(&storage, "common_text");
+        assert!(!common.3.trigram_prefilter);
+        assert_eq!(common.0.len(), 5);
+    }
+
+    #[test]
+    fn grep_code_trigrams_narrow_long_literals_with_common_fragments() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let literal = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let chars: Vec<char> = literal.chars().collect();
+        let coarse_windows = chars.windows(3);
+        let coarse_step = coarse_windows.len().div_ceil(8);
+        let distraction = coarse_windows
+            .step_by(coarse_step)
+            .map(|gram| gram.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        storage.begin_batch().unwrap();
+        let matched = storage
+            .upsert_file(&make_file_full("/matched.py", "python", 1))
+            .unwrap();
+        storage.upsert_file_content(matched, literal, 4096).unwrap();
+        for i in 0..300 {
+            let id = storage
+                .upsert_file(&make_file_full(&format!("/partial_{i:03}.py"), "python", 1))
+                .unwrap();
+            storage.upsert_file_content(id, &distraction, 4096).unwrap();
+        }
+        storage.commit_batch().unwrap();
+        storage
+            .configure_code_trigrams(true, &AtomicBool::new(false))
+            .unwrap();
+        let (matches, _, _, usage) = storage
+            .grep_code_filtered_budgeted(
+                &format!("(?i){literal}"),
+                None,
+                None,
+                30,
+                0,
+                1 << 20,
+                search_support::SearchBudget::UNLIMITED,
+            )
+            .unwrap();
+        assert!(usage.trigram_prefilter);
+        assert_eq!(usage.files, 1);
+        assert_eq!(matches[0].path, "/matched.py");
     }
 
     /// Бюджет grep считается по файлам в порядке пути, как при чтении по одному,

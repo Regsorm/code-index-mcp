@@ -3740,6 +3740,11 @@ pub async fn grep_code(
             if !empty {
                 grep_path_hint(&mut hint, path_glob.as_deref(), "code", &usage);
             }
+            if usage.trigram_prefilter {
+                // A file outside the candidate set can gain a match on edit.
+                // Empty file dependencies use the existing repo-wide invalidation.
+                deps.clear();
+            }
             let mut extra = serde_json::Map::new();
             if let Some(h) = hint {
                 extra.insert("hint".to_string(), serde_json::json!(h));

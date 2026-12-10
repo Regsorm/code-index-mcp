@@ -34,6 +34,10 @@ pub struct IndexConfig {
     #[serde(default = "default_max_code_file_size")]
     pub max_code_file_size_bytes: usize,
 
+    /// Дополнительный индекс кандидатов для широких запросов grep_code.
+    #[serde(default)]
+    pub grep_code_trigram: bool,
+
     /// Максимальное количество файлов для индексации (0 = без лимита)
     #[serde(default)]
     pub max_files: usize,
@@ -293,6 +297,7 @@ impl Default for IndexConfig {
             extra_text_extensions: vec![],
             max_file_size: default_max_file_size(),
             max_code_file_size_bytes: default_max_code_file_size(),
+            grep_code_trigram: false,
             max_files: 0,
             bulk_threshold: default_bulk_threshold(),
             languages: default_languages(),

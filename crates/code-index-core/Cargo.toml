@@ -69,6 +69,7 @@ sha2 = { workspace = true }
 
 # Регулярные выражения
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 
 # Glob-матчинг
 globset = { workspace = true }

@@ -13,6 +13,8 @@ Versioning — [SemVer](https://semver.org/).
 
 - `grep_code` and `grep_text` decompress file contents in parallel, in chunks taken in path order; results, usage and stop reason are unchanged; no reindex is needed. A full pass over the "1C:ERP Holding Management" dump (76,602 code files) through `serve` takes about 3.6 s instead of 8.3.
 
+- An optional trigram prefilter reduces the number of files `grep_code` decompresses for rare queries (#85). The daemon builds it from the stored text when `grep_code_trigram` is enabled in the project configuration. Searches use the ordinary scan while the index is unavailable, when the candidate set is large, and for unsupported queries.
+
 ### Fixed
 
 - In Designer dumps, a bot or integration service named `Forms` or `CommonForms` is no longer read as a form module: its module is recorded in `metadata_modules`, and its procedures no longer get form handler conventions (follow-up to #71). The same holds for a common module, HTTP or web service, bot or integration service when the Designer dump sits in `src/<directory>` of the repository or the repository root is itself a `src/<name>` directory: such a path used to be read as an EDT form named `Ext`. An affected index is fixed by `index --force`.

@@ -611,8 +611,18 @@ fn finish_batch(
                 if !paths_to_invalidate.is_empty() {
                     let cc_clone = cc.clone();
                     let repo = ctx.entry.effective_alias();
+                    let trigram_enabled = storage.code_trigrams_enabled();
                     tokio_block_on(async move {
-                        cc_clone.invalidate_files(&repo, &paths_to_invalidate).await;
+                        if trigram_enabled {
+                            // External caches may only implement file-level
+                            // invalidation for responses with file dependencies.
+                            tokio::join!(
+                                cc_clone.invalidate_files(&repo, &paths_to_invalidate),
+                                cc_clone.invalidate_repo(&repo)
+                            );
+                        } else {
+                            cc_clone.invalidate_files(&repo, &paths_to_invalidate).await;
+                        }
                     });
                 }
             }
@@ -1497,6 +1507,33 @@ pub(crate) fn run_worker(
     };
     // Держим watcher на стеке — при drop watcher остановится.
     let _watcher = watcher;
+
+    // Пока дополнительный индекс не готов, serve продолжает обычный grep_code.
+    // Наблюдатель уже собирает события и применит их после построения.
+    let trigram_started = std::time::Instant::now();
+    let trigram_was_enabled = storage.code_trigrams_enabled();
+    match storage.configure_code_trigrams(index_config.grep_code_trigram, &stop) {
+        Ok(Some(files)) => tracing::info!(
+            "[{}] индекс триграмм grep_code: обработано {} файлов за {} мс",
+            path.display(),
+            files,
+            trigram_started.elapsed().as_millis()
+        ),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            "[{}] не удалось настроить индекс триграмм grep_code: {:#}",
+            path.display(),
+            error
+        ),
+    }
+    if trigram_was_enabled != storage.code_trigrams_enabled() {
+        if let Some(cache_client) = &cache_client {
+            let repo = entry.effective_alias();
+            tokio_block_on(async {
+                cache_client.invalidate_repo(&repo).await;
+            });
+        }
+    }
 
     // Окно одиночной правки для строки журнала: при нуле режим выключен.
     let quick_note = if quick_ms == 0 {

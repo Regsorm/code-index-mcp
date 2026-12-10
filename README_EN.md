@@ -428,6 +428,12 @@ max_code_file_size_bytes = 10485760  # 10 MB for this repo only
 
 Priority: per-path → `[indexer]` section → 5 MB default. Files exceeding the limit are stored with `oversize=1` and `content_blob=NULL`; AST parsing, FTS, and call-graph edges still work for them in full. `read_file` and `grep_code` return a hint explaining how to query such files via `get_function`/`get_class`/`grep_body`.
 
+### Trigram prefilter for grep_code
+
+Add `"grep_code_trigram": true` to the repository's `.code-index/config.json` and restart the daemon. The option defaults to off. The daemon builds the additional index from stored code without `index --force` and updates it when files change. Searches use the ordinary scan while it builds.
+
+The prefilter speeds up rare searches across a repository. The ordinary scan handles path or language filters, bounded scan budgets, queries without mandatory trigrams, and large candidate sets. The regular expression still checks matches in path order. A response with `search_usage.prefilter = "trigram"` counts files visited and bytes read from candidates. Oversize and unreadable files remain visible in the diagnostics. Disabling the option and restarting the daemon removes the additional index.
+
 ### Connection pool (v0.24.0)
 
 In `serve`, each repo is read through a pool of read-only SQLite connections instead of a single connection behind a mutex. Concurrent requests to the **same** repo now run in parallel — a heavy query (`bsl_sql`, a full `grep_code`, recursive `find_path`/`get_call_tree`) no longer blocks a fast `get_function` on that repo. Tune via an optional `[pool]` section in `serve.toml`:

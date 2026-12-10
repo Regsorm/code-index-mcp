@@ -374,6 +374,7 @@ dependencies = [
  "quick-xml",
  "rayon",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rmcp",
  "rusqlite",

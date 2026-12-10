@@ -79,7 +79,15 @@ impl CacheClient {
         // `repo` нужен serve (кэш repo-scope: снять flux + снести ключи репо).
         // Прокси mcp-cache-ci его игнорирует — у него приоритет `file_paths`
         // (точная инвалидация по reverse_index). Один payload на оба target'а.
-        let payload = json!({ "repo": repo, "file_paths": file_paths });
+        self.invalidate(json!({ "repo": repo, "file_paths": file_paths }))
+            .await
+    }
+
+    pub async fn invalidate_repo(&self, repo: &str) -> usize {
+        self.invalidate(json!({ "repo": repo })).await
+    }
+
+    async fn invalidate(&self, payload: serde_json::Value) -> usize {
         let mut joins = Vec::with_capacity(self.targets.len());
         for target in self.targets.iter() {
             let url = format!("{}/invalidate", target.url);

@@ -131,6 +131,9 @@ pub struct SearchUsage {
     pub unreadable: usize,
     pub oversize: usize,
     pub dependent_files: Vec<String>,
+    /// The result depends on the entire repository, including excluded candidates.
+    #[serde(skip)]
+    pub trigram_prefilter: bool,
 }
 
 impl SearchUsage {
@@ -219,7 +222,7 @@ impl SearchUsage {
 
     /// JSON-вид для ответа инструмента.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut usage = serde_json::json!({
             "files": self.files,
             "compressed_bytes": self.compressed_bytes,
             "uncompressed_bytes": self.uncompressed_bytes,
@@ -228,7 +231,11 @@ impl SearchUsage {
             "stop_reason": self.reason(),
             "unreadable": self.unreadable,
             "oversize": self.oversize,
-        })
+        });
+        if self.trigram_prefilter {
+            usage["prefilter"] = serde_json::json!("trigram");
+        }
+        usage
     }
 }
 
