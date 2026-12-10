@@ -7,6 +7,23 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.14] - 2026-12-10
+
+### Performance
+
+- `grep_code` and `grep_text` decompress file contents in parallel, in chunks taken in path order; results, usage and stop reason are unchanged; no reindex is needed. A full pass over the "1C:ERP Holding Management" dump (76,602 code files) through `serve` takes about 3.6 s instead of 8.3.
+
+### Fixed
+
+- In Designer dumps, a bot or integration service named `Forms` or `CommonForms` is no longer read as a form module: its module is recorded in `metadata_modules`, and its procedures no longer get form handler conventions (follow-up to #71). The same holds for a common module, HTTP or web service, bot or integration service when the Designer dump sits in `src/<directory>` of the repository or the repository root is itself a `src/<name>` directory: such a path used to be read as an EDT form named `Ext`. An affected index is fixed by `index --force`.
+- `get_event_subscriptions` lists a base configuration subscription adopted by an extension: having no event and handler in the extension dump, it was dropped, and a subscription on an extension object was not found by `source`. The row comes with `adopted: true`; the event and handler are taken from the same-named base configuration subscription in the same repository (`inherited_from`) when it is unambiguous, otherwise `null`.
+- A compilation directive repeated before a method (`&AtClient` twice in a row) is written to the procedure description once instead of `procedure &AtClient &AtClient`.
+- `ref_type` recognises `InformationRegisterRecordManager`, `ConstantValueManager` and tabular section types (`…TabularSection[Row].<Object>.<Section>`) in both language variants; a table alias in query text (`CatalogTabularSection.Ref`) is not a usage.
+- Aliases declared in query text assembled across assignments (#84) no longer produce false references. References from genuine type constructors are preserved, including under long preprocessor conditions. An object method with the same name is excluded even when a directive separates it from the receiver.
+- Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 16).
+- Data composition schemas with repeated dataset names are indexed in full. Nested datasets stay under their own union. Each schema update is atomic, and opening an existing index repairs incomplete schemas from the source files.
+- When a text file grows beyond the size limit, incremental indexing removes its previous text from search. If the file fits the limit again, its current contents are indexed.
+
 ## [1.19.13] - 2026-12-08
 
 ### Fixed
