@@ -7,6 +7,16 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.15] - 2026-12-11
+
+### Fixed
+
+- A `ref_type` reference to a tabular section type is kept when the query alias is absent from every preprocessor expansion that includes the literal, including when the alias is inside `#Delete` (#86). To restore missing references in an existing index for an affected repository, run `bsl-indexer index <path> --force`.
+
+### Performance
+
+- Type constructor argument analysis stops searching for earlier calls at the statement boundary in the selected preprocessor expansion. This removes quadratic growth in modules with separate `#If` blocks around procedures (#87).
+
 ## [1.19.14] - 2026-12-10
 
 ### Performance
