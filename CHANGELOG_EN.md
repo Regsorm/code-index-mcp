@@ -7,6 +7,16 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.19.16] - 2026-12-16
+
+### Fixed
+
+- The 1C call graph now handles initial `Undefined` before a common module assignment, verified local wrappers and unambiguous module arguments within a file (#88). The daemon updates affected edges in existing indexes at startup.
+
+### Added
+
+- `get_event_subscriptions(include_event_xml=true)` returns the event name from indexed Configurator XML in `event_xml` (#89). If XML is unavailable, including for EDT, the value is `null`. The `event` field and bilingual filter are unchanged.
+
 ## [1.19.15] - 2026-12-11
 
 ### Fixed
