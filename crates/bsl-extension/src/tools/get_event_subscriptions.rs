@@ -19,8 +19,11 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::subscription_sources::{is_extension, SourceResolver};
-use crate::xml::event_subscriptions::SourceTypes;
+use crate::xml::event_subscriptions::{
+    event_to_russian, parse_raw_event_subscription_xml, SourceTypes,
+};
 use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::storage::Storage;
 use serde_json::{json, Value};
 
 /// Потолок строк по умолчанию. Занижен с 200 до 50: безфильтровый вызов с 200
@@ -38,6 +41,7 @@ const KNOWN_PARAMS: &[&str] = &[
     "event",
     "source",
     "exact_only",
+    "include_event_xml",
     "limit",
     "offset",
     "max_response_bytes",
@@ -70,6 +74,8 @@ impl IndexTool for GetEventSubscriptionsTool {
          Учитывает TypeSet, определяемые типы и расширения; Document.X включает \
          Object/Manager/RecordSet, явный суффикс ограничивает вид. exact_only=true \
          оставляет явные источники. matched_via объясняет совпадение, owner — область. \
+         include_event_xml=true добавляет исходное значение Event из индексированного \
+         XML Конфигуратора, либо null, если оно недоступно. Поле event остаётся нормализованным. \
          adopted=true — подписка основной конфигурации, заимствованная расширением: \
          её sources — источники, добавленные расширением, а event и handler_* берутся \
          у подписки основной конфигурации (inherited_from — её область) либо null, \
@@ -117,6 +123,11 @@ impl IndexTool for GetEventSubscriptionsTool {
                     "default": false,
                     "description": "С source возвращать только явные типы, без TypeSet и определяемых типов"
                 },
+                "include_event_xml": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Добавить event_xml с исходным именем события из индексированного XML Конфигуратора. Null для EDT и при недоступном источнике."
+                },
                 "offset": {
                     "type": "integer",
                     "description": "Смещение в отфильтрованном наборе (по умолчанию 0). Берётся из subscriptions_offset/hint предыдущей страницы",
@@ -156,7 +167,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                         "error": format!("неизвестные параметры: {}", unknown.join(", ")),
                         "hint": "Допустимые фильтры: handler_module (модуль-обработчик), \
                                  event (событие, рус./англ.), source (объект-источник, \
-                                 например 'Document.ЗаказКлиента' или короткое имя), exact_only, limit.",
+                                 например 'Document.ЗаказКлиента' или короткое имя), exact_only, include_event_xml, limit.",
                     }));
                 }
             }
@@ -186,6 +197,10 @@ impl IndexTool for GetEventSubscriptionsTool {
                 .map(|s| s.to_string());
             let exact_only = args
                 .get("exact_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_event_xml = args
+                .get("include_event_xml")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let limit: i64 = args
@@ -309,6 +324,7 @@ impl IndexTool for GetEventSubscriptionsTool {
             });
 
             let mut out: Vec<Value> = Vec::new();
+            let mut xml_paths = Vec::new();
             match rows {
                 Ok(iter) => {
                     for row in iter {
@@ -445,6 +461,14 @@ impl IndexTool for GetEventSubscriptionsTool {
                                 if let Some(b) = base {
                                     entry["inherited_from"] = json!(b.owner);
                                 }
+                                if include_event_xml {
+                                    let xml_path = base
+                                        .map_or(source_path.as_str(), |b| b.source_path.as_str());
+                                    xml_paths.push(
+                                        (!unresolved && !xml_path.is_empty())
+                                            .then(|| xml_path.to_owned()),
+                                    );
+                                }
                                 if let Some(matched) = matched {
                                     let n = types.sources.len() + types.type_sets.len();
                                     entry["sources_count"] = json!(n);
@@ -481,6 +505,32 @@ impl IndexTool for GetEventSubscriptionsTool {
             // окну — иначе страница объявила бы конец набора раньше срока.
             let mut page =
                 code_index_core::mcp::cap::page_window(out, offset, limit as usize, budget.applied);
+            let mut xml_dependencies = BTreeSet::new();
+            if include_event_xml {
+                // Дополнительное поле увеличивает размер строки. После первого
+                // ограничения читаем XML только для возможных строк страницы.
+                let paths = &xml_paths[page.offset..page.offset + page.shown];
+                for (entry, path) in page.items.iter_mut().zip(paths) {
+                    let event_xml = path.as_deref().and_then(|path| {
+                        indexed_event_xml(
+                            &storage,
+                            path,
+                            entry["name"].as_str()?,
+                            entry["event"].as_str()?,
+                        )
+                    });
+                    entry["event_xml"] = json!(event_xml);
+                }
+                let enriched = code_index_core::mcp::cap::page_by_bytes(
+                    std::mem::take(&mut page.items),
+                    0,
+                    budget.applied,
+                );
+                page.items = enriched.items;
+                page.shown = enriched.shown;
+                page.has_more = page.offset + page.shown < page.total;
+                xml_dependencies.extend(paths.iter().take(page.shown).flatten().cloned());
+            }
             let shown = page.shown;
             let next_offset = page.next_offset();
             let items = std::mem::take(&mut page.items);
@@ -518,6 +568,9 @@ impl IndexTool for GetEventSubscriptionsTool {
                     if exact_only {
                         call.push(("exact_only", json!(true)));
                     }
+                    if include_event_xml {
+                        call.push(("include_event_xml", json!(true)));
+                    }
                     call.push(("limit", json!(limit)));
                     if let Some(requested) = budget.requested {
                         call.push(("max_response_bytes", json!(requested)));
@@ -543,9 +596,29 @@ impl IndexTool for GetEventSubscriptionsTool {
                 }
             }
 
-            crate::tools::wrap_with_meta("get_event_subscriptions", result, Vec::new())
+            crate::tools::wrap_with_meta(
+                "get_event_subscriptions",
+                result,
+                xml_dependencies.into_iter().collect(),
+            )
         })
     }
+}
+
+fn indexed_event_xml(storage: &Storage, path: &str, name: &str, event: &str) -> Option<String> {
+    let id = storage.get_file_id_by_path(path).ok()??;
+    let content = match storage.read_text_content(id).ok()? {
+        Some(text) => text,
+        None => storage
+            .read_file_content(id)
+            .ok()?
+            .and_then(|(text, _)| text)?,
+    };
+    let raw = parse_raw_event_subscription_xml(&content).ok()??;
+    (!raw.event.is_empty()
+        && crate::tools::name_key(&raw.name) == crate::tools::name_key(name)
+        && event_to_russian(&raw.event) == event)
+        .then_some(raw.event)
 }
 
 /// Событие и обработчик подписки основной конфигурации, которую заимствовало
@@ -555,6 +628,7 @@ struct AdoptedBase {
     event: String,
     module: String,
     proc_: String,
+    source_path: String,
 }
 
 /// Подписки основной конфигурации, заимствованные расширениями того же
@@ -570,7 +644,7 @@ fn adopted_bases(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<std::collections::HashMap<String, Option<AdoptedBase>>> {
     let mut stmt = conn.prepare(
-        "SELECT b.name, b.owner, b.event, b.handler_module, b.handler_proc \
+        "SELECT b.name, b.owner, b.event, b.handler_module, b.handler_proc, b.source_path \
          FROM event_subscriptions b \
          WHERE b.repo = ?1 AND b.adopted = 0 AND b.handler_proc <> ''",
     )?;
@@ -582,6 +656,7 @@ fn adopted_bases(
                 event: r.get(2)?,
                 module: r.get(3)?,
                 proc_: r.get(4)?,
+                source_path: r.get(5)?,
             },
         ))
     })?;
@@ -621,9 +696,40 @@ fn adopted_bases(
 
 #[cfg(test)]
 mod tests {
-    use super::source_matches;
+    use super::{indexed_event_xml, source_matches};
     use code_index_core::mcp::cap::page_window;
+    use code_index_core::storage::{models::FileRecord, Storage};
     use serde_json::{json, Value};
+
+    #[test]
+    fn event_xml_reads_indexed_xml_1c_code_content() {
+        let storage = Storage::open_in_memory().unwrap();
+        let path = "EventSubscriptions/FillCheck.xml";
+        let xml = "<EventSubscription><Properties><Name>FillCheck</Name>\
+                   <Event>FillCheckProcessing</Event><Handler>Module.Proc</Handler>\
+                   </Properties></EventSubscription>";
+        let id = storage
+            .upsert_file(&FileRecord {
+                id: None,
+                path: path.into(),
+                content_hash: "test".into(),
+                language: "xml_1c".into(),
+                lines_total: 1,
+                indexed_at: "2026-01-01 00:00:00".into(),
+                mtime: None,
+                file_size: Some(xml.len() as i64),
+            })
+            .unwrap();
+        storage.upsert_file_content(id, xml, 4096).unwrap();
+        assert_eq!(
+            indexed_event_xml(&storage, path, "FillCheck", "ОбработкаПроверкиЗаполнения")
+                .as_deref(),
+            Some("FillCheckProcessing"),
+        );
+        assert!(
+            indexed_event_xml(&storage, path, "Other", "ОбработкаПроверкиЗаполнения").is_none()
+        );
+    }
 
     /// Запись подписки без source-фильтра: те же поля, что отдаёт инструмент.
     fn subs(n: usize) -> Vec<Value> {

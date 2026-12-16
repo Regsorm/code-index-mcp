@@ -203,6 +203,14 @@ pub fn event_filter_to_russian(event: &str) -> &str {
 
 /// Распарсить XML-описание подписки.
 pub fn parse_event_subscription_xml(content: &str) -> Result<Option<EventSubscription>> {
+    let mut subscription = parse_raw_event_subscription_xml(content)?;
+    if let Some(sub) = &mut subscription {
+        sub.event = event_to_russian(&sub.event).to_string();
+    }
+    Ok(subscription)
+}
+
+pub(crate) fn parse_raw_event_subscription_xml(content: &str) -> Result<Option<EventSubscription>> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
@@ -310,8 +318,7 @@ pub fn parse_event_subscription_xml(content: &str) -> Result<Option<EventSubscri
     let source_types = parse_source_types(content, "Source")?;
     Ok(Some(EventSubscription {
         name,
-        // Нормализуем событие к русскому виду (англ. `OnWrite` → `ПриЗаписи`).
-        event: event_to_russian(&event).to_string(),
+        event,
         handler_module: module,
         handler_proc: proc_,
         sources: source_types.sources,
@@ -486,6 +493,8 @@ mod tests {
 "#;
         let sub = parse_event_subscription_xml(xml).unwrap().unwrap();
         assert_eq!(sub.event, "ПриЗаписи");
+        let raw = parse_raw_event_subscription_xml(xml).unwrap().unwrap();
+        assert_eq!(raw.event, "OnWrite");
     }
 
     #[test]
