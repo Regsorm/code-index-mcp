@@ -709,6 +709,9 @@ pub(crate) fn resolve_and_prune_direct_edges(
     // модуля формы привязался бы к одноимённому методу модуля объекта.
     let t = std::time::Instant::now();
     resolve_callee_keys_by_module_variable(conn, scope, edges)?;
+    if scope == EdgeScope::All {
+        mark_module_receivers_current(conn)?;
+    }
     tracing::debug!(
         "резолв: вызовы модулей через фабрику — {} мс",
         t.elapsed().as_millis()

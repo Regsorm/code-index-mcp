@@ -109,7 +109,8 @@ impl LanguageProcessor for BslLanguageProcessor {
         conn: &rusqlite::Connection,
     ) -> anyhow::Result<()> {
         self.migrate_schema(conn)?;
-        crate::index_extras::repair_partial_dcs_schemas(repo_root, conn)
+        crate::index_extras::repair_partial_dcs_schemas(repo_root, conn)?;
+        crate::index_extras::upgrade_module_receivers(conn)
     }
 
     /// MCP-tools, специфичные для конфигураций 1С. Регистрируются в

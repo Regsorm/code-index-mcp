@@ -7434,8 +7434,140 @@ fn run_module_variable_cases_with(modules: &[&str], cases: &[MvCase]) -> Vec<Str
 }
 
 #[test]
+fn local_module_factory_and_parameter_edges() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let mut st = fresh_storage(&tmp);
+    let conn = st.conn();
+    seed_module_variable_modules(conn);
+    let path = "DataProcessors/Exchange/Ext/ObjectModule.bsl";
+    let id = ensure_file(conn, path);
+    set_func_body(
+        conn,
+        id,
+        "CommonModule",
+        "(Name)",
+        "Function CommonModule(Name) Return Common.CommonModule(Name); EndFunction",
+    );
+    set_func_body(
+        conn,
+        id,
+        "Run",
+        "()",
+        r#"Procedure Run()
+        M = CommonModule("Files");
+        M.Open();
+        F = Common.CommonModule("Files");
+        Handle(Pair(1,2), F);
+        Handle(0, F);
+        EndProcedure"#,
+    );
+    set_func_body(
+        conn,
+        id,
+        "Handle",
+        "(X, Target)",
+        "Procedure Handle(X, Target) Target.Open(); EndProcedure",
+    );
+    set_calls(
+        conn,
+        id,
+        &[
+            ("Run", "CommonModule"),
+            ("Run", "M.Open"),
+            ("Run", "Common.CommonModule"),
+            ("Run", "Handle"),
+            ("Handle", "Target.Open"),
+        ],
+    );
+    run_index_extras(&repo, &mut st).unwrap();
+    let conn = st.conn();
+    let expected = snapshot_direct_keys(conn);
+    let resolved = |rows: &[(String, String, String)], receiver: &str| {
+        rows.iter().any(|(caller, method, key)| {
+            caller.starts_with(path)
+                && method == receiver
+                && key == "CommonModules/Files/Ext/Module.bsl::Open"
+        })
+    };
+    assert!(resolved(&expected, "M.Open"));
+    assert!(resolved(&expected, "Target.Open"));
+    // Simulate the old, pruned graph and verify that the second upgrade is a no-op.
+    conn.execute_batch(
+        "DELETE FROM module_variable_state WHERE kind='receivers';
+        DELETE FROM module_variable_users WHERE qualifier GLOB '@*';
+        DELETE FROM proc_call_graph WHERE callee_proc_name IN ('Target.Open','M.Open');",
+    )
+    .unwrap();
+    upgrade_module_receivers(conn).unwrap();
+    assert_eq!(snapshot_direct_keys(conn), expected);
+    let before = conn.total_changes();
+    upgrade_module_receivers(conn).unwrap();
+    assert_eq!(conn.total_changes(), before);
+
+    // Both calls are individually resolvable but disagree on the module.
+    let original: String = conn
+        .query_row(
+            "SELECT body FROM functions WHERE file_id=?1 AND name='Run'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let conflict = original.replace(
+        "Handle(0, F);",
+        r#"G = Common.CommonModule("Other"); Handle(0, G);"#,
+    );
+    conn.execute(
+        "UPDATE functions SET body=?1 WHERE file_id=?2 AND name='Run'",
+        params![conflict, id],
+    )
+    .unwrap();
+    run_incremental_extras(&repo, &mut st, &[repo.join(path)], &[]).unwrap();
+    assert!(!snapshot_direct_keys(st.conn())
+        .iter()
+        .any(|(caller, method, _)| caller.starts_with(path) && method == "Target.Open"));
+    let conn = st.conn();
+    conn.execute(
+        "UPDATE functions SET body=?1 WHERE file_id=?2 AND name='Run'",
+        params![original, id],
+    )
+    .unwrap();
+    set_func_body(
+        conn,
+        id,
+        "Other",
+        "(Unknown)",
+        "Procedure Other(Unknown) Handle(1,Unknown); EndProcedure",
+    );
+    conn.execute(
+        "INSERT INTO calls(file_id,caller,callee,line) VALUES (?1,'Other','Handle',1)",
+        [id],
+    )
+    .unwrap();
+    run_incremental_extras(&repo, &mut st, &[repo.join(path)], &[]).unwrap();
+    let changed = snapshot_direct_keys(st.conn());
+    assert!(!resolved(&changed, "Target.Open"));
+    assert!(resolved(&changed, "M.Open"));
+    run_index_extras(&repo, &mut st).unwrap();
+    assert_eq!(changed, snapshot_direct_keys(st.conn()));
+}
+
+#[test]
 fn module_variable_calls_get_address() {
     let cases = [
+        yes(
+            "сначала Неопределено",
+            "М = Неопределено;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        MvCase {
+            callee: "M.Open",
+            expect: Some("CommonModules/Files/Ext/Module.bsl::Open"),
+            ..yes(
+                "сначала Undefined, затем вызов внутри If",
+                "M = Undefined;\nIf Enabled Then\n\tM = Common.CommonModule(\"Files\");\n\tM.Open();\nEndIf;",
+            )
+        },
         yes(
             "условие",
             "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n\tМ.Открыть();\nКонецЕсли;",
@@ -7575,8 +7707,12 @@ fn module_variable_calls_stay_without_address() {
             "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли Истина Тогда\n\tФ();\nКонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
         ),
         no(
-            "сначала Неопределено",
-            "М = Неопределено;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+            "сброс после присваивания модуля",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ = Неопределено;\nМ.Открыть();",
+        ),
+        no(
+            "вызов после начального Неопределено, но до присваивания модуля",
+            "М = Неопределено;\nМ.Открыть();\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");",
         ),
         no(
             "параметр",

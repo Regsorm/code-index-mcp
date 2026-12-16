@@ -36,6 +36,8 @@ use super::*;
 use crate::code_usages::{is_word, scan_line, STRING_MARKER};
 use crate::tools::name_key;
 
+mod local;
+
 /// Слова, после которых начинается оператор: присваивание стоит только там.
 /// После `Если`, `Пока`, `Возврат`, `И` и прочих та же запись `Имя = …` —
 /// сравнение. Конец блока — тоже: оператор за ним без `;` разбор принимает.
@@ -268,6 +270,14 @@ fn statement_start(lx: &[Token], i: usize) -> bool {
     }
 }
 
+fn statement_end(lx: &[Token], i: usize) -> bool {
+    match lx.get(i) {
+        None | Some(Token::Sym(';')) => true,
+        Some(Token::Word(w)) => BLOCK_END_WORDS.contains(&w.as_str()),
+        Some(_) => false,
+    }
+}
+
 /// Имя модуля из правой части присваивания, начинающейся с лексемы `j`:
 /// `<Квалификатор>.ОбщийМодуль("Имя")` целиком до конца оператора, где функция —
 /// из тех, что `qualifiers` числит за квалификатором; голая форма
@@ -292,12 +302,7 @@ fn module_literal(
     };
     let (function, &managers) = functions.get_key_value(word(lx, k)?)?;
     let is_call = sym(lx, k + 1, '(') && sym(lx, k + 3, ')');
-    let ends = match lx.get(k + 4) {
-        None | Some(Token::Sym(';')) => true,
-        Some(Token::Word(w)) => BLOCK_END_WORDS.contains(&w.as_str()),
-        Some(_) => false,
-    };
-    if !(is_call && ends) {
+    if !(is_call && statement_end(lx, k + 4)) {
         return None;
     }
     if name.contains('.') {
@@ -311,19 +316,31 @@ fn module_literal(
 /// менеджера: ключ имени переменной ([`name_key`]) → имя общего модуля из
 /// литерала (как записано) или `"<Папка>.<Имя>"` ([`manager_literal`]).
 ///
-/// `body` — текст процедуры от заголовка до конца; `qualifiers` — модули-фабрики
+/// `qualifiers` — модули-фабрики
 /// и их функции `ОбщийМодуль` / `CommonModule`, `bare` — функции модуля
 /// вызывающего для голой формы, `module_vars` и `globals` — переменные, которые
 /// может переприсвоить другая процедура. Каждое условие закреплено случаем
 /// табличных тестов `module_variable_calls_*`.
+struct Context<'a> {
+    qualifiers: &'a FunctionSets,
+    bare: &'a HashMap<String, bool>,
+    module_vars: &'a HashSet<String>,
+    globals: &'a HashSet<String>,
+}
+
 fn module_variables(
-    body: &str,
-    qualifiers: &FunctionSets,
-    bare: &HashMap<String, bool>,
-    module_vars: &HashSet<String>,
-    globals: &HashSet<String>,
+    tokens: &[Token],
+    context: &Context<'_>,
+    readonly_args: &HashSet<usize>,
     callees: &[String],
 ) -> HashMap<String, String> {
+    let Context {
+        qualifiers,
+        bare,
+        module_vars,
+        globals,
+    } = *context;
+    let lx = tokens;
     #[derive(Default)]
     struct State {
         assigned: bool,
@@ -335,25 +352,24 @@ fn module_variables(
         ExpectName,
         AfterName,
     }
-    let lx = lex(body);
     // Отказ для всей процедуры: условная директива, исполняемый текст. Имя
     // квалификатора не перед точкой (параметр, `Перем`, присваивание) или в
     // переменных модуля подменяет модуль — такой квалификатор не принимается.
     let mut shadowed: HashSet<&str> = HashSet::new();
     for i in 0..lx.len() {
         // Строки `#Область` выброшены при разборе: здесь `#` — условная директива.
-        if sym(&lx, i, '#') {
+        if sym(lx, i, '#') {
             return HashMap::new();
         }
-        let Some(w) = word(&lx, i) else { continue };
-        if sym(&lx, i.wrapping_sub(1), '.') {
+        let Some(w) = word(lx, i) else { continue };
+        if sym(lx, i.wrapping_sub(1), '.') {
             continue;
         }
         if EXECUTE_WORDS.contains(&w) {
             return HashMap::new();
         }
         if qualifiers.contains_key(w)
-            && (!sym(&lx, i + 1, '.') || module_vars.contains(w) || globals.contains(w))
+            && (!sym(lx, i + 1, '.') || module_vars.contains(w) || globals.contains(w))
         {
             shadowed.insert(w);
         }
@@ -381,8 +397,8 @@ fn module_variables(
         }
         let w = match &lx[i] {
             Token::Sym('(') => {
-                let by_ref_call = word(&lx, i.wrapping_sub(1)).is_some()
-                    && !word(&lx, i.wrapping_sub(2)).is_some_and(|p| NEW_WORDS.contains(&p));
+                let by_ref_call = word(lx, i.wrapping_sub(1)).is_some()
+                    && !word(lx, i.wrapping_sub(2)).is_some_and(|p| NEW_WORDS.contains(&p));
                 parens.push(by_ref_call);
                 continue;
             }
@@ -393,27 +409,35 @@ fn module_variables(
             Token::Word(w) => w,
             _ => continue,
         };
-        if DECLARATION_WORDS.contains(&w.as_str()) && statement_start(&lx, i) {
+        if DECLARATION_WORDS.contains(&w.as_str()) && statement_start(lx, i) {
             decl = Decl::ExpectName;
             continue;
         }
         // Член объекта (`Объект.Имя`) — не переменная процедуры.
-        if sym(&lx, i.wrapping_sub(1), '.') {
+        if sym(lx, i.wrapping_sub(1), '.') {
             continue;
         }
         let loop_variable =
-            word(&lx, i.wrapping_sub(1)).is_some_and(|p| LOOP_VARIABLE_WORDS.contains(&p));
-        let assignment = loop_variable || (sym(&lx, i + 1, '=') && statement_start(&lx, i));
-        let by_ref_argument = (sym(&lx, i.wrapping_sub(1), '(')
-            || sym(&lx, i.wrapping_sub(1), ','))
-            && (sym(&lx, i + 1, ')') || sym(&lx, i + 1, ','))
+            word(lx, i.wrapping_sub(1)).is_some_and(|p| LOOP_VARIABLE_WORDS.contains(&p));
+        let assignment = loop_variable || (sym(lx, i + 1, '=') && statement_start(lx, i));
+        let by_ref_argument = (sym(lx, i.wrapping_sub(1), '(') || sym(lx, i.wrapping_sub(1), ','))
+            && (sym(lx, i + 1, ')') || sym(lx, i + 1, ','))
             && parens.last() == Some(&true);
         let state = vars.entry(w.clone()).or_default();
         if assignment {
+            // Начальное Undefined не задаёт модуль. Чтение до первого
+            // присваивания модуля и любые последующие сбросы остаются запретом.
+            if !state.assigned
+                && !loop_variable
+                && matches!(word(lx, i + 2), Some("неопределено" | "undefined"))
+                && statement_end(lx, i + 3)
+            {
+                continue;
+            }
             let literal = if loop_variable {
                 None
             } else {
-                module_literal(&lx, i + 2, qualifiers, &shadowed, bare)
+                module_literal(lx, i + 2, qualifiers, &shadowed, bare)
             };
             let same = match (&literal, &state.module) {
                 (Some(_), None) => true,
@@ -424,7 +448,7 @@ fn module_variables(
             state.module = state.module.take().or(literal);
             state.assigned = true;
         } else {
-            state.poisoned |= !state.assigned || by_ref_argument;
+            state.poisoned |= !state.assigned || (by_ref_argument && !readonly_args.contains(&i));
         }
     }
     let shared = |name: &String| {
@@ -717,17 +741,16 @@ struct FactoryCall {
 }
 
 /// Вызовы фабрики в теле процедуры.
-fn factory_calls(body: &str) -> Vec<FactoryCall> {
-    let lx = lex(body);
+fn factory_calls(lx: &[Token]) -> Vec<FactoryCall> {
     let mut out = Vec::new();
     for k in 0..lx.len() {
         let is_factory_call =
-            word(&lx, k).is_some_and(|f| FACTORY_KEYS.contains(&f)) && sym(&lx, k + 1, '(');
+            word(lx, k).is_some_and(|f| FACTORY_KEYS.contains(&f)) && sym(lx, k + 1, '(');
         if !is_factory_call {
             continue;
         }
         let (qualifier, start) = match k.checked_sub(2) {
-            Some(q) if sym(&lx, k - 1, '.') => (word(&lx, q).unwrap_or_default(), q),
+            Some(q) if sym(lx, k - 1, '.') => (word(lx, q).unwrap_or_default(), q),
             _ => ("", k),
         };
         let literal = match lx.get(k + 2) {
@@ -735,7 +758,7 @@ fn factory_calls(body: &str) -> Vec<FactoryCall> {
             _ => String::new(),
         };
         let variable = match start.checked_sub(2) {
-            Some(v) if sym(&lx, start - 1, '=') => word(&lx, v).unwrap_or_default(),
+            Some(v) if sym(lx, start - 1, '=') => word(lx, v).unwrap_or_default(),
             _ => "",
         };
         out.push(FactoryCall {
@@ -797,21 +820,59 @@ fn update_module_variable_users(
             }
         }
     }
+    record_users(conn, candidates, None)
+}
+
+fn record_users(
+    conn: &rusqlite::Connection,
+    candidates: HashSet<(String, String)>,
+    mut upgrade: Option<&mut HashSet<(String, String)>>,
+) -> Result<()> {
+    // У типовых имён тысячи совпадений по всему репозиторию. Унарный
+    // плюс исключает индекс имени, оставляя SQLite поиск по file_id.
     let mut body_of = conn.prepare(
-        "SELECT fn.body FROM files fl JOIN functions fn ON fn.file_id = fl.id \
-         WHERE fl.path = ?1 AND fn.name = ?2",
+        "SELECT fn.body FROM files fl CROSS JOIN functions fn ON fn.file_id = fl.id \
+         WHERE fl.path = ?1 AND +fn.name = ?2",
     )?;
     let mut ins = conn.prepare(
         "INSERT OR IGNORE INTO module_variable_users \
          (repo, file, caller, qualifier, literal, variable) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut local_names = local::LocalNames::default();
     for (file, caller) in candidates {
         let mut calls = Vec::new();
         let mut rows = body_of.query(params![file, caller])?;
         while let Some(r) = rows.next()? {
-            calls.extend(factory_calls(
-                &r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-            ));
+            let source = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let tokens = lex(&source);
+            let factories = factory_calls(&tokens);
+            if let Some(changed) = upgrade.as_deref_mut() {
+                let initialized = tokens.windows(3).any(|window| {
+                    matches!(word(window, 2), Some("undefined" | "неопределено"))
+                        && sym(window, 1, '=')
+                        && word(window, 0)
+                            .is_some_and(|v| factories.iter().any(|f| f.variable == v))
+                });
+                if initialized || factories.iter().any(|f| f.qualifier.is_empty()) {
+                    changed.insert((file.clone(), caller.clone()));
+                }
+            }
+            for (target, call) in local::possible_transfers(&tokens, &factories) {
+                if let Some(name) = local_names.lookup(conn, &file, target)? {
+                    if let Some(changed) = upgrade.as_deref_mut() {
+                        changed.insert((file.clone(), name.to_owned()));
+                    }
+                    ins.execute(params![
+                        REPO_DEFAULT,
+                        file,
+                        name,
+                        format!("@{}", call.qualifier),
+                        call.literal,
+                        call.variable
+                    ])?;
+                }
+            }
+            calls.extend(factories);
         }
         if calls.is_empty() {
             let any = "*".to_string();
@@ -832,6 +893,55 @@ fn update_module_variable_users(
             ])?;
         }
     }
+    Ok(())
+}
+
+/// Run once on indexes that already track factory calls. Restore pruned
+/// edges from direct_edge_files, using the same scope as the watcher.
+pub(crate) fn upgrade_module_receivers(conn: &rusqlite::Connection) -> Result<()> {
+    let available:i64=conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+         ('module_variable_users','module_variable_state','direct_edge_files','proc_call_graph','exported_procs')",
+        [],|r|r.get(0))?;
+    if available != 5 || load_state(conn, "receivers")?.contains("1") {
+        return Ok(());
+    }
+    let start = std::time::Instant::now();
+    let tx = conn.unchecked_transaction()?;
+    let candidates = {
+        let mut st = tx.prepare(
+            "SELECT DISTINCT file,caller FROM module_variable_users
+            WHERE repo=?1 AND (variable<>'' OR qualifier='') AND qualifier NOT GLOB '@*'",
+        )?;
+        let rows = st.query_map([REPO_DEFAULT], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()?
+    };
+    let mut changed = HashSet::new();
+    record_users(&tx, candidates, Some(&mut changed))?;
+    let mut affected: Vec<_> = changed.into_iter().collect();
+    affected.sort_unstable();
+    if !affected.is_empty() {
+        create_batch_scope(&tx, &[])?;
+        reset_direct_edges_of_callers(&tx, &affected)?;
+        extend_batch_scope(&tx, &affected)?;
+        resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
+        drop_batch_scope(&tx)?;
+    }
+    mark_module_receivers_current(&tx)?;
+    tx.commit()?;
+    tracing::info!(
+        "обновлены вызовы через переменные модулей: {} процедур за {} мс",
+        affected.len(),
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+pub(crate) fn mark_module_receivers_current(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO module_variable_state(repo,kind,key) VALUES (?1,'receivers','1')",
+        [REPO_DEFAULT],
+    )?;
     Ok(())
 }
 
@@ -990,12 +1100,14 @@ pub(crate) fn module_variable_dependents(
     while let Some(r) = rows.next()? {
         let (file, caller, qualifier, literal, variable): (String, String, String, String, String) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let qualifier = qualifier.strip_prefix('@').unwrap_or(&qualifier);
         let depends = literal == "*"
             || names.contains(&literal)
-            || owners.contains(&qualifier)
-            || (literal.contains('.') && manager_owners.contains(&qualifier))
+            || owners.contains(qualifier)
+            || (qualifier.is_empty() && (!owners.is_empty() || !globals.is_empty()))
+            || (literal.contains('.') && manager_owners.contains(qualifier))
             || globals.contains(&variable)
-            || globals.contains(&qualifier);
+            || globals.contains(qualifier);
         if depends && !batch_files.contains(file.as_str()) {
             dependents.insert((file, caller));
         }
@@ -1098,6 +1210,24 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             ins.execute(params![key])?;
         }
     }
+    let mut transfers = HashSet::new();
+    let mut bare_paths = HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT file, caller, qualifier FROM module_variable_users
+             WHERE repo=?1 AND (qualifier='' OR qualifier GLOB '@*')",
+        )?;
+        let mut rows = stmt.query([REPO_DEFAULT])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let caller: String = row.get(1)?;
+            if row.get::<_, String>(2)?.is_empty() {
+                bare_paths.insert(path);
+            } else {
+                transfers.insert(format!("{path}::{caller}"));
+            }
+        }
+    }
     let mut bodies: HashMap<String, Option<String>> = HashMap::new();
     {
         let mut st = conn.prepare(
@@ -1113,7 +1243,7 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         while let Some(r) = rows.next()? {
             let key: String = r.get(0)?;
             let body: Option<String> = r.get(1)?;
-            let body = body.filter(|b| mentions_factory(b));
+            let body = body.filter(|b| transfers.contains(&key) || mentions_factory(b));
             // Две процедуры с одним ключом (ветки `#Если`) — какая из них
             // вызывает, не понять; второе тело считается и без подстроки.
             bodies.entry(key).and_modify(|b| *b = None).or_insert(body);
@@ -1127,8 +1257,8 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
 
     // Модули, экспортирующие функцию `ОбщийМодуль`: их имя — допустимый
     // квалификатор, в их коде допустима голая форма.
-    let (qualifiers, bare_by_path) = factory_functions(conn)?;
-    if qualifiers.is_empty() && bare_by_path.is_empty() {
+    let (qualifiers, mut bare_by_path) = factory_functions(conn)?;
+    if qualifiers.is_empty() && bare_by_path.is_empty() && bare_paths.is_empty() {
         return Ok(());
     }
 
@@ -1151,39 +1281,38 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         }
     }
 
-    // Переменные с модулем по вызывающим процедурам. Глобальные переменные
-    // только сужают ответ, поэтому пути файлов читаются, лишь когда без них
-    // кандидаты есть.
-    let no_names = HashSet::new();
-    let no_functions = HashMap::new();
-    let vars_of = |caller: &String, globals: &HashSet<String>| {
-        let path = caller.split_once("::").map_or(caller.as_str(), |(p, _)| p);
-        let body = bodies[caller].as_deref().unwrap_or_default();
-        let bare = bare_by_path.get(path).unwrap_or(&no_functions);
-        module_variables(
-            body,
-            &qualifiers,
-            bare,
-            &module_vars[path],
-            globals,
-            &by_caller[caller],
-        )
-    };
-    let mut caller_vars: Vec<(&String, HashMap<String, String>)> = bodies
-        .keys()
-        .map(|caller| (caller, vars_of(caller, &no_names)))
-        .filter(|(_, vars)| !vars.is_empty())
-        .collect();
-    if caller_vars.is_empty() {
-        return Ok(());
-    }
     let (module_paths, globals) = repository_modules(conn)?;
-    if !globals.is_empty() {
-        caller_vars = caller_vars
-            .into_iter()
-            .map(|(caller, _)| (caller, vars_of(caller, &globals)))
-            .filter(|(_, vars)| !vars.is_empty())
-            .collect();
+    let no_functions = HashMap::new();
+    for path in bare_paths {
+        if let Some(shared) = module_vars.get(&path) {
+            let ctx = Context {
+                qualifiers: &qualifiers,
+                bare: bare_by_path.get(&path).unwrap_or(&no_functions),
+                module_vars: shared,
+                globals: &globals,
+            };
+            let bare = local::add_wrappers(conn, &path, &ctx)?;
+            bare_by_path.insert(path, bare);
+        }
+    }
+    let mut caller_vars = Vec::new();
+    for (caller, source) in &bodies {
+        let path = caller.split_once("::").map_or(caller.as_str(), |(p, _)| p);
+        let tokens = lex(source.as_deref().unwrap_or_default());
+        let bare = bare_by_path.get(path).unwrap_or(&no_functions);
+        let ctx = Context {
+            qualifiers: &qualifiers,
+            bare,
+            module_vars: &module_vars[path],
+            globals: &globals,
+        };
+        let mut vars = module_variables(&tokens, &ctx, &HashSet::new(), &by_caller[caller]);
+        if transfers.contains(caller) {
+            vars.extend(local::infer(conn, path, &tokens, &ctx, &by_caller[caller])?);
+        }
+        if !vars.is_empty() {
+            caller_vars.push((caller, vars));
+        }
     }
     if caller_vars.is_empty() {
         return Ok(());
