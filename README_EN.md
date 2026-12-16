@@ -375,6 +375,10 @@ All search tools (`search_function`, `search_class`, `get_function`, `get_class`
 
 `get_stats` includes `empty` when index statistics are available. Full `health` includes this field for local indexes it can check. Brief health reports the number of empty, ready local indexes in `repos_summary.empty`. The following tools report when the index contains zero files: `grep_code`, `grep_text`, `grep_body`, `list_files`, `search_function`, `search_class`, `search_text`, `find_symbol`, `get_function`, `stat_file`, `get_file_summary`, `get_object_structure`, `get_object_profile`, `get_role_rights`, `get_event_subscriptions`, and `search_terms`. An empty index prompts `search_terms` to report zero files. On a populated index, `grep_body` explains when path or language filters select no files.
 
+For calls such as `M.Method()`, the graph handles an initial `M = Undefined` followed by assignment from a literal module name. A local `CommonModule` or `ОбщийМодуль` function may directly delegate to a known factory or follow the standard library pattern that checks metadata, evaluates the name and verifies the type. Parameter analysis follows one call within the same file to a private procedure or function. Every known call site must supply the same module, and the parameter must only be used as a method receiver. On upgrade the daemon recomputes affected edges once from indexed data.
+
+In `get_event_subscriptions`, `include_event_xml=true` adds `event_xml` with the original event name from indexed Configurator XML, such as `FillCheckProcessing`. When the source XML is unavailable, including for EDT, the field is `null`. The `event` field keeps the normalized name, and the filter accepts both spellings.
+
 ### Git layer: history and changes (v1.15.0)
 
 Git tools are enabled per `[[paths]]` entry with `git = true`. `git_path` points at the repository when it differs from `path` (for example, the index is built from an export subdirectory while the work tree lives above). Without `git = true` the tools answer with “git layer for repository <alias> is not enabled”, and a configured `git_path` is ignored with a warning in the log.
