@@ -6724,6 +6724,17 @@ fn qualified_callers_common_manager_and_form() {
     }
     run_index_extras(&repo, &mut st).unwrap();
 
+    let addressed =
+        crate::qualified_callers::resolved_callers(&st, "Проц", &|p| p == TEST_CM).unwrap();
+    let mut names: Vec<_> = addressed.iter().map(|call| call.callee.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Общий.Проц", "оБщий.Проц"]);
+    assert!(
+        crate::qualified_callers::resolved_callers(&st, "Проц", &|_| false)
+            .unwrap()
+            .is_empty()
+    );
+
     let got = crate::qualified_callers::qualified_callers(&st, "Проц");
     let mut names: Vec<&str> = got.iter().map(|c| c.callee.as_str()).collect();
     names.sort();

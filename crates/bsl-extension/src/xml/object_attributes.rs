@@ -925,6 +925,13 @@ pub fn parse_template_type(content: &str) -> Option<String> {
 /// тег/имя не распознаны. Синоним: приоритет у `<v8:lang>ru`, иначе первый
 /// непустой `<v8:content>`.
 pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<String>)> {
+    parse_header(content, None)
+}
+
+fn parse_header(
+    content: &str,
+    mut labels: Option<&mut serde_json::Map<String, Value>>,
+) -> Option<(String, String, Option<String>)> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
@@ -991,6 +998,10 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
                     want_lang = false;
                 } else if want_content {
                     if !txt.is_empty() {
+                        if let (Some(map), Some(lang)) = (labels.as_deref_mut(), cur_lang.as_ref())
+                        {
+                            map.insert(lang.clone(), json!(txt));
+                        }
                         if cur_lang.as_deref() == Some("ru") {
                             synonym = Some(txt); // ru имеет приоритет
                         } else if synonym.is_none() {
@@ -1080,6 +1091,89 @@ pub fn parse_object_belonging(content: &str) -> Option<String> {
 }
 
 pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
+    parse_structure(content, None)
+}
+
+/// Optional XML details are collected only when serving a request. The stored
+/// structure and its language-independent member keys stay compatible.
+#[derive(Default)]
+struct XmlDetails {
+    fields: std::collections::HashMap<(String, String, String), Value>,
+    enums: serde_json::Map<String, Value>,
+    value_types: Vec<String>,
+}
+
+impl XmlDetails {
+    fn annotate(&mut self, section: &str, table: &str, fields: &mut Value) {
+        let Some(rows) = fields.as_array_mut() else {
+            return;
+        };
+        for row in rows {
+            let Some(name) = row.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = (section.to_owned(), table.to_owned(), name.to_owned());
+            if let Some(Value::Object(extra)) = self.fields.remove(&key) {
+                if let Some(target) = row.as_object_mut() {
+                    target.extend(extra);
+                }
+            }
+        }
+    }
+}
+
+/// Enrich only the requested sections, before applying the page's byte budget.
+pub(crate) fn add_xml_details(
+    content: &str,
+    object: &mut Value,
+    sections: Option<&[String]>,
+) -> Result<()> {
+    let mut labels = serde_json::Map::new();
+    let (kind, name, _) =
+        parse_header(content, Some(&mut labels)).context("missing object header")?;
+    anyhow::ensure!(
+        object["full_name"] == format!("{kind}.{name}"),
+        "descriptor does not match object"
+    );
+    let mut details = XmlDetails::default();
+    if object.get("attributes").is_some() {
+        parse_structure(content, Some(&mut details))?;
+    }
+    object["synonyms_xml"] = Value::Object(labels);
+    let Some(attrs) = object.get_mut("attributes").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    for key in ["attributes", "dimensions", "resources", "commands"] {
+        if let Some(fields) = attrs.get_mut(key) {
+            details.annotate(key, "", fields);
+        }
+    }
+    if let Some(tables) = attrs
+        .get_mut("tabular_sections")
+        .and_then(Value::as_array_mut)
+    {
+        for table in tables {
+            if let Some(name) = table["name"].as_str().map(str::to_owned) {
+                details.annotate("attributes", &name, &mut table["attributes"]);
+            }
+        }
+    }
+    if !details.enums.is_empty()
+        && sections.is_none_or(|s| {
+            s.is_empty()
+                || s.iter()
+                    .any(|key| key == "enum_synonyms" || key == "enum_values")
+        })
+    {
+        attrs.insert("enum_synonyms_xml".into(), Value::Object(details.enums));
+    }
+    if attrs.contains_key("value_types") && !details.value_types.is_empty() {
+        attrs.insert("value_types_xml".into(), json!(details.value_types));
+    }
+    Ok(())
+}
+
+fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Result<ObjectStructure> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
@@ -1105,6 +1199,7 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut cur_tab: Option<usize> = None;
     let mut expecting_tabular_name = false;
     let mut field: Option<FieldBuild> = None;
+    let mut labels = serde_json::Map::new();
     let mut in_type = false;
     let mut text_target = TextTarget::None;
     // WS-1: имя свойства проведения, чей текст сейчас разбираем (Posting и т.п.).
@@ -1141,6 +1236,7 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     // W4: Command разбирается тем же накопителем — у него те же
                     // <Name> и <Synonym>; типы/FillChecking у команд не встречаются.
                     "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
+                        labels.clear();
                         field = Some(FieldBuild {
                             kind: local,
                             name: None,
@@ -1324,12 +1420,20 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                         // W13: тип значения характеристик / тип константы.
                         TextTarget::RootTypeValue => {
                             if !txt.is_empty() {
+                                if let Some(raw) = details.as_deref_mut() {
+                                    raw.value_types.push(txt.clone());
+                                }
                                 out.value_types.push(pretty_one_type(&txt));
                             }
                         }
                         // W11: синоним поля — ru-приоритет, иначе первый попавшийся.
                         TextTarget::FieldSynLang => syn_lang = Some(txt),
                         TextTarget::FieldSynContent => {
+                            if details.is_some() && !txt.is_empty() {
+                                if let Some(lang) = &syn_lang {
+                                    labels.insert(lang.clone(), json!(txt));
+                                }
+                            }
                             if let Some(f) = field.as_mut() {
                                 if !txt.is_empty()
                                     && (syn_lang.as_deref() == Some("ru") || f.synonym.is_none())
@@ -1376,6 +1480,33 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
+                                if let Some(raw) = details.as_deref_mut() {
+                                    let translations = Value::Object(std::mem::take(&mut labels));
+                                    if fb.kind == "EnumValue" {
+                                        raw.enums.insert(name.clone(), translations);
+                                    } else {
+                                        let section = match fb.kind.as_str() {
+                                            "Dimension" => "dimensions",
+                                            "Resource" => "resources",
+                                            "Command" => "commands",
+                                            _ => "attributes",
+                                        };
+                                        let table = cur_tab
+                                            .map(|i| out.tabular_sections[i].name.clone())
+                                            .unwrap_or_default();
+                                        let mut extra = json!({"synonyms_xml":translations});
+                                        if !fb.types.is_empty() {
+                                            extra["type_xml"] = match fb.types.as_slice() {
+                                                [single] => json!(single),
+                                                types => json!(types),
+                                            };
+                                        }
+                                        raw.fields.insert(
+                                            (section.to_string(), table, name.clone()),
+                                            extra,
+                                        );
+                                    }
+                                }
                                 if fb.kind == "EnumValue" {
                                     // B2: значение перечисления — имя; синоним
                                     // (W11) — отдельной картой enum_synonyms.

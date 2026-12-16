@@ -163,6 +163,22 @@ impl SourceResolver {
         })
     }
 
+    pub fn missing_qualified_object(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        let Some((kind, name)) = self.filter.split_once('.') else {
+            return Ok(false);
+        };
+        let (kind, _) = family(kind);
+        if !known_family(kind) || name.is_empty() {
+            return Ok(false);
+        }
+        let key = crate::tools::name_key(&format!("{kind}.{name}"));
+        conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM metadata_objects WHERE repo='default' AND full_name_key=?)",
+            [key],
+            |row| row.get(0),
+        )
+    }
+
     pub fn matches(
         &self,
         types: &SourceTypes,

@@ -500,6 +500,30 @@ impl IndexTool for GetEventSubscriptionsTool {
                 }
             }
 
+            // A type set may match the object's kind even if the named object is absent.
+            let has_type_set_match = out.iter().any(|entry| entry["matched_via"] == "type_set");
+            let has_exact_match = out.iter().any(|entry| entry["matched_via"] == "exact");
+            if let Some((resolver, source)) = resolver.as_ref().zip(source.as_deref()) {
+                if built >= code_index_core::storage::schema::INDEX_DATA_VERSION
+                    && has_type_set_match
+                    && !has_exact_match
+                {
+                    match resolver.missing_qualified_object(conn) {
+                        Ok(true) => {
+                            warnings.insert(format!(
+                                "source_not_found: {source} is absent from indexed metadata. Subscriptions matching a source type set may still be listed"
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            return crate::tools::wrap_error(
+                                json!({"error": format!("source metadata: {e}")}),
+                            );
+                        }
+                    }
+                }
+            }
+
             // Страница набора: окно [offset, offset+limit) разрезается по бюджету
             // ответа. `total` и `has_more` считаются по ПОЛНОМУ набору, а не по
             // окну — иначе страница объявила бы конец набора раньше срока.
@@ -606,14 +630,7 @@ impl IndexTool for GetEventSubscriptionsTool {
 }
 
 fn indexed_event_xml(storage: &Storage, path: &str, name: &str, event: &str) -> Option<String> {
-    let id = storage.get_file_id_by_path(path).ok()??;
-    let content = match storage.read_text_content(id).ok()? {
-        Some(text) => text,
-        None => storage
-            .read_file_content(id)
-            .ok()?
-            .and_then(|(text, _)| text)?,
-    };
+    let content = crate::tools::indexed_xml(storage, path)?;
     let raw = parse_raw_event_subscription_xml(&content).ok()??;
     (!raw.event.is_empty()
         && crate::tools::name_key(&raw.name) == crate::tools::name_key(name)

@@ -281,17 +281,13 @@ async fn handle_get_class(
 
 async fn handle_get_callers(
     State(server): State<Server>,
-    Json(p): Json<FunctionNameParams>,
+    Json(p): Json<crate::mcp::CallerParams>,
 ) -> axum::response::Response {
-    let entry = match resolve_local(&server, &p.repo, "get_callers") {
+    let entry = match resolve_local(&server, &p.function.repo, "get_callers") {
         Ok(e) => e,
         Err(r) => return *r,
     };
-    annotated_json(
-        &entry,
-        tools::get_callers(&entry, p.function_name, p.language, p.limit, p.path_glob).await,
-    )
-    .await
+    annotated_json(&entry, tools::get_callers(&entry, p).await).await
 }
 
 async fn handle_get_callees(

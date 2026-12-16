@@ -51,6 +51,10 @@ impl IndexTool for GetObjectStructureTool {
                     "type": "string",
                     "description": "Алиас репозитория (из --path alias=dir или daemon.toml)"
                 },
+                "include_xml": {
+                    "type": "boolean",
+                    "description": "Для XML Конфигуратора добавить исходные подписи по языкам (synonyms_xml, enum_synonyms_xml) и type_xml у полей. Один тип — строка, составной — массив. По умолчанию false."
+                },
                 "full_name": {
                     "type": "string",
                     "description": "Полное имя ОДНОГО объекта вида '<MetaType>.<Name>', например 'Catalog.Контрагенты'. Для нескольких объектов используйте 'full_names'."
@@ -100,6 +104,10 @@ impl IndexTool for GetObjectStructureTool {
         ctx: ToolContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
+            let include_xml = args
+                .get("include_xml")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             // Узкая выборка секций (sections): без параметра — все секции.
             let sections: Option<Vec<String>> =
                 args.get("sections").and_then(|v| v.as_array()).map(|a| {
@@ -130,24 +138,52 @@ impl IndexTool for GetObjectStructureTool {
                 let repo = ctx.repo.to_owned();
                 let sections = sections.clone();
                 move |storage: &code_index_core::storage::Storage, name: &str, offset, budget| {
-                    let mut value = resolve_one(
+                    let mut value = resolve_metadata(
                         storage.conn(),
                         &repo,
                         name,
                         sections.as_deref(),
                         names_only,
-                        offset,
-                        budget,
                     );
                     if value.get("did_you_mean").is_some() {
                         if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(storage) {
                             value["hint"] = json!(hint);
                         }
-                    } else if !names_only && value.get("error").is_none() {
+                    } else if (!names_only || include_xml) && value.get("error").is_none() {
                         crate::tools::add_descriptor_freshness(
                             storage,
                             root.as_deref(),
                             &mut value,
+                        );
+                        if include_xml {
+                            let xml = value
+                                .pointer("/descriptor_freshness/path")
+                                .and_then(Value::as_str)
+                                .filter(|path| path.ends_with(".xml"))
+                                .and_then(|path| crate::tools::indexed_xml(storage, path));
+                            let result = xml
+                                .as_deref()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("no unique indexed Designer XML descriptor")
+                                })
+                                .and_then(|text| {
+                                    crate::xml::object_attributes::add_xml_details(
+                                        text,
+                                        &mut value,
+                                        sections.as_deref(),
+                                    )
+                                });
+                            if let Err(error) = result {
+                                value["xml_warning"] = json!(error.to_string());
+                            }
+                        }
+                        page_section(
+                            &mut value,
+                            &repo,
+                            sections.as_deref(),
+                            offset,
+                            budget,
+                            include_xml,
                         );
                     }
                     value
@@ -381,14 +417,15 @@ impl IndexTool for GetObjectStructureTool {
                 // режиме страницы по секции выключены намеренно.
                 let single = crate::tools::object_value(&args);
                 if let (Some(section), Some(name)) = (omitted_sections.first(), single) {
-                    let call = code_index_core::mcp::cap::next_call_hint(
-                        "get_object_structure",
-                        &[
-                            ("repo", json!(ctx.repo)),
-                            ("full_name", json!(name)),
-                            ("sections", json!([section])),
-                        ],
-                    );
+                    let mut params = vec![
+                        ("repo", json!(ctx.repo)),
+                        ("full_name", json!(name)),
+                        ("sections", json!([section])),
+                    ];
+                    if include_xml {
+                        params.push(("include_xml", json!(true)));
+                    }
+                    let call = cap::next_call_hint("get_object_structure", &params);
                     obj.insert(
                         "response_sections_omitted_hint".to_string(),
                         json!(format!(
@@ -518,14 +555,55 @@ fn apply_sections(value: Value, sections: Option<&[String]>) -> Value {
     }
 }
 
-fn resolve_one(
+fn page_section(
+    value: &mut Value,
+    repo: &str,
+    sections: Option<&[String]>,
+    offset: usize,
+    budget: usize,
+    include_xml: bool,
+) {
+    let Some([key]) = sections else { return };
+    let Some(items) = value
+        .get_mut("attributes")
+        .and_then(|a| a.get_mut(key))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut page = cap::page_by_bytes(std::mem::take(items), offset, budget);
+    *items = std::mem::take(&mut page.items);
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    page.annotate(obj, key);
+    if let Some(next) = page.next_offset() {
+        let mut params = vec![
+            ("repo", json!(repo)),
+            ("full_name", obj["full_name"].clone()),
+            ("sections", json!([key])),
+            ("offset", json!(next)),
+        ];
+        if include_xml {
+            params.push(("include_xml", json!(true)));
+        }
+        let call = cap::next_call_hint("get_object_structure", &params);
+        obj.insert(
+            "hint".into(),
+            json!(format!(
+                "Показано {} из {}. Следующая страница — 1 вызов:\n{}",
+                page.shown, page.total, call
+            )),
+        );
+    }
+}
+
+fn resolve_metadata(
     conn: &rusqlite::Connection,
     repo_label: &str,
     full_name: &str,
     sections: Option<&[String]>,
     names_only: bool,
-    offset: usize,
-    budget: usize,
 ) -> Value {
     // Нормализация типа метаданных: 'Документ.X' → 'Document.X' (RU/EN, регистр неважен).
     // В metadata_objects.full_name хранится canonical (англ.) тип; без этого
@@ -583,54 +661,14 @@ fn resolve_one(
                     .collect(),
                 _ => serde_json::Map::new(),
             };
-            // Страницы по ОДНОЙ запрошенной секции. До этого крупные секции
-            // (значения перечисления — до 87 КБ) не помещались в бюджет, и
-            // посекционный страж выбрасывал их целиком: получить значения было
-            // нельзя в принципе. Страница меряется байтами, а не числом строк.
-            let mut page_meta: Option<(String, code_index_core::mcp::cap::Page)> = None;
-            let attrs_value = match (sections, attrs_value) {
-                (Some(secs), Value::Object(mut map)) if secs.len() == 1 => {
-                    if let Some(Value::Array(items)) = map.remove(secs[0].as_str()) {
-                        let mut page =
-                            code_index_core::mcp::cap::page_by_bytes(items, offset, budget);
-                        let items = std::mem::take(&mut page.items);
-                        map.insert(secs[0].clone(), Value::Array(items));
-                        page_meta = Some((secs[0].clone(), page));
-                    }
-                    Value::Object(map)
-                }
-                (_, v) => v,
-            };
-            let mut out = json!({
+            json!({
                 "full_name": full_name,
                 "meta_type": meta_type,
                 "name": name,
                 "synonym": synonym,
                 "attributes": attrs_value,
                 "counts": counts,
-            });
-            if let (Some((key, page)), Some(obj)) = (page_meta.as_ref(), out.as_object_mut()) {
-                page.annotate(obj, key);
-                if let Some(next) = page.next_offset() {
-                    let call = code_index_core::mcp::cap::next_call_hint(
-                        "get_object_structure",
-                        &[
-                            ("repo", json!(repo_label)),
-                            ("full_name", json!(full_name)),
-                            ("sections", json!([key])),
-                            ("offset", json!(next)),
-                        ],
-                    );
-                    obj.insert(
-                        "hint".to_string(),
-                        json!(format!(
-                            "Показано {} из {}. Следующая страница — 1 вызов:\n{}",
-                            page.shown, page.total, call
-                        )),
-                    );
-                }
-            }
-            out
+            })
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
             let suggestions = crate::tools::similar_object_names(conn, full_name);
@@ -648,6 +686,62 @@ fn resolve_one(
 
 #[cfg(test)]
 mod tests {
+    fn resolve_one(
+        conn: &rusqlite::Connection,
+        repo: &str,
+        name: &str,
+        sections: Option<&[String]>,
+        names_only: bool,
+        offset: usize,
+        budget: usize,
+    ) -> Value {
+        let mut value = resolve_metadata(conn, repo, name, sections, names_only);
+        page_section(&mut value, repo, sections, offset, budget, false);
+        value
+    }
+
+    #[test]
+    fn xml_labels_types_and_pagination_follow_the_requested_section() {
+        let xml = r#"<MetaDataObject xmlns:v8="urn:v8"><Catalog><Properties><Name>Goods</Name>
+            <Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Goods &amp; services</v8:content></v8:item>
+            <v8:item><v8:lang>ru</v8:lang><v8:content>Товары</v8:content></v8:item></Synonym></Properties>
+            <ChildObjects><Attribute><Properties><Name>Unit</Name>
+            <Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Unit</v8:content></v8:item></Synonym>
+            <Type><v8:Type>cfg:CatalogRef.Units</v8:Type></Type></Properties></Attribute>
+            <Attribute><Properties><Name>Code</Name><Type><v8:Type>xs:boolean</v8:Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute>
+            <TabularSection><Properties><Name>Rows</Name></Properties><ChildObjects>
+            <Attribute><Properties><Name>Unit</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties></Attribute>
+            </ChildObjects></TabularSection></ChildObjects></Catalog></MetaDataObject>"#;
+        use crate::xml::object_attributes::{add_xml_details, parse_object_structure_xml};
+        let attrs = parse_object_structure_xml(xml).unwrap().to_json();
+        let mut value = json!({"full_name":"Catalog.Goods","synonym":"Товары","attributes":attrs});
+        add_xml_details(xml, &mut value, None).unwrap();
+        assert_eq!(value["synonyms_xml"]["en"], "Goods & services");
+        assert_eq!(value["synonyms_xml"]["ru"], "Товары");
+        let fields = &value["attributes"]["attributes"];
+        assert_eq!(fields[0]["synonyms_xml"]["en"], "Unit");
+        assert_eq!(fields[0]["type_xml"], "cfg:CatalogRef.Units");
+        assert_eq!(fields[0]["type"], "СправочникСсылка.Units");
+        assert_eq!(fields[1]["type_xml"], json!(["xs:boolean", "xs:string"]));
+        assert_eq!(
+            value["attributes"]["tabular_sections"][0]["attributes"][0]["type_xml"],
+            "xs:decimal"
+        );
+        page_section(&mut value, "repo", Some(&["attributes".into()]), 0, 1, true);
+        assert!(value["hint"].as_str().unwrap().contains("include_xml=true"));
+        let xml = r#"<MetaDataObject xmlns:v8="urn:v8"><Enum><Properties><Name>Kinds</Name></Properties>
+            <ChildObjects><EnumValue><Properties><Name>Item</Name><Synonym><v8:item><v8:lang>en</v8:lang>
+            <v8:content>Product</v8:content></v8:item></Synonym></Properties></EnumValue></ChildObjects></Enum></MetaDataObject>"#;
+        let mut value = json!({"full_name":"Enum.Kinds","attributes":{"enum_values":["Item"]}});
+        add_xml_details(xml, &mut value, None).unwrap();
+        assert_eq!(
+            value["attributes"]["enum_synonyms_xml"]["Item"]["en"],
+            "Product"
+        );
+        value["full_name"] = json!("Enum.Other");
+        assert!(add_xml_details(xml, &mut value, None).is_err());
+    }
+
     use super::*;
 
     #[test]

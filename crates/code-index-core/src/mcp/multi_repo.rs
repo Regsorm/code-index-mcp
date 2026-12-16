@@ -450,7 +450,10 @@ impl CodeIndexServer {
                     );
                 }
                 args["pattern"] = json!(p.pattern);
-                args.as_object_mut().unwrap().remove("glob");
+                args["path_prefix"] = json!(p.path_prefix);
+                for key in ["glob", "path_glob", "path"] {
+                    args.as_object_mut().unwrap().remove(key);
+                }
             }
             "find_symbol" => {
                 let p: NameParams = match parse::<NameParams>(args.clone()) {

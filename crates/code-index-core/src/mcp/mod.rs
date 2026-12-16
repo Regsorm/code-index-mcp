@@ -229,6 +229,15 @@ pub struct FunctionNameParams {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CallerParams {
+    #[serde(flatten)]
+    pub function: FunctionNameParams,
+    /// BSL: glob по файлу определения вызываемой процедуры. Только прямые вызовы с адресом в графе.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_path_glob: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FindPathParams {
     /// ОБЯЗАТЕЛЕН. Алиас репозитория (из --path alias=dir при запуске сервера).
     /// Без него вызов не пройдёт. Список доступных алиасов — get_stats.
@@ -352,8 +361,14 @@ pub struct ListFilesParams {
     /// Синоним pattern. Если заданы оба параметра, используется pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
+    /// Синоним pattern. Приоритет: pattern, glob, path_glob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_glob: Option<String>,
     /// Префикс по path (`src/auth/`). Опционально.
     pub path_prefix: Option<String>,
+    /// Синоним path_prefix. Если заданы оба параметра, используется path_prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub language: Option<String>,
     /// Максимум файлов в ответе. Default 500. При обрезке в ответе —
     /// {truncated, total, shown, limit}.
@@ -363,7 +378,10 @@ pub struct ListFilesParams {
 impl ListFilesParams {
     pub(crate) fn normalize_pattern_alias(mut self) -> Self {
         let glob = self.glob.take();
-        self.pattern = self.pattern.or(glob);
+        let path_glob = self.path_glob.take();
+        let path = self.path.take();
+        self.pattern = self.pattern.or(glob).or(path_glob);
+        self.path_prefix = self.path_prefix.or(path);
         self
     }
 }
@@ -1670,10 +1688,10 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Найти вызывателей функции (callers) в указанном репо. limit — cap (default 200); на «горячих» функциях ответ обрезается с {truncated,total,limit}. Возвращает JSON-массив CallRecord. Для 1С к вызовам из кода добавляются декларативные привязки (поле kind): обработчик события формы, обработчик команды формы (binding=command), подписка на событие, перехват расширением, обработчик по соглашению об имени — вызова в коде у них нет, процедуру зовёт платформа. path_glob — фильтр по пути файла-ИСТОЧНИКА вызова: на одноимённых методах (`Dispose`, `RunAsync`) вызовы разных классов идут одним списком, и сузить его можно только файлом; тогда же в ответе появляется `ambiguous_name` с перечнем определений этого имени."
+        description = "Кто вызывает функцию. path_glob отбирает файлы вызывающих. В BSL callee_path_glob отбирает файлы определений по графу (function_name без модуля), включая вызовы через переменную. С этим фильтром видны только прямые вызовы с подтверждённым адресом. Без него одноимённые определения дают общий список с ambiguous_name, после кода идут декларативные привязки (kind). limit по умолчанию 200, при усечении возвращаются truncated, total и limit."
     )]
-    async fn get_callers(&self, Parameters(p): Parameters<FunctionNameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) {
+    async fn get_callers(&self, Parameters(p): Parameters<CallerParams>) -> String {
+        let entry = match self.resolve_repo(&p.function.repo) {
             Ok(e) => e,
             Err(j) => return j,
         };
@@ -1687,7 +1705,7 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::get_callers(&entry, p.function_name, p.language, p.limit, p.path_glob).await
+        tools::get_callers(&entry, p).await
     }
 
     #[tool(
@@ -1944,7 +1962,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Список файлов в индексе с фильтрами. pattern — glob по пути (`**/*.py`; альтернативы `{a,b}`: `**/*.{rs,toml}`), path_prefix — префикс (`src/auth/`), language — язык. Возвращает JSON-массив строк \"<path> | <lang> | <N> lines | <size>\" (mtime — в _meta.file_mtimes). limit — максимум файлов в ответе (default 500); если подходящих файлов больше, ответ несёт {truncated, total, shown, limit}, где total — сколько их всего."
+        description = "Список файлов в индексе с фильтрами. pattern — glob по пути (`**/*.py`; альтернативы `{a,b}`: `**/*.{rs,toml}`), path_prefix — префикс (`src/auth/`), language — язык. Алиасы: glob и path_glob для pattern, path для path_prefix. Возвращает JSON-массив строк \"<path> | <lang> | <N> lines | <size>\" (mtime — в _meta.file_mtimes). limit — максимум файлов в ответе (default 500); если подходящих файлов больше, ответ несёт {truncated, total, shown, limit}, где total — сколько их всего."
     )]
     async fn list_files(&self, Parameters(p): Parameters<ListFilesParams>) -> String {
         let p = p.normalize_pattern_alias();
@@ -1966,7 +1984,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Прочитать содержимое файла из индекса. ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path. Отдаёт реальный content и для text-файлов (yaml/md/json/toml/xml/sh и др.), и для code-файлов (zstd-decode из file_contents, Phase 2 v0.8.0+); поле category в ответе — \"text\" или \"code\". Oversize code-файлы (> max_code_file_size_bytes) возвращают oversize=true и пустой content (их читать через get_function/grep_body/grep_code). line_start/line_end (синонимы start_line/end_line) — 1-based, inclusive. Soft-cap 5000 строк / 500 КБ (truncated=true при обрезке), hard-cap 2 МБ."
+        description = "Прочитать содержимое файла из индекса. ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path. Отдаёт реальный content и для text-файлов (yaml/md/json/toml/xml/sh и др.), и для code-файлов (zstd-decode из file_contents, Phase 2 v0.8.0+); поле category в ответе — \"text\" или \"code\". Oversize code-файлы (> max_code_file_size_bytes) возвращают oversize=true и пустой content (их читать через get_function/grep_body/grep_code). line_start/line_end (синонимы start_line/end_line) — 1-based, inclusive. Без диапазона — до 32 КиБ содержимого. При обрезке указаны truncated=true и подсказка о диапазоне. Явный диапазон — до 5000 строк / 500 КиБ, hard-cap 2 МиБ."
     )]
     async fn read_file(&self, Parameters(mut p): Parameters<ReadFileParams>) -> String {
         let entry = match self.resolve_repo(&p.repo) {
@@ -3135,6 +3153,32 @@ impl ServerHandler for CodeIndexServer {
                 None,
             ));
         }
+        if request.name == "list_files"
+            && !unknown.names.is_empty()
+            && [
+                "pattern",
+                "glob",
+                "path_glob",
+                "path_prefix",
+                "path",
+                "language",
+            ]
+            .iter()
+            .all(|key| {
+                selector_args.get(*key).is_none_or(|value| {
+                    value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty())
+                })
+            })
+        {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "Неизвестные параметры list_files: {}. Уточните фильтр. {}",
+                    unknown.names.join(", "),
+                    unknown.allowed_note()
+                ),
+                Some(serde_json::json!({"unknown_params": unknown.names})),
+            ));
+        }
         if multi_repo::supports_multi_repo(request.name.as_ref()) {
             let aliases: Vec<String> = search_snapshot.keys().cloned().collect();
             let selected = multi_repo::resolve_repo_selector(&selector_args, &aliases)
@@ -4177,6 +4221,27 @@ mod unknown_params_tests {
 
     fn args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().cloned().expect("объект аргументов")
+    }
+
+    #[test]
+    fn list_files_normalizes_aliases_with_canonical_precedence() {
+        let server = server();
+        let aliases = serde_json::json!({"repo":"alpha", "path_glob":"**/*.rs", "path":"src/"});
+        assert!(server
+            .param_diagnostics("list_files", Some(&args(aliases.clone())))
+            .names
+            .is_empty());
+        let params: ListFilesParams = serde_json::from_value(aliases).unwrap();
+        let normalized = params.normalize_pattern_alias();
+        assert_eq!(normalized.pattern.as_deref(), Some("**/*.rs"));
+        assert_eq!(normalized.path_prefix.as_deref(), Some("src/"));
+        let params: ListFilesParams = serde_json::from_value(serde_json::json!({
+            "repo":"alpha", "pattern":"a", "glob":"b", "path_glob":"c", "path_prefix":"d", "path":"e"
+        }))
+        .unwrap();
+        let normalized = params.normalize_pattern_alias();
+        assert_eq!(normalized.pattern.as_deref(), Some("a"));
+        assert_eq!(normalized.path_prefix.as_deref(), Some("d"));
     }
 
     #[test]

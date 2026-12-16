@@ -217,6 +217,16 @@ pub trait LanguageProcessor: Send + Sync {
         Vec::new()
     }
 
+    /// Прямые вызовы, привязанные графом к выбранным файлам определений.
+    fn resolved_callers(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+        _accept_path: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<Vec<CallRecord>> {
+        anyhow::bail!("callee_path_glob поддерживается только для BSL")
+    }
+
     /// Все вызовы процедуры `caller` файла `caller_path`, которым граф вызовов
     /// языка проставил адрес: вызов как записан → `(путь файла определения, имя)`.
     /// Одним запросом на процедуру: обход графа спрашивает это на каждом узле.

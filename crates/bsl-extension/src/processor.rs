@@ -248,6 +248,15 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::declarative_bindings::declarative_bindings(storage, function_name)
     }
 
+    fn resolved_callers(
+        &self,
+        storage: &Storage,
+        name: &str,
+        accept_path: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<Vec<CallRecord>> {
+        crate::qualified_callers::resolved_callers(storage, name, accept_path)
+    }
+
     /// Вызовы с квалификатором: `ОбщийМодуль.Метод`, `Справочники.X.Метод` и
     /// `Переменная.Метод` из формы, привязанный графом к модулю объекта.
     fn qualified_callers(&self, storage: &Storage, function_name: &str) -> Vec<CallRecord> {

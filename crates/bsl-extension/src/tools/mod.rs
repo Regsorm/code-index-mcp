@@ -52,6 +52,14 @@ pub use structure::{GetLineContextTool, GetNodeStructureTool, QueryCallSitesTool
 
 use serde_json::{json, Value};
 
+fn indexed_xml(storage: &code_index_core::storage::Storage, path: &str) -> Option<String> {
+    let id = storage.get_file_id_by_path(path).ok()??;
+    match storage.read_text_content(id).ok()? {
+        Some(text) => Some(text),
+        None => storage.read_file_content(id).ok()??.0,
+    }
+}
+
 /// Свежесть файла-описания объекта. Данные из форм, модулей и расширений
 /// могут собираться из других файлов, поэтому у всего объекта нет одного mtime.
 fn add_descriptor_freshness(

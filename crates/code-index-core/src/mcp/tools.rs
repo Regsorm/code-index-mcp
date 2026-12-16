@@ -22,6 +22,7 @@ use crate::storage::models::{CallRecord, ClassRecord, FileRecord, FunctionRecord
 pub(crate) const READ_FILE_SOFT_CAP_LINES: usize = 5_000;
 /// Soft-cap: размер ответа `read_file` в байтах (по умолчанию).
 pub(crate) const READ_FILE_SOFT_CAP_BYTES: usize = 500 * 1024;
+const READ_FILE_WITHOUT_RANGE_CAP_BYTES: usize = 32 * 1024;
 /// Hard-cap: абсолютный максимум для `read_file`, даже с line_start/line_end.
 pub(crate) const READ_FILE_HARD_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// Hard-cap: суммарный размер ответа grep_text/grep_body.
@@ -379,12 +380,7 @@ pub async fn check_path_status_for(entry: &RepoEntry, stage: ReadyStage) -> Opti
                     .unwrap_or_else(|| "Неизвестная ошибка индексации".into()),
             })),
         },
-        Err(e) => Some(format_unavailable(ToolUnavailable::DaemonOffline {
-            message: format!(
-                "Демон code-index не доступен ({}). Запустите 'code-index daemon run' или Scheduled Task / systemd user unit.",
-                e
-            ),
-        })),
+        Err(e) => Some(format_unavailable(client::path_status_unavailable(&e))),
     }
 }
 
@@ -1508,29 +1504,54 @@ fn keep_by_path(
     }
 }
 
-pub async fn get_callers(
-    entry: &RepoEntry,
-    function_name: String,
-    language: Option<String>,
-    limit: Option<usize>,
-    path_glob: Option<String>,
-) -> String {
+pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> String {
     bail_if_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.get_callers_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
+    let super::FunctionNameParams {
+        function_name,
+        language,
+        limit,
+        path_glob,
+        ..
+    } = params.function;
+    let compile = |pattern: Option<&str>| {
+        pattern
+            .filter(|g| !g.trim().is_empty())
+            .map(build_path_matcher)
+            .transpose()
+    };
+    let matcher = match compile(path_glob.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return serde_json::json!({"error":e}).to_string(),
+    };
+    let target = match compile(params.callee_path_glob.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return serde_json::json!({"error":e}).to_string(),
+    };
+    let calls = if let Some(target) = &target {
+        let Some(processor) = entry
+            .processor
+            .as_ref()
+            .filter(|_| language.as_deref().is_none_or(|lang| lang == "bsl"))
+        else {
+            return serde_json::json!({"error":"callee_path_glob поддерживается только для BSL"})
+                .to_string();
+        };
+        processor
+            .resolved_callers(&storage, &function_name, &|path| matches_with(target, path))
+            .map(|mut calls| {
+                calls.retain(|call| keep_by_path(&matcher, &storage, call.file_id));
+                calls
+            })
+    } else {
+        storage.get_callers_filtered(&function_name, language.as_deref(), path_glob.as_deref())
+    };
+    match calls {
         Ok(mut r) => {
-            // Рёбра, добавленные процессором языка (вызовы с квалификатором и
-            // декларативные привязки), приходят НЕ из SQL — фильтр по пути для
-            // них проверяется здесь. Иначе `path_glob` сузил бы выдачу лишь
-            // частично, а ответ выглядел бы отфильтрованным целиком.
-            let matcher = path_glob
-                .as_deref()
-                .filter(|g| !g.trim().is_empty())
-                .and_then(|g| build_path_matcher(g).ok());
             // Вызовы с квалификатором (1С: `Модуль.Метод`, `Справочники.X.Метод`,
             // `ОбработкаОбъект.Метод` из формы): точный поиск по голому имени их не
             // видит. Дубли по id отбрасываем, порядок — сначала точные совпадения.
-            if language.as_deref().is_none_or(|l| l == "bsl") {
+            if target.is_none() && language.as_deref().is_none_or(|l| l == "bsl") {
                 let mut seen: std::collections::HashSet<i64> =
                     r.iter().filter_map(|c| c.id).collect();
                 for c in qualified_callers_of(entry, &storage, &function_name) {
@@ -1542,12 +1563,27 @@ pub async fn get_callers(
                     }
                 }
             }
-            let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
-            let total = r.len();
-            let truncated = total > cap;
-            if truncated {
-                r.truncate(cap);
+            // Декларативные привязки: процедуру зовёт платформа по записи в
+            // описании объекта (обработчик события формы), ребра в графе
+            // вызовов кода у неё нет. Привязки идут после вызовов в общем лимите.
+            let mut declarative: Vec<serde_json::Value> = if target.is_some() {
+                Vec::new()
+            } else {
+                declarative_callers_of(entry, &storage, &function_name)
             }
+            .into_iter()
+            .filter(|d| match &matcher {
+                Some(m) => d
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| matches_with(m, p)),
+                None => true,
+            })
+            .collect();
+            let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
+            let total = r.len() + declarative.len();
+            let truncated = total > cap;
+            r.truncate(cap);
             let mut deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             // Обогащаем каждую запись путём файла-источника (file_id → path):
             // различает одноимённые функции из разных модулей.
@@ -1565,22 +1601,7 @@ pub async fn get_callers(
                     })
                 })
                 .collect();
-            // Декларативные привязки: процедуру зовёт платформа по записи в
-            // описании объекта (обработчик события формы), ребра в графе
-            // вызовов кода у неё нет и быть не может. Лимитом не режем —
-            // записей единицы: на неоднозначном имени расширение отдаёт не
-            // список, а одну запись с подсказкой.
-            let declarative: Vec<serde_json::Value> =
-                declarative_callers_of(entry, &storage, &function_name)
-                    .into_iter()
-                    .filter(|d| match &matcher {
-                        Some(m) => d
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|p| matches_with(m, p)),
-                        None => true,
-                    })
-                    .collect();
+            declarative.truncate(cap.saturating_sub(r.len()));
             deps.extend(
                 declarative
                     .iter()
@@ -1602,12 +1623,14 @@ pub async fn get_callers(
                 if !extra.contains_key("hint") {
                     extra.insert("hint".into(), serde_json::json!(HINT_DECLARATIVE_CALLERS));
                 }
-            } else if r.is_empty() {
+            } else if total == 0 {
                 // На пустом результате — hint (модель повторяет тот же вызов).
                 // Задан фильтр по пути — называем ФИЛЬТР, а не только имя.
                 extra.insert(
                     "hint".into(),
-                    serde_json::json!(if matcher.is_some() {
+                    serde_json::json!(if target.is_some() {
+                        "Нет прямых вызовов с подтверждённым адресом. Проверьте имя без модуля, callee_path_glob и path_glob."
+                    } else if matcher.is_some() {
                         HINT_CALL_GRAPH_EMPTY_WITH_GLOB
                     } else {
                         HINT_CALL_GRAPH_EMPTY
@@ -1615,13 +1638,17 @@ pub async fn get_callers(
                 );
             }
             // Имя делят несколько функций — списки их вызовов слиты (issue #22).
-            if let Some(note) = ambiguous_name_note(&storage, &function_name) {
+            if let Some(note) = target
+                .is_none()
+                .then(|| ambiguous_name_note(&storage, &function_name))
+                .flatten()
+            {
                 extra.insert("ambiguous_name".into(), note);
             }
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"get_callers: {}\"}}", e),
+        Err(e) => serde_json::json!({"error":format!("get_callers: {e}")}).to_string(),
     }
 }
 
@@ -3401,13 +3428,18 @@ pub async fn read_file(
         Ok(None) => path,
         Err(e) => return serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
     };
+    let soft_cap_bytes = if line_start.is_none() && line_end.is_none() {
+        READ_FILE_WITHOUT_RANGE_CAP_BYTES
+    } else {
+        READ_FILE_SOFT_CAP_BYTES
+    };
     match storage.read_file_text(
         &path,
         crate::storage::ReadFileOptions::new(
             line_start,
             line_end,
             READ_FILE_SOFT_CAP_LINES,
-            READ_FILE_SOFT_CAP_BYTES,
+            soft_cap_bytes,
             READ_FILE_HARD_CAP_BYTES,
             // MCP-слой не знает per-repo лимит daemon'а; hint будет коротким.
             None,
@@ -3415,6 +3447,12 @@ pub async fn read_file(
     ) {
         Ok(Some(mut r)) => {
             r.indexed_at = indexed_at_utc(&r.indexed_at);
+            if r.truncated && r.hint.is_none() {
+                r.hint = Some(
+                    "Содержимое усечено. Укажите line_start и line_end, чтобы прочитать нужные строки."
+                        .into(),
+                );
+            }
             wrap_with_meta(&storage, &r, vec![path])
         }
         Ok(None) => {

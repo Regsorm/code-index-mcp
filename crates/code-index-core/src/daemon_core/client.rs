@@ -110,14 +110,64 @@ pub async fn path_status_async(path: &Path) -> Result<PathStatusResponse> {
         base_url()?,
         urlencoding(path.to_string_lossy().as_ref())
     );
-    let resp = async_client()?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| anyhow!("GET {} → {}", url, e))?
-        .error_for_status()?;
-    let body: PathStatusResponse = resp.json().await?;
-    Ok(body)
+    request_path_status(&url).await
+}
+
+async fn request_path_status(url: &str) -> Result<PathStatusResponse> {
+    let client = async_client()?;
+    // Повторяем только безопасный GET при сбое транспорта, в пределах исходных 3 секунд.
+    let deadline = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
+    let response = match client.get(url).send().await {
+        Err(err) if !err.is_timeout() && (err.is_connect() || err.is_request()) => {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(err.into());
+            }
+            match client.get(url).timeout(remaining).send().await {
+                // На Windows отказ соединения может занять большую часть бюджета.
+                // Укороченный таймаут повтора не отменяет полученный отказ.
+                Err(retry) if retry.is_timeout() && connection_refused(&err) => {
+                    return Err(err.into())
+                }
+                retry => retry?,
+            }
+        }
+        result => result?,
+    };
+    Ok(response.error_for_status()?.json().await?)
+}
+
+fn connection_refused(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::ConnectionRefused;
+        }
+        cause = err.source();
+    }
+    false
+}
+
+/// Отказ соединения отличается от обрыва ответа, таймаута и ошибки HTTP.
+pub(crate) fn path_status_unavailable(error: &anyhow::Error) -> super::ipc::ToolUnavailable {
+    use super::ipc::ToolUnavailable;
+    if error
+        .downcast_ref::<reqwest::Error>()
+        .is_none_or(connection_refused)
+    {
+        ToolUnavailable::DaemonOffline {
+            message: format!(
+                "Демон code-index недоступен ({error}). Проверьте запуск демона и CODE_INDEX_HOME."
+            ),
+        }
+    } else {
+        ToolUnavailable::Error {
+            message: format!(
+                "Не удалось получить статус пути от демона ({error}). Повторите запрос."
+            ),
+        }
+    }
 }
 
 /// Минимальная percent-encoding для параметра path в URL.
@@ -135,4 +185,45 @@ fn urlencoding(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn path_status_retries_interrupted_get_and_reports_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/path-status", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["", "200 OK", "503 Service Unavailable"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(DEFAULT_TIMEOUT)).unwrap();
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                if !status.is_empty() {
+                    let body = r#"{"status":"ready","path":"repo"}"#;
+                    write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        let result = request_path_status(&url).await.unwrap();
+        assert_eq!(result.status, super::super::ipc::PathStatus::Ready);
+        let error = request_path_status(&url).await.unwrap_err();
+        assert!(matches!(
+            path_status_unavailable(&error),
+            super::super::ipc::ToolUnavailable::Error { .. }
+        ));
+        server.join().unwrap();
+        let refused = request_path_status(&url).await.unwrap_err();
+        assert!(
+            matches!(
+                path_status_unavailable(&refused),
+                super::super::ipc::ToolUnavailable::DaemonOffline { .. }
+            ),
+            "{refused:#?}"
+        );
+    }
 }

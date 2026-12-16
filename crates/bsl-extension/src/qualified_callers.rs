@@ -110,6 +110,56 @@ fn collect(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
+    append_edges(conn, &edges, &spellings, &mut seen, out)
+}
+
+/// Читаем рёбра по индексу callee_proc_key для отобранных определений.
+/// Поиск по тексту вызова потерял бы локальные вызовы и переменные модуля.
+pub fn resolved_callers(
+    storage: &Storage,
+    name: &str,
+    accept_path: &dyn Fn(&str) -> bool,
+) -> Result<Vec<CallRecord>> {
+    let conn = storage.conn();
+    let mut definitions = conn.prepare(
+        "SELECT DISTINCT f.path FROM functions p JOIN files f ON f.id=p.file_id
+         WHERE p.name=?1 AND f.language='bsl' ORDER BY f.path",
+    )?;
+    let mut bound = conn.prepare(
+        "SELECT caller_proc_key, callee_proc_name FROM proc_call_graph
+         WHERE repo=?1 AND callee_proc_key=?2 AND call_type='direct'
+         ORDER BY caller_proc_key, callee_proc_name",
+    )?;
+    let mut edges = Vec::new();
+    for path in definitions.query_map([name], |row| row.get::<_, String>(0))? {
+        let path = path?;
+        if accept_path(&path) {
+            let rows = bound.query_map(params![REPO_DEFAULT, format!("{path}::{name}")], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            for row in rows {
+                edges.push(row?);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    append_edges(
+        conn,
+        &edges,
+        &BTreeSet::new(),
+        &mut HashSet::new(),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn append_edges(
+    conn: &rusqlite::Connection,
+    edges: &[(String, String)],
+    spellings: &BTreeSet<String>,
+    seen: &mut HashSet<i64>,
+    out: &mut Vec<CallRecord>,
+) -> Result<()> {
     // Строки `calls` читаются одним запросом на написание вызова и
     // раскладываются по (путь, вызывающая): у шаблона БСП одно написание дают
     // тысячи процедур, и запрос на каждое ребро был квадратичным. Порядок тот
@@ -120,13 +170,12 @@ fn collect(
     )?;
     let mut by_spelling: HashMap<String, HashMap<(String, String), Vec<CallRecord>>> =
         HashMap::new();
-    for (caller_key, callee_name) in &edges {
+    for (caller_key, callee_name) in edges {
         // Вызовы, уже взятые точным написанием, повторно не берём.
         if spellings.contains(callee_name) {
             continue;
         }
-        // `caller_proc_key` = `<path>::<caller>` — режем по ПЕРВОМУ `::`.
-        let (path, caller) = match caller_key.split_once("::") {
+        let (path, caller) = match caller_key.rsplit_once("::") {
             Some(v) => v,
             None => continue,
         };

@@ -19,7 +19,7 @@ fn fixture() -> (tempfile::TempDir, Arc<StoragePool>) {
     for owner in ["src/cf", "src/cfe/Feature"] {
         write(
             &root.join(owner).join("Configuration.xml"),
-            r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document></ChildObjects></Configuration></MetaDataObject>"#,
+            r#"<MetaDataObject><Configuration><ChildObjects><Document>Заказ</Document><Constant>Параметр</Constant></ChildObjects></Configuration></MetaDataObject>"#,
         );
     }
     for (owner, name, source) in [
@@ -217,6 +217,19 @@ async fn subscriptions_match_sets_nested_defined_types_managers_and_scoped_exten
     .await;
     assert_eq!(constant["total"], 1);
     assert_eq!(constant["complete"], true);
+    let missing = query(
+        &pool,
+        json!({"repo":"default","source":"Document.NoSuchDocumentXyz"}),
+    )
+    .await;
+    assert_eq!(missing["total"], 2, "{missing}");
+    assert_eq!(missing["complete"], false);
+    assert_eq!(missing["warnings_count"], 1);
+    assert!(missing["warnings"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("source_not_found: Document.NoSuchDocumentXyz"));
+
     let object = query(
         &pool,
         json!({"repo":"default","source":"DocumentObject.Заказ"}),
