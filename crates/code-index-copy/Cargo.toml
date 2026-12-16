@@ -10,8 +10,8 @@ name = "code-index-copy"
 path = "src/main.rs"
 
 [dependencies]
-code-index-core = { path = "../code-index-core", version = "=1.19.16" }
-bsl-extension = { path = "../bsl-extension", version = "=1.19.16" }
+code-index-core = { path = "../code-index-core", version = "=1.20.0" }
+bsl-extension = { path = "../bsl-extension", version = "=1.20.0" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,6 +7,23 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-16
+
+### Added
+
+- #90. `get_callers` accepts `callee_path_glob` to filter direct BSL calls by the definition file resolved in the graph, including calls through variables.
+- #95. In `get_object_structure`, `include_xml=true` adds all translated labels and original types from Designer XML, including labels for objects, fields and enumeration values.
+- GitHub Actions builds all four macOS ARM64 archives on one runner and checks for all 12 archives before publishing.
+
+### Fixed
+
+- #91. `get_event_subscriptions` flags incomplete results and warns when a type set matches a missing object.
+- #92. `get_callers` counts bindings toward `limit` and `total`. A limit of 3 now returns the first three rows in the four-row example.
+- #93. `list_files` recognizes `path_glob` and `path`. Unknown keys without a recognized filter produce a short error. Without a range, `read_file` limits content to 32 KiB and explains how to continue.
+- #94. The client retries a failed path status GET once. Response errors no longer prompt users to restart the daemon.
+
+Update both federation nodes together to support the new parameters.
+
 ## [1.19.16] - 2026-12-16
 
 ### Fixed
