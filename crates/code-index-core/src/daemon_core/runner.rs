@@ -37,6 +37,11 @@ struct WorkerTask {
     stop: Arc<AtomicBool>,
 }
 
+struct WorkerSettings {
+    entry: PathEntry,
+    indexer: IndexerSection,
+}
+
 type WorkerMap = HashMap<PathBuf, WorkerTask>;
 type StoppingWorkerMap = HashMap<PathBuf, tokio::task::JoinHandle<()>>;
 
@@ -119,9 +124,8 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
 
     let mut workers: WorkerMap = HashMap::new();
     let mut stopping_workers: StoppingWorkerMap = HashMap::new();
-    // Копии PathEntry по каноническому пути — чтобы сторож ниже мог перезапустить
-    // упавший/аварийно завершившийся worker с той же конфигурацией.
-    let mut worker_entries: HashMap<PathBuf, PathEntry> = HashMap::new();
+    // Настройки по каноническому пути используются для диагностики и перезапуска.
+    let mut worker_entries = HashMap::new();
     // Backoff перезапусков: (число попыток, время последней) на путь. Защита от
     // шторма перезапусков при устойчиво падающем worker'е.
     let mut respawn_tracker: HashMap<PathBuf, (u32, std::time::Instant)> = HashMap::new();
@@ -147,7 +151,13 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
             .path
             .canonicalize()
             .unwrap_or_else(|_| entry.path.clone());
-        worker_entries.insert(canonical.clone(), entry.clone());
+        worker_entries.insert(
+            canonical.clone(),
+            WorkerSettings {
+                entry: entry.clone(),
+                indexer: indexer_section.clone(),
+            },
+        );
         let handle = spawn_worker(
             entry,
             daemon_state.clone(),
@@ -209,7 +219,6 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
                     &mut respawn_tracker,
                     &shutdown_tx,
                     &initial_limiter,
-                    &indexer_section,
                     &processor_registry,
                     &cache_client,
                 ).await;
@@ -444,11 +453,10 @@ async fn supervise_workers(
     state: &DaemonState,
     workers: &mut WorkerMap,
     stopping_workers: &mut StoppingWorkerMap,
-    worker_entries: &HashMap<PathBuf, PathEntry>,
+    worker_entries: &HashMap<PathBuf, WorkerSettings>,
     respawn_tracker: &mut HashMap<PathBuf, (u32, std::time::Instant)>,
     shutdown_tx: &broadcast::Sender<()>,
     initial_limiter: &Option<Arc<Semaphore>>,
-    indexer_section: &IndexerSection,
     processor_registry: &Option<Arc<ProcessorRegistry>>,
     cache_client: &Option<Arc<CacheClient>>,
 ) {
@@ -477,8 +485,8 @@ async fn supervise_workers(
             }
         }
 
-        let entry = match worker_entries.get(&path) {
-            Some(e) => e.clone(),
+        let settings = match worker_entries.get(&path) {
+            Some(settings) => settings,
             None => {
                 tracing::error!(
                     "worker {} завершился, но его настройки не найдены — перезапуск невозможен",
@@ -522,11 +530,11 @@ async fn supervise_workers(
             .await;
 
         let handle = spawn_worker(
-            entry,
+            settings.entry.clone(),
             state.clone(),
             shutdown_tx.subscribe(),
             initial_limiter.clone(),
-            indexer_section.clone(),
+            settings.indexer.clone(),
             processor_registry.clone(),
             cache_client.clone(),
         );
@@ -558,7 +566,7 @@ fn request_worker_stop(
     path: &PathBuf,
     workers: &mut WorkerMap,
     stopping_workers: &mut StoppingWorkerMap,
-    worker_entries: &mut HashMap<PathBuf, PathEntry>,
+    worker_entries: &mut HashMap<PathBuf, WorkerSettings>,
 ) {
     worker_entries.remove(path);
     if let Some(task) = workers.remove(path) {
@@ -600,7 +608,7 @@ async fn handle_reload(
     state: &DaemonState,
     workers: &mut WorkerMap,
     stopping_workers: &mut StoppingWorkerMap,
-    worker_entries: &mut HashMap<PathBuf, PathEntry>,
+    worker_entries: &mut HashMap<PathBuf, WorkerSettings>,
     shutdown_tx: &broadcast::Sender<()>,
     cfg_path: &Path,
     processor_registry: Option<Arc<ProcessorRegistry>>,
@@ -653,6 +661,7 @@ async fn handle_reload(
 
     let mut launch_errors = Vec::new();
     let mut failed_additions = Vec::new();
+    let mut restart_required = Vec::new();
     for entry in cfg.paths.into_iter() {
         let canonical = entry
             .path
@@ -666,7 +675,13 @@ async fn handle_reload(
                 failed_additions.push(canonical);
                 continue;
             }
-            worker_entries.insert(canonical.clone(), entry.clone());
+            worker_entries.insert(
+                canonical.clone(),
+                WorkerSettings {
+                    entry: entry.clone(),
+                    indexer: indexer_section.clone(),
+                },
+            );
             let handle = spawn_worker(
                 entry,
                 state.clone(),
@@ -677,6 +692,36 @@ async fn handle_reload(
                 reload_cache_client.clone(),
             );
             workers.insert(canonical, handle);
+        } else if let Some(settings) = worker_entries.get(&canonical) {
+            let active = &settings.entry;
+            let fields: Vec<_> = [
+                ("language", entry.language != active.language),
+                ("debounce_ms", entry.debounce_ms != active.debounce_ms),
+                (
+                    "quick_window_ms",
+                    entry.quick_window_ms != active.quick_window_ms,
+                ),
+                ("batch_ms", entry.batch_ms != active.batch_ms),
+                (
+                    "max_code_file_size_bytes",
+                    entry.max_code_file_size_bytes != active.max_code_file_size_bytes,
+                ),
+                (
+                    "bulk_batch_threshold",
+                    entry.bulk_batch_threshold != active.bulk_batch_threshold,
+                ),
+                ("[indexer]", indexer_section != settings.indexer),
+            ]
+            .into_iter()
+            .filter_map(|(name, changed)| changed.then_some(name))
+            .collect();
+            if !fields.is_empty() {
+                restart_required.push(format!(
+                    "daemon: {} — перезапустите daemon для применения {}",
+                    canonical.display(),
+                    fields.join(", "),
+                ));
+            }
         }
     }
 
@@ -689,11 +734,14 @@ async fn handle_reload(
         state.apply_config(&effective).await;
     }
 
-    // Демон применил [[paths]] сам, но список алиасов у `serve` — снимок,
+    for action in &restart_required {
+        tracing::warn!("{action}");
+    }
+
+    // Демон применил добавление и удаление путей, но список алиасов у `serve` — снимок,
     // снятый при его старте. В режиме `--path` добавленный путь инструментам
     // не виден, и вызов отвечает `unknown_repo` (issue #23): сказать об этом
     // здесь единственное место, где это ещё можно заметить.
-    let mut restart_required = Vec::new();
     if !added.is_empty() || !removed.is_empty() {
         restart_required.push(
             "serve: список алиасов снят при старте — перезапустите serve (режим --path) \
@@ -929,11 +977,13 @@ mod migrate_tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    fn test_entry(path: &Path) -> PathEntry {
-        config::parse_str(&format!("[[paths]]\npath = '{}'\n", path.display()))
-            .unwrap()
-            .paths
-            .remove(0)
+    fn test_settings(path: &Path) -> WorkerSettings {
+        let mut cfg =
+            config::parse_str(&format!("[[paths]]\npath = '{}'\n", path.display())).unwrap();
+        WorkerSettings {
+            entry: cfg.paths.remove(0),
+            indexer: cfg.indexer,
+        }
     }
 
     #[tokio::test]
@@ -959,7 +1009,7 @@ mod migrate_tests {
         );
         let mut stopping = StoppingWorkerMap::new();
         let mut entries = HashMap::new();
-        entries.insert(path.clone(), test_entry(&path));
+        entries.insert(path.clone(), test_settings(&path));
         let state = DaemonState::new();
         state.apply_config(std::slice::from_ref(&path)).await;
         let (shutdown_tx, _) = broadcast::channel(1);
@@ -994,7 +1044,6 @@ mod migrate_tests {
         .unwrap();
 
         let mut respawn_tracker = HashMap::new();
-        let cfg = config::DaemonFileConfig::default();
         supervise_workers(
             &state,
             &mut workers,
@@ -1003,7 +1052,6 @@ mod migrate_tests {
             &mut respawn_tracker,
             &shutdown_tx,
             &None,
-            &cfg.indexer,
             &None,
             &None,
         )
@@ -1102,7 +1150,7 @@ mod migrate_tests {
         let mut workers = WorkerMap::new();
         let mut stopping = StoppingWorkerMap::new();
         let mut entries = HashMap::new();
-        entries.insert(path.clone(), test_entry(&path));
+        entries.insert(path.clone(), test_settings(&path));
         let (shutdown_tx, _) = broadcast::channel(1);
 
         let response = handle_reload(
@@ -1120,6 +1168,60 @@ mod migrate_tests {
         assert!(response.error.is_some());
         assert!(entries.contains_key(&path));
         assert_eq!(state.pulse_snapshot().await[0].path, path);
+    }
+
+    #[tokio::test]
+    async fn reload_reports_worker_settings_requiring_restart() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("daemon.toml");
+        let state = DaemonState::new();
+        let path = tmp.path().join("tracked");
+        state.apply_config(std::slice::from_ref(&path)).await;
+        let mut entries = HashMap::from([(path.clone(), test_settings(&path))]);
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let baseline = format!("[[paths]]\npath = '{}'\nalias = 'new'\n", path.display());
+        let changed = format!(
+            "[indexer]\nchunk_budget_bytes = 1024\n{baseline}max_code_file_size_bytes = 100\nbatch_ms = 25\n"
+        );
+
+        for (contents, active_budget, expected_fields) in [
+            (&baseline, None, None),
+            (
+                &changed,
+                None,
+                Some("batch_ms, max_code_file_size_bytes, [indexer]"),
+            ),
+            (&baseline, Some(1024), Some("[indexer]")),
+            (&baseline, None, None),
+        ] {
+            entries.get_mut(&path).unwrap().indexer.chunk_budget_bytes = active_budget;
+            std::fs::write(&cfg_path, contents).unwrap();
+            let mut workers = WorkerMap::new();
+            let mut stopping = StoppingWorkerMap::new();
+            let response = handle_reload(
+                &state,
+                &mut workers,
+                &mut stopping,
+                &mut entries,
+                &shutdown_tx,
+                &cfg_path,
+                None,
+            )
+            .await;
+
+            assert!(response.reloaded);
+            assert_eq!(response.unchanged, vec![path.clone()]);
+            assert!(response.added.is_empty() && response.removed.is_empty());
+            if let Some(fields) = expected_fields {
+                assert_eq!(response.restart_required.len(), 1);
+                assert!(response.restart_required[0].ends_with(fields));
+            } else {
+                assert!(response.restart_required.is_empty());
+            }
+            assert_eq!(entries[&path].entry.max_code_file_size_bytes, None);
+            assert_eq!(entries[&path].indexer.chunk_budget_bytes, active_budget);
+            assert!(workers.is_empty() && stopping.is_empty());
+        }
     }
 
     #[test]

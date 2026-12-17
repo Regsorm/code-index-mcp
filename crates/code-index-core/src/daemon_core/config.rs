@@ -106,7 +106,7 @@ pub const DEFAULT_BULK_BATCH_THRESHOLD: usize = 8000;
 ///   1. `paths[i].max_code_file_size_bytes` — per-path override (если задано);
 ///   2. `[indexer].max_code_file_size_bytes` — глобальный override (если задано);
 ///   3. `DEFAULT_MAX_CODE_FILE_SIZE_BYTES` — hardcoded дефолт 5 МБ.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct IndexerSection {
     /// Глобальный лимит размера code-файла для сохранения content.
     /// `None` → используется hardcoded дефолт 5 МБ.
