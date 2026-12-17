@@ -73,11 +73,16 @@ impl IndexTool for FindReferencesTool {
     }
 
     fn description(&self) -> &str {
-        "Всё, что ссылается на объект метаданных 1С, одним вызовом — «карта \
+        concat!(
+            "Ссылки на объект метаданных 1С одним вызовом — «карта \
          влияния» (что затронется при изменении объекта). Объединяет три источника: \
          data_refs — структурные ссылки из метаданных (реквизиты/измерения других \
          объектов, движения, владение, состав подсистем/планов обмена, определяемые \
-         типы); code_usages — обращения В КОДЕ (менеджер коллекции, тип-ссылка, \
+         типы). При collapsed_composites_in_repo=true в data_refs могут отсутствовать \
+         поля с более чем 30 разными ссылочными целями, свёрнутые в '*Multiple'. \
+         ",
+            super::data_link_scope!(),
+            "code_usages — обращения В КОДЕ (менеджер коллекции, тип-ссылка, \
          путь в запросе, обращения к общим картинкам CommonPicture.X и элементам \
          стиля StyleItem.X из кода и XML, строковый доступ к общему модулю \
          ОбщийМодуль(\"X\") → CommonModule.X, вызовы ПолучитьМакет через менеджер \
@@ -94,6 +99,7 @@ impl IndexTool for FindReferencesTool {
          role_rights в одном ответе. found показывает наличие имени в перечне \
          метаданных. У подчинённых объектов вне перечня тоже бывают ссылки. Если \
          имя отсутствует и все секции пусты, см. did_you_mean. For BSL/1C repositories only."
+        )
     }
 
     fn input_schema(&self) -> Value {
@@ -233,6 +239,9 @@ impl IndexTool for FindReferencesTool {
                                 );
                             }
                         }
+                        if section == "data_refs" && !object.starts_with('*') {
+                            super::warn_collapsed_refs(conn, &mut out);
+                        }
                         crate::tools::wrap_with_meta("find_references", out, Vec::new())
                     }
                     Ok(None) => crate::tools::wrap_error(json!({
@@ -289,6 +298,9 @@ impl IndexTool for FindReferencesTool {
                 crate::tools::mark_object_found(conn, &mut result, &object, found, empty)
             {
                 result["hint"] = json!(hint);
+            }
+            if !object.starts_with('*') {
+                super::warn_collapsed_refs(conn, &mut result);
             }
             crate::tools::wrap_with_meta("find_references", result, Vec::new())
         })
@@ -602,6 +614,35 @@ mod tests {
             conn.execute_batch(ddl).unwrap();
         }
         conn
+    }
+
+    #[test]
+    fn collapsed_targets_warn_without_changing_pagination() {
+        let conn = mem();
+        let page = json!({"hint":"next", "items_has_more":true, "items_total":3});
+        let mut result = page.clone();
+        for (repo, target) in [
+            ("default", "*AnyRef"),
+            ("other", "*Multiple"),
+            ("default", "*Multiple"),
+        ] {
+            conn.execute(
+                "INSERT INTO data_links (repo,from_object,from_path,to_object,link_kind)
+                 VALUES (?1,'Document.A','Field',?2,'attr')",
+                [repo, target],
+            )
+            .unwrap();
+            super::super::warn_collapsed_refs(&conn, &mut result);
+            if repo == "default" && target == "*Multiple" {
+                assert_eq!(result["collapsed_composites_in_repo"], true);
+                assert!(result["hint"].as_str().unwrap().starts_with("next\n"));
+                assert!(result["hint"].as_str().unwrap().contains("*Multiple"));
+                assert_eq!(result["items_has_more"], true);
+                assert_eq!(result["items_total"], 3);
+            } else {
+                assert_eq!(result, page);
+            }
+        }
     }
 
     /// Регистронезависимость по кириллице: lowercase-ввод находит данные через

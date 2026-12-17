@@ -2457,10 +2457,32 @@ mod tests {
     }
 
     #[test]
+    fn root_value_type_is_not_a_field_link() {
+        for kind in [
+            "Constant",
+            "CommonAttribute",
+            "FilterCriterion",
+            "SessionParameter",
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.3/data/core">
+                <{kind}><Properties><Name>DefaultGoods</Name>
+                <Type><v8:Type>cfg:CatalogRef.Goods</v8:Type></Type>
+                </Properties></{kind}></MetaDataObject>"#
+            );
+            assert!(parse_object_attributes_xml(&xml).unwrap().is_empty());
+            assert_eq!(
+                parse_object_structure_xml(&xml).unwrap().value_types,
+                ["СправочникСсылка.Goods"]
+            );
+        }
+    }
+
+    #[test]
     fn composite_cap_collapses_pathological_lists() {
         // > MAX_COMPOSITE_TARGETS конкретных типов → один *Multiple.
         let mut types = String::new();
-        for i in 0..40 {
+        for i in 0..31 {
             types.push_str(&format!("<v8:Type>cfg:CatalogRef.Спр{}</v8:Type>\n", i));
         }
         let xml = format!(
@@ -2474,6 +2496,8 @@ mod tests {
 </MetaDataObject>"#,
             types
         );
+        let control = xml.replace("Спр30<", "Спр0<");
+        assert_eq!(parse_object_attributes_xml(&control).unwrap().len(), 30);
         let edges = parse_object_attributes_xml(&xml).unwrap();
         assert_eq!(
             edges.len(),

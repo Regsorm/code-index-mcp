@@ -52,7 +52,8 @@ impl IndexTool for GetDataLinksTool {
     }
 
     fn description(&self) -> &str {
-        "Связи данных объекта 1С: с чем он связан по ссылочным реквизитам. \
+        concat!(
+            "Связи данных объекта 1С: с чем он связан по ссылочным реквизитам. \
          На обзорный вопрос («на что ссылается и кто ссылается на объект») хватает \
          ОДНОГО вызова с depth=1: ответ несёт счётчики по видам связи (<dir>_by_kind) \
          и первую страницу рёбер. Не листай страницы и не увеличивай глубину без \
@@ -64,7 +65,11 @@ impl IndexTool for GetDataLinksTool {
          depth (по умолчанию 1, максимум 4) поиском в ширину с учётом уже \
          посещённых узлов. Цель вида '*CatalogRef'/'*AnyRef'/'*DefinedType.X' — \
          обобщённая ссылка (терминал, дальше не разворачивается). \
-         Рёбра отдаются страницей по размеру ответа: рядом идут <dir>_shown / \
+         Поля с более чем 30 разными ссылочными целями свёрнуты в '*Multiple'. \
+         При collapsed_composites_in_repo=true направление 'in' может не учитывать такие поля. \
+         ",
+            super::data_link_scope!(),
+            "Рёбра отдаются страницей по размеру ответа: рядом идут <dir>_shown / \
          _total / _offset / _has_more и <dir>_by_kind — счётчики по видам связи. \
          Следующая страница — тот же вызов с offset (нужно одно направление, \
          не 'both'); часто вместо перебора страниц дешевле сузить запрос по виду \
@@ -74,6 +79,7 @@ impl IndexTool for GetDataLinksTool {
          перечня тоже бывают рёбра. При отсутствии имени и рёбер в обе стороны \
          похожие имена приводятся в did_you_mean. \
          For BSL/1C repositories only."
+        )
     }
 
     fn input_schema(&self) -> Value {
@@ -330,6 +336,9 @@ impl IndexTool for GetDataLinksTool {
                 }
             }
 
+            if (both || direction == "in") && (depth > 1 || !object.starts_with('*')) {
+                super::warn_collapsed_refs(conn, &mut result);
+            }
             crate::tools::wrap_with_meta("get_data_links", result, Vec::new())
         })
     }

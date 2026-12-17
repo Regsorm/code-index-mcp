@@ -52,6 +52,38 @@ pub use structure::{GetLineContextTool, GetNodeStructureTool, QueryCallSitesTool
 
 use serde_json::{json, Value};
 
+macro_rules! data_link_scope {
+    () => {
+        "Граф не учитывает корневой Type констант, критериев отбора, параметров сеанса и общих реквизитов, тип параметра команды (CommandParameterType) и реквизиты адресации задачи (AddressingAttribute). Состав определяемых типов учитывается отдельно (defined_type_content). "
+    };
+}
+use data_link_scope;
+
+/// A collapsed edge retains its source, but not the individual targets.
+/// Report this repository-wide limitation separately from page completeness.
+fn warn_collapsed_refs(conn: &rusqlite::Connection, result: &mut Value) {
+    let collapsed: rusqlite::Result<bool> = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM data_links WHERE repo=?1 AND to_object='*Multiple')",
+        [crate::index_extras::REPO_DEFAULT],
+        |r| r.get(0),
+    );
+    let warning = match collapsed {
+        Ok(false) => return,
+        Ok(true) => {
+            result["collapsed_composites_in_repo"] = json!(true);
+            "В репозитории есть поля с более чем 30 ссылочными целями. Входящие ссылки могут быть неполными. Проверьте поля через get_data_links(object='*Multiple', direction='in') и их типы через get_object_structure."
+        }
+        Err(e) => {
+            tracing::debug!(%e, "could not check collapsed data links");
+            "Не удалось проверить наличие полей *Multiple. Входящие ссылки могут быть неполными."
+        }
+    };
+    result["hint"] = match result["hint"].as_str() {
+        Some(hint) => json!(format!("{hint}\n{warning}")),
+        None => json!(warning),
+    };
+}
+
 /// Read the original spelling only from the indexed descriptor. A translated
 /// event is not reversible, and two extensions may use different spellings.
 pub(crate) fn add_form_events(
