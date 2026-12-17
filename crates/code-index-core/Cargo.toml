@@ -20,6 +20,9 @@ tokio = { workspace = true }
 
 # MCP протокол
 rmcp = { workspace = true }
+async-trait = "0.1"
+hashlink = "0.12"
+http-body-util = "0.1"
 
 # Парсинг AST
 tree-sitter = { workspace = true }

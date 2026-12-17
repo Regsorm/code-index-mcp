@@ -37,6 +37,7 @@
 //! MCP сжатие контекста модели не наблюдаемо ни у одного из них).
 
 use crate::serve_cache::{lock_r, lock_w};
+use hashlink::LinkedHashMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -52,24 +53,31 @@ delivered earlier in THIS session. An empty or shortened list does NOT mean the 
 is absent — do not conclude that the code is unused. Look for the earlier result \
 above in your context; if it is no longer there, query again by other means.";
 
+#[derive(Default)]
+struct History {
+    rows: LinkedHashMap<String, HashSet<u64>>,
+    total: usize,
+    // Managed HTTP sessions only. A late tool completion must not recreate
+    // history after DELETE, expiry or eviction of the saved handshake.
+    registered: Option<HashSet<String>>,
+}
+
 pub struct SessionDedup {
     enabled: bool,
     /// session_id → множество усечённых хэшей уже отданных строк.
-    sessions: RwLock<HashMap<String, HashSet<u64>>>,
+    sessions: RwLock<History>,
     /// Потолок строк на сессию (защита памяти). При превышении — перестаём
     /// запоминать новые (дедуп деградирует, но не течёт). 50k×8б ≈ 400КБ/сессия.
     max_rows_per_session: usize,
-    /// Потолок числа сессий в памяти (защита от утечки за дни работы: каждая
-    /// новая сессия агента добавляет запись). При превышении карта целиком
-    /// очищается — дедуп сбрасывается (строки разок переотдадутся, корректность
-    /// не страдает), память ограничена.
+    /// При переполнении вытесняем только самые давние истории выдачи.
     max_sessions: usize,
+    max_rows_total: usize,
     elided_total: AtomicU64,
 }
 
 pub(crate) struct DedupDelivery<'a> {
     owner: &'a SessionDedup,
-    sessions: Option<std::sync::RwLockWriteGuard<'a, HashMap<String, HashSet<u64>>>>,
+    sessions: Option<std::sync::RwLockWriteGuard<'a, History>>,
     session_id: Option<String>,
     seen: HashSet<u64>,
     pending: HashMap<String, PendingScope>,
@@ -85,9 +93,10 @@ impl SessionDedup {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            sessions: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(History::default()),
             max_rows_per_session: 50_000,
             max_sessions: 2_000,
+            max_rows_total: 2_000_000,
             elided_total: AtomicU64::new(0),
         }
     }
@@ -96,10 +105,27 @@ impl SessionDedup {
         self.enabled
     }
 
-    /// Забыть состояние сессии (на закрытии сессии). Без вызова — подчистится
-    /// при рестарте serve; одна сессия ограничена `max_rows_per_session`.
+    pub(crate) fn manage_http_sessions(&self) {
+        lock_w(&self.sessions).registered = Some(HashSet::new());
+    }
+
+    pub(crate) fn register(&self, id: &str) {
+        if self.enabled {
+            if let Some(ids) = &mut lock_w(&self.sessions).registered {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    /// Забыть состояние только закрытой сессии.
     pub fn forget(&self, session_id: &str) {
-        lock_w(&self.sessions).remove(session_id);
+        let mut history = lock_w(&self.sessions);
+        if let Some(ids) = &mut history.registered {
+            ids.remove(session_id);
+        }
+        if let Some(rows) = history.rows.remove(session_id) {
+            history.total -= rows.len();
+        }
     }
 
     /// Забыть состояние ВСЕХ сессий (ручка `POST /dedup-reset`). Возвращает
@@ -107,19 +133,19 @@ impl SessionDedup {
     /// (сжатие истории у клиента), а сессия MCP при этом не рвалась: изнутри
     /// протокола это событие не наблюдаемо, поэтому сброс инициируется снаружи.
     /// Сброс по всем сессиям сразу — `mcp-session-id` клиенту неизвестен;
-    /// цена — разовая повторная отдача строк, корректность не страдает (тем же
-    /// приёмом сбрасывается карта при переполнении).
+    /// цена — разовая повторная отдача строк, корректность не страдает.
     pub fn reset_all(&self) -> usize {
         let mut guard = lock_w(&self.sessions);
-        let n = guard.len();
-        guard.clear();
+        let n = guard.rows.len();
+        guard.rows.clear();
+        guard.total = 0;
         n
     }
 
     /// (сессий в памяти, всего опущено строк) — для /cache-stats.
     pub fn stats(&self) -> (usize, u64) {
         (
-            lock_r(&self.sessions).len(),
+            lock_r(&self.sessions).rows.len(),
             self.elided_total.load(Ordering::Relaxed),
         )
     }
@@ -141,9 +167,16 @@ impl SessionDedup {
     /// Подготовить доставку под общим lock; до commit изменения только локальные.
     pub(crate) fn begin_delivery(&self, session_id: Option<&str>) -> DedupDelivery<'_> {
         let session_id = session_id.filter(|_| self.enabled);
-        let sessions = session_id.map(|_| lock_w(&self.sessions));
+        let sessions = session_id.and_then(|sid| {
+            let guard = lock_w(&self.sessions);
+            guard
+                .registered
+                .as_ref()
+                .is_none_or(|ids| ids.contains(sid))
+                .then_some(guard)
+        });
         let seen = session_id
-            .and_then(|sid| sessions.as_ref()?.get(sid))
+            .and_then(|sid| sessions.as_ref()?.rows.get(sid))
             .cloned()
             .unwrap_or_default();
         DedupDelivery {
@@ -332,27 +365,36 @@ impl DedupDelivery<'_> {
         else {
             return;
         };
-        let mut committed = false;
+        let mut added = 0;
         for scope in scopes {
             let Some(pending) = self.pending.remove(scope) else {
                 continue;
             };
-            if !committed {
-                if !sessions.contains_key(sid) && sessions.len() >= self.owner.max_sessions {
-                    sessions.clear();
-                }
-                committed = true;
+            if pending.fingerprints.is_empty() && pending.elided == 0 {
+                continue;
             }
-            let seen = sessions.entry(sid.to_string()).or_default();
+            let seen = sessions
+                .rows
+                .entry(sid.to_owned())
+                .or_insert_with(HashSet::new);
             for fp in pending.fingerprints {
                 if seen.len() >= self.owner.max_rows_per_session {
                     break;
                 }
-                seen.insert(fp);
+                added += usize::from(seen.insert(fp));
             }
             self.owner
                 .elided_total
                 .fetch_add(pending.elided as u64, Ordering::Relaxed);
+        }
+        sessions.total += added;
+        while sessions.rows.len() > self.owner.max_sessions
+            || sessions.total > self.owner.max_rows_total
+        {
+            let Some((_, rows)) = sessions.rows.pop_front() else {
+                break;
+            };
+            sessions.total -= rows.len();
         }
     }
 }
@@ -451,7 +493,7 @@ mod tests {
                 let mut delivery = d.begin_delivery(Some("s1"));
                 assert_eq!(delivery.process("tool|alpha", &mixed).1, 1);
                 assert_eq!(delivery.process("tool|beta", &mixed).1, 1);
-                assert_eq!(delivery.sessions.as_ref().unwrap()["s1"].len(), 2);
+                assert_eq!(delivery.sessions.as_ref().unwrap().rows["s1"].len(), 2);
                 assert_eq!(d.elided_total.load(Ordering::Relaxed), 0);
             }
             assert_eq!(d.stats(), (1, 0));
@@ -501,29 +543,50 @@ mod tests {
         d.max_sessions = 1;
         let payload = mcp_payload(json!(["A", "B", "C"]));
         d.process(Some("old"), SCOPE, &payload);
-        assert_eq!(lock_r(&d.sessions)["old"].len(), 2);
+        assert_eq!(lock_r(&d.sessions).rows["old"].len(), 2);
         for commit_empty in [false, true] {
             let mut delivery = d.begin_delivery(Some("new"));
             delivery.process(SCOPE, &payload);
-            assert_eq!(delivery.sessions.as_ref().unwrap().len(), 1);
-            assert!(delivery.sessions.as_ref().unwrap().contains_key("old"));
+            assert_eq!(delivery.sessions.as_ref().unwrap().rows.len(), 1);
+            assert!(delivery.sessions.as_ref().unwrap().rows.contains_key("old"));
             if commit_empty {
                 delivery.commit([]);
             } else {
                 drop(delivery);
             }
             assert_eq!(d.stats(), (1, 0));
-            assert!(lock_r(&d.sessions).contains_key("old"));
+            assert!(lock_r(&d.sessions).rows.contains_key("old"));
         }
         let mut delivery = d.begin_delivery(Some("new"));
         delivery.process(SCOPE, &payload);
         delivery.commit([SCOPE]);
-        assert!(!lock_r(&d.sessions).contains_key("old"));
-        assert_eq!(lock_r(&d.sessions)["new"].len(), 2);
+        assert!(!lock_r(&d.sessions).rows.contains_key("old"));
+        assert_eq!(lock_r(&d.sessions).rows["new"].len(), 2);
         let (out, elided) = d.process(Some("new"), SCOPE, &payload);
         assert_eq!(elided, 2);
         assert_eq!(rows_of(&out), vec![json!("C")]);
-        assert_eq!(lock_r(&d.sessions)["new"].len(), 2);
+        assert_eq!(lock_r(&d.sessions).rows["new"].len(), 2);
+    }
+
+    #[test]
+    fn history_pressure_preserves_recent_sessions() {
+        let mut d = SessionDedup::new(true);
+        d.max_sessions = 2;
+        d.max_rows_total = 3;
+        let one = mcp_payload(json!(["a"]));
+        for id in ["old", "new"] {
+            assert_eq!(d.process(Some(id), SCOPE, &one).1, 0);
+        }
+        assert_eq!(d.process(Some("old"), SCOPE, &one).1, 1);
+        d.process(Some("third"), SCOPE, &one);
+        assert!(lock_r(&d.sessions).rows.contains_key("old"));
+        assert!(!lock_r(&d.sessions).rows.contains_key("new"));
+        d.process(Some("third"), SCOPE, &mcp_payload(json!(["b", "c"])));
+        assert_eq!(lock_r(&d.sessions).total, 3);
+        assert_eq!(d.stats().0, 1);
+        assert_eq!(d.process(Some("third"), SCOPE, &one).1, 1);
+        d.forget("third");
+        assert_eq!(lock_r(&d.sessions).total, 0);
     }
 
     #[test]

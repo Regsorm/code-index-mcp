@@ -3092,8 +3092,13 @@ impl ServerHandler for CodeIndexServer {
             .get::<axum::http::request::Parts>()
             .and_then(|p| p.headers.get("mcp-session-id"))
             .and_then(|v| v.to_str().ok())
+            .filter(|_| {
+                context
+                    .protocol_version()
+                    .is_none_or(|v| v.has_initialize())
+            })
             .map(|s| s.to_string());
-        tracing::debug!(session = ?session_id, tool = %request.name.as_ref(), "call_tool");
+        tracing::debug!(session = session_id.is_some(), tool = %request.name.as_ref(), "call_tool");
 
         // Ключи, которых нет в схеме инструмента, serde отбрасывает молча:
         // ответ выглядит исправным, а отбор не сработал (issue #22). Считаем их

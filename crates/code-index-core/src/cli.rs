@@ -497,8 +497,8 @@ fn resolve_allowed_hosts(bind_host: &str, configured: &[String]) -> Vec<String> 
 /// Host header is not allowed`). Список собирает `resolve_allowed_hosts`.
 async fn serve_http(
     server: crate::mcp::CodeIndexServer,
-    host: &str,
-    port: u16,
+    (host, port): (&str, u16),
+    settings: crate::daemon_core::config::SessionSettings,
     allowed_hosts: Vec<String>,
     federate_router: Option<axum::Router>,
     whitelist: Option<
@@ -512,16 +512,15 @@ async fn serve_http(
     use std::net::SocketAddr;
     use std::sync::Arc;
 
-    // rmcp закрывает сессию после простоя (`SessionConfig::keep_alive`, по умолчанию 300 с).
-    // Клиент, который не обращается к серверу дольше этого времени, на следующем запросе
-    // получает 404 «Not Found: Session not found» и вынужден переподключаться — в журнале
-    // LibreChat это выглядело как обрыв сессии каждые ~5 минут. Держим сессию час: с запасом
-    // больше любого клиентского цикла, но мёртвые сессии всё равно убираются.
+    let recovery = crate::session_recovery::Recovery::new(settings, server.dedup.clone())?;
+    recovery.start_cleanup(settings.cleanup_sec);
     let mut session_manager = LocalSessionManager::default();
-    session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(3600));
+    session_manager.session_config.keep_alive =
+        Some(std::time::Duration::from_secs(settings.idle_sec.into()));
     let session_manager = Arc::new(session_manager);
     let svc_server = server.clone();
     let mut http_config = StreamableHttpServerConfig::default();
+    http_config.session_store = Some(recovery.clone());
     for entry in &allowed_hosts {
         if !http_config
             .allowed_hosts
@@ -535,7 +534,12 @@ async fn serve_http(
     let http_service =
         StreamableHttpService::new(move || Ok(svc_server.clone()), session_manager, http_config);
 
-    let mut app = axum::Router::new().nest_service("/mcp", http_service);
+    let mut app = axum::Router::new()
+        .nest_service("/mcp", http_service)
+        .route_layer(axum::middleware::from_fn_with_state(
+            recovery.clone(),
+            crate::session_recovery::track,
+        ));
     // Роуты per-file свежести кэша serve (сигналы от демона при переиндексации):
     //   POST /mark-dirty {repo, files:[{path,mtime}]} — пометить файлы грязными (до commit);
     //   POST /invalidate {repo, file_paths:[...]}      — снять пометки + снести зависящие ключи.
@@ -544,7 +548,10 @@ async fn serve_http(
         .route("/mark-dirty", axum::routing::post(mark_dirty_route))
         .route("/invalidate", axum::routing::post(invalidate_route))
         .route("/dedup-reset", axum::routing::post(dedup_reset_route))
-        .route("/cache-stats", axum::routing::get(cache_stats_route))
+        .route(
+            "/cache-stats",
+            axum::routing::get(cache_stats_route).layer(axum::Extension(recovery)),
+        )
         .with_state(server.clone());
     app = app.merge(cache_routes);
     if let Some(fr) = federate_router {
@@ -596,6 +603,7 @@ async fn reload_config_route(
 /// `GET /cache-stats` — наблюдаемость кэша serve (для смоука и /health-обвязки):
 /// enabled + entries/hits/misses/invalidations.
 async fn cache_stats_route(
+    axum::Extension(recovery): axum::Extension<Arc<crate::session_recovery::Recovery>>,
     axum::extract::State(server): axum::extract::State<crate::mcp::CodeIndexServer>,
 ) -> axum::Json<serde_json::Value> {
     let (entries, hits, misses, invalidations) = server.cache.stats();
@@ -609,6 +617,7 @@ async fn cache_stats_route(
         "dirty_files": server.cache.dirty_count(),
         "dedup_enabled": server.dedup.enabled(),
         "dedup_sessions": dedup_sessions,
+        "session_recovery": recovery.stats(),
         "dedup_elided_rows": dedup_elided,
     }))
 }
@@ -1110,8 +1119,8 @@ async fn cmd_serve(
         let allowed_hosts = resolve_allowed_hosts(&bind_host, &configured_hosts);
         serve_http(
             server,
-            &bind_host,
-            port,
+            (&bind_host, port),
+            daemon_cfg.mcp.sessions,
             allowed_hosts,
             Some(federate_router),
             Some(allowed.clone()),
@@ -1249,7 +1258,19 @@ async fn cmd_serve(
             // Моно-режим: serve.toml не читается, поэтому к адресу привязки
             // добавляется только `CODE_INDEX_ALLOWED_HOSTS`.
             let allowed_hosts = resolve_allowed_hosts(&bind_host, &env_allowed_hosts());
-            serve_http(server, &bind_host, port, allowed_hosts, None, None, None).await?;
+            serve_http(
+                server,
+                (&bind_host, port),
+                daemon_cfg
+                    .as_ref()
+                    .map(|cfg| cfg.mcp.sessions)
+                    .unwrap_or_default(),
+                allowed_hosts,
+                None,
+                None,
+                None,
+            )
+            .await?;
         }
         other => {
             return Err(anyhow::anyhow!(

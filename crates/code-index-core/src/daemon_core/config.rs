@@ -213,6 +213,9 @@ pub struct ToolsSection {
 /// `mcp__...`). Имена вне набора массовых инструментов игнорируются с warning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpSection {
+    /// Retention of HTTP MCP sessions in the serve process.
+    #[serde(default)]
+    pub sessions: SessionSettings,
     /// Белый список инструментов, которым разрешён массовый режим. Пусто или
     /// отсутствует → массовый режим выключен у всех (дефолт).
     #[serde(default)]
@@ -273,11 +276,32 @@ pub struct McpSection {
 impl Default for McpSection {
     fn default() -> Self {
         Self {
+            sessions: SessionSettings::default(),
             mass_mode_tools: Vec::new(),
             dedup_enabled: default_dedup_enabled(),
             default_repo: None,
             tool_timeout_sec: default_tool_timeout_sec(),
             batch_wait_ms: default_batch_wait_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionSettings {
+    pub idle_sec: u32,
+    pub retention_sec: u32,
+    pub max_saved: usize,
+    pub cleanup_sec: u32,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            idle_sec: 3600,
+            retention_sec: 7 * 24 * 3600,
+            max_saved: 1_000,
+            cleanup_sec: 900,
         }
     }
 }
