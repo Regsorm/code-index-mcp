@@ -989,6 +989,22 @@ All data tools return a unified JSON envelope:
 
 **Default repository (1.5.0).** The `repo` parameter may be omitted: the server fills in the alias from `default_repo` under `[mcp]` in `daemon.toml`, or the only repository when there is just one. With several repositories and no default, a call without `repo` is rejected with the list of available aliases; the same list is shown in the parameter description in `tools/list`.
 
+**HTTP session recovery (1.20.2).** For clients using `Mcp-Session-Id`, `serve` releases the worker after one idle hour. The next request carrying the same ID restores the worker from saved `initialize` parameters. Only the handshake is replayed. Previous tool calls are never reissued. Sessionless requests and stdio keep their existing behavior.
+
+Optional settings in `daemon.toml` take effect after a `serve` restart. The defaults are shown below.
+
+```toml
+[mcp.sessions]
+idle_sec = 3600
+retention_sec = 604800
+max_saved = 1000
+cleanup_sec = 900
+```
+
+All settings must be positive. The retention window starts at the last successful request and `retention_sec` must be at least `idle_sec`. Expiration is checked on restore and swept every `cleanup_sec` seconds. Parameters stay in process memory with a limit of 64 KiB per record and 32 MiB of serialized data in total. The least recently used records are evicted when the count or byte limit is reached. Oversized records are never saved. Losing a record does not interrupt an active worker.
+
+Explicit HTTP DELETE removes the record and delivery history for that session. After restart, expiration or eviction, an ID without a live worker or saved record returns HTTP 404. Send `initialize` without the ID, complete the handshake and retry. Delivery history survives restoration within separate limits (2,000 histories, 50,000 fingerprints per session and 2 million overall). Evicting a history allows rows to be sent again. The `session_recovery` field in `GET /cache-stats` reports saved records, bytes, loads, expirations, evictions and oversized records.
+
 **Session-level re-delivery filter (0.48.0).** Rows already delivered within the same session are not sent again: whatever is dropped is marked with `rows_elided_already_delivered` plus a hint, so a shortened or empty list never silently reads as "no data" — a result that was empty to begin with carries no marker, which keeps the two cases apart. The filter scope is "tool + repository", so identical rows from different bases never cancel each other out. Turn it off with `dedup_enabled = false` under `[mcp]` in `daemon.toml`; clear its memory with `POST /dedup-reset` — useful when the client has compacted its context, an event not observable from inside MCP.
 
 **Tool call time limit (1.7.0).** A tool call that does not finish within `tool_timeout_sec` seconds (`[mcp]` in `daemon.toml`, default 120) is aborted: the client gets an error suggesting a narrower query, and the database connection goes back to the pool. Otherwise a hung call would keep a read transaction open and the daemon could not checkpoint that database's WAL. Raise the limit on a slow machine with the database on a slow disk; `0` disables it.
