@@ -1255,9 +1255,12 @@ impl Storage {
     /// (rowid = file_id). Идемпотентно: если запись уже была — старый токен
     /// указателя снимается, чтобы не задвоить.
     pub fn insert_text_file(&self, record: &TextFileRecord) -> Result<()> {
-        let blob =
-            Self::compress_content(&record.content).context("insert_text_file: zstd encode")?;
-        self.insert_text_file_blob(record.file_id, &blob, &record.content)
+        self.insert_text_content(record.file_id, &record.content)
+    }
+
+    pub(crate) fn insert_text_content(&self, file_id: i64, content: &str) -> Result<()> {
+        let blob = Self::compress_content(content).context("insert_text_file: zstd encode")?;
+        self.insert_text_file_blob(file_id, &blob, content)
     }
 
     /// То же, что [`insert_text_file`], но принимает УЖЕ сжатый blob.

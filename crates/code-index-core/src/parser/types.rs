@@ -77,6 +77,12 @@ pub struct ParseResult {
     pub lines_total: usize,
 }
 
+impl From<&ParseResult> for ParseResult {
+    fn from(result: &ParseResult) -> Self {
+        result.clone()
+    }
+}
+
 /// Результат парсинга текстового файла
 #[derive(Debug, Clone)]
 pub struct TextParseResult {

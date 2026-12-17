@@ -40,7 +40,10 @@ impl BytesTextExt for BytesText<'_> {
     fn unescape(&self) -> Result<Cow<'_, str>, ()> {
         let decoded = self.xml10_content().map_err(|_| ())?;
         let unescaped = quick_xml::escape::unescape(&decoded).map_err(|_| ())?;
-        Ok(Cow::Owned(unescaped.into_owned()))
+        match unescaped {
+            Cow::Borrowed(_) => Ok(decoded),
+            Cow::Owned(text) => Ok(Cow::Owned(text)),
+        }
     }
 }
 
@@ -50,6 +53,22 @@ impl BytesTextExt for BytesText<'_> {
 /// `data_links` ребром `link_kind = "metadata_property"`: `from_object` —
 /// владелец свойства, `from_path` — это имя, `to_object` — цель ссылки.
 pub(crate) const PROPERTY_REF_MAIN_DCS: &str = "MainDataCompositionSchema";
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn unescape_borrows_plain_text_and_preserves_decoding() {
+        let plain = BytesText::from_escaped("Пример");
+        assert!(matches!(plain.unescape(), Ok(Cow::Borrowed("Пример"))));
+        let escaped = BytesText::from_escaped("A&amp;B");
+        assert_eq!(escaped.unescape().unwrap(), "A&B");
+        let normalized = BytesText::from_escaped("A\r\nB");
+        assert_eq!(normalized.unescape().unwrap(), "A\nB");
+        assert!(BytesText::from_escaped("&unknown;").unescape().is_err());
+    }
+}
 
 /// Значение свойства метаданных, чья форма — готовая ссылка на объект
 /// (`<MainDataCompositionSchema>Report.X.Template.ОсновнаяСхемаКомпоновкиДанных</MainDataCompositionSchema>`,

@@ -79,7 +79,8 @@ pub(crate) struct DedupDelivery<'a> {
     owner: &'a SessionDedup,
     sessions: Option<std::sync::RwLockWriteGuard<'a, History>>,
     session_id: Option<String>,
-    seen: HashSet<u64>,
+    // Новые отпечатки предыдущих частей этой доставки. История остаётся под lock.
+    staged: HashSet<u64>,
     pending: HashMap<String, PendingScope>,
 }
 
@@ -175,15 +176,11 @@ impl SessionDedup {
                 .is_none_or(|ids| ids.contains(sid))
                 .then_some(guard)
         });
-        let seen = session_id
-            .and_then(|sid| sessions.as_ref()?.rows.get(sid))
-            .cloned()
-            .unwrap_or_default();
         DedupDelivery {
             owner: self,
             sessions,
             session_id: session_id.map(str::to_string),
-            seen,
+            staged: HashSet::new(),
             pending: HashMap::new(),
         }
     }
@@ -339,11 +336,18 @@ impl DedupDelivery<'_> {
     fn dedup_and_record(&mut self, scope: &str, obj: &mut Value) -> (usize, HashSet<u64>) {
         let mut elided_fps = HashSet::new();
         let pending = self.pending.entry(scope.to_string()).or_default();
-        let seen = &mut self.seen;
-        let mut available = self.owner.max_rows_per_session.saturating_sub(seen.len());
+        let history = self
+            .session_id
+            .as_deref()
+            .and_then(|sid| self.sessions.as_ref()?.rows.get(sid));
+        let staged = &mut self.staged;
+        let mut available = self
+            .owner
+            .max_rows_per_session
+            .saturating_sub(history.map_or(0, HashSet::len) + staged.len());
         let elided = SessionDedup::rewrite_rows(obj, &mut |row| {
             let fp = fingerprint(scope, row);
-            if seen.contains(&fp) {
+            if history.is_some_and(|h| h.contains(&fp)) || staged.contains(&fp) {
                 elided_fps.insert(fp);
                 true
             } else {
@@ -355,7 +359,7 @@ impl DedupDelivery<'_> {
         });
         // All copies of a new row belong to the same delivery. Only subsequent
         // responses may elide them.
-        seen.extend(pending.fingerprints.iter().copied());
+        staged.extend(pending.fingerprints.iter().copied());
         (elided, elided_fps)
     }
 
@@ -534,6 +538,29 @@ mod tests {
             delivery.commit([SCOPE]);
             assert_eq!(d.stats(), (0, 0));
         }
+    }
+
+    #[test]
+    fn history_and_staged_rows_share_one_limit() {
+        let mut d = SessionDedup::new(true);
+        d.max_rows_per_session = 2;
+        let sid = Some("session");
+        d.process(sid, SCOPE, &mcp_payload(json!(["old"])));
+        let mixed = mcp_payload(json!(["old", "new", "new", "overflow"]));
+        let mut delivery = d.begin_delivery(sid);
+        assert!(delivery.staged.is_empty());
+        let (first, count) = delivery.process(SCOPE, &mixed);
+        assert_eq!(count, 1);
+        assert_eq!(
+            rows_of(&first),
+            vec![json!("new"), json!("new"), json!("overflow")]
+        );
+        let (second, count) = delivery.process(SCOPE, &mixed);
+        assert_eq!(count, 3);
+        assert_eq!(rows_of(&second), vec![json!("overflow")]);
+        drop(delivery);
+        assert_eq!(d.process(sid, SCOPE, &mixed).1, 1);
+        assert_eq!(d.process(sid, SCOPE, &mixed).1, 3);
     }
 
     #[test]

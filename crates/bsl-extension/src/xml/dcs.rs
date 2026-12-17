@@ -193,18 +193,18 @@ struct Node {
     children: Vec<Node>,
 }
 
-fn local_name(raw: &str) -> String {
+fn local_name(raw: &str) -> &str {
     match raw.rfind(':') {
-        Some(i) => raw[i + 1..].to_string(),
-        None => raw.to_string(),
+        Some(i) => &raw[i + 1..],
+        None => raw,
     }
 }
 
 fn node_from_start(e: &BytesStart<'_>) -> Node {
-    let name = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+    let name = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_owned();
     let mut xsi_type = None;
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
+        let key = String::from_utf8_lossy(attr.key.as_ref());
         if local_name(&key) == "type" {
             xsi_type = attr
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -253,7 +253,7 @@ fn build_tree(content: &str) -> Result<Node> {
             }
             Ok(Event::Text(t)) => {
                 if let Some(top) = stack.last_mut() {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     top.text.push_str(&txt);
                 }
             }

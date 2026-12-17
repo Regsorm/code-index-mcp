@@ -865,7 +865,7 @@ pub(crate) fn index_object_attributes(
     // Аккумулируем структуру каждого объекта по всем sub-config'ам. Структуры
     // уже разобраны единым чтением корневых XML (`harvest.rs`);
     // merge_from добавляет только новые поля расширений.
-    let mut acc: std::collections::HashMap<String, ObjectStructure> =
+    let mut acc: std::collections::HashMap<String, std::borrow::Cow<'_, ObjectStructure>> =
         std::collections::HashMap::new();
     for sub_root in sub_roots {
         for (folder, meta_type) in OBJECT_FOLDERS {
@@ -885,9 +885,9 @@ pub(crate) fn index_object_attributes(
                 };
                 let full_name = format!("{}.{}", meta_type, obj.stem);
                 match acc.get_mut(&full_name) {
-                    Some(existing) => existing.merge_from(structure),
+                    Some(existing) => existing.to_mut().merge_from(structure),
                     None => {
-                        acc.insert(full_name, structure.clone());
+                        acc.insert(full_name, std::borrow::Cow::Borrowed(structure));
                     }
                 }
             }

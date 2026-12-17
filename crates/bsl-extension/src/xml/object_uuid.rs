@@ -30,6 +30,13 @@ use std::path::Path;
 
 use super::{general_ref_text, BytesTextExt};
 
+fn local(raw: &[u8]) -> &[u8] {
+    match raw.iter().rposition(|c| *c == b':') {
+        Some(i) => &raw[i + 1..],
+        None => raw,
+    }
+}
+
 /// Извлечь UUID из XML объекта (Documents/X.xml, Catalogs/X.xml и т.п.).
 /// Возвращает значение атрибута `uuid` первого дочернего элемента
 /// `MetaDataObject`. None если структура нестандартная или uuid отсутствует.
@@ -82,13 +89,6 @@ pub fn extract_command_uuid_from_str(xml: &str, command_name: &str) -> Option<St
     // только после сборки.
     reader.config_mut().trim_text(false);
 
-    let local = |raw: &[u8]| -> Vec<u8> {
-        match raw.iter().rposition(|c| *c == b':') {
-            Some(i) => raw[i + 1..].to_vec(),
-            None => raw.to_vec(),
-        }
-    };
-
     let mut buf = Vec::new();
     let mut cur_uuid: Option<String> = None;
     // Имя команды — ПЕРВЫЙ <Name> внутри <Command>; вложенные элементы команды
@@ -98,7 +98,7 @@ pub fn extract_command_uuid_from_str(xml: &str, command_name: &str) -> Option<St
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = local(e.name().as_ref());
+                let name = local(e.name().into_inner());
                 if name == b"Command" {
                     cur_uuid = e
                         .attributes()
@@ -115,7 +115,7 @@ pub fn extract_command_uuid_from_str(xml: &str, command_name: &str) -> Option<St
                 }
             }
             Ok(Event::Text(t)) if expect_name => {
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) if expect_name => {
@@ -163,13 +163,6 @@ pub fn extract_all_command_uuids_from_str(xml: &str) -> std::collections::HashMa
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let local = |raw: &[u8]| -> Vec<u8> {
-        match raw.iter().rposition(|c| *c == b':') {
-            Some(i) => raw[i + 1..].to_vec(),
-            None => raw.to_vec(),
-        }
-    };
-
     let mut out: HashMap<String, String> = HashMap::new();
     let mut buf = Vec::new();
     let mut cur_uuid: Option<String> = None;
@@ -180,7 +173,7 @@ pub fn extract_all_command_uuids_from_str(xml: &str) -> std::collections::HashMa
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = local(e.name().as_ref());
+                let name = local(e.name().into_inner());
                 if name == b"Command" {
                     cur_uuid = e
                         .attributes()
@@ -197,7 +190,7 @@ pub fn extract_all_command_uuids_from_str(xml: &str) -> std::collections::HashMa
                 }
             }
             Ok(Event::Text(t)) if expect_name => {
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) if expect_name => {

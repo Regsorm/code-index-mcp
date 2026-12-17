@@ -28,10 +28,10 @@ use super::object_attributes::classify_type;
 use super::{general_ref_text, BytesTextExt};
 
 /// Имя тега без namespace-префикса (`xr:Item` → `Item`).
-fn local_name(name: &str) -> String {
+fn local_name(name: &str) -> &str {
     match name.find(':') {
-        Some(idx) => name[idx + 1..].to_string(),
-        None => name.to_string(),
+        Some(idx) => &name[idx + 1..],
+        None => name,
     }
 }
 
@@ -62,7 +62,8 @@ pub fn parse_subsystem_content_xml(content: &str) -> Result<Vec<String>> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "Content" {
                     in_content = true;
                 } else if in_content && local == "Item" {
@@ -71,7 +72,7 @@ pub fn parse_subsystem_content_xml(content: &str) -> Result<Vec<String>> {
             }
             Ok(Event::Text(t)) => {
                 if expect_item {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -135,7 +136,7 @@ pub fn parse_exchange_plan_content_xml(content: &str) -> Result<Vec<String>> {
             }
             Ok(Event::Text(t)) => {
                 if expect_meta {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -192,7 +193,7 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 if raw == "Type" {
                     in_type = true;
                 } else if in_type && raw.ends_with(":Type") {
@@ -201,7 +202,7 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
             }
             Ok(Event::Text(t)) => {
                 if expect_value {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -271,7 +272,7 @@ pub fn parse_functional_option_location_xml(content: &str) -> Result<Option<(Str
             }
             Ok(Event::Text(t)) => {
                 if expect_loc {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -380,11 +381,12 @@ fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 let top_level = depth == 2;
                 let object_child = in_object == Some(depth - 1);
                 let right_child = in_right == Some(depth - 1);
-                let field = match local.as_str() {
+                let field = match local {
                     "setForNewObjects" if top_level => T::ForNewObjects,
                     "setForAttributesByDefault" if top_level => T::ForAttributes,
                     "independentRightsOfChildObjects" if top_level => T::IndependentRights,
@@ -415,7 +417,7 @@ fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
                 }
             }
             Ok(Event::Text(t)) if tt != T::None && depth == text_depth => {
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) if tt != T::None && depth == text_depth => {
@@ -536,7 +538,8 @@ pub fn parse_functional_option_content_xml(content: &str) -> Result<Vec<String>>
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "Content" {
                     in_content = true;
                 } else if in_content && local == "Object" {
@@ -545,7 +548,7 @@ pub fn parse_functional_option_content_xml(content: &str) -> Result<Vec<String>>
             }
             Ok(Event::Text(t)) => {
                 if expect_obj {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }

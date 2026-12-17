@@ -17,7 +17,8 @@ pub fn file_hash(path: &Path) -> Result<(String, String, bool)> {
     let hash = content_hash(&bytes);
     let is_binary = looks_binary(&bytes);
     // Потерянные байты заменяем — лучше частичный текст, чем ошибка
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok((text, hash, is_binary))
 }
 
@@ -37,6 +38,25 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_hash_keeps_raw_digest_and_lossy_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        for bytes in [
+            &b""[..],
+            "\u{feff}Процедура".as_bytes(),
+            b"valid\x00tail",
+            b"broken\x80\xe2\x82",
+            b"\xff\xff\xff\x7f",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let (text, digest, binary) = file_hash(&path).unwrap();
+            assert_eq!(text, String::from_utf8_lossy(bytes));
+            assert_eq!(digest, content_hash(bytes));
+            assert_eq!(binary, looks_binary(bytes));
+        }
+    }
 
     #[test]
     fn test_content_hash_deterministic() {

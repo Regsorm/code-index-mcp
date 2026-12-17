@@ -152,7 +152,7 @@ pub enum ParsedFile {
         parse_result: ParseResult,
         mtime: i64,
         file_size: i64,
-        /// Для языков с двойной индексацией (html в v0.7.1) — raw-content
+        /// После сжатия для языков с двойной индексацией — raw-content
         /// для дополнительной записи в text_files (FTS+regex+read_file).
         /// Для остальных языков — None.
         text_for_fts: Option<String>,
@@ -192,12 +192,12 @@ pub enum ContentInput<'a> {
     None,
 }
 
-pub struct CodeWriteParams<'a> {
+pub struct CodeWriteParams<'a, P = &'a ParseResult> {
     pub rel_path: &'a str,
     pub content_hash: &'a str,
     pub language: &'a str,
     pub lines_total: usize,
-    pub parse_result: &'a ParseResult,
+    pub parse_result: P,
     pub skip_delete: bool,
     pub mtime: Option<i64>,
     pub file_size: Option<i64>,
@@ -973,7 +973,10 @@ impl<'a> Indexer<'a> {
     /// Одиночный путь: строки символов пишутся сразу (накопитель сбрасывается
     /// на выходе). Массовый путь использует [`Self::write_code_to_db_accum`] и
     /// копит строки разных файлов до порога — см. [`crate::storage::WriteAccum`].
-    pub fn write_code_to_db(&self, params: CodeWriteParams<'_>) -> Result<()> {
+    pub fn write_code_to_db(
+        &self,
+        params: CodeWriteParams<'_, impl Into<ParseResult>>,
+    ) -> Result<()> {
         let mut accum = crate::storage::WriteAccum::default();
         self.write_code_to_db_accum(params, &mut accum)?;
         accum.flush(self.storage)
@@ -984,7 +987,7 @@ impl<'a> Indexer<'a> {
     /// Содержимое и текстовые записи пишутся сразу, как и раньше.
     pub fn write_code_to_db_accum(
         &self,
-        params: CodeWriteParams<'_>,
+        params: CodeWriteParams<'_, impl Into<ParseResult>>,
         accum: &mut crate::storage::WriteAccum,
     ) -> Result<()> {
         let CodeWriteParams {
@@ -1029,103 +1032,95 @@ impl<'a> Indexer<'a> {
             }
         }
 
-        // Конвертируем и складываем функции в накопитель
-        let functions: Vec<FunctionRecord> = parse_result
-            .functions
-            .iter()
-            .map(|f| FunctionRecord {
-                id: None,
-                file_id,
-                // Путь заполняет MCP-слой при выдаче (issue #23).
-                path: None,
-                name: f.name.clone(),
-                qualified_name: f.qualified_name.clone(),
-                line_start: f.line_start,
-                line_end: f.line_end,
-                args: f.args.clone(),
-                return_type: f.return_type.clone(),
-                docstring: f.docstring.clone(),
-                body: f.body.clone(),
-                is_async: f.is_async,
-                node_hash: f.node_hash.clone(),
-                // Поля переопределения BSL-расширения (для других языков = None)
-                override_type: f.override_type.clone(),
-                override_target: f.override_target.clone(),
-            })
-            .collect();
-        for record in functions {
-            accum.push_function(self.storage, record)?;
+        // Передаём строки парсера прямо в накопитель. Ссылочные параметры
+        // оставлены для совместимости с вызывающим кодом, сохраняющим разбор.
+        let parse_result = parse_result.into();
+        for f in parse_result.functions {
+            accum.push_function(
+                self.storage,
+                FunctionRecord {
+                    id: None,
+                    file_id,
+                    // Путь заполняет MCP-слой при выдаче (issue #23).
+                    path: None,
+                    name: f.name,
+                    qualified_name: f.qualified_name,
+                    line_start: f.line_start,
+                    line_end: f.line_end,
+                    args: f.args,
+                    return_type: f.return_type,
+                    docstring: f.docstring,
+                    body: f.body,
+                    is_async: f.is_async,
+                    node_hash: f.node_hash,
+                    // Поля переопределения BSL-расширения (для других языков = None)
+                    override_type: f.override_type,
+                    override_target: f.override_target,
+                },
+            )?;
         }
 
         // Конвертируем и сохраняем классы
-        let classes: Vec<ClassRecord> = parse_result
-            .classes
-            .iter()
-            .map(|c| ClassRecord {
-                id: None,
-                file_id,
-                path: None,
-                name: c.name.clone(),
-                line_start: c.line_start,
-                line_end: c.line_end,
-                bases: c.bases.clone(),
-                docstring: c.docstring.clone(),
-                body: c.body.clone(),
-                node_hash: c.node_hash.clone(),
-            })
-            .collect();
-        for record in classes {
-            accum.push_class(self.storage, record)?;
+        for c in parse_result.classes {
+            accum.push_class(
+                self.storage,
+                ClassRecord {
+                    id: None,
+                    file_id,
+                    path: None,
+                    name: c.name,
+                    line_start: c.line_start,
+                    line_end: c.line_end,
+                    bases: c.bases,
+                    docstring: c.docstring,
+                    body: c.body,
+                    node_hash: c.node_hash,
+                },
+            )?;
         }
 
         // Конвертируем и сохраняем импорты
-        let imports: Vec<ImportRecord> = parse_result
-            .imports
-            .iter()
-            .map(|i| ImportRecord {
-                id: None,
-                file_id,
-                module: i.module.clone(),
-                name: i.name.clone(),
-                alias: i.alias.clone(),
-                line: i.line,
-                kind: i.kind.clone(),
-            })
-            .collect();
-        for record in imports {
-            accum.push_import(self.storage, record)?;
+        for i in parse_result.imports {
+            accum.push_import(
+                self.storage,
+                ImportRecord {
+                    id: None,
+                    file_id,
+                    module: i.module,
+                    name: i.name,
+                    alias: i.alias,
+                    line: i.line,
+                    kind: i.kind,
+                },
+            )?;
         }
 
         // Конвертируем и сохраняем вызовы функций
-        let calls: Vec<CallRecord> = parse_result
-            .calls
-            .iter()
-            .map(|c| CallRecord {
-                id: None,
-                file_id,
-                caller: c.caller.clone(),
-                callee: c.callee.clone(),
-                line: c.line,
-            })
-            .collect();
-        for record in calls {
-            accum.push_call(self.storage, record)?;
+        for c in parse_result.calls {
+            accum.push_call(
+                self.storage,
+                CallRecord {
+                    id: None,
+                    file_id,
+                    caller: c.caller,
+                    callee: c.callee,
+                    line: c.line,
+                },
+            )?;
         }
 
         // Конвертируем и сохраняем переменные
-        let variables: Vec<VariableRecord> = parse_result
-            .variables
-            .iter()
-            .map(|v| VariableRecord {
-                id: None,
-                file_id,
-                name: v.name.clone(),
-                value: v.value.clone(),
-                line: v.line,
-            })
-            .collect();
-        for record in variables {
-            accum.push_variable(self.storage, record)?;
+        for v in parse_result.variables {
+            accum.push_variable(
+                self.storage,
+                VariableRecord {
+                    id: None,
+                    file_id,
+                    name: v.name,
+                    value: v.value,
+                    line: v.line,
+                },
+            )?;
         }
 
         // Двойная индексация: для html (и других языков из is_dual_indexed_language)
@@ -1139,13 +1134,7 @@ impl<'a> Indexer<'a> {
                 ContentInput::Blob(b) => {
                     self.storage.insert_text_file_blob(file_id, b, fts_text)?
                 }
-                _ => self
-                    .storage
-                    .insert_text_file(&crate::storage::models::TextFileRecord {
-                        id: None,
-                        file_id,
-                        content: fts_text.to_string(),
-                    })?,
+                _ => self.storage.insert_text_content(file_id, fts_text)?,
             }
         }
 
@@ -1195,12 +1184,7 @@ impl<'a> Indexer<'a> {
             self.storage.delete_text_file_by_file(file_id)?;
         }
 
-        let text_record = TextFileRecord {
-            id: None,
-            file_id,
-            content: content.to_string(),
-        };
-        self.storage.insert_text_file(&text_record)?;
+        self.storage.insert_text_content(file_id, content)?;
 
         Ok(())
     }
@@ -1609,11 +1593,7 @@ fn parse_candidates(
                                 parse_result: pr,
                                 mtime,
                                 file_size,
-                                text_for_fts: if file_types::is_dual_indexed_language(&language) {
-                                    Some(content.clone())
-                                } else {
-                                    None
-                                },
+                                text_for_fts: None,
                                 language,
                                 rel_path,
                                 raw_content: content,
@@ -1660,7 +1640,7 @@ fn parse_candidates(
                         }
                     }
                     // Fallback: текстовая индексация
-                    let text_result = TextParser::parse(&content);
+                    let text_result = TextParser::parse_owned(content);
                     ParsedFile::Text {
                         rel_path,
                         content_hash: hash,
@@ -1745,6 +1725,8 @@ fn parse_candidates(
             match pf {
                 ParsedFile::Code {
                     raw_content,
+                    language,
+                    text_for_fts,
                     content_blob,
                     ..
                 } => {
@@ -1756,8 +1738,11 @@ fn parse_candidates(
                             None => Storage::compress_content(raw_content).ok(),
                         }
                     };
-                    raw_content.clear();
-                    raw_content.shrink_to_fit();
+                    // После сборщика и сжатия тот же буфер нужен только для FTS.
+                    let original = std::mem::take(raw_content);
+                    if file_types::is_dual_indexed_language(language) {
+                        *text_for_fts = Some(original);
+                    }
                 }
                 // Текст сжимается здесь же: поток-писатель и так занят
                 // FTS-токенизацией, а zstd раскладывается на все ядра.
@@ -1908,14 +1893,15 @@ fn write_parsed_chunk(
     // держит порцию, не гадая по общей строке этапа.
     let mut code_ns: u128 = 0;
     let mut text_ns: u128 = 0;
-    for parsed in &parse_results {
+    let chunk_len = parse_results.len();
+    for parsed in parse_results {
         let total_processed = outcome.files_indexed + outcome.errors.len();
         if total_processed > 0 && progress.due() {
             tracing::info!(
                 "{}записано в базу {} из {} изменившихся файлов",
                 tag,
                 outcome.files_indexed - indexed_before,
-                parse_results.len()
+                chunk_len
             );
         }
 
@@ -1937,16 +1923,16 @@ fn write_parsed_chunk(
                 let write_outcome = with_file_savepoint(indexer.storage, || {
                     indexer.write_code_to_db_accum(
                         CodeWriteParams {
-                            rel_path,
-                            content_hash,
-                            language,
-                            lines_total: *lines_total,
+                            rel_path: &rel_path,
+                            content_hash: &content_hash,
+                            language: &language,
+                            lines_total,
                             parse_result,
-                            skip_delete: policy.skip_delete_for(rel_path),
-                            mtime: Some(*mtime),
-                            file_size: Some(*file_size),
+                            skip_delete: policy.skip_delete_for(&rel_path),
+                            mtime: Some(mtime),
+                            file_size: Some(file_size),
                             text_for_fts: text_for_fts.as_deref(),
-                            content: match content_blob {
+                            content: match content_blob.as_deref() {
                                 Some(b) => ContentInput::Blob(b),
                                 None => ContentInput::Oversize,
                             },
@@ -1963,11 +1949,11 @@ fn write_parsed_chunk(
                 match write_outcome {
                     Ok(_) => {
                         outcome.files_indexed += 1;
-                        outcome.note_changed(rel_path);
+                        outcome.note_changed(&rel_path);
                         batch_count += 1;
                     }
                     Err(e) => {
-                        outcome.errors.push((rel_path.clone(), e.to_string()));
+                        outcome.errors.push((rel_path, e.to_string()));
                     }
                 }
             }
@@ -1981,43 +1967,44 @@ fn write_parsed_chunk(
                 content_blob,
             } => {
                 let t = std::time::Instant::now();
-                let write_outcome = with_file_savepoint(indexer.storage, || match content_blob {
-                    Some(blob) => indexer.write_text_to_db_blob(
-                        TextWriteParams {
-                            rel_path,
-                            content_hash,
-                            lines_total: *lines_total,
-                            content,
-                            skip_delete: policy.skip_delete_for(rel_path),
-                            mtime: Some(*mtime),
-                            file_size: Some(*file_size),
-                        },
-                        blob,
-                    ),
-                    None => indexer.write_text_to_db(TextWriteParams {
-                        rel_path,
-                        content_hash,
-                        lines_total: *lines_total,
-                        content,
-                        skip_delete: policy.skip_delete_for(rel_path),
-                        mtime: Some(*mtime),
-                        file_size: Some(*file_size),
-                    }),
-                });
+                let write_outcome =
+                    with_file_savepoint(indexer.storage, || match content_blob.as_deref() {
+                        Some(blob) => indexer.write_text_to_db_blob(
+                            TextWriteParams {
+                                rel_path: &rel_path,
+                                content_hash: &content_hash,
+                                lines_total,
+                                content: &content,
+                                skip_delete: policy.skip_delete_for(&rel_path),
+                                mtime: Some(mtime),
+                                file_size: Some(file_size),
+                            },
+                            blob,
+                        ),
+                        None => indexer.write_text_to_db(TextWriteParams {
+                            rel_path: &rel_path,
+                            content_hash: &content_hash,
+                            lines_total,
+                            content: &content,
+                            skip_delete: policy.skip_delete_for(&rel_path),
+                            mtime: Some(mtime),
+                            file_size: Some(file_size),
+                        }),
+                    });
                 text_ns += t.elapsed().as_nanos();
                 match write_outcome {
                     Ok(_) => {
                         outcome.files_indexed += 1;
-                        outcome.note_changed(rel_path);
+                        outcome.note_changed(&rel_path);
                         batch_count += 1;
                     }
                     Err(e) => {
-                        outcome.errors.push((rel_path.clone(), e.to_string()));
+                        outcome.errors.push((rel_path, e.to_string()));
                     }
                 }
             }
             ParsedFile::Error { rel_path, error } => {
-                outcome.errors.push((rel_path.clone(), error.clone()));
+                outcome.errors.push((rel_path, error));
             }
         }
 
@@ -2781,6 +2768,17 @@ class App:
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.total_files, 20, "в БД должно быть 20 файлов");
         assert_eq!(stats.total_functions, 20, "по одной функции на файл");
+        for i in 0..20 {
+            let name = format!("batch_func_{i}");
+            let body: String = storage
+                .conn()
+                .query_row("SELECT body FROM functions WHERE name=?1", [&name], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(body.contains(&format!("return x * {i}")));
+            assert!(body.contains(&format!("Функция батча {i}")));
+        }
 
         // FTS должен находить функции
         let found = storage.search_functions("batch_func_0", 10, None).unwrap();

@@ -77,7 +77,7 @@ pub fn parse_source_types(content: &str, container: &str) -> Result<SourceTypes>
     loop {
         match reader.read_event()? {
             Event::Start(e) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(raw.as_bytes());
                 if local == container && stack.last().is_some_and(|s| s == "Properties") {
                     active = Some(stack.len());
@@ -103,7 +103,7 @@ pub fn parse_source_types(content: &str, container: &str) -> Result<SourceTypes>
                 acc.clear();
             }
             Event::Empty(e) if active.is_some() => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 out.warnings.push(format!("empty source element: {raw}"));
             }
             Event::Text(t) if active.is_some() => acc.push_str(
@@ -268,7 +268,7 @@ pub(crate) fn parse_raw_event_subscription_xml(content: &str) -> Result<Option<E
                 }
                 let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
                 if matches!(parent, "Name" | "Event" | "Handler") {
-                    let txt = text.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = text.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -339,10 +339,10 @@ pub fn parse_event_subscription_file(path: &Path) -> Result<Option<EventSubscrip
 }
 
 fn local_name(name: &[u8]) -> String {
-    let s = String::from_utf8_lossy(name).into_owned();
+    let s = String::from_utf8_lossy(name);
     match s.find(':') {
         Some(idx) => s[idx + 1..].to_string(),
-        None => s,
+        None => s.into_owned(),
     }
 }
 

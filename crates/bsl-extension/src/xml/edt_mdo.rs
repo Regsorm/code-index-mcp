@@ -164,8 +164,8 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 depth += 1;
                 if local == "standardAttributes" {
                     in_std = true;
@@ -176,7 +176,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     buf.clear();
                     continue;
                 }
-                match local.as_str() {
+                match local {
                     "tabularSections" => {
                         in_tabular = true;
                         expecting_tab_name = true;
@@ -277,7 +277,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     | "registerRecordsDeletion"
                     | "registerRecordsWritingOnPost" => {
                         if field.is_none() {
-                            cur_posting_prop = Some(cap_first(&local));
+                            cur_posting_prop = Some(cap_first(local));
                             tt = T::PostingProp;
                         }
                     }
@@ -293,7 +293,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     | "codeLength"
                     | "descriptionLength" => {
                         if field.is_none() {
-                            cur_header_prop = Some(cap_first(&local));
+                            cur_header_prop = Some(cap_first(local));
                             tt = T::HeaderProp;
                         }
                     }
@@ -301,7 +301,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     // внутри реквизитов адресации есть свои теги адресации.
                     "addressing" | "mainAddressingAttribute" | "currentPerformer" => {
                         if field.is_none() && depth == 2 {
-                            cur_header_prop = Some(cap_first(&local));
+                            cur_header_prop = Some(cap_first(local));
                             tt = T::HeaderProp;
                         }
                     }
@@ -311,7 +311,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     "methodName" | "use" | "restartCountOnFailure" | "restartIntervalOnFailure"
                         if field.is_none() && depth == 2 =>
                     {
-                        cur_header_prop = Some(cap_first(&local));
+                        cur_header_prop = Some(cap_first(local));
                         tt = T::HeaderProp;
                     }
                     _ => {}
@@ -322,7 +322,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     buf.clear();
                     continue;
                 }
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) => {
@@ -411,8 +411,8 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     }
                     tt = T::None;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 depth = depth.saturating_sub(1);
                 if local == "standardAttributes" {
                     in_std = false;
@@ -423,7 +423,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     buf.clear();
                     continue;
                 }
-                match local.as_str() {
+                match local {
                     "attributes" | "dimensions" | "resources" | "enumValues" | "commands" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
@@ -532,8 +532,8 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "standardAttributes" {
                     in_std = true;
                     buf.clear();
@@ -543,7 +543,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     buf.clear();
                     continue;
                 }
-                match local.as_str() {
+                match local {
                     "tabularSections" => {
                         in_tabular = true;
                         expecting_tab_name = true;
@@ -607,7 +607,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     buf.clear();
                     continue;
                 }
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) => {
@@ -680,8 +680,8 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     }
                     tt = T::None;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "standardAttributes" {
                     in_std = false;
                     buf.clear();
@@ -691,7 +691,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     buf.clear();
                     continue;
                 }
-                match local.as_str() {
+                match local {
                     "attributes" | "dimensions" | "resources" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
@@ -769,15 +769,15 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 // Корневой тег mdclass:<Тип> на depth 1 — это meta_type.
                 if depth == 1 {
-                    meta_type = Some(local.clone());
+                    meta_type = Some(local.to_owned());
                 } else if depth == 2 {
                     // Состав объекта начался — шапка позади, дальше не нужно.
                     if matches!(
-                        local.as_str(),
+                        local,
                         "attributes"
                             | "tabularSections"
                             | "dimensions"
@@ -799,7 +799,7 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
             }
             Ok(Event::Text(t)) => {
                 if want_name || want_syn_value {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -821,7 +821,7 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
                     }
                     want_syn_value = false;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 if local_name(&raw) == "synonym" {
                     in_obj_synonym = false;
                 }
@@ -880,8 +880,8 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if depth == 2 && local == "templates" {
                     in_templates = true;
                     out.push(MdoTemplate {
@@ -889,7 +889,7 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
                         ..Default::default()
                     });
                 } else if in_templates && depth == 3 {
-                    match local.as_str() {
+                    match local {
                         "name" => tt = 1,
                         "synonym" => in_synonym = true,
                         "templateType" => tt = 3,
@@ -901,7 +901,7 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
             }
             Ok(Event::Text(t)) => {
                 if tt != 0 {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -925,8 +925,8 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
                     }
                     tt = 0;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if depth == 2 && local == "templates" {
                     in_templates = false;
                 }
@@ -935,7 +935,7 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
                 }
                 // Пустой элемент (`<name></name>`) не должен оставить ждущий
                 // текст флаг: иначе значение подхватит первый же чужой текст.
-                if matches!(local.as_str(), "name" | "value" | "templateType") {
+                if matches!(local, "name" | "value" | "templateType") {
                     tt = 0;
                 }
                 depth -= 1;
@@ -1008,9 +1008,10 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 depth += 1;
-                match local.as_str() {
+                match local {
                     "items" => items_stack.push((depth, None)),
                     "handlers" => {
                         in_handlers = true;
@@ -1045,7 +1046,7 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
             }
             Ok(Event::Text(t)) => {
                 if tt != 0 {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -1072,7 +1073,8 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                     }
                     tt = 0;
                 }
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "handlers" {
                     if let (Some(ev), Some(nm)) = (cur_event.take(), cur_name.take()) {
                         let element = items_stack
@@ -1156,9 +1158,10 @@ pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> 
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if depth == 2 {
-                    match local.as_str() {
+                    match local {
                         "name" if name.is_none() => tt = 1,
                         "event" => tt = 2,
                         "handler" => tt = 3,
@@ -1172,7 +1175,7 @@ pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> 
             }
             Ok(Event::Text(t)) => {
                 if tt != 0 {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -1196,7 +1199,8 @@ pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> 
                     }
                     tt = 0;
                 }
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "source" {
                     in_source = false;
                 }
@@ -1338,9 +1342,9 @@ pub fn parse_mdo_config_refs(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
-                match (meta_type, depth, local.as_str()) {
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
+                match (meta_type, depth, local) {
                     ("Subsystem", 2, "content") => want = Want::SubsystemContent,
                     ("ExchangePlan", 2, "content") => in_content = true,
                     ("ExchangePlan", 3, "mdObject") if in_content => want = Want::ExchangeContent,
@@ -1353,7 +1357,7 @@ pub fn parse_mdo_config_refs(
             }
             Ok(Event::Text(t)) => {
                 if want != Want::None {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -1407,7 +1411,7 @@ pub fn parse_mdo_config_refs(
                     }
                     want = Want::None;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 match local_name(&raw) {
                     "content" => in_content = false,
                     "type" => in_type = false,
@@ -1494,8 +1498,8 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = local_name(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if depth == 2 && local == container {
                     current = e
                         .attributes()
@@ -1508,7 +1512,7 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
             }
             Ok(Event::Text(t)) => {
                 if want_name {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -1529,7 +1533,7 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
                     }
                     want_name = false;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 if depth == 2 && local_name(&raw) == container {
                     current = None;
                 }

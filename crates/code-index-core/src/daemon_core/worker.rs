@@ -2849,7 +2849,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                     content_hash: &hash,
                                     language: &language,
                                     lines_total: pr.lines_total,
-                                    parse_result: &pr,
+                                    parse_result: pr,
                                     skip_delete: false,
                                     mtime,
                                     file_size,
@@ -2897,7 +2897,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                         content_hash: &hash,
                                         language: "xml_1c",
                                         lines_total: pr.lines_total,
-                                        parse_result: &pr,
+                                        parse_result: pr,
                                         skip_delete: false,
                                         mtime,
                                         file_size,
@@ -2915,7 +2915,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                         false
                     };
                     if !indexed_as_code {
-                        let tr = TextParser::parse(&content);
+                        let tr = TextParser::parse_owned(content);
                         let indexer = Indexer::new(storage);
                         if let Err(e) = indexer.write_text_to_db(TextWriteParams {
                             rel_path: &rel_path,

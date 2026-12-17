@@ -84,8 +84,8 @@ pub fn general_ref_text(r: &BytesRef<'_>) -> String {
     if let Ok(Some(ch)) = r.resolve_char_ref() {
         return ch.to_string();
     }
-    let name = r.decode().map(|c| c.into_owned()).unwrap_or_default();
-    match name.as_str() {
+    let name = r.decode().unwrap_or_default();
+    match name.as_ref() {
         "amp" => "&".to_string(),
         "lt" => "<".to_string(),
         "gt" => ">".to_string(),
@@ -132,11 +132,19 @@ fn is_1c_xml(source: &str) -> bool {
     probe.contains("<MetaDataObject")
 }
 
+// Для проверки Properties/Name важны только эти два имени и глубина.
+#[derive(Debug, PartialEq, Eq)]
+enum Tag {
+    Properties,
+    Name,
+    Other,
+}
+
 /// Контекст парсинга — отслеживает текущее положение в дереве XML
 #[derive(Debug, Default)]
 struct ParseContext {
     /// Стек тегов (имена без namespace-префикса)
-    tag_stack: Vec<String>,
+    tag_stack: Vec<Tag>,
     /// Тип объекта метаданных ("Catalog", "Document", и т.д.)
     object_type: Option<String>,
     /// Имя объекта метаданных (из <Name> внутри корневых <Properties>)
@@ -178,11 +186,7 @@ struct ParseContext {
 impl ParseContext {
     /// Проверить: находимся ли в цепочке тегов Properties > Name
     fn in_properties_name(&self) -> bool {
-        if self.tag_stack.len() < 2 {
-            return false;
-        }
-        let len = self.tag_stack.len();
-        self.tag_stack[len - 1] == "Name" && self.tag_stack[len - 2] == "Properties"
+        self.tag_stack.ends_with(&[Tag::Properties, Tag::Name])
     }
 }
 
@@ -298,11 +302,15 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
         match ev {
             Ok(Event::Start(ref e)) => {
                 // Получаем имя тега без namespace
-                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                let tag = strip_ns(&raw).to_string();
-                ctx.tag_stack.push(tag.clone());
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let tag = strip_ns(&raw);
+                ctx.tag_stack.push(match tag {
+                    "Name" => Tag::Name,
+                    "Properties" => Tag::Properties,
+                    _ => Tag::Other,
+                });
 
-                match tag.as_str() {
+                match tag {
                     t if METADATA_TYPES.contains(&t) => {
                         // Встретили тип объекта метаданных
                         if ctx.object_type.is_none() {
@@ -346,15 +354,15 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
             }
 
             Ok(Event::End(ref e)) => {
-                let text = acc.trim().to_string();
+                let text = acc.trim();
                 if !text.is_empty() {
-                    apply_element_text(&text, acc_line, &mut ctx, &mut classes, &mut variables);
+                    apply_element_text(text, acc_line, &mut ctx, &mut classes, &mut variables);
                 }
                 acc.clear();
-                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                let tag = strip_ns(&raw).to_string();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let tag = strip_ns(&raw);
 
-                match tag.as_str() {
+                match tag {
                     "Properties" => {
                         if ctx.properties_depth > 0 {
                             ctx.properties_depth -= 1;
@@ -420,16 +428,11 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
                 if acc.is_empty() {
                     acc_line = current_line;
                 }
-                let text = e
-                    .xml10_content()
-                    .ok()
-                    .and_then(|decoded| {
-                        quick_xml::escape::unescape(&decoded)
-                            .ok()
-                            .map(|text| text.into_owned())
-                    })
-                    .unwrap_or_default();
-                acc.push_str(&text);
+                if let Ok(decoded) = e.xml10_content() {
+                    if let Ok(text) = quick_xml::escape::unescape(&decoded) {
+                        acc.push_str(&text);
+                    }
+                }
             }
 
             Ok(Event::GeneralRef(ref r)) => {

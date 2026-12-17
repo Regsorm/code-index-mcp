@@ -156,7 +156,7 @@ pub fn parse_configuration_xml(content: &str) -> Result<Vec<ObjectRef>> {
                 }
                 let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
                 if KNOWN_META_TYPES.contains(&parent) {
-                    let txt = text.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = text.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -198,10 +198,10 @@ pub fn parse_configuration_file(path: &Path) -> Result<Vec<ObjectRef>> {
 
 /// Извлечь имя тега без namespace-префикса (`v8:item` → `item`).
 fn local_name(name: &[u8]) -> String {
-    let s = String::from_utf8_lossy(name).into_owned();
+    let s = String::from_utf8_lossy(name);
     match s.find(':') {
         Some(idx) => s[idx + 1..].to_string(),
-        None => s,
+        None => s.into_owned(),
     }
 }
 

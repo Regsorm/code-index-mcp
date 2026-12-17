@@ -631,7 +631,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
     struct Frame<'a> {
         node: tree_sitter::Node<'a>,
         depth: u8,
-        proc: Option<String>,
+        proc: Option<&'a str>,
         loops: u32,
         tries: u32,
     }
@@ -656,7 +656,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
 
     while let Some(frame) = stack.pop() {
         let (mut depth, mut loops, mut tries) = (frame.depth, frame.loops, frame.tries);
-        let mut proc = frame.proc.clone();
+        let mut proc = frame.proc;
         let node = frame.node;
         let start = node.start_position().row + 1;
         let end = node.end_position().row + 1;
@@ -665,7 +665,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
             "procedure_definition" | "function_definition" => {
                 proc = node
                     .child_by_field_name("name")
-                    .map(|n| node_text(n, source_bytes).to_string());
+                    .map(|n| node_text(n, source_bytes));
             }
             "for_statement" | "for_each_statement" | "while_statement" => {
                 out.blocks.push(BslBlock {
@@ -712,7 +712,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
                         continue;
                     }
                     out.variables.push(BslVariable {
-                        caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                        caller: proc.unwrap_or("<module>").to_string(),
                         name,
                         line: child.start_position().row + 1,
                     });
@@ -727,7 +727,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
                     let name = node_text(name_node, source_bytes).to_string();
                     if !name.is_empty() {
                         out.variables.push(BslVariable {
-                            caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                            caller: proc.unwrap_or("<module>").to_string(),
                             name,
                             line: name_node.start_position().row + 1,
                         });
@@ -737,7 +737,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
             "method_call" => {
                 if let Some(callee) = callee_of(node, source_bytes) {
                     out.calls.push(BslCallSite {
-                        caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                        caller: proc.unwrap_or("<module>").to_string(),
                         callee,
                         line: start,
                         in_loop: loops > 0,
@@ -755,7 +755,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
             stack.push(Frame {
                 node: child,
                 depth,
-                proc: proc.clone(),
+                proc,
                 loops,
                 tries,
             });
@@ -881,6 +881,20 @@ mod tests {
                 ("Тест", "Б", 3),
             ]
         );
+    }
+
+    #[test]
+    fn structure_keeps_callers_separate_across_siblings() {
+        let parsed = parse_structure(
+            "Procedure First()\n If True Then\n Work();\n EndIf;\nEndProcedure\n\
+             Procedure Second()\n Work();\nEndProcedure\n",
+        );
+        let owners: Vec<_> = parsed
+            .calls
+            .iter()
+            .map(|call| call.caller.as_str())
+            .collect();
+        assert_eq!(owners, ["First", "Second"]);
     }
 
     #[test]

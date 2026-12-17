@@ -165,9 +165,9 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
-                match local.as_str() {
+                match local {
                     "TabularSection" => {
                         // Имя ТЧ придёт в её Properties/Name.
                         expecting_tabular_name = true;
@@ -248,7 +248,7 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     buf.clear();
                     continue;
                 }
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) => {
@@ -328,9 +328,9 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     }
                     text_target = TextTarget::None;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
-                match local.as_str() {
+                match local {
                     "Attribute" | "Dimension" | "Resource" => {
                         if let Some(f) = field.take() {
                             emit_field_edges(&f, tabular.as_deref(), &mut out);
@@ -466,10 +466,10 @@ pub fn classify_type(s: &str) -> Option<(String, bool)> {
 }
 
 /// Имя тега без namespace-префикса (`v8:Type` → `Type`).
-fn local_name(name: &str) -> String {
+fn local_name(name: &str) -> &str {
     match name.find(':') {
-        Some(idx) => name[idx + 1..].to_string(),
-        None => name.to_string(),
+        Some(idx) => &name[idx + 1..],
+        None => name,
     }
 }
 
@@ -824,7 +824,8 @@ pub fn parse_predefined_xml(content: &str) -> Vec<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "Item" {
                     in_item = true;
                     want_name = true;
@@ -834,7 +835,7 @@ pub fn parse_predefined_xml(content: &str) -> Vec<String> {
             }
             Ok(Event::Text(t)) => {
                 if take_text {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -852,7 +853,8 @@ pub fn parse_predefined_xml(content: &str) -> Vec<String> {
                     }
                     take_text = false;
                 }
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "Item" {
                     in_item = false;
                 }
@@ -885,13 +887,14 @@ pub fn parse_template_type(content: &str) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "TemplateType" {
                     want_value = true;
                 }
             }
             Ok(Event::Text(t)) if want_value => {
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) if want_value => {
@@ -963,10 +966,11 @@ fn parse_header_at(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 depth += 1;
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 // Корневой дочерний тег MetaDataObject (depth 2) — это meta_type.
                 if meta_type.is_none() && depth == 2 && local != "MetaDataObject" {
-                    meta_type = Some(local.clone());
+                    meta_type = Some(local.to_owned());
                 }
                 // Состав объекта начался — свойства (Name/Synonym) уже позади.
                 if local == "ChildObjects" {
@@ -984,7 +988,7 @@ fn parse_header_at(
             }
             Ok(Event::Text(t)) => {
                 if want_name || want_lang || want_content {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -1019,7 +1023,8 @@ fn parse_header_at(
                     want_content = false;
                 }
                 depth -= 1;
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "Synonym" && in_synonym {
                     in_synonym = false;
                     synonym_done = true;
@@ -1063,7 +1068,8 @@ pub fn parse_object_belonging(content: &str) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
+                let raw = String::from_utf8_lossy(e.name().into_inner());
+                let local = local_name(&raw);
                 if local == "ChildObjects" {
                     break;
                 }
@@ -1072,7 +1078,7 @@ pub fn parse_object_belonging(content: &str) -> Option<String> {
                 want = local == "ObjectBelonging";
             }
             Ok(Event::Text(t)) if want => {
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) if want => {
@@ -1288,10 +1294,10 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
                 depth += 1;
-                match local.as_str() {
+                match local {
                     "TabularSection" => {
                         expecting_tabular_name = true;
                     }
@@ -1300,7 +1306,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
                         labels.clear();
                         field = Some(FieldBuild {
-                            kind: local,
+                            kind: local.to_owned(),
                             name: None,
                             types: Vec::new(),
                             synonym: None,
@@ -1325,7 +1331,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     | "RegisterRecordsDeletion"
                     | "RegisterRecordsWritingOnPost" => {
                         if field.is_none() {
-                            cur_posting_prop = Some(local.clone());
+                            cur_posting_prop = Some(local.to_owned());
                             text_target = TextTarget::PostingProp;
                         }
                     }
@@ -1367,7 +1373,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     | "DescriptionLength"
                     | "Numerator" => {
                         if field.is_none() && !in_std_attrs {
-                            cur_header_prop = Some(local.clone());
+                            cur_header_prop = Some(local.to_owned());
                             text_target = TextTarget::HeaderProp;
                         }
                     }
@@ -1377,7 +1383,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     // <AddressingAttribute> лежат свои теги адресации.
                     "Addressing" | "MainAddressingAttribute" | "CurrentPerformer" => {
                         if field.is_none() && !in_std_attrs && depth == 4 {
-                            cur_header_prop = Some(local.clone());
+                            cur_header_prop = Some(local.to_owned());
                             text_target = TextTarget::HeaderProp;
                         }
                     }
@@ -1389,7 +1395,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     | "RestartCountOnFailure"
                     | "RestartIntervalOnFailure" => {
                         if field.is_none() && !in_std_attrs && depth == 4 {
-                            cur_header_prop = Some(local.clone());
+                            cur_header_prop = Some(local.to_owned());
                             text_target = TextTarget::HeaderProp;
                         }
                     }
@@ -1430,7 +1436,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     buf.clear();
                     continue;
                 }
-                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                let txt = t.unescape().unwrap_or_default();
                 acc.push_str(&txt);
             }
             Ok(Event::GeneralRef(r)) => {
@@ -1535,10 +1541,10 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     }
                     text_target = TextTarget::None;
                 }
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
                 depth = depth.saturating_sub(1);
-                match local.as_str() {
+                match local {
                     "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {

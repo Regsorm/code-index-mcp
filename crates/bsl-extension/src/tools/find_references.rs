@@ -427,18 +427,20 @@ fn query_code_usages_section(
     )?;
     // Сырая позиция каждой отданной строки нужна, чтобы сдвинуть курсор на
     // последнюю из них (а не на число показанных строк).
-    let mut rows_with_pos: Vec<(Value, i64)> = Vec::new();
+    let mut items = Vec::new();
+    let mut positions = Vec::new();
     for row in rows {
-        rows_with_pos.push(row?);
+        let (value, raw_pos) = row?;
+        items.push(value);
+        positions.push(raw_pos);
     }
-    let items: Vec<Value> = rows_with_pos.iter().map(|(v, _)| v.clone()).collect();
 
     let mut page = code_index_core::mcp::cap::page_by_bytes(items, 0, budget);
     let shown = page.shown;
     let last_raw = if shown == 0 {
         None
     } else {
-        Some(rows_with_pos[shown - 1].1.max(0) as usize)
+        Some(positions[shown - 1].max(0) as usize)
     };
     page.offset = offset;
     page.total = total.max(0) as usize;

@@ -325,7 +325,7 @@ pub(crate) fn parse_events(content: &str, translate: bool) -> Result<Vec<FormHan
             Ok(Event::Text(text)) => {
                 let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
                 if parent == "Event" || parent == "Action" {
-                    let txt = text.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    let txt = text.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
@@ -366,10 +366,10 @@ pub fn parse_form_file(path: &Path) -> Result<Vec<FormHandler>> {
 }
 
 fn local_name(name: &[u8]) -> String {
-    let s = String::from_utf8_lossy(name).into_owned();
+    let s = String::from_utf8_lossy(name);
     match s.find(':') {
         Some(idx) => s[idx + 1..].to_string(),
-        None => s,
+        None => s.into_owned(),
     }
 }
 
