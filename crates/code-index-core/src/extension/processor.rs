@@ -199,6 +199,8 @@ pub trait LanguageProcessor: Send + Sync {
     /// Записей должно быть немного: процедура адресуется ИМЕНЕМ, и если имя
     /// принадлежит многим процедурам сразу, реализация обязана вернуть не
     /// длинный список, а одну запись о том, что имя неоднозначно.
+    fn add_event_xml(&self, _storage: &Storage, _bindings: &mut [serde_json::Value]) {}
+
     fn declarative_callers(
         &self,
         _storage: &Storage,

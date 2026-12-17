@@ -240,6 +240,21 @@ impl LanguageProcessor for BslLanguageProcessor {
     /// графе вызовов кода у таких привязок нет и быть не может. Без этого
     /// `get_callers` по обработчику подписки отвечал «0 рёбер», и это читалось
     /// как «процедура нигде не используется».
+    fn add_event_xml(&self, storage: &Storage, bindings: &mut [serde_json::Value]) {
+        let paths: std::collections::BTreeSet<_> = bindings
+            .iter()
+            .filter(|h| h["kind"] == "form_binding" && h["binding"] == "event")
+            .filter_map(|h| h["path"].as_str().map(String::from))
+            .collect();
+        if !paths.is_empty() {
+            crate::tools::add_form_events(
+                storage,
+                bindings,
+                &paths.into_iter().collect::<Vec<_>>(),
+            );
+        }
+    }
+
     fn declarative_callers(
         &self,
         storage: &Storage,

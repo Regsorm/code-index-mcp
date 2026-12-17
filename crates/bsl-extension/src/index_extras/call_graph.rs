@@ -900,132 +900,47 @@ pub(crate) fn resolve_direct_callee_keys(
     scope: EdgeScope,
     edges: &str,
 ) -> Result<()> {
-    // Карта уникальных экспортных имён → путь единственного носителя. Берётся
-    // из справочника: он и есть перечень экспортных процедур, читать заново
-    // все процедуры конфигурации с текстовым условием больше не нужно.
-    let t = std::time::Instant::now();
-    // Карта строится только для полного пересбора: на миллионе рёбер она
-    // окупается, а пачке нужны десятки имён при справочнике в 261 тыс.
-    // процедур — построение карты по всему справочнику стоило бы секунды
-    // (замер на пачке одного модуля: 0,93 с на холодной базе; прямой запрос
-    // шага (б) — 0,001 с).
-    if scope == EdgeScope::All {
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS tmp_pcg_uexp;
-             CREATE TEMP TABLE tmp_pcg_uexp AS
-               SELECT name AS nm, MIN(path) AS path FROM exported_procs
-               GROUP BY name HAVING COUNT(*) = 1;
-             CREATE INDEX tmp_pcg_uexp_idx ON tmp_pcg_uexp(nm);",
-        )?;
-    }
-    tracing::debug!(
-        "резолв: карта уникальных экспортов — {} мс",
-        t.elapsed().as_millis()
-    );
-
-    // (а) локальный вызов: callee объявлен в файле вызывателя.
-    //
-    // Способ проверки зависит от размера работы, и это подтверждено замером на
-    // типовой торговой конфигурации. При полном пересборе рёбер больше миллиона,
-    // и дешевле один раз сложить карту «файл + процедура» во временную таблицу
-    // (её построение окупается): 4,7 с против 20,5 с у проверки напрямую. При
-    // пакете изменений рёбер единицы, и всё наоборот: строить карту по 261 тыс.
-    // процедур ради трёх файлов — те самые секунды на ровном месте.
-    let t = std::time::Instant::now();
-    let local_exists = if scope == EdgeScope::All {
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS tmp_pcg_funcs;
-             CREATE TEMP TABLE tmp_pcg_funcs AS
-               SELECT fl.path AS path, fn.name AS nm
-               FROM functions fn JOIN files fl ON fl.id = fn.file_id
-               WHERE fn.name IS NOT NULL AND fn.name != '';
-             CREATE INDEX tmp_pcg_funcs_idx ON tmp_pcg_funcs(path, nm);",
-        )?;
-        format!(
-            "SELECT 1 FROM tmp_pcg_funcs t \
-             WHERE t.path = substr({edges}.caller_proc_key, 1, \
-                                   instr({edges}.caller_proc_key, '::') - 1) \
-               AND t.nm = {edges}.callee_proc_name"
-        )
-    } else {
-        format!(
-            "SELECT 1 FROM functions fn JOIN files fl ON fl.id = fn.file_id \
-             WHERE fl.path = substr({edges}.caller_proc_key, 1, \
-                                    instr({edges}.caller_proc_key, '::') - 1) \
-               AND fn.name = {edges}.callee_proc_name"
-        )
-    };
-    tracing::debug!(
-        "резолв: карта локальных процедур — {} мс",
-        t.elapsed().as_millis()
-    );
-    let t = std::time::Instant::now();
-    conn.execute(
-        &format!(
-            "UPDATE {edges} \
-             SET callee_proc_key = substr(caller_proc_key, 1, instr(caller_proc_key, '::') - 1) \
-                                   || '::' || callee_proc_name \
-             WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND EXISTS ({}){}",
-            local_exists,
-            scope.clause()
-        ),
-        params![REPO_DEFAULT],
+    // Keep the definition spelling in keys, the source spelling in edges.
+    // The full scan indexes temporary projections. Incremental batches only
+    // fetch the exported names actually mentioned by their changed callers.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS tmp_pcg_exports; DROP TABLE IF EXISTS tmp_pcg_funcs;",
     )?;
-    tracing::debug!("резолв: локальные адреса — {} мс", t.elapsed().as_millis());
-
-    // (б) уникальный экспорт: имя callee экспортно ровно в одном месте.
-    // Полный пересбор идёт по карте tmp_pcg_uexp; пачка спрашивает справочник
-    // напрямую по индексу idx_ep_name (repo, name) — ответ тот же, без карты.
-    // Условие `ep.repo = ?1` равнозначно прежней карте без фильтра по repo:
-    // справочник всегда пишется с REPO_DEFAULT (см. `index_extras/exported.rs`).
-    let t = std::time::Instant::now();
     if scope == EdgeScope::All {
-        conn.execute(
-            &format!(
-                "UPDATE {edges} \
-                 SET callee_proc_key = ( \
-                     SELECT u.path || '::' || u.nm FROM tmp_pcg_uexp u \
-                     WHERE u.nm = {edges}.callee_proc_name) \
-                 WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-                   AND callee_proc_name IN (SELECT nm FROM tmp_pcg_uexp){}",
-                scope.clause()
-            ),
-            params![REPO_DEFAULT],
-        )?;
+        conn.execute_batch("CREATE TEMP TABLE tmp_pcg_exports AS SELECT name, path, owner, kind FROM exported_procs;
+            CREATE TEMP TABLE tmp_pcg_funcs AS SELECT f.path, p.name FROM functions p JOIN files f ON f.id=p.file_id WHERE p.name IS NOT NULL;")?;
     } else {
-        conn.execute(
-            &format!(
-                "UPDATE {edges} \
-                 SET callee_proc_key = ( \
-                     SELECT MIN(ep.path) || '::' || ep.name FROM exported_procs ep \
-                     WHERE ep.repo = ?1 AND ep.name = {edges}.callee_proc_name \
-                     GROUP BY ep.name HAVING COUNT(*) = 1) \
-                 WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-                   AND (SELECT COUNT(*) FROM exported_procs ep \
-                        WHERE ep.repo = ?1 AND ep.name = {edges}.callee_proc_name) = 1{}",
-                scope.clause()
-            ),
-            params![REPO_DEFAULT],
-        )?;
+        conn.execute_batch("CREATE TEMP TABLE tmp_pcg_exports(name TEXT,path TEXT,owner TEXT,kind TEXT);
+            CREATE TEMP TABLE tmp_pcg_funcs AS SELECT f.path,p.name FROM tmp_pcg_scope s JOIN files f ON f.path=s.path JOIN functions p ON p.file_id=f.id WHERE p.name IS NOT NULL;")?;
+        let mut names=conn.prepare(&format!("SELECT DISTINCT callee_proc_name FROM {edges} WHERE repo=? AND call_type='direct' AND callee_proc_key IS NULL {}",scope.clause()))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut insert=conn.prepare("INSERT INTO tmp_pcg_exports SELECT name,path,owner,kind FROM exported_procs WHERE repo=? AND name=?")?;
+        for entry in names.query_map([REPO_DEFAULT], |r| r.get::<_, String>(0))? {
+            let name = entry?;
+            let method = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+            if seen.insert(method.clone()) {
+                for spelling in code_index_core::storage::bsl_spellings(conn, "export", &method)? {
+                    insert.execute(params![REPO_DEFAULT, spelling])?;
+                }
+            }
+        }
     }
-    tracing::debug!(
-        "резолв: уникальные экспорты — {} мс",
-        t.elapsed().as_millis()
-    );
-
+    conn.execute_batch("CREATE INDEX tmp_pcg_funcs_idx ON tmp_pcg_funcs(path,lower(name));
+        CREATE TEMP TABLE tmp_pcg_uexp AS SELECT lower(name) AS nm,min(path||'::'||name) AS target FROM tmp_pcg_exports GROUP BY lower(name) HAVING COUNT(*)=1;
+        CREATE INDEX tmp_pcg_uexp_idx ON tmp_pcg_uexp(nm);")?;
+    conn.execute(&format!("UPDATE {edges} SET callee_proc_key=coalesce(
+        (SELECT min(t.path||'::'||t.name) FROM tmp_pcg_funcs t
+          WHERE t.path=substr({edges}.caller_proc_key,1,instr({edges}.caller_proc_key,'::')-1)
+            AND lower(t.name)=lower({edges}.callee_proc_name)),
+        (SELECT target FROM tmp_pcg_uexp WHERE nm=lower({edges}.callee_proc_name)))
+        WHERE repo=? AND call_type='direct' AND callee_proc_key IS NULL AND instr(callee_proc_name,'.')=0 {}",scope.clause()),[REPO_DEFAULT])?;
     // (в) квалифицированный вызов общего модуля: callee хранится склеенным
     // `Модуль.Метод`; по квалификатору точно находим файл общего модуля и его
     // экспортный метод. Заменяет эвристику уникального экспорта для имён,
     // экспортных в ≥2 модулях. Только вызовы с ОДНОЙ точкой (общий модуль);
     // цепочки `Справочники.X.Метод` (менеджеры) — следующий шаг, остаются NULL.
     let t = std::time::Instant::now();
-    // Карта методов общих модулей (tmp_pcg_cmeth) строится только полному
-    // пересбору; пачка берёт те же данные прямо из справочника — см.
-    // resolve_callee_keys_by_qualifier.
-    if scope == EdgeScope::All {
-        build_common_module_methods(conn)?;
-    }
+    build_common_module_methods(conn)?;
     resolve_callee_keys_by_qualifier(conn, scope, edges)?;
     tracing::debug!(
         "резолв: квалифицированные общие модули — {} мс",
@@ -1033,7 +948,7 @@ pub(crate) fn resolve_direct_callee_keys(
     );
 
     conn.execute_batch(
-        "DROP TABLE IF EXISTS tmp_pcg_funcs; \
+        "DROP TABLE IF EXISTS tmp_pcg_exports; DROP TABLE IF EXISTS tmp_pcg_funcs; \
          DROP TABLE IF EXISTS tmp_pcg_uexp; \
          DROP TABLE IF EXISTS tmp_pcg_cmeth;",
     )?;
@@ -1050,9 +965,9 @@ pub(crate) fn build_common_module_methods(conn: &rusqlite::Connection) -> Result
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_cmeth;\n\
          CREATE TEMP TABLE tmp_pcg_cmeth AS\n\
-            SELECT lower(owner) AS mname, name AS method, path AS path\n\
-           FROM exported_procs WHERE kind = 'common' AND owner IS NOT NULL;\n\
-         CREATE INDEX tmp_pcg_cmeth_idx ON tmp_pcg_cmeth(mname, method);",
+            SELECT lower(owner) AS mname, name AS method, lower(name) AS folded, path AS path\n\
+           FROM tmp_pcg_exports WHERE kind = 'common' AND owner IS NOT NULL;\n\
+         CREATE INDEX tmp_pcg_cmeth_idx ON tmp_pcg_cmeth(mname, folded);",
     )?;
     Ok(())
 }
@@ -1069,49 +984,14 @@ pub(crate) fn resolve_callee_keys_by_qualifier(
     scope: EdgeScope,
     edges: &str,
 ) -> Result<()> {
-    // Замер: предварительная карта «имя → адрес» (JOIN + DISTINCT) выигрыша не
-    // дала — построение карты стоит столько же, сколько коррелированный
-    // подзапрос, — поэтому оставлен прямой UPDATE с EXISTS.
-    //
-    // Полный пересбор читает источник из tmp_pcg_cmeth (её строит
-    // build_common_module_methods). Пачке карта не нужна: справочник
-    // exported_procs отвечает тем же индексом idx_ep_owner (repo, kind, owner,
-    // name) напрямую — иначе карта по всему справочнику строилась бы ради
-    // десятков имён пачки (замер на пачке одного модуля: 0,93 с на холодной
-    // базе против 0,001 с с прямым запросом).
-    let mut sql = if scope == EdgeScope::All {
-        format!(
-            "UPDATE {edges} \
-             SET callee_proc_key = ( \
-                 SELECT MIN(cm.path || '::' || cm.method) FROM tmp_pcg_cmeth cm \
-                  WHERE cm.mname = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
-                   AND cm.method = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1)) \
-             WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND instr(callee_proc_name,'.') > 0 \
-               AND instr(substr(callee_proc_name, instr(callee_proc_name,'.')+1), '.') = 0 \
-               AND EXISTS ( \
-                 SELECT 1 FROM tmp_pcg_cmeth cm \
-                  WHERE cm.mname = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
-                   AND cm.method = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1))"
-        )
-    } else {
-        format!(
-            "UPDATE {edges} \
-             SET callee_proc_key = ( \
-                 SELECT MIN(ep.path || '::' || ep.name) FROM exported_procs ep \
-                 WHERE ep.repo = ?1 AND ep.kind = 'common' \
-                    AND lower(ep.owner) = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
-                   AND ep.name = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1)) \
-             WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND instr(callee_proc_name,'.') > 0 \
-               AND instr(substr(callee_proc_name, instr(callee_proc_name,'.')+1), '.') = 0 \
-               AND EXISTS ( \
-                 SELECT 1 FROM exported_procs ep \
-                 WHERE ep.repo = ?1 AND ep.kind = 'common' \
-                    AND lower(ep.owner) = lower(substr({edges}.callee_proc_name, 1, instr({edges}.callee_proc_name,'.')-1)) \
-                   AND ep.name = substr({edges}.callee_proc_name, instr({edges}.callee_proc_name,'.')+1))"
-        )
-    };
+    let mut sql=format!("UPDATE {edges} SET callee_proc_key=(
+        SELECT min(cm.path||'::'||cm.method) FROM tmp_pcg_cmeth cm
+        WHERE cm.mname=lower(substr({edges}.callee_proc_name,1,instr({edges}.callee_proc_name,'.')-1))
+          AND cm.folded=lower(substr({edges}.callee_proc_name,instr({edges}.callee_proc_name,'.')+1))
+        HAVING count(*)=1)
+        WHERE repo=?1 AND call_type='direct' AND callee_proc_key IS NULL
+          AND instr(callee_proc_name,'.')>0
+          AND instr(substr(callee_proc_name,instr(callee_proc_name,'.')+1),'.')=0");
     sql.push_str(scope.clause());
     conn.execute(&sql, params![REPO_DEFAULT])?;
     Ok(())

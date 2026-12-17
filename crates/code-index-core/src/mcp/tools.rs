@@ -1437,6 +1437,53 @@ pub fn get_class_with(
     }
 }
 
+fn bsl_definition(
+    storage: &crate::storage::Storage,
+    short: &str,
+    module: Option<&str>,
+) -> anyhow::Result<Option<(String, usize)>> {
+    let conn = storage.conn();
+    let mut query=conn.prepare_cached("SELECT f.path,p.line_start FROM functions p JOIN files f ON f.id=p.file_id WHERE p.name=?1 AND f.language='bsl'")?;
+    let owner = module
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("/{}/", m.to_lowercase()));
+    let mut found = None;
+    for spelling in crate::storage::bsl_spellings(conn, "function", short)? {
+        let mut rows = query.query([spelling])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if owner
+                .as_ref()
+                .is_some_and(|o| !path.to_lowercase().contains(o))
+            {
+                continue;
+            }
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some((path, usize::try_from(row.get::<_, i64>(1)?)?));
+        }
+    }
+    Ok(found)
+}
+
+fn has_bsl_definition(definitions: &[serde_json::Value]) -> bool {
+    definitions.iter().any(|d| {
+        d["path"]
+            .as_str()
+            .and_then(|path| path.rsplit_once('.'))
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bsl"))
+    })
+}
+
+#[test]
+fn bsl_caller_hint_needs_a_visible_bsl_path() {
+    let python = serde_json::json!({"path":"src/main.py"});
+    let bsl = serde_json::json!({"path":"Module.BSL"});
+    assert!(!has_bsl_definition(std::slice::from_ref(&python)));
+    assert!(has_bsl_definition(&[python, bsl]));
+}
+
 /// Сколько определений показывать у неоднозначного имени (`ambiguous_name`).
 const AMBIGUOUS_DEFS_SHOWN: usize = 10;
 
@@ -1452,6 +1499,7 @@ const AMBIGUOUS_DEFS_SHOWN: usize = 10;
 fn ambiguous_name_note(
     storage: &crate::storage::Storage,
     function_name: &str,
+    bsl_callers: bool,
 ) -> Option<serde_json::Value> {
     // Квалифицированное имя (`Модуль.Метод` у 1С) неоднозначным быть не может:
     // именно оно и лежит в `calls.callee`, отбор идёт по полному совпадению.
@@ -1482,8 +1530,13 @@ fn ambiguous_name_note(
         "name": function_name,
         "definitions_total": defs.len(),
         "definitions": shown,
-        "note": "Имя носят несколько функций: вызовы разных определений идут одним списком. \
-                 Сузьте отбор — path_glob= (glob по файлу вызова) или language=.",
+        "note": if bsl_callers && has_bsl_definition(&shown) {
+            "Для прямых вызовов конкретного метода BSL передайте в callee_path_glob путь нужного определения из definitions[].path. \
+             В ответ войдут только вызовы с подтверждённым адресом. path_glob ограничивает файлы вызывающих."
+        } else {
+            "Имя носят несколько функций: вызовы разных определений идут одним списком. \
+             Сузьте отбор — path_glob= (glob по файлу вызова) или language=."
+        },
     }))
 }
 
@@ -1581,6 +1634,11 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
             })
             .collect();
             let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
+            if params.include_event_xml == Some(true) {
+                if let Some(p) = &entry.processor {
+                    p.add_event_xml(&storage, &mut declarative);
+                }
+            }
             let total = r.len() + declarative.len();
             let truncated = total > cap;
             r.truncate(cap);
@@ -1640,11 +1698,19 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
             // Имя делят несколько функций — списки их вызовов слиты (issue #22).
             if let Some(note) = target
                 .is_none()
-                .then(|| ambiguous_name_note(&storage, &function_name))
+                .then(|| {
+                    ambiguous_name_note(
+                        &storage,
+                        &function_name,
+                        entry.processor.as_ref().is_some_and(|p| p.name() == "bsl")
+                            && language.as_deref().is_none_or(|lang| lang == "bsl"),
+                    )
+                })
                 .flatten()
             {
                 extra.insert("ambiguous_name".into(), note);
             }
+            annotate_missing(&mut extra, entry, &deps);
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
         }
@@ -1695,22 +1761,24 @@ pub async fn get_callees(
                     Some((m, s)) => (Some(m), s.to_string()),
                     None => (None, cr.callee.clone()),
                 };
-                let candidates = storage.get_function_by_name(&short).unwrap_or_default();
-                let with_paths: Vec<(String, usize)> = candidates
-                    .iter()
-                    .map(|f| (lookup_path(&storage, f.file_id), f.line_start))
-                    .collect();
-                let narrowed: Vec<&(String, usize)> = match module {
-                    Some(m) if !m.is_empty() => with_paths
-                        .iter()
-                        .filter(|(p, _)| p.contains(&format!("/{}/", m)))
-                        .collect(),
-                    _ => with_paths.iter().collect(),
-                };
-                let found = if narrowed.len() == 1 {
-                    Some(narrowed[0].clone())
+                let bsl = language.as_deref().is_none_or(|lang| lang == "bsl")
+                    && lookup_path(&storage, cr.file_id)
+                        .to_ascii_lowercase()
+                        .ends_with(".bsl");
+                // An exact spelling in a different module must not mask a
+                // mixed-case definition in the requested module.
+                let found = if bsl {
+                    bsl_definition(&storage, &short, module).unwrap_or_default()
                 } else {
-                    None
+                    let mut matching = storage
+                        .get_function_by_name(&short)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|f| (lookup_path(&storage, f.file_id), f.line_start))
+                        .filter(|(p, _)| {
+                            module.is_none_or(|m| m.is_empty() || p.contains(&format!("/{m}/")))
+                        });
+                    matching.next().filter(|_| matching.next().is_none())
                 };
                 defs.insert(cr.callee.clone(), found);
             }
@@ -1800,7 +1868,7 @@ pub async fn get_callees(
                 );
             }
             // Имя делят несколько функций — списки их вызовов слиты (issue #22).
-            if let Some(note) = ambiguous_name_note(&storage, &function_name) {
+            if let Some(note) = ambiguous_name_note(&storage, &function_name, false) {
                 extra.insert("ambiguous_name".into(), note);
             }
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
@@ -2459,8 +2527,11 @@ fn find_symbol_with(
                 &mut payload,
                 &storage,
                 crate::storage::search_support::IndexedCategory::Code,
-                annotation_paths,
+                annotation_paths.clone(),
             );
+            if let Some(obj) = payload.as_object_mut() {
+                annotate_missing(obj, entry, &annotation_paths);
+            }
             let extra = if variable_search_cancelled {
                 Some(serde_json::json!({
                     "truncated": true,
@@ -4025,7 +4096,35 @@ impl DerivedAnnotations {
     }
 }
 
-/// Проверить шапки путей одной категории и собрать пометки (#35).
+/// Only mark confirmed absences among paths returned by the local index.
+fn annotate_missing(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    entry: &RepoEntry,
+    paths: &[String],
+) {
+    let Some(root) = entry.root_path.as_deref() else {
+        return;
+    };
+    if !root.is_dir() {
+        return;
+    }
+    for path in paths.iter().take(100) {
+        let rel = std::path::Path::new(path);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        if matches!(root.join(rel).try_exists(), Ok(false)) {
+            let notes = obj
+                .entry("file_annotations")
+                .or_insert_with(|| serde_json::json!({}));
+            notes[path.as_str()]["missing_on_disk"] = serde_json::json!(true);
+        }
+    }
+}
+
 fn collect_derived_annotations(
     storage: &crate::storage::Storage,
     category: crate::storage::search_support::IndexedCategory,

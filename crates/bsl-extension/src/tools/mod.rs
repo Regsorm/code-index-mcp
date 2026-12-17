@@ -52,6 +52,81 @@ pub use structure::{GetLineContextTool, GetNodeStructureTool, QueryCallSitesTool
 
 use serde_json::{json, Value};
 
+/// Read the original spelling only from the indexed descriptor. A translated
+/// event is not reversible, and two extensions may use different spellings.
+pub(crate) fn add_form_events(
+    storage: &code_index_core::storage::Storage,
+    handlers: &mut [Value],
+    paths: &[String],
+) {
+    use crate::xml::forms::{form_event_to_russian, parse_events};
+    let sources: Vec<_> = paths
+        .iter()
+        .filter(|p| p.ends_with("/Form.xml"))
+        .filter_map(|path| {
+            let events = parse_events(&indexed_xml(storage, path)?, false).ok()?;
+            Some((path, events))
+        })
+        .collect();
+    for h in handlers {
+        if h["kind"] == "command" || h["binding"] == "command" {
+            continue;
+        }
+        let mut names = sources
+            .iter()
+            .filter(|(p, _)| {
+                h["source_path"]
+                    .as_str()
+                    .or(h["path"].as_str())
+                    .is_none_or(|v| v == p.as_str())
+            })
+            .flat_map(|(_, items)| items)
+            .filter(|item| {
+                item.kind == "event"
+                    && h["element"].as_str() == item.element.as_deref()
+                    && h["handler"].as_str().or(h["callee"].as_str()) == Some(item.handler.as_str())
+                    && h["event"] == form_event_to_russian(&item.event)
+            })
+            .map(|item| item.event.as_str());
+        if let Some(first) = names.next() {
+            if names.all(|n| n == first) {
+                h["event_xml"] = json!(first);
+            }
+        }
+    }
+}
+
+#[test]
+fn original_form_event_is_scoped_to_handler_and_element() {
+    use code_index_core::storage::{models::FileRecord, Storage};
+    let storage = Storage::open_in_memory().unwrap();
+    let path = "Catalogs/Goods/Forms/Item/Ext/Form.xml";
+    let xml = r#"<Form><ChildItems><InputField name="Kind"><Events><Event name="OnChange">Changed</Event></Events></InputField></ChildItems></Form>"#;
+    let id = storage
+        .upsert_file(&FileRecord {
+            id: None,
+            path: path.into(),
+            content_hash: "test".into(),
+            language: "xml_1c".into(),
+            lines_total: 1,
+            indexed_at: "2026-01-01 00:00:00".into(),
+            mtime: None,
+            file_size: Some(xml.len() as i64),
+        })
+        .unwrap();
+    storage.upsert_file_content(id, xml, 4096).unwrap();
+
+    let mut rows = vec![
+        json!({"event":"ПриИзменении","handler":"Changed","element":"Kind"}),
+        json!({"event":"ПриИзменении","handler":"Changed","element":"Other"}),
+        json!({"kind":"command","event":"ПриИзменении","handler":"Changed","element":"Kind"}),
+    ];
+    add_form_events(&storage, &mut rows, &[path.into()]);
+    assert_eq!(rows[0]["event_xml"], "OnChange");
+    assert!(rows[1].get("event_xml").is_none());
+    assert!(rows[2].get("event_xml").is_none());
+}
+
 fn indexed_xml(storage: &code_index_core::storage::Storage, path: &str) -> Option<String> {
     let id = storage.get_file_id_by_path(path).ok()??;
     match storage.read_text_content(id).ok()? {

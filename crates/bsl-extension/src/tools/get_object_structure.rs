@@ -29,7 +29,7 @@ impl IndexTool for GetObjectStructureTool {
     fn description(&self) -> &str {
         "Возвращает полную структуру объекта конфигурации 1С по полному имени \
          ('Catalog.Контрагенты', 'Document.РеализацияТоваровУслуг'): реквизиты с типами, \
-         табличные части, измерения/ресурсы регистров; 'enum_values' для перечислений \
+         табличные части с подписями из XML Конфигуратора, измерения/ресурсы регистров; 'enum_values' для перечислений \
          (+'enum_synonyms' — UI-подписи значений); 'predefined' для объектов с \
          предопределёнными элементами; 'owners' — владельцы подчинённого справочника; \
          'value_types' — тип значения характеристик ПВХ (доступные аналитики) / константы; \
@@ -155,7 +155,11 @@ impl IndexTool for GetObjectStructureTool {
                             root.as_deref(),
                             &mut value,
                         );
-                        if include_xml {
+                        let has_tables = value
+                            .pointer("/attributes/tabular_sections")
+                            .and_then(Value::as_array)
+                            .is_some_and(|tables| !tables.is_empty());
+                        if include_xml || has_tables {
                             let xml = value
                                 .pointer("/descriptor_freshness/path")
                                 .and_then(Value::as_str)
@@ -167,13 +171,23 @@ impl IndexTool for GetObjectStructureTool {
                                     anyhow::anyhow!("no unique indexed Designer XML descriptor")
                                 })
                                 .and_then(|text| {
-                                    crate::xml::object_attributes::add_xml_details(
-                                        text,
-                                        &mut value,
-                                        sections.as_deref(),
-                                    )
+                                    if has_tables {
+                                        crate::xml::object_attributes::add_table_labels(
+                                            text,
+                                            &mut value,
+                                            include_xml,
+                                        )?;
+                                    }
+                                    if include_xml {
+                                        crate::xml::object_attributes::add_xml_details(
+                                            text,
+                                            &mut value,
+                                            sections.as_deref(),
+                                        )?;
+                                    }
+                                    Ok(())
                                 });
-                            if let Err(error) = result {
+                            if let (true, Err(error)) = (include_xml, result) {
                                 value["xml_warning"] = json!(error.to_string());
                             }
                         }
@@ -698,6 +712,39 @@ mod tests {
         let mut value = resolve_metadata(conn, repo, name, sections, names_only);
         page_section(&mut value, repo, sections, offset, budget, false);
         value
+    }
+
+    #[test]
+    fn table_labels_are_separate_from_fields_and_use_the_object_language_order() {
+        use crate::xml::object_attributes::{add_table_labels, parse_object_structure_xml};
+        let xml = r#"<MetaDataObject xmlns:v8="urn:v8"><Catalog><Properties><Name>Goods</Name></Properties>
+          <ChildObjects><TabularSection><Properties><Name>Barcodes</Name>
+          <Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Barcodes &amp; tags</v8:content></v8:item>
+          <v8:item><v8:lang>ru</v8:lang><v8:content>Штрихкоды</v8:content></v8:item></Synonym></Properties>
+          <ChildObjects><Attribute><Properties><Name>Barcode</Name>
+          <Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Штрихкод</v8:content></v8:item></Synonym>
+          </Properties></Attribute></ChildObjects></TabularSection>
+          <TabularSection><Properties><Name>Rows</Name><Synonym><v8:item><v8:lang>en</v8:lang>
+          <v8:content>Rows</v8:content></v8:item></Synonym></Properties></TabularSection>
+          <TabularSection><Properties><Name>Empty</Name></Properties></TabularSection>
+          </ChildObjects></Catalog></MetaDataObject>"#;
+        for include in [false, true] {
+            let mut value = json!({"full_name":"Catalog.Goods","attributes":parse_object_structure_xml(xml).unwrap().to_json()});
+            let with_bom = format!("\u{feff}{xml}");
+            add_table_labels(if include { &with_bom } else { xml }, &mut value, include).unwrap();
+            let tables = &value["attributes"]["tabular_sections"];
+            assert_eq!(tables[0]["synonym"], "Штрихкоды");
+            assert_eq!(tables[0]["attributes"][0]["synonym"], "Штрихкод");
+            assert_eq!(tables[1]["synonym"], "Rows");
+            assert!(tables[2].get("synonym").is_none());
+            assert_eq!(tables[0].get("synonyms_xml").is_some(), include);
+            if include {
+                assert_eq!(
+                    tables[0]["synonyms_xml"],
+                    json!({"ru":"Штрихкоды","en":"Barcodes & tags"})
+                );
+            }
+        }
     }
 
     #[test]

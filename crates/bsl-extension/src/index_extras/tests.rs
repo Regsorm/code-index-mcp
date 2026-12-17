@@ -3378,6 +3378,28 @@ fn prunes_platform_balast_keeps_real_and_resolved() {
 }
 
 #[test]
+fn descriptor_delete_without_manifest_preserves_other_copy() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let roots = vec![repo.join("base"), repo.join("extensions/E")];
+    let xml = roots[0].join("Catalogs/Units.xml");
+    let other = roots[1].join("Catalogs/Units.xml");
+    for p in &roots {
+        write(&p.join("Configuration.xml"), "<Configuration/>");
+    }
+    write(&xml, "<Catalog/>");
+    write(&other, "<Catalog/>");
+    let mut st = fresh_storage(&tmp);
+    upsert_metadata_object(repo, st.conn(), &roots, &xml).unwrap();
+    std::fs::remove_file(&xml).unwrap();
+    run_incremental_extras(repo, &mut st, &[], &[xml]).unwrap();
+    assert!(lookup_object_meta(st.conn(), "Catalog.Units").is_some());
+    std::fs::remove_file(&other).unwrap();
+    run_incremental_extras(repo, &mut st, &[], &[other]).unwrap();
+    assert!(lookup_object_meta(st.conn(), "Catalog.Units").is_none());
+}
+
+#[test]
 fn resolves_callee_key_by_module_qualifier() {
     // Tier C (CORE B): склеенный вызов `Модуль.Метод` резолвится точно по
     // квалификатору общего модуля — даже если имя метода экспортно в ≥2
@@ -3402,6 +3424,8 @@ fn resolves_callee_key_by_module_qualifier() {
         conn,
         fc,
         &[
+            ("ОбработкаПроведения", "мОДУЛЬа.ОБЩИЙметод"),
+            ("ОбработкаПроведения", "оБрАбОтКаПроведения"),
             ("ОбработкаПроведения", "МодульА.ОбщийМетод"), // → mod_a (квалификатор разводит коллизию)
             ("ОбработкаПроведения", "МодульБ.ОбщийМетод"), // → mod_b
             ("ОбработкаПроведения", "МодульА.НетТакого"),  // метода нет в А → NULL
@@ -3423,6 +3447,14 @@ fn resolves_callee_key_by_module_qualifier() {
 
     // Коллизия имени разрешена квалификатором — точная привязка к нужному модулю.
     assert_eq!(
+        key("мОДУЛЬа.ОБЩИЙметод"),
+        Some(format!("{mod_a}::ОбщийМетод"))
+    );
+    assert_eq!(
+        key("оБрАбОтКаПроведения"),
+        Some(format!("{caller}::ОбработкаПроведения"))
+    );
+    assert_eq!(
         key("МодульА.ОбщийМетод"),
         Some(format!("{mod_a}::ОбщийМетод"))
     );
@@ -3430,6 +3462,17 @@ fn resolves_callee_key_by_module_qualifier() {
         key("МодульБ.ОбщийМетод"),
         Some(format!("{mod_b}::ОбщийМетод"))
     );
+    // An older graph could prune the mixed-case edge entirely.
+    conn.execute(
+        "DELETE FROM proc_call_graph WHERE callee_proc_name='мОДУЛЬа.ОБЩИЙметод'",
+        [],
+    )
+    .unwrap();
+    let aliases =
+        crate::qualified_callers::resolved_callers(&st, "общийметод", &|p| p == mod_a).unwrap();
+    assert_eq!(aliases.len(), 2);
+    assert!(aliases.iter().any(|a| a.callee == "мОДУЛЬа.ОБЩИЙметод"));
+    assert!(aliases.iter().all(|a| !a.callee.contains("МодульБ")));
     // Метода нет в модуле, но квалификатор = реальный модуль → щадим, NULL.
     assert_eq!(
         key("МодульА.НетТакого"),

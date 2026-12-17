@@ -59,6 +59,7 @@ impl IndexTool for GetFormHandlersTool {
                     "type": "string",
                     "description": "Необязательный фильтр по элементу формы: имя элемента ('СуммаДокумента') — только его обработчики; пустая строка — только обработчики самой формы. Без параметра возвращаются все. Работает вместе с form_name."
                 },
+                "include_event_xml": {"type":"boolean","description":"Добавить исходное имя события из индексированного Form.xml"},
                 "max_response_bytes": {
                     "type": "integer",
                     "description": "Бюджет размера ЭТОГО ответа в байтах — перекрывает серверный на один вызов. Применяй, когда пришёл перечень вместо обработчиков: повтори тот же вызов с большим значением. Запрос сверх серверного потолка зажимается до потолка."
@@ -108,6 +109,18 @@ impl IndexTool for GetFormHandlersTool {
                 }
             };
             let conn = storage.conn();
+            let enrich = |key: &str, form: &str, handlers: &mut Value| {
+                if args.get("include_event_xml").and_then(Value::as_bool) != Some(true) {
+                    return;
+                }
+                let Ok(raw)=conn.query_row("SELECT source_paths_json FROM metadata_forms WHERE repo='default' AND owner_full_name=? AND form_name=?",params![key,form],|r|r.get::<_,String>(0)) else{return;};
+                if let (Ok(paths), Some(rows)) = (
+                    serde_json::from_str::<Vec<String>>(&raw),
+                    handlers.as_array_mut(),
+                ) {
+                    crate::tools::add_form_events(&storage, rows, &paths);
+                }
+            };
 
             let owner = crate::tools::canonical_object_name(conn, &owner);
             let owner_keys = match form_owner_keys(conn, &owner) {
@@ -136,9 +149,12 @@ impl IndexTool for GetFormHandlersTool {
                         }
                     }
                 }
-                let Some((matched_owner, forms)) = matched else {
+                let Some((matched_owner, mut forms)) = matched else {
                     return crate::tools::wrap_error(owner_not_found(&owner, ctx.repo));
                 };
+                for (form, rows) in &mut forms {
+                    enrich(&matched_owner, form, rows);
+                }
                 let value = all_forms_response(&matched_owner, forms, budget.applied, ctx.repo);
                 return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
             };
@@ -171,10 +187,11 @@ impl IndexTool for GetFormHandlersTool {
 
             let result_value = match found {
                 Some((matched_owner, form_name, handlers_json)) => {
-                    let handlers = handlers_json
+                    let mut handlers = handlers_json
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
                         .unwrap_or_else(|| Value::Array(Vec::new()));
+                    enrich(&matched_owner, &form_name, &mut handlers);
                     let element_filter = args.get("element").and_then(|v| v.as_str());
                     one_form_response(
                         &matched_owner,
@@ -303,6 +320,17 @@ fn len_of(v: &Value) -> usize {
 
 /// Ответ по ВСЕМ формам объекта: обработчики целиком, а если не укладываются —
 /// перечень форм с числами и готовый вызов за самой крупной.
+fn canonical_owner(owner: &str) -> String {
+    if let Some((folder, name)) = owner.split_once('.') {
+        if let Some((_, kind)) = crate::index_extras::ALL_OBJECT_FOLDERS
+            .iter()
+            .find(|(f, _)| *f == folder)
+        {
+            return format!("{kind}.{name}");
+        }
+    }
+    owner.to_owned()
+}
 fn all_forms_response(
     owner: &str,
     forms: Vec<(String, Value)>,
@@ -327,7 +355,7 @@ fn all_forms_response(
 
     let head = |forms_value: Vec<Value>, included: bool| -> Value {
         json!({
-            "owner_full_name": owner,
+            "owner_full_name": owner,"canonical_owner_full_name":canonical_owner(owner),
             "forms": forms_value,
             "forms_total": forms_total,
             "handlers_total": handlers_total,
@@ -407,7 +435,7 @@ fn one_form_response(
 
     let head = |body: (&str, Value), included: bool| -> Value {
         let mut out = json!({
-            "owner_full_name": owner,
+            "owner_full_name": owner,"canonical_owner_full_name":canonical_owner(owner),
             "form_name": form_name,
             "handlers_included": included,
             "handlers_total": total,

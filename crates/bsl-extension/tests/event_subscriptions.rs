@@ -230,6 +230,35 @@ async fn subscriptions_match_sets_nested_defined_types_managers_and_scoped_exten
         .unwrap()
         .starts_with("source_not_found: Document.NoSuchDocumentXyz"));
 
+    for source in [
+        "Documnet.Заказ",
+        "Enum.Absent",
+        "Catalog.Absent",
+        "DocumentRef.Absent",
+    ] {
+        let empty = query(
+            &pool,
+            json!({"repo":"default","source":source,"exact_only":true}),
+        )
+        .await;
+        assert_eq!(empty["total"], 0, "{empty}");
+        assert_eq!(empty["complete"], false, "{empty}");
+        assert!(empty["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("source_not_found:"));
+    }
+    let typo = query(&pool, json!({"repo":"default","source":"Documnet.Заказ"})).await;
+    assert_eq!(typo["total"], 0);
+    assert_eq!(typo["complete"], false);
+    let valid = query(
+        &pool,
+        json!({"repo":"default","source":"Document.Заказ","event":"OnWrite"}),
+    )
+    .await;
+    assert_eq!(valid["total"], 0);
+    assert_eq!(valid["complete"], true, "{valid}");
+
     let object = query(
         &pool,
         json!({"repo":"default","source":"DocumentObject.Заказ"}),

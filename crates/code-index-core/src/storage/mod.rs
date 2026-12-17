@@ -65,6 +65,99 @@ pub fn case_insensitive_name_globs(first: char) -> Vec<String> {
     prefixes.into_iter().map(|ch| format!("{ch}*")).collect()
 }
 
+/// Seek through the binary name index without scanning all names with the
+/// same initial. Each step skips every case variant below the actual row.
+pub fn bsl_spellings(conn: &Connection, column: &str, name: &str) -> Result<Vec<String>> {
+    let sql = match column {
+        "caller"=>"SELECT caller FROM calls WHERE caller>=?1 ORDER BY caller LIMIT 1",
+        "callee"=>"SELECT callee FROM calls WHERE callee>=?1 ORDER BY callee LIMIT 1",
+        "function"=>"SELECT name FROM functions WHERE name>=?1 ORDER BY name LIMIT 1",
+        "export"=>"SELECT name FROM exported_procs WHERE repo='default' AND name>=?1 ORDER BY name LIMIT 1",
+        _=>anyhow::bail!("unknown name index"),
+    };
+    if name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let folded = name.to_lowercase();
+    let alphabet: Vec<_> = folded
+        .chars()
+        .map(|ch| {
+            let mut chars = CASE_PREFIXES.get(&ch).cloned().unwrap_or_default();
+            chars.push(ch);
+            chars.sort_unstable();
+            chars
+        })
+        .collect();
+    let mut key: String = alphabet.iter().map(|c| c[0]).collect();
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut out = Vec::new();
+    while let Some(item) = stmt
+        .query_row([&key], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        if item.to_lowercase() == folded {
+            out.push(item.clone());
+        }
+        // Compute the smallest variant strictly after this row. If the
+        // prefix cannot be extended, increment the last variable position.
+        key.clear();
+        let mut next = None;
+        let mut chars = item.chars();
+        for (i, options) in alphabet.iter().enumerate() {
+            let Some(ch) = chars.next() else {
+                next = Some((i, options[0]));
+                break;
+            };
+            if let Some(&greater) = options.iter().find(|&&c| c > ch) {
+                next = Some((i, greater));
+            }
+            if !options.contains(&ch) {
+                break;
+            }
+            key.push(ch);
+        }
+        let Some((pos, ch)) = next else {
+            break;
+        };
+        key.truncate(key.char_indices().nth(pos).map_or(key.len(), |(n, _)| n));
+        key.push(ch);
+        key.extend(alphabet[pos + 1..].iter().map(|c| c[0]));
+    }
+    out.sort_by_key(|s| s != name);
+    Ok(out)
+}
+
+#[test]
+fn bsl_spelling_seek_skips_prefixes_and_unrelated_names() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE calls(callee TEXT); CREATE INDEX by_name ON calls(callee);")
+        .unwrap();
+    for word in [
+        "AL",
+        "ALPHA.RU",
+        "ALPHA.RUN",
+        "ALPHA.RUNNER",
+        "Alpha.RuN",
+        "Alpha.RuN",
+        "alphA.rUn",
+        "alpha.ruN",
+        "alpha.runA",
+        "ПрИвЕт",
+        "ПРИВЕТ",
+    ] {
+        conn.execute("INSERT INTO calls VALUES(?)", [word]).unwrap();
+    }
+    assert_eq!(
+        bsl_spellings(&conn, "callee", "alpha.run").unwrap(),
+        ["ALPHA.RUN", "Alpha.RuN", "alphA.rUn", "alpha.ruN"]
+    );
+    assert_eq!(
+        bsl_spellings(&conn, "callee", "привет").unwrap(),
+        ["ПРИВЕТ", "ПрИвЕт"]
+    );
+    assert!(bsl_spellings(&conn, "callee", "absent").unwrap().is_empty());
+}
+
 pub struct ReadFileOptions {
     pub line_start: Option<usize>,
     pub line_end: Option<usize>,
@@ -2845,6 +2938,25 @@ impl Storage {
     /// плейсхолдеры анонимные (`?`), а привязка — позиционная, в порядке
     /// добавления условий.
     fn calls_filtered(
+        &self,
+        column: &str,
+        function_name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        let mut calls = self.calls_exact(column, function_name, language, path_glob)?;
+        if language.is_none_or(|lang| lang == "bsl") {
+            for alias in bsl_spellings(&self.conn, column.trim_start_matches("c."), function_name)?
+            {
+                if alias != function_name {
+                    calls.extend(self.calls_exact(column, &alias, Some("bsl"), path_glob)?);
+                }
+            }
+        }
+        Ok(calls)
+    }
+
+    fn calls_exact(
         &self,
         column: &str,
         function_name: &str,

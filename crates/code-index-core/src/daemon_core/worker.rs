@@ -250,9 +250,39 @@ fn process_batch(
         extra_text_extensions: ctx.extra_text_extensions,
         exclude_dirs: &ctx.index_config.exclude_dirs,
     };
+    // A directory rename may be the only event. Capture its indexed
+    // children before the cascade for extension tables and cache invalidation.
+    let mut removed_children = Vec::new();
     for event in batch {
         if ctx.stop.load(Ordering::Acquire) {
             break;
+        }
+        if let FileEvent::Deleted(path) = event {
+            if let Ok(rel) = path.strip_prefix(ctx.path) {
+                let key = rel.to_string_lossy().replace('\\', "/");
+                if !key.is_empty()
+                    && storage
+                        .get_file_id_by_path(&key)
+                        .is_ok_and(|id| id.is_none())
+                {
+                    // Binary range: slash is immediately followed by zero.
+                    if let Ok(mut stmt) = storage
+                        .conn()
+                        .prepare_cached("SELECT path FROM files WHERE path>=?1 AND path<?2")
+                    {
+                        if let Ok(paths) = stmt.query_map(
+                            rusqlite::params![format!("{key}/"), format!("{key}0")],
+                            |row| row.get::<_, String>(0),
+                        ) {
+                            removed_children.extend(
+                                paths
+                                    .flatten()
+                                    .map(|p| FileEvent::Deleted(ctx.path.join(p))),
+                            );
+                        }
+                    }
+                }
+            }
         }
         match apply_event(storage, event, &apply_ctx) {
             ApplyOutcome::Applied => {}
@@ -288,7 +318,20 @@ fn process_batch(
         }
     }
 
-    let processed_batch = &batch[..done];
+    let mut expanded;
+    let processed_batch = if removed_children.is_empty() {
+        &batch[..done]
+    } else {
+        expanded = batch[..done].to_vec();
+        let mut paths: std::collections::HashSet<_> =
+            expanded.iter().map(|ev| event_path(ev).clone()).collect();
+        expanded.extend(
+            removed_children
+                .into_iter()
+                .filter(|ev| paths.insert(event_path(ev).clone())),
+        );
+        &expanded[..]
+    };
 
     // Этапы ядра пофайлово отмечает `apply_event` — те же имена, что при полной
     // индексации. Здесь остаётся проставить, сколько файлов прошло через них.
@@ -1882,6 +1925,62 @@ fn note_busy_retries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_removes_module_and_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 102400,
+            max_file_size: 102400,
+            repo_language: Some("bsl"),
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        let dir = root.join("CommonModules/Gamma");
+        std::fs::create_dir_all(dir.join("Ext")).unwrap();
+        let file = dir.join("Ext/Module.bsl");
+        let control = root.join("Control.bsl");
+        std::fs::write(&control, "Procedure Stay() Export\nEndProcedure").unwrap();
+        apply_event(&mut storage, &FileEvent::Created(control), &ctx);
+        for directory in [false, true] {
+            std::fs::write(
+                &file,
+                "Procedure CallDirect() Export\n Alpha.Run();\nEndProcedure",
+            )
+            .unwrap();
+            apply_event(&mut storage, &FileEvent::Created(file.clone()), &ctx);
+            let path = "CommonModules/Gamma/Ext/Module.bsl";
+            assert!(storage.get_file_by_path(path).unwrap().is_some());
+            assert_eq!(storage.get_callees("CallDirect", None).unwrap().len(), 1);
+            let (_watcher, rx) = create_watcher(&root, &WatcherConfig::default()).unwrap();
+            if directory {
+                std::fs::rename(&dir, tmp.path().join("Moved")).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let batch = poll_batch(&rx, 3000, 0, 200, 1000).unwrap().unwrap();
+            storage.begin_batch().unwrap();
+            for ev in &batch.events {
+                apply_event(&mut storage, ev, &ctx);
+            }
+            storage.commit_batch().unwrap();
+            assert!(
+                storage.get_file_by_path(path).unwrap().is_none(),
+                "{:?}",
+                batch.events
+            );
+            assert!(storage
+                .get_callees_filtered("CallDirect", None, Some(path))
+                .unwrap()
+                .is_empty());
+            assert!(storage.get_file_by_path("Control.bsl").unwrap().is_some());
+        }
+    }
 
     #[test]
     fn готово_только_когда_прошли_все_три_шага() {

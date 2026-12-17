@@ -167,10 +167,10 @@ impl SourceResolver {
         let Some((kind, name)) = self.filter.split_once('.') else {
             return Ok(false);
         };
-        let (kind, _) = family(kind);
-        if !known_family(kind) || name.is_empty() {
-            return Ok(false);
-        }
+        // Strip a role only for a recognized family. Look up all other kinds
+        // literally, including kinds outside the type-set vocabulary.
+        let (base, _) = family(kind);
+        let kind = if known_family(base) { base } else { kind };
         let key = crate::tools::name_key(&format!("{kind}.{name}"));
         conn.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM metadata_objects WHERE repo='default' AND full_name_key=?)",

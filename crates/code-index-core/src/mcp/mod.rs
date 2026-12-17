@@ -235,6 +235,9 @@ pub struct CallerParams {
     /// BSL: glob по файлу определения вызываемой процедуры. Только прямые вызовы с адресом в графе.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callee_path_glob: Option<String>,
+    /// For form event bindings, include the original name from the indexed Form.xml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_event_xml: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

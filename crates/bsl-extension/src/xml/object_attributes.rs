@@ -930,7 +930,15 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
 
 fn parse_header(
     content: &str,
+    labels: Option<&mut serde_json::Map<String, Value>>,
+) -> Option<(String, String, Option<String>)> {
+    parse_header_at(content, labels, 0)
+}
+
+fn parse_header_at(
+    content: &str,
     mut labels: Option<&mut serde_json::Map<String, Value>>,
+    mut depth: i32,
 ) -> Option<(String, String, Option<String>)> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
@@ -938,7 +946,6 @@ fn parse_header(
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
-    let mut depth = 0i32;
     let mut meta_type: Option<String> = None;
     let mut name: Option<String> = None;
     let mut synonym: Option<String> = None;
@@ -1120,6 +1127,61 @@ impl XmlDetails {
             }
         }
     }
+}
+
+/// Read only direct table headers. Older indexes contain the field labels
+/// but omit the table's own label. Skip unrelated subtrees without building
+/// field descriptions for the default response.
+pub(crate) fn add_table_labels(content: &str, object: &mut Value, include_xml: bool) -> Result<()> {
+    // Reader offsets exclude the BOM. Slice the same text the reader sees.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let (kind, name, _) = parse_object_header_xml(content).context("missing object header")?;
+    anyhow::ensure!(
+        object["full_name"] == format!("{kind}.{name}"),
+        "descriptor does not match object"
+    );
+    let Some(tables) = object
+        .pointer_mut("/attributes/tabular_sections")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    let mut reader = Reader::from_str(content);
+    let mut depth = 0;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event()? {
+            Event::Start(e) if depth == 2 && e.local_name().as_ref() != b"ChildObjects" => {
+                reader.read_to_end(e.name())?;
+            }
+            Event::Start(e) if depth == 3 => {
+                reader.read_to_end(e.name())?;
+                if e.local_name().as_ref() != b"TabularSection" {
+                    continue;
+                }
+                let xml = &content[start..reader.buffer_position() as usize];
+                let mut labels = serde_json::Map::new();
+                let Some((_, name, synonym)) =
+                    parse_header_at(xml, include_xml.then_some(&mut labels), 1)
+                else {
+                    continue;
+                };
+                if let Some(table) = tables.iter_mut().find(|t| t["name"] == name) {
+                    if let Some(label) = synonym {
+                        table["synonym"] = json!(label);
+                    }
+                    if include_xml {
+                        table["synonyms_xml"] = Value::Object(labels);
+                    }
+                }
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Enrich only the requested sections, before applying the page's byte budget.

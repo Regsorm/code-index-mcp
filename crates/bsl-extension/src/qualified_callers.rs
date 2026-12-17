@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use code_index_core::storage::models::CallRecord;
-use code_index_core::storage::Storage;
+use code_index_core::storage::{bsl_spellings, Storage};
 use rusqlite::params;
 
 use crate::index_extras::REPO_DEFAULT;
@@ -30,8 +30,10 @@ pub fn qualified_callers(storage: &Storage, function_name: &str) -> Vec<CallReco
         return Vec::new();
     }
     let mut out: Vec<CallRecord> = Vec::new();
-    if let Err(e) = collect(storage.conn(), function_name, &mut out) {
-        tracing::warn!("qualified_callers({}): {}", function_name, e);
+    for spelling in bsl_spellings(storage.conn(), "export", function_name).unwrap_or_default() {
+        if let Err(e) = collect(storage.conn(), &spelling, &mut out) {
+            tracing::warn!("qualified_callers({}): {}", function_name, e);
+        }
     }
     out
 }
@@ -77,9 +79,14 @@ fn collect(
             }
         }
     }
+    let mut variants = BTreeSet::new();
+    for spelling in &spellings {
+        variants.extend(bsl_spellings(conn, "callee", spelling)?);
+    }
+    spellings = variants;
     for spelling in &spellings {
         let mut st =
-            conn.prepare("SELECT id, file_id, caller, callee, line FROM calls WHERE callee = ?1")?;
+            conn.prepare("SELECT c.id,c.file_id,c.caller,c.callee,c.line FROM calls c JOIN files f ON f.id=c.file_id WHERE c.callee=?1 AND f.language='bsl'")?;
         let rows = st
             .query_map(params![spelling], read_call)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -131,17 +138,49 @@ pub fn resolved_callers(
          ORDER BY caller_proc_key, callee_proc_name",
     )?;
     let mut edges = Vec::new();
-    for path in definitions.query_map([name], |row| row.get::<_, String>(0))? {
-        let path = path?;
-        if accept_path(&path) {
-            let rows = bound.query_map(params![REPO_DEFAULT, format!("{path}::{name}")], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-            for row in rows {
-                edges.push(row?);
+    let mut legacy = Vec::new();
+    for name in bsl_spellings(conn, "function", name)? {
+        for path in definitions.query_map([&name], |row| row.get::<_, String>(0))? {
+            let path = path?;
+            if accept_path(&path) {
+                let rows = bound
+                    .query_map(params![REPO_DEFAULT, format!("{path}::{name}")], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                for row in rows {
+                    edges.push(row?);
+                }
+                // Indexes built by older versions can have unbound mixed-case edges.
+                // Recover only local calls and unambiguous common module exports.
+                let mut candidates = vec![(name.clone(), true)];
+                let mut exports=conn.prepare_cached("SELECT owner FROM exported_procs WHERE repo=?1 AND path=?2 AND name=?3 AND kind='common'")?;
+                for owner in exports
+                    .query_map(params![REPO_DEFAULT, path, name], |r| r.get::<_, String>(0))?
+                {
+                    candidates.push((format!("{}.{name}", owner?), false));
+                }
+                for (candidate, local) in candidates {
+                    for spelling in bsl_spellings(conn, "callee", &candidate)? {
+                        if spelling == candidate {
+                            continue;
+                        }
+                        let mut q=conn.prepare_cached("SELECT DISTINCT f.path||'::'||c.caller,c.callee FROM calls c JOIN files f ON f.id=c.file_id WHERE c.callee=?1 AND f.language='bsl' AND (?2=0 OR f.path=?3) AND NOT EXISTS (
+                           SELECT 1 FROM proc_call_graph g WHERE g.repo=?4
+                           AND g.caller_proc_key=f.path||'::'||c.caller AND g.callee_proc_name=c.callee
+                           AND g.call_type='direct' AND g.callee_proc_key IS NOT NULL)")?;
+                        for edge in q
+                            .query_map(params![spelling, local, path, REPO_DEFAULT], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })?
+                        {
+                            legacy.push(edge?);
+                        }
+                    }
+                }
             }
         }
     }
+    edges.extend(legacy);
     let mut out = Vec::new();
     append_edges(
         conn,

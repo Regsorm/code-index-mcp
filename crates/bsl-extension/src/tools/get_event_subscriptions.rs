@@ -500,13 +500,11 @@ impl IndexTool for GetEventSubscriptionsTool {
                 }
             }
 
-            // A type set may match the object's kind even if the named object is absent.
-            let has_type_set_match = out.iter().any(|entry| entry["matched_via"] == "type_set");
+            // An empty result needs the same check as a type-wide match.
+            // Keep explicit sources authoritative for extension-only exports.
             let has_exact_match = out.iter().any(|entry| entry["matched_via"] == "exact");
             if let Some((resolver, source)) = resolver.as_ref().zip(source.as_deref()) {
-                if built >= code_index_core::storage::schema::INDEX_DATA_VERSION
-                    && has_type_set_match
-                    && !has_exact_match
+                if built >= code_index_core::storage::schema::INDEX_DATA_VERSION && !has_exact_match
                 {
                     match resolver.missing_qualified_object(conn) {
                         Ok(true) => {

@@ -724,7 +724,7 @@ pub fn run_incremental_extras(
     // когда в батче нет Configuration.xml. Только changed — существующие файлы;
     // удаление объектов ведёт отдельная ветка (Фаза 2), а upsert по несуществующим
     // копиям и так самозащищён (any_copy).
-    for p in changed.iter() {
+    for p in changed.iter().chain(deleted) {
         if object_full_name_any(p).is_some() {
             all_object_xmls.push(p);
         }
@@ -793,6 +793,9 @@ pub fn run_incremental_extras(
     // там всегда '' — Configuration.xml не знает ObjectBelonging), upsert поверх
     // выставит корректного владельца Native-объектам.
     for p in &all_object_xmls {
+        if deleted.contains(p) {
+            remove_missing_descriptor(repo_root, conn, &roots, p)?;
+        }
         let t = std::time::Instant::now();
         if let Err(e) = upsert_metadata_object(repo_root, conn, &roots, p) {
             tracing::warn!("upsert_metadata_object {}: {}", p.display(), e);
@@ -1028,6 +1031,41 @@ pub(crate) fn lookup_object_meta(
             None
         }
     }
+}
+
+/// A standalone delete can arrive without a manifest change. Do not remove
+/// a shared object on loss of one extension, a transient I/O error, a nested
+/// lookalike XML, or a rename that already restored the descriptor.
+fn remove_missing_descriptor(
+    repo: &Path,
+    conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
+    xml: &Path,
+) -> Result<()> {
+    let Some((kind, full)) = object_full_name_any(xml) else {
+        return Ok(());
+    };
+    let Some(root) = xml.parent().and_then(Path::parent) else {
+        return Ok(());
+    };
+    if root != repo && !roots.iter().any(|r| r == root) {
+        return Ok(());
+    }
+    let Ok(relative) = xml.strip_prefix(root) else {
+        return Ok(());
+    };
+    for base in roots.iter().map(|p| p.as_path()).chain([repo]) {
+        let file = base.join(relative);
+        if file.try_exists()? || equivalent_path(&file).is_some_and(|p| p.is_file()) {
+            return Ok(());
+        }
+    }
+    if let Some((actual, name, _)) = lookup_object_meta(conn, &full) {
+        if actual == kind {
+            delete_object_cascade(conn, &full, kind, &name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Каскадное удаление объекта — когда его уронила ДОМАШНЯЯ область (реальное

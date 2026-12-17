@@ -217,6 +217,10 @@ pub(crate) fn handler_values(
 
 /// Распарсить XML-описание формы.
 pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
+    parse_events(content, true)
+}
+
+pub(crate) fn parse_events(content: &str, translate: bool) -> Result<Vec<FormHandler>> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
@@ -279,7 +283,11 @@ pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
                             // владельцем не считается (он уже вытолкнут в None).
                             let element = owner_stack.iter().rev().find_map(|o| o.clone());
                             out.push(FormHandler {
-                                event: form_event_to_russian(event_name).to_string(),
+                                event: if translate {
+                                    form_event_to_russian(event_name).to_string()
+                                } else {
+                                    event_name.clone()
+                                },
                                 handler: handler_name,
                                 element,
                                 kind: "event",
