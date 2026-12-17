@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.2] - 2026-12-17
+
+### Fixed
+
+- Idle HTTP MCP sessions recover under the same ID from a bounded in-memory store. Configure timeouts and record count in `[mcp.sessions]`. HTTP 404 includes reconnection guidance.
+- Closing a session removes its delivery history. Memory pressure evicts the least recently used histories while preserving the others.
+
 ## [1.20.1] - 2026-12-17
 
 ### Fixed
