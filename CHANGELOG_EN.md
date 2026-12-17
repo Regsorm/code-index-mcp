@@ -7,6 +7,18 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.3] - 2026-12-17
+
+### Changed
+
+- Reduced copying when reading files, parsing XML and BSL, writing symbols and merging metadata. Duplicate filtering now reads session history without copying it. The `code_usages` section of `find_references` no longer copies page rows. The index format is unchanged. [#105](https://github.com/Regsorm/code-index-mcp/issues/105)
+
+### Fixed
+
+- `daemon reload` reports in `restart_required` and the daemon log when edits to tracked directory settings or the `[indexer]` section require a daemon restart. Directories are added and removed on reload. [#104](https://github.com/Regsorm/code-index-mcp/issues/104)
+- When a BSL procedure or function body contains the full name of an exported common module method as a string, `get_callers` suggests searching with `grep_code` even if it found direct calls. The string does not increase the caller count. [#102](https://github.com/Regsorm/code-index-mcp/issues/102)
+- For fields with more than 30 distinct reference targets, the index stores a single `*Multiple` target. In repositories with such fields, `get_data_links` for incoming links and `find_references` for `data_refs` return `collapsed_composites_in_repo: true`. Links to individual targets may be missing even on the last page. Both tool descriptions now document the graph limits. It omits root types of constants, filter criteria, session parameters and common attributes, as well as command parameter types and task addressing attributes. Defined type members are indexed separately as `defined_type_content`. [#103](https://github.com/Regsorm/code-index-mcp/issues/103)
+
 ## [1.20.2] - 2026-12-17
 
 ### Fixed
