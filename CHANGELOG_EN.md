@@ -7,6 +7,17 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.1] - 2026-12-17
+
+### Fixed
+
+- #99. Optional original form events and canonical owner names.
+- #100. Case-insensitive BSL call lookup and direct local and common module resolution.
+- #101. Remove orphaned XML descriptors after the last copy disappears, propagate directory deletions to extension tables, and flag missing files in local results.
+- #96. When a qualified source is missing from metadata and has no explicit match, `get_event_subscriptions` reports `source_not_found` and `complete=false` even for an empty list.
+- #97. For BSL methods sharing a name, the `get_callers` hint suggests passing a path from `definitions[].path` to `callee_path_glob` to select direct calls.
+- #98. In `get_object_structure`, table sections now include `synonym` from available Designer XML. With `include_xml=true`, `synonyms_xml` lists labels by language. No reindexing is required.
+
 ## [1.20.0] - 2026-12-16
 
 ### Added
