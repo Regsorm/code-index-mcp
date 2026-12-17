@@ -234,6 +234,8 @@ Portable layout: one folder for everything (binary + config + runtime files). Po
    code-index daemon stop
    ```
 
+The daemon adds and removes directories without a restart. If you change the language, limits, or processing intervals for a tracked directory, `daemon reload` lists the settings that need a restart in `restart_required`. The same field indicates when the daemon needs a restart to apply `[indexer]` settings to all workers.
+
 `CODE_INDEX_HOME` is **required** — there is no fallback. If it is unset, `daemon run` exits with an error showing how to set it. `serve` still starts, but answers every tool call with `daemon_offline` carrying the same explanation.
 
 > **Troubleshooting — "daemon not running / runtime-info missing" even though the daemon IS running.**
@@ -378,6 +380,10 @@ All search tools (`search_function`, `search_class`, `get_function`, `get_class`
 For calls such as `M.Method()`, the graph handles an initial `M = Undefined` followed by assignment from a literal module name. A local `CommonModule` or `ОбщийМодуль` function may directly delegate to a known factory or follow the standard library pattern that checks metadata, evaluates the name and verifies the type. Parameter analysis follows one call within the same file to a private procedure or function. Every known call site must supply the same module, and the parameter must only be used as a method receiver. On upgrade the daemon recomputes affected edges once from indexed data.
 
 In `get_event_subscriptions`, `include_event_xml=true` adds `event_xml` with the original event name from indexed Configurator XML, such as `FillCheckProcessing`. When the source XML is unavailable, including for EDT, the field is `null`. The `event` field keeps the normalized name, and the filter accepts both spellings.
+
+When a BSL procedure or function body contains the full name of an exported common module method as a string, `get_callers` suggests searching with `grep_code` even if it found direct calls. The string does not increase the caller count. For example, for `Fill` try `grep_code {"pattern":"\"Alpha.Fill\"","language":"bsl"}`. The hint uses the repository-wide full-text index to find the first matching literal regardless of path filters. The search checks up to 64 records (modules and bodies combined) and 512 KiB of text. Reaching the search budget produces a warning. A missing hint does not rule out dynamic calls.
+
+For fields with more than 30 distinct reference targets, the index stores a single `*Multiple` target. In repositories with such fields, `get_data_links` for incoming links and `find_references` for `data_refs` return `collapsed_composites_in_repo: true`. Links to individual targets may be missing even on the last page. Both tool descriptions now document the graph limits. It omits root types of constants, filter criteria, session parameters and common attributes, as well as command parameter types and task addressing attributes. Defined type members are indexed separately as `defined_type_content`. To locate these fields, call `get_data_links {"object":"*Multiple","direction":"in"}`, then use `get_object_structure` on each `from_object` to check its field types. The flag applies to the whole repository and does not establish a link to a particular object.
 
 In BSL, `get_callers` and `get_callees` match names ignoring case and preserve the spelling in the source. Direct calls to common modules and local procedures use the definition spelling in new graph keys. In `get_form_handlers` and `get_callers`, set `include_event_xml=true` to include `event_xml` for matching events in indexed Form.xml files. The form response retains the stored owner and adds `canonical_owner_full_name`. On local repositories `find_symbol` and `get_callers` mark missing files with `file_annotations[path].missing_on_disk` for up to 100 paths.
 
