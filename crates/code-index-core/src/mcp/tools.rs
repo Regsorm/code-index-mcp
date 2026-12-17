@@ -1695,6 +1695,19 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
                     }),
                 );
             }
+            if total > 0 && language.as_deref().is_none_or(|lang| lang == "bsl") {
+                if let Some(hint) = entry
+                    .processor
+                    .as_ref()
+                    .and_then(|p| p.indirect_call_hint(&storage, &function_name))
+                {
+                    let message = match extra.get("hint").and_then(|v| v.as_str()) {
+                        Some(previous) => format!("{previous} {hint}"),
+                        None => hint,
+                    };
+                    extra.insert("hint".into(), message.into());
+                }
+            }
             // Имя делят несколько функций — списки их вызовов слиты (issue #22).
             if let Some(note) = target
                 .is_none()

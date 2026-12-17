@@ -272,6 +272,10 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::qualified_callers::resolved_callers(storage, name, accept_path)
     }
 
+    fn indirect_call_hint(&self, storage: &Storage, name: &str) -> Option<String> {
+        crate::qualified_callers::literal_hint(storage, name)
+    }
+
     /// Вызовы с квалификатором: `ОбщийМодуль.Метод`, `Справочники.X.Метод` и
     /// `Переменная.Метод` из формы, привязанный графом к модулю объекта.
     fn qualified_callers(&self, storage: &Storage, function_name: &str) -> Vec<CallRecord> {

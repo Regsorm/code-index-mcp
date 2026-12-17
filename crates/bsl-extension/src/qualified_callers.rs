@@ -20,6 +20,104 @@ use rusqlite::params;
 
 use crate::index_extras::REPO_DEFAULT;
 
+/// A literal may register a callback, but does not prove a call. Keep the
+/// search local to get_callers so it cannot change reachability or totals.
+pub(crate) fn literal_hint(storage: &Storage, name: &str) -> Option<String> {
+    let (owner, method) = match name.split_once('.') {
+        Some((owner, method)) => (Some(crate::tools::name_key(owner)), method),
+        None => (None, name),
+    };
+    match literal_reference(storage.conn(), owner.as_deref(), method) {
+        Ok(Some(full)) => Some(format!(
+            "В коде BSL есть строка \"{full}\". Вызовы по строке в список не входят. Проверьте grep_code по полному имени."
+        )),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::debug!(%e, "incomplete BSL literal lookup");
+            Some("Проверка строковых ссылок неполна. Для вызовов по имени проверьте grep_code по строке \"Модуль.Метод\".".into())
+        }
+    }
+}
+
+fn literal_reference(
+    conn: &rusqlite::Connection,
+    owner: Option<&str>,
+    method: &str,
+) -> Result<Option<String>> {
+    // Bound work for common method names and large bodies. FTS only selects
+    // candidates. Its tokenizer also matches comments and direct calls.
+    let mut budget = 512 * 1024;
+    let mut remaining = 64;
+    let mut owners = conn.prepare_cached(
+        "SELECT owner FROM exported_procs WHERE repo=?1 AND name=?2 AND kind='common' AND owner IS NOT NULL",
+    )?;
+    for spelling in bsl_spellings(conn, "export", method)? {
+        let mut modules = owners.query(params![REPO_DEFAULT, spelling])?;
+        while let Some(row) = modules.next()? {
+            let module: String = row.get(0)?;
+            anyhow::ensure!(remaining > 0, "module limit");
+            remaining -= 1;
+            if owner.is_some_and(|o| o != crate::tools::name_key(&module)) {
+                continue;
+            }
+            let full = format!("{module}.{spelling}");
+            let key = crate::tools::name_key(&full);
+            let phrase = format!("body : \"{}\"", full.replace('"', "\"\""));
+            let mut query = conn.prepare_cached(
+                "SELECT f.body FROM fts_functions JOIN functions f ON f.id=fts_functions.rowid
+                 JOIN files fi ON fi.id=f.file_id WHERE fts_functions MATCH ?1 AND fi.language='bsl'",
+            )?;
+            let mut rows = query.query([phrase])?;
+            while let Some(row) = rows.next()? {
+                let body = row.get_ref(0)?.as_str()?;
+                anyhow::ensure!(remaining > 0 && body.len() <= budget, "body limit");
+                remaining -= 1;
+                budget -= body.len();
+                if contains_literal(body, &key) {
+                    return Ok(Some(full));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn contains_literal(body: &str, key: &str) -> bool {
+    let mut carry = false;
+    for line in body.lines().filter(|line| line.contains('"')) {
+        let (_, strings, next) = crate::code_usages::scan_line(line, carry);
+        let end = strings.len() - usize::from(next);
+        if strings
+            .iter()
+            .take(end)
+            .skip(usize::from(carry))
+            .any(|s| crate::tools::name_key(s) == key)
+        {
+            return true;
+        }
+        carry = next;
+    }
+    false
+}
+
+#[test]
+fn callback_literal_is_distinct_from_a_direct_call() {
+    for literal in [
+        r#"Handler.Procedure = "Alpha.Fill";"#,
+        r#"Job.Insert("MethodName", "ALPHA.fill");"#,
+    ] {
+        assert!(contains_literal(literal, "alpha.fill"));
+    }
+    for other in [
+        r#"Alpha.Fill(Undefined); // "Alpha.Fill""#,
+        r#""Alpha.FillMore""#,
+        r#""text ""Alpha.Fill"" text""#,
+        "\"Alpha.Fill\n|more\"",
+    ] {
+        assert!(!contains_literal(other, "alpha.fill"));
+    }
+}
+
 /// Вызовы процедуры `function_name`, записанные в коде с квалификатором.
 ///
 /// Ошибки SQL не пробрасываются: при сбое пишем `tracing::warn!` и отдаём то,

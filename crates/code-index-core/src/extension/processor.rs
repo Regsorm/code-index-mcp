@@ -201,6 +201,11 @@ pub trait LanguageProcessor: Send + Sync {
     /// длинный список, а одну запись о том, что имя неоднозначно.
     fn add_event_xml(&self, _storage: &Storage, _bindings: &mut [serde_json::Value]) {}
 
+    /// Advisory for references that are not proven call edges.
+    fn indirect_call_hint(&self, _storage: &Storage, _name: &str) -> Option<String> {
+        None
+    }
+
     fn declarative_callers(
         &self,
         _storage: &Storage,
