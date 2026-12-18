@@ -2141,6 +2141,51 @@ fn fills_metadata_forms_from_dump_layout() {
 }
 
 #[test]
+fn broken_form_diagnostic_is_replaced_on_repair_and_removed_on_deletion() {
+    use rusqlite::OptionalExtension;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let form = repo.join("Documents/Invoice/Forms/DocumentForm/Ext/Form.xml");
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in crate::schema::SCHEMA_EXTENSIONS {
+        conn.execute_batch(sql).unwrap();
+    }
+    let state = || {
+        conn.query_row(
+            "SELECT handlers_json, parse_errors_json FROM metadata_forms",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .unwrap()
+    };
+    let truncated = "<Form>\n<Event name=\"OnOpen\">Open</Event>\n<ChildItems>";
+    write(&form, truncated);
+    index_metadata_forms(&RepoScan::build(repo), &conn).unwrap();
+    let (handlers, error) = state().unwrap();
+    assert_eq!(handlers, "[]");
+    assert!(error.unwrap().contains("строка 3"));
+
+    let roots = [repo.to_path_buf()];
+    write(&form, &format!("{truncated}</ChildItems></Form>"));
+    update_metadata_forms_for_file(repo, &conn, &roots, &form).unwrap();
+    let (handlers, error) = state().unwrap();
+    assert!(handlers.contains("\"handler\":\"Open\""));
+    assert!(error.is_none());
+
+    write(&form, "<Form>\n<<<<<<< HEAD\n</Form>");
+    update_metadata_forms_for_file(repo, &conn, &roots, &form).unwrap();
+    let (handlers, error) = state().unwrap();
+    assert_eq!(handlers, "[]");
+    assert!(error.unwrap().contains("строка 2"));
+
+    std::fs::remove_file(&form).unwrap();
+    update_metadata_forms_for_file(repo, &conn, &roots, &form).unwrap();
+    assert!(state().is_none());
+}
+
+#[test]
 fn shared_form_preserves_base_when_extension_changes_or_is_removed() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");

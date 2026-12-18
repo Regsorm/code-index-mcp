@@ -344,6 +344,8 @@ is one JSON line. Build: `cargo build --release -p code-index-copy`; options and
 
 For 1C, `find_symbol` matches variable names case-insensitively and returns file paths for variables and imports. `get_role_rights` accepts a role such as `role="Роль.полныеправа"`. `get_form_handlers` matches the owner, form and element regardless of case or Unicode normalization form. `get_event_subscriptions` does the same for events and handler modules. Responses retain spelling from the index.
 
+If indexing cannot parse a `Form.xml` file, `get_form_handlers` returns `form_xml_errors` with the path and diagnostic. The damaged form's handlers are omitted and `handlers_included` is `false`. The `bsl-indexer index` command reports how many form files had errors in its stage summary.
+
 | Tool | Description |
 |------|-------------|
 | `search_function` | Full-text search across functions (name, docstring, body) |

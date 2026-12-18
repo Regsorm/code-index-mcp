@@ -239,12 +239,18 @@ pub(crate) fn parse_events(content: &str, translate: bool) -> Result<Vec<FormHan
     let mut acc = String::new();
 
     loop {
+        let position = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.name().as_ref().starts_with(b"<") => {
+                return Err(form_xml_error(content, position, "invalid XML tag name"));
+            }
             Ok(Event::Start(e)) => {
                 let local = local_name(e.name().as_ref());
                 if local == "BaseForm" {
                     let end = e.to_end().into_owned();
-                    reader.read_to_end_into(end.name(), &mut Vec::new())?;
+                    reader
+                        .read_to_end_into(end.name(), &mut Vec::new())
+                        .map_err(|error| form_xml_error(content, reader.error_position(), error))?;
                     buf.clear();
                     continue;
                 }
@@ -339,19 +345,49 @@ pub(crate) fn parse_events(content: &str, translate: bool) -> Result<Vec<FormHan
                 current_event_name = None;
                 acc.clear();
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if let Some(tag) = tag_stack.last() {
+                    return Err(form_xml_error(
+                        content,
+                        reader.buffer_position(),
+                        format_args!("missing closing tag for <{tag}>"),
+                    ));
+                }
+                break;
+            }
             Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "Form XML: ошибка парсинга на позиции {}: {}",
-                    reader.buffer_position(),
-                    e
-                ));
+                return Err(form_xml_error(content, reader.error_position(), e));
             }
             _ => {}
         }
         buf.clear();
     }
     Ok(out)
+}
+
+fn form_xml_error(content: &str, position: u64, error: impl std::fmt::Display) -> anyhow::Error {
+    let prefix = &content.as_bytes()[..(position as usize).min(content.len())];
+    let line = prefix.iter().filter(|&&byte| byte == b'\n').count() + 1;
+    anyhow::anyhow!("Form XML, строка {line}: {error}")
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_form_reports_line_and_discards_handlers() {
+    let first = "<Form>\n<Event name=\"OnCreateAtServer\">Create</Event>\n<ChildItems>\n";
+    let rest = "<Event name=\"OnChange\">Changed</Event></ChildItems></Form>";
+    assert_eq!(parse_form_xml(&format!("{first}{rest}")).unwrap().len(), 2);
+    for (xml, diagnostic) in [
+        (first.to_owned(), "missing closing tag for <ChildItems>"),
+        (
+            format!("{first}<<<<<<< HEAD\n{rest}"),
+            "invalid XML tag name",
+        ),
+    ] {
+        let error = parse_form_xml(&xml).unwrap_err().to_string();
+        assert!(error.contains("строка 4"), "{error}");
+        assert!(error.contains(diagnostic), "{error}");
+    }
 }
 
 /// Прочитать XML формы по пути. Возвращает пустой Vec если файла нет —

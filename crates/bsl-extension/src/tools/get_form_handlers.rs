@@ -36,6 +36,7 @@ impl IndexTool for GetFormHandlersTool {
          поэтому при нехватке бюджета вернётся перечень форм с числом \
          обработчиков и готовый вызов за нужной формой). \
          Крупные формы отдают сотни записей: сузить выдачу параметром element. \
+         Если Form.xml не разобран, возвращает form_xml_errors с путём и диагностикой. \
          For BSL/1C repositories only."
     }
 
@@ -153,7 +154,9 @@ impl IndexTool for GetFormHandlersTool {
                     return crate::tools::wrap_error(owner_not_found(&owner, ctx.repo));
                 };
                 for (form, rows) in &mut forms {
-                    enrich(&matched_owner, form, rows);
+                    if rows.is_array() {
+                        enrich(&matched_owner, form, rows);
+                    }
                 }
                 let value = all_forms_response(&matched_owner, forms, budget.applied, ctx.repo);
                 return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
@@ -161,19 +164,27 @@ impl IndexTool for GetFormHandlersTool {
 
             // Имя формы сравнивается без учёта регистра, в ответ идёт имя из базы.
             let form_key = crate::tools::name_key(&form_name);
-            let mut found: Option<(String, String, Option<String>)> = None;
+            let mut found = None;
+            let mut query = match prepare_form_query(
+                conn,
+                "SELECT form_name, handlers_json, parse_errors_json \
+                 FROM metadata_forms \
+                 WHERE repo = ? AND owner_full_name = ? AND lower(unicode_nfc(form_name)) = ?
+                 ORDER BY (form_name = ?) DESC, form_name LIMIT 1",
+            ) {
+                Ok(query) => query,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({"error": format!("database error: {e}")}),
+                    );
+                }
+            };
             for key in &owner_keys {
-                let row = conn.query_row(
-                    "SELECT form_name, handlers_json \
-                     FROM metadata_forms \
-                     WHERE repo = ? AND owner_full_name = ? AND lower(unicode_nfc(form_name)) = ?
-                     ORDER BY (form_name = ?) DESC, form_name LIMIT 1",
-                    params!["default", key, &form_key, &form_name],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-                );
+                let row =
+                    query.query_row(params!["default", key, &form_key, &form_name], read_form);
                 match row {
-                    Ok((stored_name, handlers_json)) => {
-                        found = Some((key.clone(), stored_name, handlers_json));
+                    Ok((stored_name, handlers)) => {
+                        found = Some((key.clone(), stored_name, handlers));
                         break;
                     }
                     Err(rusqlite::Error::QueryReturnedNoRows) => continue,
@@ -186,11 +197,17 @@ impl IndexTool for GetFormHandlersTool {
             }
 
             let result_value = match found {
-                Some((matched_owner, form_name, handlers_json)) => {
-                    let mut handlers = handlers_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .unwrap_or_else(|| Value::Array(Vec::new()));
+                Some((matched_owner, form_name, handlers)) if handlers.is_object() => {
+                    json!({
+                        "owner_full_name": matched_owner,
+                        "canonical_owner_full_name": canonical_owner(&matched_owner),
+                        "form_name": form_name,
+                        "error": handlers["error"],
+                        "form_xml_errors": handlers["form_xml_errors"],
+                        "handlers_included": false
+                    })
+                }
+                Some((matched_owner, form_name, mut handlers)) => {
                     enrich(&matched_owner, &form_name, &mut handlers);
                     let element_filter = args.get("element").and_then(|v| v.as_str());
                     one_form_response(
@@ -294,23 +311,56 @@ fn query_all_forms(
     conn: &rusqlite::Connection,
     owner_key: &str,
 ) -> rusqlite::Result<Vec<(String, Value)>> {
-    let mut stmt = conn.prepare(
-        "SELECT form_name, handlers_json FROM metadata_forms \
+    let mut stmt = prepare_form_query(
+        conn,
+        "SELECT form_name, handlers_json, parse_errors_json FROM metadata_forms \
          WHERE repo = ? AND owner_full_name = ? ORDER BY form_name",
     )?;
-    let rows = stmt.query_map(params!["default", owner_key], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (form_name, handlers_json) = row?;
-        let handlers = handlers_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        out.push((form_name, handlers));
+    let rows = stmt.query_map(params!["default", owner_key], read_form)?;
+    rows.collect()
+}
+
+fn prepare_form_query<'a>(
+    conn: &'a rusqlite::Connection,
+    sql: &str,
+) -> rusqlite::Result<rusqlite::CachedStatement<'a>> {
+    match conn.prepare_cached(sql) {
+        Err(rusqlite::Error::SqlInputError { msg, .. })
+        | Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+            if msg == "no such column: parse_errors_json" =>
+        {
+            conn.prepare_cached(&sql.replace("parse_errors_json", "NULL"))
+        }
+        result => result,
     }
-    Ok(out)
+}
+
+fn read_form(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Value)> {
+    let name = row.get::<_, String>(0)?;
+    let errors = row.get::<_, Option<String>>(2)?;
+    if let Some(errors) = errors {
+        let errors = serde_json::from_str::<Vec<crate::index_extras::FormXmlError>>(&errors)
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        return Ok((
+            name,
+            json!({
+                "error": "XML формы не разобран",
+                "form_xml_errors": errors
+            }),
+        ));
+    }
+    let handlers = row
+        .get::<_, Option<String>>(1)?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok((name, handlers))
 }
 
 /// Сколько элементов в массиве-значении (0 для всего остального).
@@ -340,17 +390,27 @@ fn all_forms_response(
     let handlers_total: usize = forms.iter().map(|(_, h)| len_of(h)).sum();
     let top_form = forms
         .iter()
+        .filter(|(_, handlers)| handlers.is_array())
         .max_by_key(|(_, h)| len_of(h))
         .map(|(n, _)| n.clone())
         .unwrap_or_default();
+    let forms_complete = forms.iter().all(|(_, handlers)| handlers.is_array());
+    let format_form = |name: &str, value: &Value, full: bool| {
+        if value.is_object() {
+            let mut diagnostics = value.clone();
+            diagnostics["form_name"] = json!(name);
+            diagnostics
+        } else if full {
+            json!({ "form_name": name, "handlers": value })
+        } else {
+            json!({ "form_name": name, "handlers_count": len_of(value) })
+        }
+    };
     let map: Vec<Value> = forms
         .iter()
-        .map(|(n, h)| json!({ "form_name": n, "handlers_count": len_of(h) }))
+        .map(|(n, h)| format_form(n, h, false))
         .collect();
-    let full: Vec<Value> = forms
-        .into_iter()
-        .map(|(n, h)| json!({ "form_name": n, "handlers": h }))
-        .collect();
+    let full: Vec<Value> = forms.iter().map(|(n, h)| format_form(n, h, true)).collect();
     let forms_total = full.len();
 
     let head = |forms_value: Vec<Value>, included: bool| -> Value {
@@ -359,12 +419,12 @@ fn all_forms_response(
             "forms": forms_value,
             "forms_total": forms_total,
             "handlers_total": handlers_total,
-            "handlers_included": included,
+            "handlers_included": included && forms_complete,
         })
     };
     let full_bytes = serde_json::to_string(&full).map(|s| s.len()).unwrap_or(0);
     let (mut value, folded) = fold_to_budget(head(full, true), head(map, false), budget);
-    if folded {
+    if folded && !top_form.is_empty() {
         let call = next_call_hint(
             "get_form_handlers",
             &[
@@ -503,6 +563,45 @@ mod tests {
         assert_eq!(v["handlers_total"], json!(7));
         assert_eq!(v["forms"][0]["handlers"][0]["event"], json!("Событие0"));
         assert!(v.get("hint").is_none(), "укладывается — подсказка не нужна");
+    }
+
+    #[test]
+    fn damaged_form_keeps_diagnostic_in_full_and_compact_lists() {
+        let forms = || {
+            vec![
+                ("Good".to_owned(), json!(handlers(5, "Input"))),
+                (
+                    "Damaged".to_owned(),
+                    json!({
+                        "error": "XML формы не разобран",
+                        "form_xml_errors": [{"path": "Form.xml", "message": "Form XML, строка 4"}]
+                    }),
+                ),
+            ]
+        };
+        for budget in [200, 48_000] {
+            let result = all_forms_response("Documents.Invoice", forms(), budget, "ut");
+            assert_eq!(result["handlers_included"], false);
+            assert_eq!(result["handlers_total"], 5);
+            assert_eq!(result["forms"][1]["form_xml_errors"][0]["path"], "Form.xml");
+            assert!(result["forms"][1].get("handlers").is_none());
+            assert_eq!(result["forms"][0]["form_name"], "Good");
+        }
+    }
+
+    #[test]
+    fn older_read_only_schema_can_still_return_handlers() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata_forms (
+                repo TEXT, owner_full_name TEXT, form_name TEXT, handlers_json TEXT
+             );
+             INSERT INTO metadata_forms VALUES ('default', 'Documents.Invoice', 'Saved', '[]');
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let forms = query_all_forms(&conn, "Documents.Invoice").unwrap();
+        assert_eq!(forms, [("Saved".to_owned(), json!([]))]);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::xml::config_dump_info::{parse_config_dump_info_id_map, parse_config_d
 use crate::xml::configuration::parse_configuration_file;
 use crate::xml::edt_mdo::MdoTemplate;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
-use crate::xml::forms::parse_form_file;
+use crate::xml::forms::{parse_form_file, FormHandler};
 use crate::xml::metadata_refs::{
     parse_defined_type_targets_file, parse_exchange_plan_content_file,
     parse_functional_option_content_file, parse_functional_option_location_file,
@@ -1267,16 +1267,9 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
         .filter_map(|path| {
             // Path: .../<MetaType>/<OwnerName>/Forms/<FormName>/[Ext/]Form.xml
             let (owner_full, form_name) = decode_form_path(repo_root, path)?;
-            let handlers = match parse_form_file(path) {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::warn!("parse_form_file({}): {}", path.display(), e);
-                    return None;
-                }
-            };
             Some((
                 (owner_full, form_name),
-                (rel_path(repo_root, path), handlers),
+                (rel_path(repo_root, path), parse_form_file(path)),
             ))
         })
         .collect();
@@ -1285,40 +1278,75 @@ pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection)
         forms.entry(key).or_default().push(source);
     }
 
-    let mut count = 0usize;
-    let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
-    conn.execute("BEGIN", [])?;
-    conn.execute(
+    let count = forms.len() as u64;
+    let mut errors = 0;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "DELETE FROM metadata_forms WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
-    let mut stmt = conn.prepare(
-        "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json, source_paths_json) \
-         VALUES (?, ?, ?, ?, ?)",
-    )?;
+    let mut stmt = tx.prepare(INSERT_XML_FORM)?;
 
     for ((owner_full, form_name), sources) in forms {
-        let (handlers_json, source_paths_json) = merged_form_handlers(sources, false)?;
-        stmt.execute(params![
-            REPO_DEFAULT,
-            &owner_full,
-            &form_name,
-            handlers_json,
-            source_paths_json,
-        ])?;
-        count += 1;
+        errors += insert_xml_form(&mut stmt, &owner_full, &form_name, sources)?;
     }
     drop(stmt);
-    conn.execute("COMMIT", [])?;
+    tx.commit()?;
 
-    code_index_core::logging::stage_detail(code_index_core::logging::plural(
-        count as u64,
-        "форма",
-        "формы",
-        "форм",
-    ));
-    tracing::info!("metadata_forms: проиндексировано {} форм", count);
+    let detail = code_index_core::logging::plural(count, "форма", "формы", "форм");
+    code_index_core::logging::stage_detail(if errors == 0 {
+        detail
+    } else {
+        format!("{detail}, файлов Form.xml с ошибками: {errors}")
+    });
+    tracing::info!(count, errors, "metadata_forms: индексация форм завершена");
     Ok(())
+}
+
+pub(crate) const INSERT_XML_FORM: &str = "INSERT INTO metadata_forms
+     (repo, owner_full_name, form_name, handlers_json, source_paths_json, parse_errors_json)
+     VALUES (?, ?, ?, ?, ?, ?)";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct FormXmlError {
+    pub path: String,
+    pub message: String,
+}
+
+pub(crate) fn insert_xml_form(
+    stmt: &mut rusqlite::Statement<'_>,
+    owner: &str,
+    form: &str,
+    sources: Vec<(String, Result<Vec<FormHandler>>)>,
+) -> Result<usize> {
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+    for (path, result) in sources {
+        match result {
+            Ok(handlers) => valid.push((path, handlers)),
+            Err(error) => {
+                tracing::warn!("parse_form_file({path}): {error}");
+                errors.push(FormXmlError {
+                    path,
+                    message: error.root_cause().to_string(),
+                });
+            }
+        }
+    }
+    let (handlers, paths) = merged_form_handlers(valid, !errors.is_empty())?;
+    errors.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let errors_json = (!errors.is_empty())
+        .then(|| serde_json::to_string(&errors))
+        .transpose()?;
+    stmt.execute(params![
+        REPO_DEFAULT,
+        owner,
+        form,
+        handlers,
+        paths,
+        errors_json
+    ])?;
+    Ok(errors.len())
 }
 
 /// One public row for a form. For a shared form, keep the descriptor of each

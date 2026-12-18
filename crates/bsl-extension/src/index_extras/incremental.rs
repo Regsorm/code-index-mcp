@@ -251,17 +251,23 @@ pub(crate) fn update_metadata_forms_for_file(
     let mut paths = std::collections::BTreeSet::from([form_xml_path.to_path_buf()]);
     let stored = conn
         .query_row(
-            "SELECT source_paths_json FROM metadata_forms \
+            "SELECT source_paths_json, parse_errors_json FROM metadata_forms \
              WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
             params![REPO_DEFAULT, &owner_full, &form_name],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
-    let known: Vec<String> = stored
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
+    let mut known = Vec::<String>::new();
+    if let Some((source_paths, errors)) = stored {
+        known = serde_json::from_str(&source_paths)?;
+        if let Some(errors) = errors {
+            known.extend(
+                serde_json::from_str::<Vec<FormXmlError>>(&errors)?
+                    .into_iter()
+                    .map(|error| error.path),
+            );
+        }
+    }
     if let Some((folder, object)) = owner_full.split_once('.').filter(|_| known.is_empty()) {
         for root in roots {
             let object = root.join(folder).join(object);
@@ -288,31 +294,19 @@ pub(crate) fn update_metadata_forms_for_file(
             .all(|part| matches!(part, std::path::Component::Normal(_)))
             .then(|| repo_root.join(candidate))
     }));
-    let mut sources = Vec::new();
-    for path in paths.into_iter().filter(|path| path.is_file()) {
-        match parse_form_file(&path) {
-            Ok(handlers) => sources.push((rel_path(repo_root, &path), handlers)),
-            Err(error) => tracing::warn!(
-                "update_metadata_forms_for_file {}: {}",
-                path.display(),
-                error
-            ),
-        }
-    }
-    let merged = (!sources.is_empty())
-        .then(|| merged_form_handlers(sources, false))
-        .transpose()?;
+    let sources: Vec<_> = paths
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| (rel_path(repo_root, &path), parse_form_file(&path)))
+        .collect();
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ? AND form_name = ?",
         params![REPO_DEFAULT, &owner_full, &form_name],
     )?;
-    if let Some((handlers_json, source_paths_json)) = merged {
-        tx.execute(
-            "INSERT INTO metadata_forms \
-             (repo, owner_full_name, form_name, handlers_json, source_paths_json) VALUES (?, ?, ?, ?, ?)",
-            params![REPO_DEFAULT, &owner_full, &form_name, &handlers_json, source_paths_json],
-        )?;
+    if !sources.is_empty() {
+        let mut stmt = tx.prepare(INSERT_XML_FORM)?;
+        insert_xml_form(&mut stmt, &owner_full, &form_name, sources)?;
     }
     tx.commit()?;
     Ok(())

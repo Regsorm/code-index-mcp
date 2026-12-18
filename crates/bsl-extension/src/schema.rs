@@ -168,6 +168,7 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         form_name TEXT NOT NULL,
         handlers_json TEXT,
         source_paths_json TEXT NOT NULL DEFAULT '[]',
+        parse_errors_json TEXT,
         UNIQUE(repo, owner_full_name, form_name)
     );
     ",
@@ -800,6 +801,7 @@ pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         "source_paths_json",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    ensure_column(conn, "metadata_forms", "parse_errors_json", "TEXT")?;
     ensure_column(
         conn,
         "data_links",

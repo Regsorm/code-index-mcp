@@ -12,7 +12,8 @@ use crate::xml::edt_mdo::parse_mdo_form_handlers;
 const INSERT_FORM: &str = "INSERT INTO metadata_forms
     (repo, owner_full_name, form_name, handlers_json, source_paths_json) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(repo, owner_full_name, form_name) DO UPDATE SET
-      handlers_json = excluded.handlers_json, source_paths_json = excluded.source_paths_json";
+      handlers_json = excluded.handlers_json, source_paths_json = excluded.source_paths_json,
+      parse_errors_json = NULL";
 
 type FormKey = (String, String);
 
