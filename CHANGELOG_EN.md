@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.5] - 2026-12-18
+
 ### Fixed
 
 - When a merge conflict or truncation corrupts `Form.xml`, the indexer stores the diagnostic and skips handlers from that file. `get_form_handlers` reports the path and parser error, and the `index` command reports the number of form files with errors. [#107](https://github.com/Regsorm/code-index-mcp/issues/107)

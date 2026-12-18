@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Ядро — основная зависимость, всё остальное доступно через re-export.
-code-index-core = { path = "../code-index-core", version = "=1.20.4" }
+code-index-core = { path = "../code-index-core", version = "=1.20.5" }
 
 # CLI и runtime — используются прямо в main.rs.
 clap = { workspace = true }
