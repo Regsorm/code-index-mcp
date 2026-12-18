@@ -49,6 +49,10 @@ pub(crate) fn lock_w<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 /// Раз во столько вставок запускается уборка истёкших записей.
 const SWEEP_EVERY: u64 = 256;
 
+/// Обработчик точки приостановки для детерминированных тестов гонок.
+#[cfg(test)]
+pub(crate) type PauseHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// In-memory кэш результатов tool-вызовов, общий на все сессии serve.
 pub struct ServeCache {
     store: RwLock<HashMap<String, Entry>>,
@@ -91,6 +95,14 @@ pub struct ServeCache {
     /// Складывается с поколением репозитория, чтобы сброс замечали и те репо,
     /// о которых сигналов ещё не было.
     epoch_all: AtomicU64,
+    /// Последняя увиденная отметка изменения базы по репозиториям (issue #101,
+    /// см. `StoragePool::change_mark`). Демон шлёт сигналы только serve по
+    /// HTTP с настроенными `[[cache_targets]]`; без них о фиксации говорит
+    /// лишь смена отметки.
+    index_marks: RwLock<HashMap<String, (u64, i64)>>,
+    /// Обработчик точек приостановки (только в тестах), см. [`Self::pause_point`].
+    #[cfg(test)]
+    pause_hook: std::sync::Mutex<Option<PauseHook>>,
 }
 
 impl ServeCache {
@@ -113,7 +125,36 @@ impl ServeCache {
             inserts: AtomicU64::new(0),
             epochs: RwLock::new(HashMap::new()),
             epoch_all: AtomicU64::new(0),
+            index_marks: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            pause_hook: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Точка приостановки для тестов гонок: в тестах вызывает обработчик,
+    /// иначе ничего не делает.
+    #[inline]
+    pub(crate) fn pause_point(&self, _point: &str) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .pause_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(_point);
+            }
+        }
+    }
+
+    /// Поставить или снять обработчик точек приостановки.
+    #[cfg(test)]
+    pub(crate) fn set_pause_hook(&self, hook: Option<PauseHook>) {
+        *self
+            .pause_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     pub fn enabled(&self) -> bool {
@@ -211,6 +252,34 @@ impl ServeCache {
         }
     }
 
+    /// Положить ответ, только если поколение repo всё ещё `epoch` (issue #101).
+    /// Сверка и вставка идут под замком поколений на чтение, а любой сброс
+    /// сдвигает поколение под тем же замком на запись. Ответ либо попадает в
+    /// кэш до сброса и сносится им, либо видит новое поколение и не кладётся.
+    /// `ttl = None` — базовый срок. Возвращает `true`, если ответ положен.
+    pub fn insert_if_epoch(
+        &self,
+        key: String,
+        payload: Arc<String>,
+        repo: &str,
+        deps: &[String],
+        ttl: Option<Duration>,
+        epoch: u64,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let epochs = lock_r(&self.epochs);
+        let current =
+            epochs.get(repo).copied().unwrap_or(0) + self.epoch_all.load(Ordering::Relaxed);
+        if current != epoch {
+            return false;
+        }
+        self.insert_with_ttl(key, payload, repo, deps, ttl.unwrap_or(self.ttl));
+        drop(epochs);
+        true
+    }
+
     /// Убрать истёкшие записи и подчистить служебные карты. Вызывается раз в
     /// `SWEEP_EVERY` вставок. Возвращает число убранных записей кэша.
     ///
@@ -267,6 +336,12 @@ impl ServeCache {
     /// Снести все ключи репо (`scope|...`). Возвращает число удалённых записей.
     /// Вызывается при переиндексации репо (сигнал watcher → serve).
     pub fn invalidate_scope(&self, scope: &str) -> usize {
+        self.drop_scope(scope, false)
+    }
+
+    /// Снести все ключи репо. `keep_dirty` — оставить «грязные» пометки файлов
+    /// (сброс по смене отметки базы, см. [`Self::sync_index_mark`]).
+    fn drop_scope(&self, scope: &str, keep_dirty: bool) -> usize {
         if !self.enabled {
             return 0;
         }
@@ -284,7 +359,9 @@ impl ServeCache {
         // сброс по одному репо — нет: пометки жили до dirty_max_age и всё это
         // время подавляли кэширование ответов репо, хотя индекс уже пересобран
         // (M-5). Лишние пересчёты, не порча данных.
-        lock_w(&self.dirty).retain(|(r, _), _| r != scope);
+        if !keep_dirty {
+            lock_w(&self.dirty).retain(|(r, _), _| r != scope);
+        }
         if removed > 0 {
             self.invalidations
                 .fetch_add(removed as u64, Ordering::Relaxed);
@@ -292,12 +369,47 @@ impl ServeCache {
         removed
     }
 
+    /// Сверить отметку изменения базы repo с прежней (issue #101). Отметка
+    /// другая или её ещё не было — база могла измениться без сигнала демона,
+    /// поэтому ответы repo сносятся. Замок отметок держится до конца сброса:
+    /// запрос с той же новой отметкой ждёт сброса, а не читает старый ответ.
+    /// Пометки dirty остаются: отметку могла сдвинуть запись по другому файлу,
+    /// а файлы, которые демон ещё не обработал, и дальше не берутся из кэша.
+    /// Возвращает `true`, если кэш repo сброшен.
+    pub fn sync_index_mark(&self, repo: &str, mark: (u64, i64)) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            if matches!(
+                self.index_marks.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                self.pause_point("index_mark_wait");
+            }
+        }
+        let mut marks = lock_w(&self.index_marks);
+        if marks.get(repo) == Some(&mark) {
+            return false;
+        }
+        marks.insert(repo.to_string(), mark);
+        self.pause_point("index_mark_recorded");
+        self.drop_scope(repo, true);
+        drop(marks);
+        true
+    }
+
     /// Полный сброс кэша (на случай глобальной переиндексации/ребилда).
     pub fn invalidate_all(&self) -> usize {
         if !self.enabled {
             return 0;
         }
-        self.epoch_all.fetch_add(1, Ordering::Relaxed);
+        {
+            // Под замком поколений, как и любой сброс: см. `insert_if_epoch`.
+            let _epochs = lock_w(&self.epochs);
+            self.epoch_all.fetch_add(1, Ordering::Relaxed);
+        }
         let mut guard = lock_w(&self.store);
         let removed = guard.len();
         guard.clear();
@@ -731,6 +843,32 @@ mod tests {
             "чужой репозиторий не затронут"
         );
         assert_eq!(cache.dirty_count(), 1, "снята ровно одна пометка");
+    }
+
+    /// Issue #101: смена отметки базы сносит ответы только своего repo.
+    #[test]
+    fn index_mark_change_drops_only_that_repo() {
+        let c = ServeCache::new(3600, true);
+        let ut = ServeCache::key("ut", "get_callers", &json!({"name": "X"}));
+        let bp = ServeCache::key("bp", "get_callers", &json!({"name": "X"}));
+        assert!(c.sync_index_mark("ut", (1, 7)), "первая отметка сбрасывает");
+        assert!(c.sync_index_mark("bp", (1, 3)));
+        c.insert(ut.clone(), Arc::new("ut".into()), "ut", &["a.bsl".into()]);
+        c.insert(bp.clone(), Arc::new("bp".into()), "bp", &[]);
+        let epoch = c.epoch("ut");
+
+        assert!(!c.sync_index_mark("ut", (1, 7)), "та же отметка");
+        assert!(c.get(&ut).is_some());
+        assert_eq!(c.epoch("ut"), epoch, "без смены поколение стоит");
+
+        assert!(c.sync_index_mark("ut", (1, 8)));
+        assert!(c.get(&ut).is_none(), "ответ ut снесён");
+        assert!(c.epoch("ut") > epoch, "сброс двигает поколение");
+        assert!(c.get(&bp).is_some(), "чужой repo не затронут");
+        assert!(
+            c.sync_index_mark("ut", (2, 8)),
+            "новое соединение — новая отметка"
+        );
     }
 
     #[test]

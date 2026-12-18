@@ -116,6 +116,11 @@ pub struct StoragePool {
     /// Соединение для чтений состояния индекса ([`read_state`](Self::read_state)),
     /// вне `sem`.
     state_conn: AsyncMutex<Option<Storage>>,
+    /// Номер соединения в слоте `state_conn`, единый на процесс (см.
+    /// [`next_state_conn_id`]). Входит в отметку [`change_mark`](Self::change_mark):
+    /// у каждого соединения свой счёт `PRAGMA data_version`, а пул алиаса может
+    /// быть пересоздан. Меняется только под замком `state_conn`.
+    state_conn_id: AtomicU64,
     cfg: PoolConfig,
 }
 
@@ -135,6 +140,7 @@ impl StoragePool {
             heavy_searches: (cfg.reserve_for_short_requests && cfg.max_size > 1)
                 .then(|| Arc::new(Semaphore::new(cfg.max_size - 1))),
             state_conn: AsyncMutex::new(None),
+            state_conn_id: AtomicU64::new(0),
             cfg,
         }))
     }
@@ -151,6 +157,7 @@ impl StoragePool {
             sem: Arc::new(Semaphore::new(1)),
             heavy_searches: None,
             state_conn: AsyncMutex::new(None),
+            state_conn_id: AtomicU64::new(0),
             cfg: PoolConfig {
                 max_size: 1,
                 ..PoolConfig::default()
@@ -290,7 +297,11 @@ impl StoragePool {
         let storage = match slot.take() {
             Some(storage) => storage,
             None => match open_state_conn(path, &self.cfg) {
-                Ok(storage) => storage,
+                Ok(storage) => {
+                    self.state_conn_id
+                        .store(next_state_conn_id(), Ordering::SeqCst);
+                    storage
+                }
                 Err(e) => {
                     drop(slot);
                     tracing::warn!(
@@ -315,6 +326,38 @@ impl StoragePool {
             );
         }
         Ok(value)
+    }
+
+    /// Отметка изменения базы для кэша выдачи (issue #101): номер соединения
+    /// состояния и его `PRAGMA data_version`. Число меняется, когда в базу
+    /// записало другое соединение, например демон. У нового соединения счёт
+    /// свой, поэтому в отметку входит номер соединения: после переоткрытия
+    /// отметка всегда другая. Если прочитать не удалось, отметка тоже новая —
+    /// лишний сброс кэша дешевле устаревшего ответа. `None` — пул без файла
+    /// базы (предзагруженное соединение), чужих записей в нём не бывает.
+    pub(crate) async fn change_mark(self: &Arc<Self>) -> Option<(u64, i64)> {
+        let path = self.db_path.as_ref()?;
+        let mut slot = self.state_conn.lock().await;
+        if slot.is_none() {
+            *slot = open_state_conn(path, &self.cfg).ok();
+            self.state_conn_id
+                .store(next_state_conn_id(), Ordering::SeqCst);
+        }
+        let version = slot.as_ref().and_then(|storage| {
+            storage
+                .conn()
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()
+        });
+        match version {
+            Some(version) => Some((self.state_conn_id.load(Ordering::SeqCst), version)),
+            None => {
+                *slot = None;
+                let id = next_state_conn_id();
+                self.state_conn_id.store(id, Ordering::SeqCst);
+                Some((id, -1))
+            }
+        }
     }
 
     /// Записать в журнал выдачи, которые держат соединение дольше
@@ -453,6 +496,13 @@ impl Drop for PooledStorage {
         }
         // После возврата соединения автоматически освобождаются оба разрешения.
     }
+}
+
+/// Новый номер соединения состояния, единый на процесс: отметки разных
+/// соединений и разных пулов одного алиаса не совпадают (issue #101).
+fn next_state_conn_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// Открыть read-only соединение с настройками пула: переопределить `cache_size`
@@ -925,5 +975,38 @@ mod tests {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
             .unwrap();
         assert_eq!(busy, 0, "журнал WAL не схлопнулся: чтение всё ещё открыто");
+    }
+
+    /// Issue #101: отметка меняется после записи другим соединением и стоит на
+    /// месте без записей; у пула без файла отметки нет.
+    #[tokio::test]
+    async fn change_mark_follows_commits_of_other_connection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let writer = Storage::open_file(&db_path).unwrap();
+        let pool = StoragePool::open_file_readonly(&db_path, PoolConfig::default()).unwrap();
+
+        let first = pool.change_mark().await.expect("файловый пул даёт отметку");
+        assert_eq!(
+            pool.change_mark().await,
+            Some(first),
+            "без записей отметка та же"
+        );
+        // Чтение состояния идёт по тому же соединению и отметку не сдвигает.
+        pool.read_state(|s| s.data_version()).await.unwrap();
+        assert_eq!(pool.change_mark().await, Some(first));
+
+        writer
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        let second = pool.change_mark().await.unwrap();
+        assert_ne!(second, first, "запись другого соединения меняет отметку");
+        assert_eq!(pool.change_mark().await, Some(second));
+        // Новый пул того же файла (перечитка конфигурации) — другая отметка.
+        let renewed = StoragePool::open_file_readonly(&db_path, PoolConfig::default()).unwrap();
+        assert_ne!(renewed.change_mark().await.unwrap().0, second.0);
+
+        let single = StoragePool::single(Storage::open_in_memory().unwrap());
+        assert_eq!(single.change_mark().await, None);
     }
 }

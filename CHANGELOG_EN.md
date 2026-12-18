@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A serving process without a cache invalidation channel (`serve` over stdio, or without `[[cache_targets]]` in `daemon.toml`) kept returning cached answers computed before the index changed for up to an hour: callers from a deleted module, deleted files in `list_files` and `find_symbol`, no new callers in `get_callers`. Before answering from the cache the server now checks the database's `PRAGMA data_version` and drops the repository's cache once another process has changed the database. The index format is unchanged. [#101](https://github.com/Regsorm/code-index-mcp/issues/101)
+
 ## [1.20.3] - 2026-12-17
 
 ### Changed

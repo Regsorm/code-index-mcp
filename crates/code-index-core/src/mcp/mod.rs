@@ -2678,6 +2678,18 @@ impl CodeIndexServer {
         crate::mcp::tools::annotate_stale_index(value, storage, root).await
     }
 
+    /// Сбросить кэш repo, если базу изменил другой процесс (issue #101). Без
+    /// этого serve по stdio и serve без `[[cache_targets]]` у демона до часа
+    /// отдавали ответы по удалённому и не видели добавленного.
+    async fn sync_cache_with_index(&self, repo: &str) {
+        let Some(storage) = self.repos.load().get(repo).and_then(|e| e.storage.clone()) else {
+            return;
+        };
+        if let Some(mark) = storage.change_mark().await {
+            self.cache.sync_index_mark(repo, mark);
+        }
+    }
+
     fn maybe_cache(
         &self,
         key: &Option<String>,
@@ -2717,6 +2729,10 @@ impl CodeIndexServer {
             }
         }
         let deps = meta.as_ref().map(meta_dependent_files).unwrap_or_default();
+        // Окончательная сверка поколения — в `insert_if_epoch`, одной операцией
+        // со вставкой: сброс между проверкой выше и вставкой не пропустит
+        // старый ответ обратно в кэш.
+        self.cache.pause_point("before_cache_insert");
         let tool = k.strip_prefix(repo).and_then(|tail| tail.split('|').nth(1));
         if matches!(tool, Some("get_callers" | "get_call_tree" | "find_path"))
             && self
@@ -2727,17 +2743,25 @@ impl CodeIndexServer {
         {
             // BSL graph resolution can change when a callee is edited or a new
             // module appears. Neither file has to be in the cached answer.
-            self.cache.insert(k.clone(), Arc::new(s), repo, &[]);
+            self.cache
+                .insert_if_epoch(k.clone(), Arc::new(s), repo, &[], None, epoch_before);
             return;
         }
         if deps.is_empty() {
             // Ответ ни к одному файлу не привязан (пустой результат поиска,
             // обход графа вызовов) — обычной инвалидацией не вытесняется,
             // поэтому кладём на короткий срок (M-7).
-            self.cache
-                .insert_with_ttl(k.clone(), Arc::new(s), repo, &deps, DEPLESS_TTL);
+            self.cache.insert_if_epoch(
+                k.clone(),
+                Arc::new(s),
+                repo,
+                &deps,
+                Some(DEPLESS_TTL),
+                epoch_before,
+            );
         } else {
-            self.cache.insert(k.clone(), Arc::new(s), repo, &deps);
+            self.cache
+                .insert_if_epoch(k.clone(), Arc::new(s), repo, &deps, None, epoch_before);
         }
     }
 
@@ -3272,6 +3296,13 @@ impl ServerHandler for CodeIndexServer {
             repo_opt.as_deref().unwrap_or("")
         );
         let cache_key = self.cache_key_if_local(request.name.as_ref(), &args_val);
+        // До поиска в кэше и до снятия поколения: свой же сброс не должен
+        // помешать положить в кэш ответ этого вызова (#101).
+        if cache_key.is_some() {
+            if let Some(repo) = repo_opt.as_deref() {
+                self.sync_cache_with_index(repo).await;
+            }
+        }
         // Поколение индекса на момент НАЧАЛА вычисления ответа (см. `maybe_cache`).
         let epoch_before = self.cache.epoch(repo_opt.as_deref().unwrap_or(""));
         if let Some(ref key) = cache_key {
@@ -5895,5 +5926,209 @@ mod issue23_tests {
         }
         .normalize_path_alias();
         assert_eq!(p.path_glob.as_deref(), Some("a/**"));
+    }
+}
+
+/// Issue #101, гонки кэша выдачи. Точки приостановки (`ServeCache::pause_point`)
+/// и каналы задают порядок шагов без ожидания по времени.
+#[cfg(test)]
+mod issue101_race_tests {
+    use super::*;
+    use crate::serve_cache::{PauseHook, ServeCache};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    /// Обработчик: о каждой точке сообщает в `events`; в точке `point` один раз
+    /// останавливается до сигнала из возвращённого канала.
+    fn gate(point: &'static str, events: mpsc::Sender<String>) -> (PauseHook, mpsc::Sender<()>) {
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let fired = AtomicBool::new(false);
+        let hook: PauseHook = Arc::new(move |reached: &str| {
+            let _ = events.send(reached.to_string());
+            if reached == point && !fired.swap(true, Ordering::SeqCst) {
+                resume_rx.lock().unwrap().recv().unwrap();
+            }
+        });
+        (hook, resume_tx)
+    }
+
+    fn local(language: &str) -> RepoEntry {
+        RepoEntry {
+            root_path: None,
+            storage: None,
+            ip: LEGACY_OWN_IP.to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: Some(language.to_string()),
+            processor: None,
+            git_config: RepoGitConfig::default(),
+        }
+    }
+
+    /// Первый запрос записал новую отметку и остановился перед сбросом. Второй
+    /// с той же отметкой не должен прочитать старый ответ.
+    #[test]
+    fn same_new_mark_does_not_read_answer_before_reset() {
+        let cache = Arc::new(ServeCache::new(3600, true));
+        let key = ServeCache::key("bsl", "get_callers", &serde_json::json!({"name": "Run"}));
+        let other = ServeCache::key("rust", "get_callers", &serde_json::json!({"name": "Run"}));
+        cache.sync_index_mark("bsl", (1, 1));
+        cache.sync_index_mark("rust", (2, 1));
+        cache.insert(key.clone(), Arc::new("CallDirect".into()), "bsl", &[]);
+        cache.insert(other.clone(), Arc::new("other".into()), "rust", &[]);
+        assert!(!cache.sync_index_mark("bsl", (1, 1)), "прежняя отметка");
+        assert!(cache.get(&key).is_some(), "прежняя отметка даёт попадание");
+
+        let (events_tx, events) = mpsc::channel();
+        let (hook, resume) = gate("index_mark_recorded", events_tx.clone());
+        cache.set_pause_hook(Some(hook));
+        let first = {
+            let cache = cache.clone();
+            std::thread::spawn(move || cache.sync_index_mark("bsl", (1, 2)))
+        };
+        assert_eq!(events.recv().unwrap(), "index_mark_recorded");
+
+        let second = {
+            let cache = cache.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let reset = cache.sync_index_mark("bsl", (1, 2));
+                let answer = cache.get(&key).map(|p| p.to_string());
+                events_tx.send(format!("answer:{answer:?}")).unwrap();
+                reset
+            })
+        };
+        // Второй либо ждёт замка (точка index_mark_wait), либо уже ответил.
+        let mut answer = None;
+        match events.recv().unwrap() {
+            reached if reached == "index_mark_wait" => {}
+            reached if reached.starts_with("answer:") => answer = Some(reached),
+            reached => panic!("неожиданная точка {reached}"),
+        }
+        resume.send(()).unwrap();
+        let answer = answer.unwrap_or_else(|| events.recv().unwrap());
+        assert!(first.join().unwrap(), "первый сбросил кэш");
+        assert!(!second.join().unwrap(), "второй не сбрасывал повторно");
+        cache.set_pause_hook(None);
+        assert_eq!(answer, "answer:None", "второй прочитал ответ до сброса");
+        assert!(cache.get(&other).is_some(), "другой repo не затронут");
+    }
+
+    /// Первый запрос прошёл проверку поколения и остановился перед вставкой;
+    /// второй сбросил кэш. Старый ответ не должен попасть в кэш ни в одной
+    /// ветке вставки.
+    #[test]
+    fn answer_checked_before_reset_is_not_inserted_after_it() {
+        let server = CodeIndexServer::with_repos(BTreeMap::from([
+            ("bsl".to_string(), local("bsl")),
+            ("rust".to_string(), local("rust")),
+        ]));
+        let answer = |deps: bool| -> Result<CallToolResult, ErrorData> {
+            Ok(CallToolResult::structured(if deps {
+                serde_json::json!({
+                    "result": ["CallDirect"],
+                    "_meta": {"dependent_files": ["CommonModules/Gamma/Ext/Module.bsl"]}
+                })
+            } else {
+                serde_json::json!({"result": []})
+            }))
+        };
+        // Граф BSL (полный срок без файлов), короткий срок без файлов, обычная с файлами.
+        let cases = [
+            ("bsl|get_callers|race", "bsl", true),
+            ("rust|find_symbol|race", "rust", false),
+            ("rust|get_callers|race", "rust", true),
+        ];
+        let mut leaked = Vec::new();
+        for (key, repo, deps) in cases {
+            let k = Some(key.to_string());
+            server.maybe_cache(&k, repo, &answer(deps), server.cache.epoch(repo));
+            assert!(
+                server.cache.get(key).is_some(),
+                "{key}: без сброса ответ кладётся"
+            );
+            server.cache.invalidate_scope(repo);
+
+            let (events_tx, events) = mpsc::channel();
+            let (hook, resume) = gate("before_cache_insert", events_tx);
+            server.cache.set_pause_hook(Some(hook));
+            let epoch = server.cache.epoch(repo);
+            let worker = {
+                let server = server.clone();
+                let k = k.clone();
+                let result = answer(deps);
+                std::thread::spawn(move || server.maybe_cache(&k, repo, &result, epoch))
+            };
+            assert_eq!(events.recv().unwrap(), "before_cache_insert");
+            server.cache.invalidate_scope(repo);
+            assert_ne!(server.cache.epoch(repo), epoch, "сброс сменил поколение");
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            server.cache.set_pause_hook(None);
+            if server.cache.get(key).is_some() {
+                leaked.push(key);
+            }
+        }
+        assert!(leaked.is_empty(), "старый ответ вернулся в кэш: {leaked:?}");
+    }
+
+    /// Смена `data_version` из-за записи по другому файлу сбрасывает ответы repo,
+    /// но не снимает пометку dirty с файла, который демон ещё не обработал.
+    #[tokio::test]
+    async fn data_version_reset_keeps_dirty_marks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("index.db");
+        let writer = crate::storage::Storage::open_file(&db).unwrap();
+        let pool = crate::storage::StoragePool::open_file_readonly(
+            &db,
+            crate::storage::PoolConfig::default(),
+        )
+        .unwrap();
+        let mut bsl = local("bsl");
+        bsl.root_path = Some(tmp.path().to_path_buf());
+        bsl.storage = Some(pool);
+        let server = CodeIndexServer::with_repos(BTreeMap::from([
+            ("bsl".to_string(), bsl),
+            ("other".to_string(), local("bsl")),
+        ]));
+        let key = ServeCache::key("bsl", "find_symbol", &serde_json::json!({"name": "X"}));
+        let other = ServeCache::key("other", "find_symbol", &serde_json::json!({"name": "X"}));
+
+        server.sync_cache_with_index("bsl").await;
+        server.cache.insert(
+            key.clone(),
+            Arc::new("old".into()),
+            "bsl",
+            &["Done.bsl".into()],
+        );
+        server
+            .cache
+            .insert(other.clone(), Arc::new("other".into()), "other", &[]);
+        server
+            .cache
+            .mark_dirty("bsl", &[("Pending.bsl".to_string(), 200)]);
+        server.sync_cache_with_index("bsl").await;
+        assert!(
+            server.cache.get(&key).is_some(),
+            "прежняя отметка даёт попадание"
+        );
+
+        writer
+            .set_data_version(crate::storage::Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        server.sync_cache_with_index("bsl").await;
+        assert!(
+            server.cache.get(&key).is_none(),
+            "смена data_version сбросила repo"
+        );
+        assert!(
+            server.cache.is_path_stale("bsl", "Pending.bsl", 100),
+            "пометка dirty для Pending.bsl сохранилась"
+        );
+        assert!(
+            server.cache.get(&other).is_some(),
+            "другой repo не затронут"
+        );
     }
 }
