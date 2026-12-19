@@ -945,9 +945,13 @@ pub fn scan_declarations(source: &str) -> HashSet<String> {
     for line in cleaned.lines() {
         let trimmed = line.trim_start();
         let lower = trimmed.to_lowercase();
+        let declaration = match lower.split_once(char::is_whitespace) {
+            Some(("асинх" | "async", rest)) => rest.trim_start(),
+            _ => lower.as_str(),
+        };
         let rest = ["процедура ", "функция ", "procedure ", "function "]
             .iter()
-            .find_map(|kw| lower.strip_prefix(kw));
+            .find_map(|kw| declaration.strip_prefix(kw));
         let Some(rest) = rest else { continue };
         let Some((name, _)) = rest.split_once('(') else {
             continue;
@@ -958,6 +962,18 @@ pub fn scan_declarations(source: &str) -> HashSet<String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+#[test]
+fn text_declaration_scan_accepts_async_modifiers() {
+    let names = scan_declarations(
+        "АсИнХ Процедура Обработать()\naSyNc\tFunction Load()\nProcedure Sync()\n// Async Procedure Ignored()",
+    );
+    assert_eq!(
+        names,
+        ["обработать", "load", "sync"].map(String::from).into()
+    );
 }
 
 /// Имена процедур и функций, объявленных в модуле (в нижнем регистре).

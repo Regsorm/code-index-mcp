@@ -4261,7 +4261,8 @@ impl Storage {
                 full_params.push(Box::new(g.clone()));
             }
         }
-        full_params.push(Box::new(limit as i64));
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        full_params.push(Box::new(fetch_limit));
 
         let sql = format!(
             "SELECT fi.path, fn.name, 'function' as kind, fn.line_start, fn.line_end, fn.body
@@ -4303,6 +4304,9 @@ impl Storage {
         let mut total_bytes: usize = 0;
         let mut out: Vec<GrepBodyMatch> = Vec::new();
         for (file_path, name, kind, ls, le, body) in raw.into_iter() {
+            if out.len() == limit {
+                return Ok((out, true));
+            }
             let line_start = ls as usize;
             let line_end = le as usize;
             let body_lines: Vec<&str> = body.lines().collect();
@@ -4364,9 +4368,6 @@ impl Storage {
                 match_count,
                 context,
             });
-            if out.len() >= limit {
-                return Ok((out, true));
-            }
         }
         Ok((out, false))
     }
@@ -9223,24 +9224,53 @@ mod tests {
         fr.body = "def do_thing():\n    target = 1\n    other = 2\n    return target".to_string();
         storage.insert_functions(&[fr]).unwrap();
 
-        let (m, _truncated) = storage
+        let (m, truncated) = storage
             .grep_body_with_options(GrepBodyOptions {
                 pattern: Some("target"),
                 regex_pattern: None,
                 language: None,
                 path_glob: None,
-                limit: 50,
+                limit: 1,
                 context_lines: 1,
                 max_total_bytes: 1_000_000,
             })
             .unwrap();
         assert_eq!(m.len(), 1);
+        assert!(!truncated);
         assert_eq!(m[0].name, "do_thing");
         assert!(!m[0].match_lines.is_empty());
         assert!(
             !m[0].context.is_empty(),
             "context_lines=1 должен дать контекст"
         );
+
+        let other_id = storage
+            .upsert_file(&make_file_full("/other.py", "python", 30))
+            .unwrap();
+        let mut other = make_function(other_id, "other");
+        other.body = "def other():\n    return target".to_string();
+        storage.insert_functions(&[other]).unwrap();
+
+        for (path_glob, max_total_bytes, expected_len, expected_truncated) in [
+            (None, 1_000_000, 1, true),
+            (Some("/code.py"), 1_000_000, 1, false),
+            (Some("/code.py"), 1, 0, true),
+            (Some("/absent.py"), 1_000_000, 0, false),
+        ] {
+            let (matches, truncated) = storage
+                .grep_body_with_options(GrepBodyOptions {
+                    pattern: Some("target"),
+                    regex_pattern: None,
+                    language: None,
+                    path_glob,
+                    limit: 1,
+                    context_lines: 0,
+                    max_total_bytes,
+                })
+                .unwrap();
+            assert_eq!(matches.len(), expected_len);
+            assert_eq!(truncated, expected_truncated);
+        }
     }
 
     #[test]

@@ -185,6 +185,17 @@ fn process_batch(
     });
 
     let batch_len = batch.len();
+    // Наблюдатель сообщил о возможной потере событий: какие файлы изменились,
+    // неизвестно, и сверить их может только полный проход (issue #112).
+    // Повторные сигналы в одной пачке уже слиты в один по пути корня.
+    if let Some(reason) = rescan_reason(batch) {
+        tracing::warn!(
+            "[{}] {} — запускаю догоняющую сверку всего дерева",
+            ctx.path.display(),
+            reason
+        );
+        return process_batch_full_pass(ctx, storage, batch, batch_started, batch_started_local);
+    }
     // Каким двигателем обрабатывать пачку. Пофайловый путь идёт в один поток и
     // пишет при живых индексах — на файл он в разы дороже полного прохода,
     // который читает и разбирает параллельно, а вставляет пакетно, сняв
@@ -424,6 +435,8 @@ fn process_batch(
                 match event {
                     FileEvent::Modified(p) | FileEvent::Created(p) => changed_paths.push(p.clone()),
                     FileEvent::Deleted(p) => deleted_paths.push(p.clone()),
+                    // Сверка всего дерева идёт полным проходом, сюда не попадает.
+                    FileEvent::Rescan(..) => {}
                 }
             }
             let t0 = std::time::Instant::now();
@@ -651,7 +664,13 @@ fn finish_batch(
         if let Some(cc) = ctx.cache_client {
             if !cc.is_empty() {
                 let paths_to_invalidate = collect_invalidate_paths(ctx.path, batch);
-                if !paths_to_invalidate.is_empty() {
+                if rescan_reason(batch).is_some() {
+                    let cc_clone = cc.clone();
+                    let repo = ctx.entry.effective_alias();
+                    tokio_block_on(async move {
+                        cc_clone.invalidate_repo(&repo).await;
+                    });
+                } else if !paths_to_invalidate.is_empty() {
                     let cc_clone = cc.clone();
                     let repo = ctx.entry.effective_alias();
                     let trigram_enabled = storage.code_trigrams_enabled();
@@ -1117,6 +1136,34 @@ pub(crate) fn run_worker(
     let started_at_local = crate::logging::local_hms();
     crate::logging::stages_reset();
 
+    // 5b. Наблюдатель — ДО стартового обхода (issue #112). Раньше он
+    //     создавался после объявления готовности, и правка между концом обхода
+    //     и подпиской терялась до следующего перезапуска. Теперь события копятся
+    //     в очереди с начала обхода, а цикл ниже применяет их после него.
+    let debounce_ms = entry.debounce_ms.unwrap_or(index_config.debounce_ms);
+    let quick_ms = entry
+        .quick_window_ms
+        .unwrap_or(index_config.quick_window_ms);
+    let batch_ms = entry.batch_ms.unwrap_or(index_config.batch_ms);
+    let watcher_config = WatcherConfig {
+        debounce_ms,
+        quick_window_ms: quick_ms,
+        batch_ms,
+        exclude_dirs: index_config.exclude_dirs.clone(),
+        exclude_file_patterns: index_config.exclude_file_patterns.clone(),
+        repo_language: index_config.repo_language.clone(),
+        extra_text_extensions: index_config.extra_text_extensions.clone(),
+    };
+    let (watcher, rx) = match create_watcher(&path, &watcher_config) {
+        Ok(pair) => pair,
+        Err(e) => {
+            fail_worker(&state, &path, format!("create_watcher: {}", e));
+            return;
+        }
+    };
+    // Держим watcher на стеке — при drop watcher остановится.
+    let _watcher = watcher;
+
     // 6. Полная переиндексация (fast-path по mtime, если БД уже есть).
     //    Первичная индексация демона — полный путь (НЕ инкремент), поэтому
     //    сборщик extras BSL здесь уместен (инкрементальные обновления идут
@@ -1526,30 +1573,9 @@ pub(crate) fn run_worker(
         state.set_status(&path, PathStatus::Ready).await;
     });
 
-    // 8. Watcher-цикл
-    let debounce_ms = entry.debounce_ms.unwrap_or(index_config.debounce_ms);
-    let quick_ms = entry
-        .quick_window_ms
-        .unwrap_or(index_config.quick_window_ms);
-    let batch_ms = entry.batch_ms.unwrap_or(index_config.batch_ms);
-    let watcher_config = WatcherConfig {
-        debounce_ms,
-        quick_window_ms: quick_ms,
-        batch_ms,
-        exclude_dirs: index_config.exclude_dirs.clone(),
-        exclude_file_patterns: index_config.exclude_file_patterns.clone(),
-        repo_language: index_config.repo_language.clone(),
-        extra_text_extensions: index_config.extra_text_extensions.clone(),
-    };
-    let (watcher, rx) = match create_watcher(&path, &watcher_config) {
-        Ok(pair) => pair,
-        Err(e) => {
-            fail_worker(&state, &path, format!("create_watcher: {}", e));
-            return;
-        }
-    };
-    // Держим watcher на стеке — при drop watcher остановится.
-    let _watcher = watcher;
+    // 8. Watcher-цикл. Наблюдатель создан до стартового обхода (шаг 6):
+    //    события, пришедшие во время обхода и после него, уже лежат в очереди
+    //    и будут применены первыми пачками.
 
     // Пока дополнительный индекс не готов, serve продолжает обычный grep_code.
     // Наблюдатель уже собирает события и применит их после построения.
@@ -1585,7 +1611,8 @@ pub(crate) fn run_worker(
         format!("окно одиночной правки {} мс", quick_ms)
     };
     tracing::info!(
-        "[{}] слежение за файлами включено (пауза после события {} мс, окно пакета {} мс, {})",
+        "[{}] слежение за файлами включено до стартовой сверки (пауза после события {} мс, \
+         окно пакета {} мс, {}); события, пришедшие во время сверки, применяются следующими пачками",
         path.display(),
         debounce_ms,
         batch_ms,
@@ -1634,32 +1661,46 @@ pub(crate) fn run_worker(
         }
 
         let collected = match poll_batch(&rx, IDLE_POLL_MS, quick_ms, debounce_ms, batch_ms) {
-            Ok(Some(b)) => {
-                // Число изменившихся файлов точное только когда сбор закончился
-                // тишиной. Упёрлись в потолок — поток ещё идёт, и в очереди
-                // осталось; говорим об этом прямо, иначе число в журнале
-                // прочтут как итог.
-                // Черта — здесь: сбор изменений уже начало новой работы, и
-                // отделять надо от предыдущей операции, а не от собственной
-                // первой строки.
-                crate::logging::block_separator();
-                if b.settled {
-                    tracing::info!(
-                        "[{}] наблюдатель собрал изменения: {} (поток событий утих, \
-                         это все изменения)",
-                        path.display(),
-                        crate::logging::plural(b.events.len() as u64, "файл", "файла", "файлов")
-                    );
+            // Удаления путей, неизвестных индексу (журнал SQLite соседнего
+            // процесса и т. п.), отсеиваются до строки журнала: наблюдатель
+            // пропускает любой исчезнувший путь (issue #116).
+            Ok(Some(mut b)) => {
+                b.events
+                    .retain(|event| !is_noop_deletion(&storage, &path, event));
+                if b.events.is_empty() {
+                    Vec::new()
                 } else {
-                    tracing::info!(
+                    // Число изменившихся файлов точное только когда сбор закончился
+                    // тишиной. Упёрлись в потолок — поток ещё идёт, и в очереди
+                    // осталось; говорим об этом прямо, иначе число в журнале
+                    // прочтут как итог.
+                    // Черта — здесь: сбор изменений уже начало новой работы, и
+                    // отделять надо от предыдущей операции, а не от собственной
+                    // первой строки.
+                    crate::logging::block_separator();
+                    if b.settled {
+                        tracing::info!(
+                            "[{}] наблюдатель собрал изменения: {} (поток событий утих, \
+                         это все изменения)",
+                            path.display(),
+                            crate::logging::plural(
+                                b.events.len() as u64,
+                                "файл",
+                                "файла",
+                                "файлов"
+                            )
+                        );
+                    } else {
+                        tracing::info!(
                         "[{}] наблюдатель собрал изменения: {} — поток событий не утих за {} мс, \
                          остальные попадут в следующую пачку",
                         path.display(),
                         crate::logging::plural(b.events.len() as u64, "файл", "файла", "файлов"),
                         batch_ms
                     );
+                    }
+                    b.events
                 }
-                b.events
             }
             // Тишина в папке. Это ещё не повод идти на новый круг: мог подойти
             // срок повтора по занятому файлу, а своего события по нему больше
@@ -1980,6 +2021,129 @@ mod tests {
                 .is_empty());
             assert!(storage.get_file_by_path("Control.bsl").unwrap().is_some());
         }
+    }
+
+    /// Исчезнувший каталог с точкой в имени убирает свои файлы, а удаление
+    /// неизвестного индексу пути (журнал SQLite соседнего процесса) пачку не
+    /// будит (issues #116, #112).
+    #[test]
+    fn исчезнувший_каталог_с_точкой_и_шумные_удаления() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 102400,
+            max_file_size: 102400,
+            repo_language: Some("bsl"),
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        let dir = root.join("Обработка.v2");
+        std::fs::create_dir_all(dir.join("Ext")).unwrap();
+        let file = dir.join("Ext/Module.bsl");
+        std::fs::write(&file, "Procedure Run() Export\nEndProcedure").unwrap();
+        apply_event(&mut storage, &FileEvent::Created(dir.clone()), &ctx);
+        let key = "Обработка.v2/Ext/Module.bsl";
+        assert!(storage.get_file_by_path(key).unwrap().is_some());
+
+        let noise = FileEvent::Deleted(root.join("queue.db-journal"));
+        assert!(is_noop_deletion(&storage, &root, &noise));
+        for event in [
+            FileEvent::Deleted(dir.clone()),
+            FileEvent::Deleted(file.clone()),
+            FileEvent::Modified(root.join("queue.db-journal")),
+            FileEvent::Rescan(root.clone(), "тест".into()),
+        ] {
+            assert!(!is_noop_deletion(&storage, &root, &event), "{event:?}");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            apply_event(&mut storage, &FileEvent::Deleted(dir.clone()), &ctx),
+            ApplyOutcome::Applied
+        );
+        assert!(storage.get_file_by_path(key).unwrap().is_none());
+        assert!(is_noop_deletion(&storage, &root, &FileEvent::Deleted(dir)));
+    }
+
+    /// Сигнал о потере событий сверяет всё дерево: правка без собственного
+    /// события попадает в индекс, кэш и статус обновляются как у пачки (#112).
+    #[test]
+    fn сигнал_потери_событий_запускает_сверку_всего_дерева() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.py");
+        std::fs::write(&file, "def before_edit():\n    return 1\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        Indexer::with_config(&mut storage, IndexConfig::default())
+            .full_reindex(&root, true)
+            .unwrap();
+        // Правка, о которой наблюдатель не сообщил (событие потеряно).
+        std::fs::write(&file, "def lost_event_function():\n    return 2\n").unwrap();
+        let added = root.join("added.py");
+        std::fs::write(&added, "def added_silently():\n    pass\n").unwrap();
+
+        let entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            root.display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        let state = DaemonState::new();
+        let registry = ParserRegistry::new_all();
+        // Порог по умолчанию: одно событие обычно идёт пофайловым путём.
+        let index_config = IndexConfig::default();
+        assert!(index_config.bulk_batch_threshold > 1);
+        let wal_warned_at = std::cell::Cell::new(None);
+        let stop = AtomicBool::new(false);
+        let ctx = BatchContext {
+            path: &root,
+            entry: &entry,
+            state: &state,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            resolved_processor: None,
+            cache_client: None,
+            index_config: &index_config,
+            wal_warned_at: &wal_warned_at,
+            stop: &stop,
+        };
+        let batch = [FileEvent::Rescan(root.clone(), "тест".into())];
+        assert_eq!(rescan_reason(&batch), Some("тест"));
+        assert!(collect_invalidate_paths(&root, &batch).is_empty());
+        let mut busy = Vec::new();
+        assert!(matches!(
+            process_batch(&ctx, &mut storage, &batch, &mut busy),
+            BatchStep::Continue
+        ));
+        assert!(busy.is_empty());
+        assert_eq!(
+            storage
+                .get_function_by_name("lost_event_function")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            storage
+                .get_function_by_name("added_silently")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage
+            .get_function_by_name("before_edit")
+            .unwrap()
+            .is_empty());
+        // Пачка без сигнала по-прежнему идёт пофайлово и сверку не запускает.
+        assert_eq!(rescan_reason(&[FileEvent::Modified(file)]), None);
     }
 
     #[test]
@@ -2512,6 +2676,43 @@ fn shutdown_received(rx: &mut tokio::sync::broadcast::Receiver<()>, stop: &Atomi
     stop.load(Ordering::Acquire) || matches!(rx.try_recv(), Ok(()))
 }
 
+/// Причина сверки всего дерева, если наблюдатель прислал такой сигнал.
+fn rescan_reason(batch: &[FileEvent]) -> Option<&str> {
+    batch.iter().find_map(|event| match event {
+        FileEvent::Rescan(_, reason) => Some(reason.as_str()),
+        _ => None,
+    })
+}
+
+/// Удаление пути, которого нет в индексе ни как файла, ни как каталога.
+///
+/// Наблюдатель пропускает любой исчезнувший путь: исчезнуть мог каталог с
+/// точкой в имени, а по расширению его не отличить (issue #116). Рабочие
+/// файлы соседних процессов (журнал SQLite и т. п.) тоже исчезают постоянно;
+/// такое удаление ничего не меняет, и будить ради него обработку пачки
+/// незачем. Два индексированных запроса на событие.
+fn is_noop_deletion(storage: &Storage, root: &Path, event: &FileEvent) -> bool {
+    let FileEvent::Deleted(abs) = event else {
+        return false;
+    };
+    let Ok(rel) = abs.strip_prefix(root) else {
+        return false;
+    };
+    let key = rel.to_string_lossy().replace('\\', "/");
+    if key.is_empty() || !matches!(storage.get_file_id_by_path(&key), Ok(None)) {
+        return false;
+    }
+    // Тот же двоичный диапазон, что при сборе детей исчезнувшего каталога.
+    storage
+        .conn()
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM files WHERE path >= ?1 AND path < ?2)",
+            rusqlite::params![format!("{key}/"), format!("{key}0")],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
 /// Собрать список относительных file_path из batch'а FS-событий для отправки
 /// в `cache-ci` через `POST /invalidate {file_paths}`.
 ///
@@ -2526,6 +2727,8 @@ fn collect_invalidate_paths(root: &PathBuf, batch: &[FileEvent]) -> Vec<String> 
     for event in batch {
         let abs = match event {
             FileEvent::Modified(p) | FileEvent::Created(p) | FileEvent::Deleted(p) => p,
+            // Сверка всего дерева сбрасывает кэш репозитория целиком.
+            FileEvent::Rescan(..) => continue,
         };
         let rel = abs
             .strip_prefix(root)
@@ -2553,7 +2756,7 @@ fn collect_dirty_paths(root: &PathBuf, batch: &[FileEvent]) -> Vec<(String, i64)
     for event in batch {
         let abs = match event {
             FileEvent::Modified(p) | FileEvent::Created(p) => p,
-            FileEvent::Deleted(_) => continue,
+            FileEvent::Deleted(_) | FileEvent::Rescan(..) => continue,
         };
         let mtime = match std::fs::metadata(abs)
             .ok()
@@ -2708,7 +2911,16 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
             // Событие на существующем каталоге = папку создали или переименовали.
             // Файлы внутри своих событий не получили — раскрываем обходом, иначе
             // содержимое новой папки не попадёт в индекс до перезапуска демона.
-            if abs.is_dir() {
+            let kind = crate::watcher::entry_kind_in_root(root, abs);
+            // Ссылку полный обход не индексирует (issue #113): по ней не читаем
+            // и не раскрываем, а прежнюю запись по этому пути убираем.
+            if kind == crate::watcher::EntryKind::Link {
+                return apply_event(storage, &FileEvent::Deleted(abs.clone()), ctx);
+            }
+            if kind == crate::watcher::EntryKind::Unknown {
+                return ApplyOutcome::Busy;
+            }
+            if kind == crate::watcher::EntryKind::Dir {
                 // Папка, которая сама исключена (или лежит внутри исключённой),
                 // не раскрывается: иначе пользовательский `exclude_dirs`
                 // обходился бы событиями демона.
@@ -2945,6 +3157,8 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                 ApplyOutcome::Failed
             }
         }
+        // Сверку всего дерева выполняет полный проход (`process_batch`).
+        FileEvent::Rescan(..) => ApplyOutcome::Applied,
         FileEvent::Deleted(abs) => {
             let delete_started = std::time::Instant::now();
             let rel_path = abs
@@ -3016,6 +3230,11 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
 fn apply_dir_scan(storage: &mut Storage, dir: &Path, ctx: &ApplyContext<'_>) -> ApplyOutcome {
     let root = ctx.root;
     let exclude_dirs = ctx.exclude_dirs;
+    match crate::watcher::entry_kind_in_root(root, dir) {
+        crate::watcher::EntryKind::Dir => {}
+        crate::watcher::EntryKind::Unknown => return ApplyOutcome::Busy,
+        _ => return ApplyOutcome::Applied,
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -3038,7 +3257,11 @@ fn apply_dir_scan(storage: &mut Storage, dir: &Path, ctx: &ApplyContext<'_>) -> 
     let mut worst = ApplyOutcome::Applied;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // Тип записи без перехода по ссылкам — как у полного обхода
+        // (issue #113): ссылки и точки повторной обработки не раскрываются,
+        // поэтому и петля по ссылке на предка невозможна.
+        let kind = crate::watcher::entry_kind(&path);
+        if kind == crate::watcher::EntryKind::Dir {
             let excluded = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -3048,7 +3271,7 @@ fn apply_dir_scan(storage: &mut Storage, dir: &Path, ctx: &ApplyContext<'_>) -> 
                 continue;
             }
             worst = worst.worse(apply_dir_scan(storage, &path, ctx));
-        } else if path.is_file() {
+        } else if kind == crate::watcher::EntryKind::File {
             worst = worst.worse(apply_event(storage, &FileEvent::Created(path.clone()), ctx));
         }
     }

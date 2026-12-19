@@ -15,7 +15,7 @@ members = [
 version = "1.20.5"
 edition = "2021"
 license = "MIT"
-description = "Rust-native code index MCP server with first-class 1C:Enterprise (BSL) support. Static binary, 42 tools, tree-sitter AST for 14 languages, sub-ms search."
+description = "Rust-native code index MCP server with first-class 1C:Enterprise (BSL) support. Static binary, tree-sitter AST for 14 languages, sub-ms search."
 
 # Общие зависимости — задаём версии один раз, крейты подключают через
 # `dep_name = { workspace = true }`. Это исключает рассинхронизацию версий
@@ -69,8 +69,8 @@ schemars = "1"
 # Файловая система
 walkdir = "2"
 rayon = "1.10"
-notify = "8"
-notify-debouncer-full = "0.7"
+notify = "9.0.1"
+notify-debouncer-full = "0.8"
 
 # Хеширование
 sha2 = "0.10"

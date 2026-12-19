@@ -263,6 +263,28 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::declarative_bindings::declarative_bindings(storage, function_name)
     }
 
+    fn function_overrides(
+        &self,
+        storage: &Storage,
+        name: &str,
+        path: &str,
+    ) -> Vec<serde_json::Value> {
+        crate::declarative_bindings::function_overrides(storage, name, path)
+    }
+
+    fn indexed_entry_points(
+        &self,
+        storage: &Storage,
+        path: &str,
+        name: &str,
+    ) -> Vec<serde_json::Value> {
+        let mut points = crate::declarative_bindings::scheduled_job_bindings(storage, path, name);
+        points.extend(crate::declarative_bindings::service_bindings(
+            storage, path, name,
+        ));
+        points
+    }
+
     fn resolved_callers(
         &self,
         storage: &Storage,

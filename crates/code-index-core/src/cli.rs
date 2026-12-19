@@ -1192,7 +1192,7 @@ async fn cmd_serve(
         }
         None => CodeIndexServer::open_readonly_multi(entries)?,
     };
-    let server = match &daemon_cfg {
+    let mut server = match &daemon_cfg {
         Some(cfg) => server
             .apply_tools_whitelist(&cfg.tools.enabled)
             .apply_mass_mode_tools(&cfg.mcp.mass_mode_tools)
@@ -1201,6 +1201,11 @@ async fn cmd_serve(
             .apply_tool_timeout_sec(cfg.mcp.tool_timeout_sec),
         None => server,
     };
+    if daemon_cfg.is_none() && has_ignored_serve_sections() {
+        let warning = "serve запущен с --path без --config: настройки [tools], [mcp] и [cap] из daemon.toml не применяются. Передайте --config <путь к daemon.toml>.";
+        tracing::warn!("{warning}");
+        server.serve_config_warning = Some(warning);
+    }
     if let Some(cfg) = &daemon_cfg {
         crate::mcp::cap::set_response_cap(cfg.cap.max_response_bytes);
         crate::mcp::cap::set_response_cap_hard(cfg.cap.max_response_bytes_hard);
@@ -1280,6 +1285,53 @@ async fn cmd_serve(
         }
     }
     Ok(())
+}
+
+/// Check for explicit sections without applying settings or requiring a valid daemon config.
+fn has_ignored_serve_sections() -> bool {
+    let Ok(path) = crate::daemon_core::paths::config_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    declares_serve_sections(&text)
+}
+
+/// Есть ли в тексте daemon.toml явные секции `[tools]`, `[mcp]` или `[cap]`.
+/// Повреждённый файл предупреждения не даёт: его разбор — дело `--config`.
+fn declares_serve_sections(text: &str) -> bool {
+    let Ok(config) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else {
+        return false;
+    };
+    ["tools", "mcp", "cap"]
+        .iter()
+        .any(|section| config.get(*section).is_some_and(toml::Value::is_table))
+}
+
+#[cfg(test)]
+mod serve_sections_tests {
+    use super::declares_serve_sections;
+
+    #[test]
+    fn only_explicit_serve_sections_trigger_the_warning() {
+        let paths = "[[paths]]\npath = \"C:/repo\"\ngit = true\n";
+        assert!(!declares_serve_sections(""));
+        assert!(!declares_serve_sections(paths));
+        assert!(!declares_serve_sections("[[paths]\nbroken"));
+        assert!(!declares_serve_sections("tools = 1\n"));
+        for section in [
+            "[tools]\nenabled = []\n",
+            "[mcp]\n",
+            "[cap]\nmax_response_bytes = 1\n",
+        ] {
+            assert!(
+                declares_serve_sections(&format!("{paths}{section}")),
+                "{section}"
+            );
+        }
+        assert!(declares_serve_sections("\u{feff}[mcp]\n"));
+    }
 }
 
 /// Ветка `index`: однократная индексация каталога.

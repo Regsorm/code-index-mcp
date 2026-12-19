@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -322,13 +322,15 @@ impl IndexConfig {
     /// Если файл не существует — вернуть конфиг по умолчанию.
     pub fn load(project_root: &Path) -> Result<Self> {
         let config_path = project_root.join(".code-index").join("config.json");
-        if config_path.exists() {
-            let content = std::fs::read_to_string(&config_path)?;
-            let config: IndexConfig = serde_json::from_str(&content)?;
-            Ok(config)
-        } else {
-            Ok(Self::default())
-        }
+        let content = match std::fs::read_to_string(&config_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error).with_context(|| config_path.display().to_string()),
+        };
+        let json = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        serde_json::from_str(json).with_context(|| config_path.display().to_string())
     }
 
     /// Сохранить конфигурацию (для создания дефолтного файла)
@@ -394,6 +396,35 @@ impl IndexConfig {
             eprintln!("[config] GlobSetBuilder.build failed: {}", e);
             GlobSet::empty()
         })
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn config_loads_with_or_without_utf8_bom_and_reports_invalid_json() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".code-index").join("config.json");
+        assert!(IndexConfig::load(root.path())
+            .unwrap()
+            .exclude_dirs
+            .is_empty());
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+
+        for prefix in ["", "\u{feff}"] {
+            std::fs::write(&path, format!(r#"{prefix}{{"exclude_dirs":["cache"]}}"#)).unwrap();
+            assert_eq!(
+                IndexConfig::load(root.path()).unwrap().exclude_dirs,
+                ["cache"]
+            );
+        }
+
+        std::fs::write(&path, "\u{feff}{").unwrap();
+        let error = IndexConfig::load(root.path()).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(format!("{error:#}").contains("line 1 column"));
     }
 }
 

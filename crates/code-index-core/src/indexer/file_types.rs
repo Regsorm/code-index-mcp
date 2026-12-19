@@ -1,5 +1,18 @@
 use std::path::Path;
 
+/// Whether opening this entry may redirect a filesystem walk.
+pub(crate) fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
 /// Категория файла для принятия решения об индексации
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileCategory {

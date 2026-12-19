@@ -427,6 +427,32 @@ pub struct GitChangedFilesParams {
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitChangedFunctionsParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
+    pub repo: String,
+    /// Нижняя граница диапазона: ревизия или локальная дата. Без `from`
+    /// диапазон пуст.
+    pub from: Option<String>,
+    /// Верхняя граница диапазона: ревизия или локальная дата. По умолчанию HEAD.
+    pub to: Option<String>,
+    /// Glob по индексному пути, сужающий список файлов.
+    pub path_glob: Option<String>,
+    /// Максимум процедур в ответе (default 100). `functions_total` и
+    /// `by_change` считаются до обрезки по разобранным файлам (не больше 300,
+    /// иначе `files_truncated`).
+    pub limit: Option<usize>,
+    /// Добавить обход вверх к подтверждённым точкам входа (только 1С).
+    pub include_entry_points: Option<bool>,
+    /// Глубина обхода к точкам входа (default 3, не больше 6).
+    pub max_depth: Option<usize>,
+    /// Общий бюджет обхода (default и максимум 500 узлов).
+    pub max_nodes: Option<usize>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GitChangesByObjectParams {
     /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
     pub repo: String,
@@ -781,6 +807,7 @@ pub struct CodeIndexServer {
     /// Итог последней попытки перечитать федеративные конфиги. В монорежиме
     /// и до первой попытки остаётся `None`.
     pub config_reload: Arc<ArcSwapOption<crate::federation::reload::ReloadResult>>,
+    pub(crate) serve_config_warning: Option<&'static str>,
 }
 
 impl CodeIndexServer {
@@ -819,6 +846,7 @@ impl CodeIndexServer {
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
+            serve_config_warning: None,
         }
     }
 
@@ -851,6 +879,7 @@ impl CodeIndexServer {
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
+            serve_config_warning: None,
         }
     }
 
@@ -900,6 +929,7 @@ impl CodeIndexServer {
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
+            serve_config_warning: None,
         })
     }
 
@@ -1630,8 +1660,9 @@ impl CodeIndexServer {
             let root = entry.local_root().to_owned();
             let glob = p.path_glob.clone();
             let bsl = entry.language.as_deref() == Some("bsl");
+            let processor = entry.processor.clone();
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_function_with(st, &root, nm, glob.clone(), bsl)
+                tools::get_function_with(st, &root, nm, glob.clone(), bsl, processor.as_deref())
             })
             .await;
             return mass_rows_to_results(rows);
@@ -2157,6 +2188,30 @@ impl CodeIndexServer {
     }
 
     #[tool(
+        description = "Изменённые процедуры и функции между двумя снимками git (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат). Строки diff сопоставляются с объявлениями обеих сторон, разобранными из ревизий from и to: change = added | deleted | modified, строки новой (line_start/line_end) и старой (old_line_start/old_line_end) стороны, old_path у переименованного файла. Переименование процедуры видно как deleted + added; одноимённые процедуры разных модулей различаются по path. changes_outside_functions — ханки вне объявлений, files_skipped — файлы без разборщика или с двоичным содержимым. path_glob — glob по индексному пути, limit — максимум процедур (default 100); разбираются первые 300 изменённых файлов, остальное отмечает files_truncated. include_entry_points=true (1С) добавляет entry_points: ограниченный обход вверх (max_depth, default 3, максимум 6) по прямым вызовам с подтверждённым адресом текущего индекса до привязок платформы (события и команды форм, подписки, обработчики по соглашению); признаки depth_exhausted, nodes_capped, starts_truncated (стартовых процедур больше 100), incomplete, unconfirmed_bindings. Динамические вызовы в графе не видны: отсутствие пути не доказывает недостижимость."
+    )]
+    async fn git_changed_functions(
+        &self,
+        Parameters(p): Parameters<GitChangedFunctionsParams>,
+    ) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_changed_functions",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_changed_functions(&entry, p).await
+    }
+
+    #[tool(
         description = "Изменения git, сгруппированные по объектам метаданных 1С. from/to — ревизия или локальная дата (to по умолчанию HEAD), limit — максимум объектов (default 100), include_files — отдавать пути внутри объектов (default false). Объект берётся из metadata_modules (code_path от корня индекса, записи под REPO_DEFAULT), иначе разбирается раскладка base/<Категория>/<Имя>/…, extensions/<Имя>/… и External/<Имя>/…; неизвестные пути — ungrouped. meta_type выводится из известной категории (для metadata_modules — по первой части имени, у модулей форм это тип владельца). tz — смещение для дат, по умолчанию локальный пояс. totals и objects_total всегда полные; paths помечаются paths_truncated."
     )]
     async fn git_changes_by_object(
@@ -2258,6 +2313,7 @@ fn is_cacheable_tool(tool: &str) -> bool {
             | "get_object_profile"
             | "git_log"
             | "git_changed_files"
+            | "git_changed_functions"
             | "git_changes_by_object"
             | "git_diff"
             | "git_show_file"
@@ -5392,6 +5448,7 @@ mod cache_policy_tests {
         // Git-слой меняется вместе с репозиторием, а не с файлами индекса.
         assert!(!is_cacheable_tool("git_log"));
         assert!(!is_cacheable_tool("git_changed_files"));
+        assert!(!is_cacheable_tool("git_changed_functions"));
         assert!(!is_cacheable_tool("git_changes_by_object"));
         assert!(!is_cacheable_tool("git_diff"));
         assert!(!is_cacheable_tool("git_show_file"));

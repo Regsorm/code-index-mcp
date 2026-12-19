@@ -12,6 +12,8 @@ npm install -g @regsorm/code-index-mcp
 
 При установке `postinstall` скачивает готовый нативный бинарник под вашу платформу из [GitHub Releases](https://github.com/Regsorm/code-index-mcp/releases). Сам код на Rust — обёртка ничего не компилирует.
 
+Пакет устанавливает `code-index` — сборку с универсальными инструментами без поддержки 1С. Инструменты для метаданных и кода 1С есть только в `bsl-indexer`: его архивы публикуются в [GitHub Releases](https://github.com/Regsorm/code-index-mcp/releases).
+
 Поддерживаемые платформы: Windows x64, Linux x64, macOS arm64.
 
 ## Запуск

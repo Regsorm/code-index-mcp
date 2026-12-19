@@ -30,6 +30,7 @@
 - `serve` сам следит за `serve.toml` и `daemon.toml` и перечитывает их через полсекунды после сохранения; открытые MCP-сессии клиентов не рвутся. Применить вручную и увидеть итог — `POST http://127.0.0.1:8011/reload`, ответ `{reloaded, generation, added, removed, changed, restart_required, error}`. Итог последней перечитки — поле `config_reload` инструмента `health`.
 - Порядок правки: сначала `daemon.toml`, потом `serve.toml`. Локальный алиас из `serve.toml` без записи в `daemon.toml` не применяется — serve оставляет прежнюю таблицу и пишет причину в `error`.
 - Только перезапуском `serve` применяются `[me].ip`, `[pool]`, а также перечень инструментов (`[tools].enabled`), массовый режим и прочие настройки `[mcp]` и лимиты ответа (`[cap]`). Перечитка называет разошедшиеся секции в поле `restart_required` и пишет о них в журнал: раньше правка `[mcp]` выглядела применённой — в журнале стояло «перечитана без изменений».
+- В нефедеративном режиме секции `[tools]`, `[mcp]` и `[cap]` применяются только с `serve --config`. При запуске с одним `--path` предупреждение о пропущенных секциях из `CODE_INDEX_HOME/daemon.toml` доступно в журнале и в `health.mcp.config_warning`.
 
 **Симптомы пропуска `serve.toml`:** daemon индексирует, SQLite в `<repo>/.code-index/` собирается, `get_stats(repo=None)` через прямой curl на daemon-port даёт `status: ready` — но `mcp__code-index__get_stats(repo="<alias>")` отвечает `"Неизвестный repo '<alias>'"`, потому что serve его не зарегистрировал.
 

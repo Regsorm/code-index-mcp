@@ -283,9 +283,165 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     out
 }
 
+/// Metadata identifies the same module in the base and extension exports.
+/// Matching the procedure name alone would also attach overrides to homonyms.
+pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Value> {
+    let sql = "SELECT f.name, f.override_type, fl.path, f.line_start \
+               FROM functions f JOIN files fl ON fl.id = f.file_id \
+               JOIN metadata_modules ext ON ext.repo = ?1 AND ext.code_path = fl.path \
+                   AND ext.extension_name > '' \
+               JOIN metadata_modules base ON base.repo = ext.repo AND base.full_name = ext.full_name \
+                   AND (base.extension_name = '' OR base.extension_name IS NULL) \
+                   AND base.code_path = ?3 \
+               WHERE f.override_target = ?2 AND f.override_type IS NOT NULL \
+               ORDER BY fl.path, f.line_start LIMIT ?4";
+    let Ok(mut stmt) = storage.conn().prepare_cached(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(
+        // Одна лишняя строка показывает вызывающему, что перехватов больше пяти.
+        params![REPO_DEFAULT, name, path, MAX_PER_KIND as i64 + 1],
+        |row| {
+            Ok(json!({
+                "name": row.get::<_, String>(0)?,
+                "override_type": row.get::<_, String>(1)?,
+                "path": row.get::<_, String>(2)?,
+                "line_start": row.get::<_, i64>(3)?,
+            }))
+        },
+    ) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// Регламентное задание хранит квалифицированный MethodName в паспорте объекта.
+pub fn scheduled_job_bindings(storage: &Storage, path: &str, name: &str) -> Vec<Value> {
+    let conn = storage.conn();
+    let module: String = match conn.query_row(
+        "SELECT object_name FROM metadata_modules
+         WHERE repo = ?1 AND code_path = ?2 AND module_type = 'Module'
+           AND (extension_name IS NULL OR extension_name = '')
+           AND (object_name LIKE 'CommonModules.%' OR object_name LIKE 'CommonModule.%')
+         ORDER BY object_name LIMIT 1",
+        params![REPO_DEFAULT, path],
+        |row| row.get(0),
+    ) {
+        Ok(module) => module,
+        Err(_) => return Vec::new(),
+    };
+    let Some((_, module)) = module.split_once('.') else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = conn.prepare_cached(
+        "SELECT full_name, json_extract(attributes_json, '$.properties.MethodName')
+         FROM metadata_objects
+         WHERE repo = ?1 AND meta_type = 'ScheduledJob' AND json_valid(attributes_json)
+         ORDER BY full_name",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(jobs) = statement.query_map([REPO_DEFAULT], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let qualified = format!("{module}.{name}").to_lowercase();
+    jobs.flatten()
+        .filter_map(|(job, target)| {
+            let target = target.to_lowercase();
+            let target = ["commonmodule.", "commonmodules.", "общиймодуль."]
+                .iter()
+                .find_map(|prefix| target.strip_prefix(prefix))?;
+            (target == qualified)
+                .then(|| json!({"kind": "scheduled_job", "caller": job, "path": path}))
+        })
+        .collect()
+}
+
+/// Привязка сервиса существует, когда дескриптор того же модуля явно называет обработчик.
+pub fn service_bindings(storage: &Storage, path: &str, name: &str) -> Option<Value> {
+    let (parent, _) = path.rsplit_once('/')?;
+    let (dir, descriptor) = if let Some(dir) = parent.strip_suffix("/Ext") {
+        (dir, format!("{dir}.xml"))
+    } else {
+        let (_, object) = parent.rsplit_once('/')?;
+        (parent, format!("{parent}/{object}.mdo"))
+    };
+    let (category_dir, object) = dir.rsplit_once('/')?;
+    let category = category_dir.rsplit('/').next()?;
+    let (kind, tag) = match category {
+        "HTTPServices" => ("http_service", b"Handler".as_slice()),
+        "WebServices" => ("web_service", b"ProcedureName".as_slice()),
+        _ => return None,
+    };
+    let file_id = storage.get_file_id_by_path(&descriptor).ok()??;
+    let text = storage
+        .read_text_content(file_id)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            storage
+                .read_file_content(file_id)
+                .ok()
+                .flatten()
+                .and_then(|(text, _)| text)
+        })?;
+    if !descriptor_names_handler(&text, tag, name) {
+        return None;
+    }
+    Some(json!({
+        "kind": kind, "caller": format!("{category}.{object}"), "path": path, "descriptor": descriptor
+    }))
+}
+
+fn descriptor_names_handler(xml: &str, handler_tag: &[u8], name: &str) -> bool {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(xml);
+    let name = name.to_lowercase();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element))
+                if element
+                    .local_name()
+                    .as_ref()
+                    .eq_ignore_ascii_case(handler_tag) =>
+            {
+                if reader.read_text(element.name()).is_ok_and(|handler| {
+                    handler
+                        .decode()
+                        .is_ok_and(|text| text.trim().to_lowercase() == name)
+                }) {
+                    return true;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_handlers_are_read_from_explicit_descriptor_elements() {
+        let http = "<HTTPMethod><Properties><Handler>Ответить</Handler></Properties></HTTPMethod>";
+        let web = "<Operation><Properties><ProcedureName>Выполнить</ProcedureName></Properties></Operation>";
+        assert!(descriptor_names_handler(http, b"Handler", "ответить"));
+        assert!(descriptor_names_handler(web, b"ProcedureName", "Выполнить"));
+        assert!(!descriptor_names_handler(
+            http,
+            b"ProcedureName",
+            "Ответить"
+        ));
+        assert!(!descriptor_names_handler(
+            web,
+            b"ProcedureName",
+            "ЧужойМетод"
+        ));
+    }
     use code_index_core::storage::Storage;
     use tempfile::TempDir;
 
@@ -343,6 +499,41 @@ mod tests {
             .expect("перехватчик обязан находиться по своему имени");
         assert_eq!(ovr["override_target"], "П");
         assert_eq!(ovr["override_type"], "Вместо");
+    }
+
+    #[test]
+    fn function_overrides_match_the_base_module() {
+        let tmp = TempDir::new().unwrap();
+        let storage = fresh_storage(&tmp);
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES
+                     (1, 'extension/CommonModules/A/Ext/Module.bsl', 'hash', 'bsl', 3);
+                 INSERT INTO functions (file_id, name, line_start, override_type, override_target) VALUES
+                     (1, 'ReplaceTarget', 2, 'Вместо', 'Target');
+                 INSERT INTO metadata_modules
+                     (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name) VALUES
+                     ('default', 'CommonModules.A.Module', 'CommonModules.A', 'Module', 'u1', 'p1', 'base/CommonModules/A/Ext/Module.bsl', NULL),
+                     ('default', 'CommonModules.B.Module', 'CommonModules.B', 'Module', 'u2', 'p2', 'base/CommonModules/B/Ext/Module.bsl', ''),
+                     ('default', 'CommonModules.A.Module', 'CommonModules.A', 'Module', 'u3', 'p1', 'extension/CommonModules/A/Ext/Module.bsl', 'extension');",
+            )
+            .unwrap();
+        let overrides =
+            function_overrides(&storage, "Target", "base/CommonModules/A/Ext/Module.bsl");
+        assert_eq!(
+            overrides,
+            vec![json!({
+                "name": "ReplaceTarget",
+                "override_type": "Вместо",
+                "path": "extension/CommonModules/A/Ext/Module.bsl",
+                "line_start": 2,
+            })]
+        );
+        assert!(
+            function_overrides(&storage, "Target", "base/CommonModules/B/Ext/Module.bsl")
+                .is_empty()
+        );
     }
 
     #[test]

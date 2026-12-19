@@ -26,6 +26,9 @@ use serde::Serialize;
 
 use super::RepoEntry;
 
+mod changed_functions;
+pub use changed_functions::git_changed_functions;
+
 /// Категории выгрузки 1С: папка (`object_name` в `metadata_modules` —
 /// множественное имя) → тип метаданных для `meta_type`. Всё остальное
 /// (`External`, неизвестные каталоги) даёт `meta_type: null`.
@@ -320,7 +323,9 @@ impl GitContext {
                 format!("git-слой для репозитория {alias} не включён"),
             )
             .with_hint(
-                "добавьте в [[paths]] daemon.toml пару git = true (и при необходимости git_path)",
+                "включите git = true в записи [[paths]] daemon.toml (при необходимости задайте git_path). \
+                 При запуске serve с --path без --config этот файл не применяется. \
+                 Чтобы использовать записи [[paths]], запустите serve --config <путь к daemon.toml>",
             ));
         }
         let index_root = entry

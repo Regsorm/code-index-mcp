@@ -215,6 +215,9 @@ fn visit_proc_or_func(node: tree_sitter::Node, ctx: &mut VisitContext, proc_type
 
     // Экспорт: поле export (EXPORT_KEYWORD)
     let is_export = node.child_by_field_name("export").is_some();
+    let is_async = node
+        .child(0)
+        .is_some_and(|child| child.kind() == "ASYNC_KEYWORD");
 
     // Формируем строку аргументов: текст parameters + суффикс "Экспорт" если нужно
     let args = match (arg_list_text, is_export) {
@@ -228,7 +231,7 @@ fn visit_proc_or_func(node: tree_sitter::Node, ctx: &mut VisitContext, proc_type
     // ПРЕДЫДУЩЕМ соседе-preprocessor, не внутри самой процедуры/функции)
     let (directive, override_type, override_target) = extract_directive(node, source);
 
-    // Метаинформация BSL в docstring: тип + директива + экспорт + переопределение
+    // Метаинформация BSL в docstring: тип + директива + экспорт + переопределение.
     let docstring = {
         let mut parts = vec![proc_type.to_string()];
         if let Some(ref d) = directive {
@@ -262,7 +265,7 @@ fn visit_proc_or_func(node: tree_sitter::Node, ctx: &mut VisitContext, proc_type
         return_type: None,
         docstring,
         body,
-        is_async: false, // BSL не имеет async
+        is_async,
         node_hash,
         override_type,
         override_target,
@@ -895,6 +898,44 @@ mod tests {
             .map(|call| call.caller.as_str())
             .collect();
         assert_eq!(owners, ["First", "Second"]);
+    }
+
+    #[test]
+    fn test_parse_bsl_async_declarations() {
+        let parser = BslParser::new();
+        let source = "\
+&AtClient
+Async Procedure AskUser() Export
+    Answer = Await DoQueryBoxAsync(\"Go?\");
+EndProcedure
+
+Асинх Функция ПолучитьДанные()
+    Возврат Ждать ЗагрузитьДанные();
+КонецФункции
+
+Procedure Sync()
+    Message(\"async\");
+EndProcedure";
+        let parsed = parser.parse(source, "test.bsl").unwrap();
+        let methods: Vec<_> = parsed
+            .functions
+            .iter()
+            .map(|function| {
+                (
+                    function.name.as_str(),
+                    function.is_async,
+                    function.docstring.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("AskUser", true, Some("procedure &AtClient export")),
+                ("ПолучитьДанные", true, Some("function")),
+                ("Sync", false, Some("procedure")),
+            ]
+        );
     }
 
     #[test]

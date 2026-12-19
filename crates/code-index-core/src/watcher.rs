@@ -29,6 +29,96 @@ pub enum FileEvent {
     Modified(PathBuf),
     /// Файл удалён
     Deleted(PathBuf),
+    /// Наблюдатель мог потерять события (переполнение очереди ОС, ошибка
+    /// notify). Путь — корень репозитория, строка — причина для журнала.
+    /// Обработчик отвечает догоняющей сверкой всего дерева (issue #112).
+    Rescan(PathBuf, String),
+}
+
+/// Вид записи каталога без перехода по ссылкам (issue #113).
+///
+/// Полный обход (`WalkDir` без `follow_links`) берёт тип записи из
+/// `symlink_metadata`: ссылка не считается ни файлом, ни каталогом и в индекс
+/// не попадает. Инкрементальная ветка обязана отвечать так же, иначе событие
+/// по ссылке или точке повторной обработки раскрывало бы то, что полный
+/// обход пропускает.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    File,
+    Dir,
+    /// Символьная ссылка или точка повторной обработки, которую стандартная
+    /// библиотека считает ссылкой (на Windows — в том числе junction), а также
+    /// иной тип записи, который полный обход не берёт.
+    Link,
+    /// Пути нет (`NotFound`).
+    Missing,
+    /// Метаданные не прочитались по иной причине (доступ, занятость):
+    /// файл, скорее всего, жив.
+    Unknown,
+}
+
+/// Классификация по уже прочитанным метаданным. Отдельно от чтения ради
+/// модульного теста с подставными значениями: ссылок в тестах не создаём.
+pub(crate) fn entry_kind_from(meta: std::io::Result<(bool, bool, bool)>) -> EntryKind {
+    match meta {
+        Ok((true, _, _)) => EntryKind::Link,
+        Ok((false, true, _)) => EntryKind::Dir,
+        Ok((false, false, true)) => EntryKind::File,
+        Ok(_) => EntryKind::Link,
+        Err(e) if is_real_deletion(Some(&e)) => EntryKind::Missing,
+        Err(_) => EntryKind::Unknown,
+    }
+}
+
+/// Вид записи по пути: `(is_symlink, is_dir, is_file)` из `symlink_metadata`.
+pub(crate) fn entry_kind(path: &Path) -> EntryKind {
+    entry_kind_from(std::fs::symlink_metadata(path).map(|m| {
+        let t = m.file_type();
+        (
+            crate::indexer::file_types::is_link_or_reparse(&m),
+            t.is_dir(),
+            t.is_file(),
+        )
+    }))
+}
+
+pub(crate) fn entry_kind_in_root(root: &Path, path: &Path) -> EntryKind {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return EntryKind::Link;
+    };
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return EntryKind::Link;
+        };
+        path.push(name);
+        let kind = entry_kind(&path);
+        if parts.peek().is_none() {
+            return kind;
+        }
+        match kind {
+            EntryKind::Dir => {}
+            EntryKind::File | EntryKind::Missing => return EntryKind::Missing,
+            EntryKind::Link | EntryKind::Unknown => return kind,
+        }
+    }
+    EntryKind::Dir
+}
+
+/// Есть ли в родительском каталоге запись ровно с таким именем, с учётом
+/// регистра. На нечувствительной к регистру ФС старое имя после смены
+/// только регистра продолжает открываться, и без этой сверки событие
+/// переименования «откуда» выглядело бы правкой живого файла (issue #116).
+/// Каталог не читается — отвечаем «да», как раньше.
+fn name_present_exactly(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    match std::fs::read_dir(parent) {
+        Ok(entries) => entries.flatten().any(|e| e.file_name() == name),
+        Err(_) => true,
+    }
 }
 
 /// Конфигурация watcher
@@ -107,44 +197,65 @@ pub(crate) fn is_real_deletion(err: Option<&std::io::Error>) -> bool {
     }
 }
 
-fn classify_event(kind: &notify::EventKind, path: &Path) -> Option<FileEvent> {
-    // Каталог на месте. Обычные события на папке (запись внутрь) пропускаем —
-    // файлы пришлют свои события сами. НО создание и переименование каталога ОС
-    // отдаёт ОДНИМ событием на саму папку, без событий на файлы внутри. Такой
-    // каталог надо раскрыть обходом, иначе его содержимое не попадёт в индекс
-    // до перезапуска демона. Проверено на стенде: `rename` папки давал сразу два
-    // расхождения — фантомы по старому пути и полную слепоту к новому.
-    if path.is_dir() {
-        return match kind {
-            notify::EventKind::Create(_)
-            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
-                Some(FileEvent::Created(path.to_path_buf()))
+/// `rename_from` — событие сообщает старое имя переименованного пути.
+#[cfg(test)]
+fn classify_event(kind: &notify::EventKind, path: &Path, rename_from: bool) -> Option<FileEvent> {
+    classify_kind(kind, entry_kind(path), path, || {
+        !rename_from || name_present_exactly(path)
+    })
+}
+
+/// Ядро классификации: вид записи уже известен, точное имя проверяется
+/// лениво и только для старого имени переименования.
+fn classify_kind(
+    kind: &notify::EventKind,
+    entry: EntryKind,
+    path: &Path,
+    present_exactly: impl FnOnce() -> bool,
+) -> Option<FileEvent> {
+    use notify::EventKind as K;
+    let path_buf = path.to_path_buf();
+    if matches!(kind, K::Remove(_)) {
+        return Some(FileEvent::Deleted(path_buf));
+    }
+    if !matches!(kind, K::Create(_) | K::Modify(_)) {
+        return None;
+    }
+    // Старое имя переименования, которое на диске уже другое (смена только
+    // регистра): это удаление старого ключа, новое имя придёт своим событием.
+    let entry = match entry {
+        EntryKind::File | EntryKind::Dir => {
+            if present_exactly() {
+                entry
+            } else {
+                EntryKind::Missing
+            }
+        }
+        other => other,
+    };
+    match entry {
+        // Каталог на месте. Обычные события на папке (запись внутрь)
+        // пропускаем — файлы пришлют свои события сами. НО создание и
+        // переименование каталога ОС отдаёт ОДНИМ событием на саму папку, без
+        // событий на файлы внутри. Такой каталог надо раскрыть обходом, иначе
+        // его содержимое не попадёт в индекс до перезапуска демона.
+        EntryKind::Dir => match kind {
+            K::Create(_) | K::Modify(notify::event::ModifyKind::Name(_)) => {
+                Some(FileEvent::Created(path_buf))
             }
             _ => None,
-        };
-    }
-    match kind {
-        notify::EventKind::Create(_) if path.is_file() => {
-            Some(FileEvent::Created(path.to_path_buf()))
-        }
-        notify::EventKind::Modify(_) if path.is_file() => {
-            Some(FileEvent::Modified(path.to_path_buf()))
-        }
-        // Путь не виден как файл. Удалением считаем ТОЛЬКО явное отсутствие:
-        // временная недоступность (проверка антивирусом, файл занят другим
-        // процессом, момент перемещения) тоже даёт `is_file() == false`, и
-        // трактовать её как удаление — значит выбросить живой файл из индекса,
-        // причём нового события не последует и вернётся он лишь при полном
-        // проходе (S-5).
-        notify::EventKind::Create(_) | notify::EventKind::Modify(_) => {
-            if is_real_deletion(std::fs::symlink_metadata(path).err().as_ref()) {
-                Some(FileEvent::Deleted(path.to_path_buf()))
-            } else {
-                Some(FileEvent::Modified(path.to_path_buf()))
-            }
-        }
-        notify::EventKind::Remove(_) => Some(FileEvent::Deleted(path.to_path_buf())),
-        _ => None,
+        },
+        EntryKind::File => match kind {
+            K::Create(_) => Some(FileEvent::Created(path_buf)),
+            _ => Some(FileEvent::Modified(path_buf)),
+        },
+        // Ссылку полный обход не индексирует; прежняя запись по этому пути
+        // должна уйти так же, как при полном обходе.
+        EntryKind::Link | EntryKind::Missing => Some(FileEvent::Deleted(path_buf)),
+        // Удалением считаем ТОЛЬКО явное отсутствие: временная недоступность
+        // (проверка антивирусом, файл занят другим процессом) не повод
+        // выбросить живой файл из индекса (S-5).
+        EntryKind::Unknown => Some(FileEvent::Modified(path_buf)),
     }
 }
 
@@ -161,6 +272,9 @@ fn classify_event(kind: &notify::EventKind, path: &Path) -> Option<FileEvent> {
 /// Пропускаем дальше:
 /// * каталоги — по ним раскрывается содержимое созданной или переименованной
 ///   папки;
+/// * исчезнувшие пути и ссылки — исчезнуть мог каталог, в том числе с точкой
+///   в имени (`Обработка.v2`), а по расширению его не отличить от файла
+///   (issue #116); ссылка могла заменить проиндексированный файл;
 /// * пути без расширения — это может быть удалённый каталог, отличить его от
 ///   файла после удаления уже нельзя;
 /// * файлы, которые категоризация считает кодом или текстом.
@@ -173,7 +287,16 @@ pub fn event_can_change_index(
     repo_language: Option<&str>,
     extra_text: &[String],
 ) -> bool {
-    if path.is_dir() {
+    eligible_event_kind(entry_kind(path), path, repo_language, extra_text)
+}
+
+fn eligible_event_kind(
+    kind: EntryKind,
+    path: &Path,
+    repo_language: Option<&str>,
+    extra_text: &[String],
+) -> bool {
+    if !matches!(kind, EntryKind::File | EntryKind::Unknown) {
         return true;
     }
     if path.extension().is_none() {
@@ -200,10 +323,52 @@ pub fn create_watcher(
     let repo_language = config.repo_language.clone();
     let extra_text = config.extra_text_extensions.clone();
 
-    let mut watcher =
-        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = res {
-                for path in &event.paths {
+    // Собственное чтение дерева при сверке не должно заполнять очередь
+    // наблюдателя событиями открытия и закрытия файлов.
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<notify::Event, notify::Error>| {
+            let event = match res {
+                Ok(event) => event,
+                Err(error) => {
+                    // Ошибка наблюдателя означает, что часть событий могла не
+                    // дойти. Молча отбрасывать её нельзя (issue #112).
+                    let _ = tx.send(FileEvent::Rescan(
+                        root_path.clone(),
+                        format!("ошибка наблюдателя: {error}"),
+                    ));
+                    return;
+                }
+            };
+            if event.need_rescan() {
+                let _ = tx.send(FileEvent::Rescan(
+                    root_path.clone(),
+                    "ОС сообщила о потере событий (Rescan)".to_string(),
+                ));
+                return;
+            }
+            if !matches!(
+                event.kind,
+                notify::EventKind::Create(_)
+                    | notify::EventKind::Modify(_)
+                    | notify::EventKind::Remove(_)
+            ) {
+                return;
+            }
+            {
+                // Переименование одним событием: первый путь — старое имя.
+                let both = matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                        notify::event::RenameMode::Both
+                    ))
+                );
+                let from = matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                        notify::event::RenameMode::From
+                    ))
+                );
+                for (index, path) in event.paths.iter().enumerate() {
                     // Вычисляем относительный путь для проверки исключений
                     let rel = path.strip_prefix(&root_path).unwrap_or(path);
 
@@ -226,11 +391,15 @@ pub fn create_watcher(
 
                     // Файл заведомо не попадёт в индекс — будить обработку
                     // пакета незачем.
-                    if !event_can_change_index(path, repo_language.as_deref(), &extra_text) {
+                    let kind = entry_kind_in_root(&root_path, path);
+                    if !eligible_event_kind(kind, path, repo_language.as_deref(), &extra_text) {
                         continue;
                     }
 
-                    let file_event = match classify_event(&event.kind, path) {
+                    let rename_from = from || (both && index == 0);
+                    let file_event = match classify_kind(&event.kind, kind, path, || {
+                        !rename_from || name_present_exactly(path)
+                    }) {
                         Some(ev) => ev,
                         None => continue,
                     };
@@ -238,7 +407,9 @@ pub fn create_watcher(
                     let _ = tx.send(file_event);
                 }
             }
-        })?;
+        },
+        notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+    )?;
 
     watcher.watch(root, RecursiveMode::Recursive)?;
 
@@ -263,8 +434,7 @@ pub fn collect_batch(
     // Ждём первое событие (блокирующе)
     match rx.recv() {
         Ok(event) => {
-            let path = event_path(&event).clone();
-            pending.insert(path, event);
+            record_event(&mut pending, event);
         }
         Err(_) => return vec![], // канал закрыт
     }
@@ -288,8 +458,7 @@ pub fn collect_batch(
         let wait = debounce.saturating_sub(elapsed_since_last);
         match rx.recv_timeout(wait) {
             Ok(event) => {
-                let path = event_path(&event).clone();
-                pending.insert(path, event);
+                record_event(&mut pending, event);
                 last_event = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => break, // тишина — батч готов
@@ -319,7 +488,27 @@ pub struct Batch {
 /// Вспомогательная функция: извлечь путь из события
 pub(crate) fn event_path(event: &FileEvent) -> &PathBuf {
     match event {
-        FileEvent::Created(p) | FileEvent::Modified(p) | FileEvent::Deleted(p) => p,
+        FileEvent::Created(p)
+        | FileEvent::Modified(p)
+        | FileEvent::Deleted(p)
+        | FileEvent::Rescan(p, _) => p,
+    }
+}
+
+/// Добавить событие и сообщить, был ли этот путь уже в пачке.
+fn record_event(pending: &mut HashMap<PathBuf, FileEvent>, event: FileEvent) -> bool {
+    use std::collections::hash_map::Entry;
+    match pending.entry(event_path(&event).clone()) {
+        Entry::Occupied(mut entry) => {
+            if !matches!(entry.get(), FileEvent::Rescan(..)) {
+                entry.insert(event);
+            }
+            true
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(event);
+            false
+        }
     }
 }
 
@@ -361,8 +550,7 @@ pub fn poll_batch(
     // Ждём первое событие с ограничением по времени.
     match rx.recv_timeout(Duration::from_millis(idle_ms)) {
         Ok(event) => {
-            let path = event_path(&event).clone();
-            pending.insert(path, event);
+            record_event(&mut pending, event);
         }
         Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
         Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
@@ -395,9 +583,7 @@ pub fn poll_batch(
             let wait = quick.saturating_sub(elapsed_since_last);
             match rx.recv_timeout(wait) {
                 Ok(event) => {
-                    let path = event_path(&event).clone();
-                    let known = pending.contains_key(&path);
-                    pending.insert(path, event);
+                    let known = record_event(&mut pending, event);
                     last_event = Instant::now();
                     if !known {
                         // Событие по новому пути — дальше обычный цикл тишины.
@@ -432,8 +618,7 @@ pub fn poll_batch(
         let wait = debounce.saturating_sub(elapsed_since_last);
         match rx.recv_timeout(wait) {
             Ok(event) => {
-                let path = event_path(&event).clone();
-                pending.insert(path, event);
+                record_event(&mut pending, event);
                 last_event = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -557,11 +742,11 @@ mod tests {
 
         // Существующий файл: Create → Created, Modify → Modified.
         assert!(matches!(
-            classify_event(&EventKind::Create(CreateKind::File), &file),
+            classify_event(&EventKind::Create(CreateKind::File), &file, false),
             Some(FileEvent::Created(_))
         ));
         assert!(matches!(
-            classify_event(&EventKind::Modify(ModifyKind::Any), &file),
+            classify_event(&EventKind::Modify(ModifyKind::Any), &file, false),
             Some(FileEvent::Modified(_))
         ));
 
@@ -570,19 +755,20 @@ mod tests {
         assert!(matches!(
             classify_event(
                 &EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-                &missing
+                &missing,
+                true
             ),
             Some(FileEvent::Deleted(_))
         ));
         // Create на исчезнувшем пути тоже трактуется как удаление.
         assert!(matches!(
-            classify_event(&EventKind::Create(CreateKind::Any), &missing),
+            classify_event(&EventKind::Create(CreateKind::Any), &missing, false),
             Some(FileEvent::Deleted(_))
         ));
 
         // Явное удаление → Deleted.
         assert!(matches!(
-            classify_event(&EventKind::Remove(RemoveKind::File), &missing),
+            classify_event(&EventKind::Remove(RemoveKind::File), &missing, false),
             Some(FileEvent::Deleted(_))
         ));
 
@@ -590,16 +776,20 @@ mod tests {
         // саму папку, без событий на файлы внутри — раскрываем такой каталог
         // обходом (Created). Иначе его содержимое не попадёт в индекс.
         assert!(matches!(
-            classify_event(&EventKind::Create(CreateKind::Folder), &dir),
+            classify_event(&EventKind::Create(CreateKind::Folder), &dir, false),
             Some(FileEvent::Created(_))
         ));
         assert!(matches!(
-            classify_event(&EventKind::Modify(ModifyKind::Name(RenameMode::To)), &dir),
+            classify_event(
+                &EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                &dir,
+                false
+            ),
             Some(FileEvent::Created(_))
         ));
         // Прочие события на существующей папке игнорируем: запись внутрь неё
         // порождает собственные события на файлах.
-        assert!(classify_event(&EventKind::Modify(ModifyKind::Any), &dir).is_none());
+        assert!(classify_event(&EventKind::Modify(ModifyKind::Any), &dir, false).is_none());
     }
 
     #[test]
@@ -812,5 +1002,149 @@ mod tests {
         );
         assert!(batch.settled);
         assert_eq!(batch.events.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+    use notify::EventKind;
+    use std::io::{Error, ErrorKind};
+    use tempfile::TempDir;
+
+    #[test]
+    fn normal_events_do_not_replace_a_pending_rescan() {
+        let root = PathBuf::from("repo");
+        let mut batch = HashMap::new();
+        record_event(&mut batch, FileEvent::Created(root.clone()));
+        record_event(&mut batch, FileEvent::Rescan(root.clone(), "rescan".into()));
+        record_event(&mut batch, FileEvent::Modified(root.clone()));
+        assert!(matches!(batch.get(&root), Some(FileEvent::Rescan(..))));
+    }
+
+    /// Классификатор видит то же, что полный обход: ссылка не файл и не
+    /// каталог, отсутствие — удаление, прочие ошибки — живой файл (#113).
+    #[test]
+    fn entry_kind_matches_the_full_walk() {
+        let cases = [
+            (Ok((true, false, false)), EntryKind::Link),
+            (Ok((true, true, false)), EntryKind::Link),
+            (Ok((false, true, false)), EntryKind::Dir),
+            (Ok((false, false, true)), EntryKind::File),
+            (Ok((false, false, false)), EntryKind::Link),
+            (
+                Err(Error::new(ErrorKind::NotFound, "нет")),
+                EntryKind::Missing,
+            ),
+            (
+                Err(Error::new(ErrorKind::PermissionDenied, "занят")),
+                EntryKind::Unknown,
+            ),
+        ];
+        for (meta, expected) in cases {
+            assert_eq!(entry_kind_from(meta), expected);
+        }
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("a.bsl");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(entry_kind(&file), EntryKind::File);
+        assert_eq!(entry_kind(tmp.path()), EntryKind::Dir);
+        assert_eq!(entry_kind(&tmp.path().join("нет")), EntryKind::Missing);
+    }
+
+    /// Ссылка и точка повторной обработки не раскрываются и не читаются:
+    /// прежняя запись по такому пути уходит, как при полном обходе.
+    #[test]
+    fn links_are_not_expanded_by_incremental_events() {
+        let path = Path::new("repo/link");
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Modify(ModifyKind::Any),
+        ] {
+            assert!(matches!(
+                classify_kind(&kind, EntryKind::Link, path, || true),
+                Some(FileEvent::Deleted(_))
+            ));
+        }
+        assert!(matches!(
+            classify_kind(
+                &EventKind::Modify(ModifyKind::Any),
+                EntryKind::Unknown,
+                path,
+                || true
+            ),
+            Some(FileEvent::Modified(_))
+        ));
+    }
+
+    /// Старое имя при смене только регистра на нечувствительной ФС ещё
+    /// открывается, но на диске записи с таким написанием нет (#116).
+    #[test]
+    fn case_only_rename_drops_the_old_key() {
+        let from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+        let path = Path::new("repo/Module.bsl");
+        for entry in [EntryKind::File, EntryKind::Dir] {
+            assert!(matches!(
+                classify_kind(&from, entry, path, || false),
+                Some(FileEvent::Deleted(_))
+            ));
+        }
+        assert!(matches!(
+            classify_kind(&from, EntryKind::File, path, || true),
+            Some(FileEvent::Modified(_))
+        ));
+        let to = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        assert!(matches!(
+            classify_kind(&to, EntryKind::Dir, path, || true),
+            Some(FileEvent::Created(_))
+        ));
+
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("Module.bsl");
+        std::fs::write(&real, "x").unwrap();
+        assert!(name_present_exactly(&real));
+        let other_case = tmp.path().join("MODULE.bsl");
+        assert!(!name_present_exactly(&other_case));
+        assert!(matches!(
+            classify_event(&from, &other_case, true),
+            Some(FileEvent::Deleted(_))
+        ));
+        assert!(matches!(
+            classify_event(&EventKind::Modify(ModifyKind::Any), &real, false),
+            Some(FileEvent::Modified(_))
+        ));
+        // Без признака «старое имя» точное написание не сверяется: обычное
+        // событие по пути другим регистром остаётся правкой, как раньше.
+        if real.exists() && other_case.exists() {
+            assert!(matches!(
+                classify_event(&EventKind::Modify(ModifyKind::Any), &other_case, false),
+                Some(FileEvent::Modified(_))
+            ));
+        }
+        assert!(matches!(
+            classify_event(&EventKind::Remove(RemoveKind::Any), &real, false),
+            Some(FileEvent::Deleted(_))
+        ));
+    }
+
+    /// Исчезнувший каталог с точкой в имени не отсеивается по расширению:
+    /// иначе его файлы остаются в индексе (#116). Живой двоичный файл
+    /// по-прежнему отсеивается.
+    #[test]
+    fn vanished_dotted_directory_reaches_the_worker() {
+        let tmp = TempDir::new().unwrap();
+        assert!(event_can_change_index(
+            &tmp.path().join("Обработка.v2"),
+            None,
+            &[]
+        ));
+        let dir = tmp.path().join("Отчёт.old");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(event_can_change_index(&dir, None, &[]));
+        let binary = tmp.path().join("queue.db");
+        std::fs::write(&binary, "x").unwrap();
+        assert!(!event_can_change_index(&binary, None, &[]));
     }
 }

@@ -1213,6 +1213,7 @@ pub async fn get_function(entry: &RepoEntry, name: String, path_glob: Option<Str
         name,
         path_glob,
         entry.language.as_deref() == Some("bsl"),
+        entry.processor.as_deref(),
     )
 }
 
@@ -1257,6 +1258,9 @@ pub fn file_freshness(
     out
 }
 
+/// Сколько перехватов расширений показывает `get_function` у базового метода.
+const EXTENSION_OVERRIDES_SHOWN: usize = 5;
+
 /// Sync-ядро get_function: вся работа на уже взятом соединении. Вызывается
 /// inline одиночным путём и из `spawn_blocking` массовым (`mass_map`).
 pub fn get_function_with(
@@ -1265,6 +1269,7 @@ pub fn get_function_with(
     name: String,
     path_glob: Option<String>,
     bsl: bool,
+    processor: Option<&dyn crate::extension::LanguageProcessor>,
 ) -> String {
     // Тело функции и метаданные файла должны относиться к одному снимку SQLite.
     let _snapshot = match storage.conn().unchecked_transaction() {
@@ -1294,7 +1299,7 @@ pub fn get_function_with(
                 };
                 r.retain(|fr| matches_with(&matcher, &lookup_path(storage, fr.file_id)));
             }
-            let deps = collect_paths_via(storage, &r, |fr| fr.file_id);
+            let mut deps = collect_paths_via(storage, &r, |fr| fr.file_id);
             // Путь файла — в КАЖДОЙ записи: при нескольких одноимённых телах
             // `line_start`/`line_end` без файла не адресуют ничего, и ответ
             // читается как две функции в одном модуле (issue #23).
@@ -1340,13 +1345,28 @@ pub fn get_function_with(
                 .iter()
                 .map(|fr| {
                     let path = fr.path.as_deref().unwrap_or_default();
-                    let record = cap_record_body(
+                    let mut record = cap_record_body(
                         serde_json::to_value(fr).unwrap_or_else(|_| serde_json::json!({})),
                         &fr.body,
                         path,
                         fr.line_start,
                         fr.line_end,
                     );
+                    if let Some(processor) = processor {
+                        let mut overrides = processor.function_overrides(storage, &fr.name, path);
+                        if overrides.len() > EXTENSION_OVERRIDES_SHOWN {
+                            overrides.truncate(EXTENSION_OVERRIDES_SHOWN);
+                            record["extension_overrides_truncated"] = true.into();
+                        }
+                        if !overrides.is_empty() {
+                            deps.extend(
+                                overrides
+                                    .iter()
+                                    .filter_map(|row| row["path"].as_str().map(String::from)),
+                            );
+                            record["extension_overrides"] = serde_json::Value::Array(overrides);
+                        }
+                    }
                     with_freshness(record, path)
                 })
                 .collect();
@@ -1557,6 +1577,62 @@ fn keep_by_path(
     }
 }
 
+/// Есть ли определение функции с этим неквалифицированным именем.
+///
+/// То же разрешение имени, что у `find_symbol`: точное совпадение в NFC,
+/// а в репозитории BSL ещё и написание другим регистром, но только в файлах
+/// BSL (язык 1С регистр не различает, остальные языки различают).
+fn function_name_defined(
+    storage: &crate::storage::Storage,
+    name: &str,
+    bsl: bool,
+) -> anyhow::Result<bool> {
+    if !storage.get_function_by_name(name)?.is_empty() {
+        return Ok(true);
+    }
+    if !bsl {
+        return Ok(false);
+    }
+    Ok(storage.get_function_by_name_ci(name)?.iter().any(|f| {
+        storage
+            .conn()
+            .query_row(
+                "SELECT language = 'bsl' FROM files WHERE id = ?1",
+                [f.file_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }))
+}
+
+/// Признак `found` и подсказка для ПУСТОГО ответа графа вызовов (issue #110).
+/// Вызывается только на пустом пути, обычный непустой ответ лишнего запроса
+/// не получает.
+fn empty_call_graph_extra(
+    storage: &crate::storage::Storage,
+    name: &str,
+    bsl: bool,
+    hint: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut extra = serde_json::Map::new();
+    extra.insert("hint".into(), hint.into());
+    // Квалифицированное написание вызова (`Модуль.Метод`) не обязано быть
+    // именем в индексе определений: `found` для него не выставляется.
+    if name.contains('.') {
+        return extra;
+    }
+    if let Ok(found) = function_name_defined(storage, name, bsl) {
+        extra.insert("found".into(), found.into());
+        if !found {
+            extra.insert(
+                "hint".into(),
+                "Определение функции с таким именем отсутствует в индексе репозитория. Вызовите get_function для вариантов имени.".into(),
+            );
+        }
+    }
+    extra
+}
+
 pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> String {
     bail_if_not_ready!(entry);
     let storage = acquire_storage!(entry);
@@ -1684,16 +1760,19 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
             } else if total == 0 {
                 // На пустом результате — hint (модель повторяет тот же вызов).
                 // Задан фильтр по пути — называем ФИЛЬТР, а не только имя.
-                extra.insert(
-                    "hint".into(),
-                    serde_json::json!(if target.is_some() {
+                extra.extend(empty_call_graph_extra(
+                    &storage,
+                    &function_name,
+                    language.as_deref() == Some("bsl")
+                        || (language.is_none() && entry.language.as_deref() == Some("bsl")),
+                    if target.is_some() {
                         "Нет прямых вызовов с подтверждённым адресом. Проверьте имя без модуля, callee_path_glob и path_glob."
                     } else if matcher.is_some() {
                         HINT_CALL_GRAPH_EMPTY_WITH_GLOB
                     } else {
                         HINT_CALL_GRAPH_EMPTY
-                    }),
-                );
+                    },
+                ));
             }
             if total > 0 && language.as_deref().is_none_or(|lang| lang == "bsl") {
                 if let Some(hint) = entry
@@ -1871,14 +1950,17 @@ pub async fn get_callees(
             } else if r.is_empty() {
                 // Фильтр по пути мог убрать все рёбра — подсказка называет его.
                 let filtered = path_glob.as_deref().is_some_and(|g| !g.trim().is_empty());
-                extra.insert(
-                    "hint".into(),
-                    serde_json::json!(if filtered {
+                extra.extend(empty_call_graph_extra(
+                    &storage,
+                    &function_name,
+                    language.as_deref() == Some("bsl")
+                        || (language.is_none() && entry.language.as_deref() == Some("bsl")),
+                    if filtered {
                         HINT_CALL_GRAPH_EMPTY_WITH_GLOB
                     } else {
                         HINT_CALL_GRAPH_EMPTY
-                    }),
-                );
+                    },
+                ));
             }
             // Имя делят несколько функций — списки их вызовов слиты (issue #22).
             if let Some(note) = ambiguous_name_note(&storage, &function_name, false) {
@@ -2122,9 +2204,13 @@ pub(crate) async fn get_call_tree(
                     "hint": "Дерево обрезано по max_nodes. Уменьшите max_depth или увеличьте max_nodes.",
                 }))
             } else if empty {
-                Some(serde_json::json!({
-                    "hint": "Дерево пустое: у корня нет рёбер в этом направлении. Проверьте точное имя (get_function) или смените direction.",
-                }))
+                Some(serde_json::Value::Object(empty_call_graph_extra(
+                    &storage,
+                    &root,
+                    language.as_deref() == Some("bsl")
+                        || (language.is_none() && entry.language.as_deref() == Some("bsl")),
+                    "Дерево пустое: у корня нет рёбер в этом направлении. Проверьте точное имя (get_function) или смените direction. Динамические вызовы могут отсутствовать в графе.",
+                )))
             } else {
                 None
             };
@@ -4164,8 +4250,25 @@ fn collect_derived_annotations_any(
     DerivedAnnotations::from_probe(&probe)
 }
 
+/// Предупреждение о секциях daemon.toml, пропущенных при `serve --path` (issue #108).
+fn with_config_warning(
+    mut response: serde_json::Value,
+    warning: Option<&str>,
+) -> serde_json::Value {
+    if let (Some(warning), Some(mcp)) = (
+        warning,
+        response.get_mut("mcp").and_then(|m| m.as_object_mut()),
+    ) {
+        mcp.insert("config_warning".into(), warning.into());
+    }
+    response
+}
+
 /// Живость MCP + демон по каждому репо.
 pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
+    let add_config_warning = |response: serde_json::Value| {
+        to_json(&with_config_warning(response, server.serve_config_warning))
+    };
     if brief {
         let daemon = client::health().await.ok();
         let repos = server.repos.load_full();
@@ -4194,7 +4297,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
             };
             *counts.entry(status).or_default() += 1;
         }
-        return to_json(&serde_json::json!({
+        return add_config_warning(serde_json::json!({
             "mcp": {"status": "ok", "version": env!("CARGO_PKG_VERSION")},
             "daemon": {"status": if daemon.is_some() { "online" } else { "offline" }},
             "repos_summary": {"total": repos.len(), "by_status": counts, "empty": empty_repos},
@@ -4269,7 +4372,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         "config_reload": config_reload,
         "aliases_note": super::REPO_ALIASES_NOTE,
     });
-    to_json(&obj)
+    add_config_warning(obj)
 }
 
 #[cfg(test)]
@@ -5602,7 +5705,7 @@ mod tests {
                 assert_eq!(extra["hint"] == HINT_EMPTY_INDEX, is_empty);
             }
             let replies = [
-                get_function_with(&storage, Path::new("."), missing.into(), None, true),
+                get_function_with(&storage, Path::new("."), missing.into(), None, true, None),
                 get_file_summary_with(&storage, path),
                 stat_file_with(&storage, path),
                 find_symbol_with(entry, storage, missing.into(), None, None),
@@ -5749,5 +5852,165 @@ mod tests {
         )
         .await;
         assert_eq!(bounded.len(), 2, "предел поиска: {bounded:?}");
+    }
+}
+
+#[cfg(test)]
+mod call_graph_and_override_tests {
+    use super::*;
+    use crate::storage::models::{FileRecord, FunctionRecord};
+    use crate::storage::Storage;
+
+    fn storage_with(functions: &[(&str, &str, &str)]) -> Storage {
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, language, name) in functions {
+            let file_id = storage
+                .upsert_file(&FileRecord {
+                    id: None,
+                    path: (*path).to_string(),
+                    content_hash: (*path).to_string(),
+                    language: (*language).to_string(),
+                    lines_total: 3,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+            storage
+                .insert_functions(&[FunctionRecord {
+                    file_id,
+                    name: (*name).to_string(),
+                    line_start: 1,
+                    line_end: 3,
+                    body: format!("Процедура {name}()\nКонецПроцедуры"),
+                    node_hash: (*name).to_string(),
+                    ..Default::default()
+                }])
+                .unwrap();
+        }
+        storage
+    }
+
+    #[test]
+    fn health_carries_the_serve_config_warning_only_when_set() {
+        let brief = serde_json::json!({"mcp": {"status": "ok"}, "daemon": {}});
+        assert_eq!(with_config_warning(brief.clone(), None), brief);
+        let warned = with_config_warning(brief, Some("w"));
+        assert_eq!(warned["mcp"]["config_warning"], "w");
+        assert_eq!(warned["mcp"]["status"], "ok");
+        let no_mcp = serde_json::json!({"error": "x"});
+        assert_eq!(with_config_warning(no_mcp.clone(), Some("w")), no_mcp);
+    }
+
+    #[test]
+    fn empty_call_graph_reports_whether_the_name_is_defined() {
+        let storage = storage_with(&[
+            ("base/Module.bsl", "bsl", "БезВызовов"),
+            ("src/lib.py", "python", "plain_name"),
+        ]);
+        let hint = "исходная подсказка";
+        let missing = empty_call_graph_extra(&storage, "НетТакойПроцедуры", true, hint);
+        assert_eq!(missing["found"], false);
+        assert_ne!(missing["hint"], hint);
+        let known = empty_call_graph_extra(&storage, "БезВызовов", true, hint);
+        assert_eq!(known["found"], true);
+        assert_eq!(
+            known["hint"], hint,
+            "фильтр пути и прежняя подсказка сохраняются"
+        );
+        // BSL не различает регистр, как find_symbol; другие языки различают.
+        assert_eq!(
+            empty_call_graph_extra(&storage, "безвызовов", true, hint)["found"],
+            true
+        );
+        assert_eq!(
+            empty_call_graph_extra(&storage, "PLAIN_NAME", true, hint)["found"],
+            false
+        );
+        assert_eq!(
+            empty_call_graph_extra(&storage, "безвызовов", false, hint)["found"],
+            false
+        );
+        // Квалифицированное написание вызова в индексе определений не ищется.
+        let qualified = empty_call_graph_extra(&storage, "Модуль.БезВызовов", true, hint);
+        assert!(qualified.get("found").is_none());
+        assert_eq!(qualified["hint"], hint);
+    }
+
+    struct Overrides(usize);
+
+    impl crate::extension::LanguageProcessor for Overrides {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn function_overrides(
+            &self,
+            _storage: &Storage,
+            _name: &str,
+            path: &str,
+        ) -> Vec<serde_json::Value> {
+            if path != "base/A/Module.bsl" {
+                return Vec::new();
+            }
+            (0..self.0)
+                .map(|i| {
+                    serde_json::json!({
+                        "name": format!("Расш_{i}"),
+                        "override_type": "Вместо",
+                        "path": format!("ext/E{i}/A/Module.bsl"),
+                        "line_start": i + 1,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn records(
+        storage: &Storage,
+        processor: Option<&dyn crate::extension::LanguageProcessor>,
+    ) -> Vec<serde_json::Value> {
+        let reply = get_function_with(
+            storage,
+            Path::new("."),
+            "Цель".into(),
+            None,
+            true,
+            processor,
+        );
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let list = value.get("result").unwrap_or(&value);
+        let mut list = list.as_array().unwrap().clone();
+        list.sort_by_key(|r| r["path"].as_str().unwrap_or_default().to_string());
+        list
+    }
+
+    #[test]
+    fn get_function_lists_overrides_only_for_the_confirmed_module() {
+        let storage = storage_with(&[
+            ("base/A/Module.bsl", "bsl", "Цель"),
+            ("base/B/Module.bsl", "bsl", "Цель"),
+        ]);
+        let plain = records(&storage, None);
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|r| r.get("extension_overrides").is_none()));
+
+        let two = Overrides(2);
+        let list = records(&storage, Some(&two));
+        assert_eq!(list[0]["path"], "base/A/Module.bsl");
+        assert_eq!(list[0]["extension_overrides"].as_array().unwrap().len(), 2);
+        assert!(list[0].get("extension_overrides_truncated").is_none());
+        assert!(
+            list[1].get("extension_overrides").is_none(),
+            "омоним из другого модуля"
+        );
+
+        let many = Overrides(EXTENSION_OVERRIDES_SHOWN + 1);
+        let list = records(&storage, Some(&many));
+        assert_eq!(
+            list[0]["extension_overrides"].as_array().unwrap().len(),
+            EXTENSION_OVERRIDES_SHOWN
+        );
+        assert_eq!(list[0]["extension_overrides_truncated"], true);
     }
 }

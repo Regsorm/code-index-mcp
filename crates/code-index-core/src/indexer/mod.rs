@@ -1256,6 +1256,14 @@ impl<'a> Indexer<'a> {
 
         let walker = WalkDir::new(root).into_iter().filter_entry(move |e| {
             if e.file_type().is_dir() {
+                if cfg!(windows)
+                    && e.depth() != 0
+                    && !e
+                        .metadata()
+                        .is_ok_and(|meta| !file_types::is_link_or_reparse(&meta))
+                {
+                    return false;
+                }
                 if let Some(name) = e.file_name().to_str() {
                     return !config_for_filter.is_excluded_dir(name);
                 }
@@ -1303,6 +1311,9 @@ impl<'a> Indexer<'a> {
 
             // Получаем метаданные для всех файлов
             let meta = entry.metadata().ok();
+            if meta.as_ref().is_some_and(file_types::is_link_or_reparse) {
+                continue;
+            }
 
             let rel_path = path
                 .strip_prefix(root)

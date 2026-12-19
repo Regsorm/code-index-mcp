@@ -22,9 +22,10 @@ use axum::{
 use crate::mcp::{
     git_tools, grep_regex_from_params, tools, CallTreeParams, CodeIndexServer, ExtensionToolParams,
     FilePathParams, FindPathParams, FunctionNameParams, GitChangedFilesParams,
-    GitChangesByObjectParams, GitDiffParams, GitLogParams, GitShowFileParams, GrepBodyParams,
-    GrepCodeParams, GrepTextParams, ImportParams, ListFilesParams, NameParams, ReadFileParams,
-    RepoEntry, SearchParams, StatFileParams, StatsParams,
+    GitChangedFunctionsParams, GitChangesByObjectParams, GitDiffParams, GitLogParams,
+    GitShowFileParams, GrepBodyParams, GrepCodeParams, GrepTextParams, ImportParams,
+    ListFilesParams, NameParams, ReadFileParams, RepoEntry, SearchParams, StatFileParams,
+    StatsParams,
 };
 
 use super::dispatcher::federation_error;
@@ -60,6 +61,10 @@ pub fn federate_router(server: CodeIndexServer) -> Router {
         .route(
             "/federate/git_changed_files",
             post(handle_git_changed_files),
+        )
+        .route(
+            "/federate/git_changed_functions",
+            post(handle_git_changed_functions),
         )
         .route(
             "/federate/git_changes_by_object",
@@ -565,6 +570,17 @@ async fn handle_git_diff(
         Err(r) => return *r,
     };
     ok_json(git_tools::git_diff(&entry, p).await)
+}
+
+async fn handle_git_changed_functions(
+    State(server): State<Server>,
+    Json(p): Json<GitChangedFunctionsParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_changed_functions") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_changed_functions(&entry, p).await)
 }
 
 async fn handle_git_show_file(

@@ -1,7 +1,7 @@
 {
   "name": "@regsorm/code-index-mcp",
   "version": "0.11.0",
-  "description": "Rust code index MCP server (BSL/1C-aware). Static binary auto-downloaded for your OS. Tree-sitter AST, federation, sub-ms search.",
+  "description": "Rust code index MCP server with general-purpose tools. 1C:Enterprise (BSL) tools ship only in the bsl-indexer build from GitHub Releases.",
   "mcpName": "io.github.Regsorm/code-index",
   "keywords": [
     "mcp",

@@ -7,6 +7,20 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `git_changed_functions` maps Git diff lines to declarations in both revisions. For 1C repositories, it can perform a bounded traversal to entry points using the current call graph.
+
+### Fixed
+
+- `serve --path` warns about ignored configuration sections. When Git tools are disabled, the diagnostic points to `serve --config`.
+- `get_function` shows confirmed extension overrides. Empty call graph responses distinguish an unknown name from a definition with no edges.
+- The daemon registers its watcher before initial indexing and reconciles the tree when it receives a loss signal. Incremental scans skip links and handle case-only renames and vanished directories with dots in their names.
+- `grep_body` distinguishes hitting the exact limit from truncation.
+- BSL indexing recognizes `Асинх` and `Async`. Previously stored flags are updated when the file is parsed again.
+- Index configuration accepts a UTF-8 BOM and reports the file path on parsing errors.
+- npm and MCP Registry descriptions clarify the general-purpose package and point users to `bsl-indexer` for 1C support.
+
 ## [1.20.5] - 2026-12-18
 
 ### Fixed
