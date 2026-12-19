@@ -1,6 +1,7 @@
 //! Recovery of legacy HTTP sessions. Only the initialize parameters survive
 //! an idle worker; no messages, HTTP headers or repository data are replayed.
 use crate::daemon_core::config::SessionSettings;
+use crate::mcp::update_notice::UpdateNotices;
 use crate::serve_dedup::SessionDedup;
 use axum::{
     extract::{Request, State},
@@ -47,10 +48,17 @@ pub(crate) struct Recovery {
     retention: Duration,
     max_saved: usize,
     dedup: Arc<SessionDedup>,
+    // Restored sessions keep their reminder history; it is dropped together
+    // with the saved handshake (DELETE, expiry or eviction).
+    notices: Arc<UpdateNotices>,
 }
 
 impl Recovery {
-    pub fn new(cfg: SessionSettings, dedup: Arc<SessionDedup>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        cfg: SessionSettings,
+        dedup: Arc<SessionDedup>,
+        notices: Arc<UpdateNotices>,
+    ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
             cfg.idle_sec > 0 && cfg.retention_sec >= cfg.idle_sec && cfg.cleanup_sec > 0 && cfg.max_saved > 0,
             "[mcp.sessions] requires positive idle_sec, cleanup_sec and max_saved, and retention_sec >= idle_sec"
@@ -61,6 +69,7 @@ impl Recovery {
             retention: Duration::from_secs(cfg.retention_sec.into()),
             max_saved: cfg.max_saved,
             dedup,
+            notices,
         }))
     }
 
@@ -80,6 +89,7 @@ impl Recovery {
         if let Some(entry) = r.entries.remove(id) {
             r.bytes -= entry.init.len();
             self.dedup.forget(id);
+            self.notices.forget(id);
         }
     }
 
@@ -134,6 +144,7 @@ impl SessionStore for Recovery {
             r.bytes -= old.init.len();
             r.evicted += 1;
             self.dedup.forget(&key);
+            self.notices.forget(&key);
         }
         r.bytes += init.len();
         self.dedup.register(id);

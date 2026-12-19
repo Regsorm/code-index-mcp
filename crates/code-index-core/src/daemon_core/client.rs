@@ -57,7 +57,7 @@ pub fn daemon_unavailable_hint() -> String {
     }
 }
 
-fn async_client() -> Result<reqwest::Client> {
+pub(crate) fn async_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
         .build()
@@ -75,6 +75,19 @@ pub async fn health() -> Result<HealthResponse> {
         .error_for_status()?;
     let body: HealthResponse = resp.json().await?;
     Ok(body)
+}
+
+pub(crate) async fn update_status(
+    client: &reqwest::Client,
+) -> Result<Option<super::ipc::UpdateStatus>> {
+    let url = format!("{}/update-status", base_url()?);
+    Ok(client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 /// POST /reload

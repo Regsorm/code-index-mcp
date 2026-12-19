@@ -4269,8 +4269,14 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
     let add_config_warning = |response: serde_json::Value| {
         to_json(&with_config_warning(response, server.serve_config_warning))
     };
+    let daemon = client::health().await.ok();
+    let update = daemon.as_ref().and_then(|health| health.update.as_ref());
+    // Свежий ответ демона заодно обновляет снимок напоминаний о выпуске.
+    match &daemon {
+        Some(_) => server.update_notices.observe(update),
+        None => server.update_notices.clear(),
+    }
     if brief {
-        let daemon = client::health().await.ok();
         let repos = server.repos.load_full();
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
         let mut empty_repos = 0;
@@ -4297,11 +4303,15 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
             };
             *counts.entry(status).or_default() += 1;
         }
-        return add_config_warning(serde_json::json!({
+        let mut obj = serde_json::json!({
             "mcp": {"status": "ok", "version": env!("CARGO_PKG_VERSION")},
             "daemon": {"status": if daemon.is_some() { "online" } else { "offline" }},
             "repos_summary": {"total": repos.len(), "by_status": counts, "empty": empty_repos},
-        }));
+        });
+        if let Some(update) = update {
+            obj["update"] = serde_json::json!(update);
+        }
+        return add_config_warning(obj);
     }
     let daemon_info = client::runtime_info();
     let config_reload = server
@@ -4346,6 +4356,12 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         let state = repo_index_state(entry.storage_pool()).await;
         if let Ok((status, empty)) = state {
             repo_obj["data_version"] = data_version_block(status, Some(root));
+            if let Some(target_version) =
+                update.and_then(|status| status.target_index_data_version())
+            {
+                repo_obj["update_reindex_required"] =
+                    serde_json::json!(status.built < target_version);
+            }
             if let Some(empty) = empty {
                 repo_obj["empty"] = serde_json::json!(empty);
             }
@@ -4361,7 +4377,7 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         }),
     };
 
-    let obj = serde_json::json!({
+    let mut obj = serde_json::json!({
         "mcp": {
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
@@ -4372,6 +4388,9 @@ pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
         "config_reload": config_reload,
         "aliases_note": super::REPO_ALIASES_NOTE,
     });
+    if let Some(update) = update {
+        obj["update"] = serde_json::json!(update);
+    }
     add_config_warning(obj)
 }
 

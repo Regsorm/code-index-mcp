@@ -15,4 +15,5 @@ pub mod paths;
 pub mod runner;
 pub mod server;
 pub mod state;
+pub(crate) mod updates;
 pub mod worker;

@@ -512,8 +512,14 @@ async fn serve_http(
     use std::net::SocketAddr;
     use std::sync::Arc;
 
-    let recovery = crate::session_recovery::Recovery::new(settings, server.dedup.clone())?;
+    let recovery = crate::session_recovery::Recovery::new(
+        settings,
+        server.dedup.clone(),
+        server.update_notices.clone(),
+    )?;
     recovery.start_cleanup(settings.cleanup_sec);
+    // Один фоновый читатель состояния обновлений на процесс serve.
+    crate::mcp::update_notice::spawn_refresh(&server.update_notices);
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config.keep_alive =
         Some(std::time::Duration::from_secs(settings.idle_sec.into()));
@@ -1250,6 +1256,8 @@ async fn cmd_serve(
     match transport.as_str() {
         "stdio" => {
             use rmcp::ServiceExt;
+            // Процесс stdio — одна сессия; снимок обновления берётся у демона в фоне.
+            crate::mcp::update_notice::spawn_refresh(&server.update_notices);
             let service = server
                 .serve(rmcp::transport::io::stdio())
                 .await

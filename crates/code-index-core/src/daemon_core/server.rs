@@ -34,6 +34,7 @@ pub struct AppState {
 pub fn build_router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/update-status", get(update_status))
         .route("/path-status", get(path_status))
         .route("/reload", post(reload))
         .route("/stop", post(stop))
@@ -55,7 +56,20 @@ async fn health(State(app): State<Arc<AppState>>) -> Json<HealthResponse> {
         uptime_sec: uptime,
         started_at: app.state.started_at_rfc3339().await,
         paths: app.state.to_health_paths().await,
+        update: update_status_snapshot(&app.state),
     })
+}
+
+fn update_status_snapshot(state: &DaemonState) -> Option<super::ipc::UpdateStatus> {
+    state
+        .update_settings
+        .borrow()
+        .is_some()
+        .then(|| state.update_status.borrow().clone().unwrap_or_default())
+}
+
+async fn update_status(State(app): State<Arc<AppState>>) -> Json<Option<super::ipc::UpdateStatus>> {
+    Json(update_status_snapshot(&app.state))
 }
 
 /// Параметр `?path=...` для GET /path-status.

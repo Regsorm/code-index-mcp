@@ -75,6 +75,13 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     migrate_languages(&cfg_path, &mut cfg)?;
 
     let daemon_state = DaemonState::new();
+    daemon_state
+        .update_settings
+        .send_replace(cfg.daemon.update_check_interval());
+    let update_check = tokio::spawn(super::updates::run(
+        daemon_state.update_settings.subscribe(),
+        daemon_state.update_status.clone(),
+    ));
     let (cmd_tx, mut cmd_rx) = commands::channel();
 
     // HTTP-сервер слушает на loopback. Порт 0 → ОС выбирает свободный.
@@ -241,6 +248,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     }
 
     config_watch_handle.abort();
+    update_check.abort();
     tracing::info!("остановка worker'ов...");
     for task in workers.values() {
         task.stop.store(true, Ordering::Release);
@@ -626,6 +634,12 @@ async fn handle_reload(
             };
         }
     };
+    let update_interval = cfg.daemon.update_check_interval();
+    state.update_settings.send_if_modified(|interval| {
+        let changed = *interval != update_interval;
+        *interval = update_interval;
+        changed
+    });
 
     let wanted_canon: Vec<PathBuf> = cfg
         .paths

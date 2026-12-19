@@ -514,6 +514,26 @@ pub struct DaemonSection {
     /// параллельно всегда.
     #[serde(default = "default_max_concurrent_initial")]
     pub max_concurrent_initial: usize,
+
+    /// Периодически проверять наличие стабильного релиза проекта на GitHub.
+    /// Единственный выключатель опроса; по умолчанию выключен.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_for_updates: bool,
+
+    /// Период проверки в минутах, положительное целое (по умолчанию 360).
+    /// Действует только вместе с `check_for_updates = true`: само по себе
+    /// опрос не включает. Применяется перечиткой конфигурации без перезапуска.
+    #[serde(default = "default_update_check_interval_minutes")]
+    pub update_check_interval_minutes: std::num::NonZeroU32,
+}
+
+impl DaemonSection {
+    /// Период опроса GitHub или `None`, когда проверка выключена.
+    pub(crate) fn update_check_interval(&self) -> Option<std::time::Duration> {
+        self.check_for_updates.then(|| {
+            std::time::Duration::from_secs(u64::from(self.update_check_interval_minutes.get()) * 60)
+        })
+    }
 }
 
 impl Default for DaemonSection {
@@ -523,8 +543,14 @@ impl Default for DaemonSection {
             http_port: 0,
             log_level: default_log_level(),
             max_concurrent_initial: default_max_concurrent_initial(),
+            check_for_updates: false,
+            update_check_interval_minutes: default_update_check_interval_minutes(),
         }
     }
+}
+
+fn default_update_check_interval_minutes() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(360).unwrap()
 }
 
 fn default_max_concurrent_initial() -> usize {
@@ -671,6 +697,46 @@ mod tests {
         assert_eq!(cfg.daemon.http_port, 0);
         assert_eq!(cfg.daemon.log_level, "info");
         assert!(cfg.paths.is_empty());
+    }
+
+    #[test]
+    fn update_check_is_disabled_by_default_and_interval_alone_does_not_enable_it() {
+        let cfg = parse_str("").unwrap();
+        assert!(!cfg.daemon.check_for_updates);
+        assert_eq!(cfg.daemon.update_check_interval(), None);
+        assert_eq!(DaemonSection::default().update_check_interval(), None);
+
+        let cfg = parse_str("[daemon]\nupdate_check_interval_minutes = 15\n").unwrap();
+        assert_eq!(cfg.daemon.update_check_interval(), None);
+
+        let cfg = parse_str("[daemon]\ncheck_for_updates = false\n").unwrap();
+        assert_eq!(cfg.daemon.update_check_interval(), None);
+    }
+
+    #[test]
+    fn update_check_interval_defaults_to_six_hours_when_enabled() {
+        let cfg = parse_str("[daemon]\ncheck_for_updates = true\n").unwrap();
+        assert_eq!(
+            cfg.daemon.update_check_interval(),
+            Some(std::time::Duration::from_secs(360 * 60))
+        );
+        let cfg =
+            parse_str("[daemon]\ncheck_for_updates = true\nupdate_check_interval_minutes = 30\n")
+                .unwrap();
+        assert_eq!(
+            cfg.daemon.update_check_interval(),
+            Some(std::time::Duration::from_secs(30 * 60))
+        );
+    }
+
+    #[test]
+    fn update_check_interval_must_be_a_positive_integer() {
+        for value in ["0", "-5", "1.5", "\"60\""] {
+            let text = format!(
+                "[daemon]\ncheck_for_updates = true\nupdate_check_interval_minutes = {value}\n"
+            );
+            assert!(parse_str(&text).is_err(), "{value}");
+        }
     }
 
     #[test]

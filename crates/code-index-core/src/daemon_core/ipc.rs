@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use super::updates::UpdateStatus;
+
 // ── Runtime-info, записываемый демоном при старте ────────────────────────────
 
 /// Содержимое файла `daemon.json` — MCP-клиент читает его, чтобы подключиться к демону.
@@ -48,6 +50,8 @@ pub struct HealthResponse {
     pub started_at: String,
     /// Per-папка статусы.
     pub paths: Vec<PathHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateStatus>,
 }
 
 /// Статус одной отслеживаемой папки в ответе health.

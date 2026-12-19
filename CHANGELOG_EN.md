@@ -10,6 +10,8 @@ Versioning — [SemVer](https://semver.org/).
 ### Added
 
 - Each GitHub release includes the index format version in its description for compatibility checks.
+- The daemon checks GitHub for a stable release when `[daemon]` sets `check_for_updates = true` (disabled by default). It checks immediately on start or when enabled, then every `update_check_interval_minutes` (a positive integer, default 360). Settings apply on `daemon.toml` reload without a restart. The result appears in the daemon log and in the `update` field of the `health` tool. Full `health` reports `update_reindex_required` for local paths with a known index version.
+- After a new release is found, `serve` adds a separate text block to the next successful tool response in each session. The block contains the version, release URL, index format status and a pointer to full `health`. For the same version it repeats at most once every 6 hours; a newer version is announced immediately. Response content, `structuredContent` and the cache stay unchanged, and errors do not get the reminder. `serve` reads the result from the daemon and never contacts GitHub.
 
 ## [1.20.6] - 2026-12-19
 

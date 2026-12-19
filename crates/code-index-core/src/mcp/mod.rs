@@ -36,6 +36,7 @@ pub mod config_watch;
 pub mod git_tools;
 pub mod multi_repo;
 pub mod tools;
+pub(crate) mod update_notice;
 
 /// Настройки git-слоя одной локальной записи репозитория.
 ///
@@ -808,6 +809,9 @@ pub struct CodeIndexServer {
     /// и до первой попытки остаётся `None`.
     pub config_reload: Arc<ArcSwapOption<crate::federation::reload::ReloadResult>>,
     pub(crate) serve_config_warning: Option<&'static str>,
+    /// Снимок доступного обновления от демона и учёт напоминаний по сессиям
+    /// (см. [`update_notice`]). Общий на все клоны сервера.
+    pub(crate) update_notices: Arc<update_notice::UpdateNotices>,
 }
 
 impl CodeIndexServer {
@@ -847,6 +851,7 @@ impl CodeIndexServer {
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
             serve_config_warning: None,
+            update_notices: Arc::default(),
         }
     }
 
@@ -880,6 +885,7 @@ impl CodeIndexServer {
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
             serve_config_warning: None,
+            update_notices: Arc::default(),
         }
     }
 
@@ -930,6 +936,7 @@ impl CodeIndexServer {
             dedup: Arc::new(SessionDedup::new(true)),
             config_reload: Arc::new(ArcSwapOption::empty()),
             serve_config_warning: None,
+            update_notices: Arc::default(),
         })
     }
 
@@ -2378,6 +2385,22 @@ fn is_transient_failure(inner: &serde_json::Value) -> bool {
     }
 }
 
+/// Успешный по протоколу ответ, который по содержанию служебный отказ
+/// (см. [`is_transient_failure`]). Разбирается только первый JSON-блок.
+fn is_service_refusal(response: &CallToolResult) -> bool {
+    if let Some(value) = &response.structured_content {
+        return is_transient_failure(value);
+    }
+    response
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => serde_json::from_str::<serde_json::Value>(&text.text).ok(),
+            _ => None,
+        })
+        .is_some_and(|value| is_transient_failure(&value))
+}
+
 /// Снять служебное поле `_meta` из сериализованного `CallToolResult` перед
 /// отдачей клиенту — зеркало `strip_meta` прокси mcp-cache-ci. `_meta`
 /// (`dependent_files` / `file_mtimes`) — служебный канал serve↔демон: deps шли
@@ -2955,6 +2978,63 @@ impl CodeIndexServer {
     }
 
     fn finish_with_budget(
+        &self,
+        session_id: &Option<String>,
+        dedup_scope: &str,
+        result: Result<CallToolResult, ErrorData>,
+        unknown: &ParamDiagnostics,
+        multi_budget: Option<usize>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let response =
+            self.finish_delivery(session_id, dedup_scope, result, unknown, multi_budget)?;
+        Ok(self.attach_update_notice(
+            session_id.as_deref(),
+            response,
+            multi_budget,
+            std::time::Instant::now(),
+        ))
+    }
+
+    /// Напоминание о новом выпуске — отдельный последний текстовый блок.
+    ///
+    /// Добавляется уже после кэша, дедупа, среза `_meta` и подгонки под бюджет:
+    /// `content[0]` и `structuredContent` не меняются, в кэш и в данные
+    /// федерации блок не попадает. Ошибки и служебные отказы (`daemon_offline`,
+    /// `indexing` и т. п.) напоминание не получают. При нехватке бюджета блок
+    /// откладывается до следующего успешного ответа.
+    fn attach_update_notice(
+        &self,
+        session_id: Option<&str>,
+        mut response: CallToolResult,
+        multi_budget: Option<usize>,
+        now: std::time::Instant,
+    ) -> CallToolResult {
+        if response.is_error.unwrap_or(false) {
+            return response;
+        }
+        let Some(notice) = self.update_notices.pending() else {
+            return response;
+        };
+        if !self.update_notices.is_due(session_id, &notice, now) || is_service_refusal(&response) {
+            return response;
+        }
+        let block = ContentBlock::text(notice.text());
+        let bytes = multi_budget.unwrap_or_else(cap::response_cap_hard);
+        let fits = match (serde_json::to_vec(&response), serde_json::to_vec(&block)) {
+            // Запятая между блоками занимает один байт.
+            (Ok(body), Ok(extra)) => body.len() + extra.len() < bytes,
+            _ => false,
+        };
+        if !fits {
+            return response;
+        }
+        if self.update_notices.claim(session_id, &notice, now) {
+            response.content.push(block);
+        }
+        response
+    }
+
+    fn finish_delivery(
         &self,
         session_id: &Option<String>,
         dedup_scope: &str,
@@ -3896,6 +3976,224 @@ pub(crate) async fn with_tool_timeout<F: std::future::Future>(
     match limit {
         None => Ok(fut.await),
         Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| limit),
+    }
+}
+
+// ── Тесты напоминания о выпуске в ответах инструментов ─────────────────────
+
+#[cfg(test)]
+mod update_notice_delivery_tests {
+    use super::*;
+    use crate::daemon_core::ipc::UpdateStatus;
+    use std::time::Instant;
+
+    fn plain_server() -> CodeIndexServer {
+        CodeIndexServer::with_repos(BTreeMap::new())
+    }
+
+    fn server_with_release() -> CodeIndexServer {
+        let server = plain_server();
+        server.update_notices.observe_for(
+            Some(&UpdateStatus::Available {
+                checked_at: "now".into(),
+                latest_version: "999.0.0".into(),
+                release_url: format!("{}/v999.0.0", crate::daemon_core::updates::RELEASES),
+                index_data_version: None,
+                raises_index_data_version: None,
+            }),
+            env!("CARGO_PKG_VERSION"),
+            Storage::INDEX_DATA_VERSION,
+        );
+        server
+    }
+
+    fn reply() -> CallToolResult {
+        CallToolResult::structured(serde_json::json!({"result": {"count": 3}, "hint": "h"}))
+    }
+
+    fn texts(result: &CallToolResult) -> Vec<String> {
+        result
+            .content
+            .iter()
+            .map(|block| block.as_text().expect("text block").text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn notice_is_a_separate_last_block_and_payload_is_unchanged() {
+        let unknown = ParamDiagnostics::default();
+        let plain = plain_server()
+            .finish(&None, "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        let server = server_with_release();
+        let session = Some("s1".to_string());
+        let first = server
+            .finish(&session, "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        assert_eq!(first.structured_content, plain.structured_content);
+        assert_eq!(first.is_error, plain.is_error);
+        let (first_texts, plain_texts) = (texts(&first), texts(&plain));
+        assert_eq!(first_texts.len(), plain_texts.len() + 1);
+        assert_eq!(&first_texts[..plain_texts.len()], &plain_texts[..]);
+        let notice = first_texts.last().unwrap();
+        assert!(notice.contains("999.0.0"), "{notice}");
+        assert!(serde_json::from_str::<serde_json::Value>(notice).is_err());
+
+        // Внутри шести часов та же сессия получает обычный ответ без заглушки.
+        let second = server
+            .finish(&session, "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&second).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+        // Другая сессия получает своё напоминание.
+        let other = server
+            .finish(&Some("s2".into()), "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        assert_eq!(other.content.len(), plain.content.len() + 1);
+        // Без известного обновления ответ не меняется.
+        let none = plain_server()
+            .finish(&Some("s3".into()), "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn reminder_returns_after_six_hours_with_injected_clock() {
+        let server = server_with_release();
+        let start = Instant::now();
+        let count = |now: Instant| {
+            server
+                .attach_update_notice(Some("t"), reply(), None, now)
+                .content
+                .len()
+        };
+        assert_eq!(count(start), 2);
+        assert_eq!(count(start + Duration::from_secs(60 * 60)), 1);
+        assert_eq!(
+            count(start + update_notice::REMIND_EVERY - Duration::from_secs(1)),
+            1
+        );
+        assert_eq!(count(start + update_notice::REMIND_EVERY), 2);
+        assert_eq!(count(start + update_notice::REMIND_EVERY), 1);
+    }
+
+    #[test]
+    fn errors_and_service_refusals_neither_receive_nor_consume_the_notice() {
+        let server = server_with_release();
+        let session = Some("s".to_string());
+        let unknown = ParamDiagnostics::default();
+        let error = server
+            .finish(
+                &session,
+                "get_stats|",
+                Ok(CallToolResult::error(vec![ContentBlock::text("boom")])),
+                &unknown,
+            )
+            .unwrap();
+        assert_eq!(error.content.len(), 1);
+        let refusal = server
+            .finish(
+                &session,
+                "get_stats|",
+                Ok(CallToolResult::structured(
+                    serde_json::json!({"status": "daemon_offline", "message": "offline"}),
+                )),
+                &unknown,
+            )
+            .unwrap();
+        assert_eq!(refusal.content.len(), 1);
+        let text_refusal = server
+            .finish(
+                &session,
+                "get_stats|",
+                Ok(CallToolResult::success(vec![ContentBlock::text(
+                    "{\"error\":\"not found\"}",
+                )])),
+                &unknown,
+            )
+            .unwrap();
+        assert_eq!(text_refusal.content.len(), 1);
+        assert!(server
+            .finish(
+                &session,
+                "get_stats|",
+                Err(ErrorData::internal_error("x", None)),
+                &unknown
+            )
+            .is_err());
+        let ok = server
+            .finish(&session, "get_stats|", Ok(reply()), &unknown)
+            .unwrap();
+        assert_eq!(ok.content.len(), 2);
+    }
+
+    #[test]
+    fn cached_payload_and_later_cache_hits_are_not_polluted() {
+        let server = server_with_release();
+        let unknown = ParamDiagnostics::default();
+        let original = CallToolResult::structured(serde_json::json!({
+            "result": {"count": 2}, "_meta": {}
+        }));
+        let key = Some("alpha|list_files|notice".to_string());
+        server.maybe_cache(
+            &key,
+            "alpha",
+            &Ok(original.clone()),
+            server.cache.epoch("alpha"),
+        );
+        let cache_key = key.as_deref().unwrap();
+        let cached = server.cache.get(cache_key).unwrap();
+        let from_cache: CallToolResult = serde_json::from_str(&cached).unwrap();
+        let delivered = server
+            .finish(
+                &Some("a".into()),
+                "list_files|alpha",
+                Ok(from_cache),
+                &unknown,
+            )
+            .unwrap();
+        assert_eq!(delivered.content.len(), 2);
+        assert_eq!(server.cache.get(cache_key).unwrap(), cached);
+        let hit: CallToolResult =
+            serde_json::from_str(&server.cache.get(cache_key).unwrap()).unwrap();
+        assert_eq!(hit.content.len(), 1);
+    }
+
+    #[test]
+    fn multi_repo_budget_defers_the_notice_instead_of_exceeding_it() {
+        let unknown = ParamDiagnostics::default();
+        let payload = serde_json::json!({"result": {
+            "repos": [{"repo": "alpha", "status": "ok", "payload": {"result": {"count": 1}}}],
+            "shown": 0, "complete": true, "truncated": false
+        }});
+        let multi = |server: &CodeIndexServer, session: &str, bytes: usize| {
+            server
+                .finish_with_budget(
+                    &Some(session.to_string()),
+                    "list_files",
+                    Ok(CallToolResult::structured(payload.clone())),
+                    &unknown,
+                    Some(bytes),
+                )
+                .unwrap()
+        };
+        let plain = multi(&plain_server(), "m", 100_000);
+        let tight = serde_json::to_vec(&plain).unwrap().len();
+        let server = server_with_release();
+        let deferred = multi(&server, "m", tight);
+        assert_eq!(
+            serde_json::to_value(&deferred).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+        let roomy = multi(&server, "m", 100_000);
+        assert_eq!(roomy.content.len(), plain.content.len() + 1);
+        assert_eq!(roomy.structured_content, plain.structured_content);
+        assert!(serde_json::to_vec(&roomy).unwrap().len() <= 100_000);
     }
 }
 

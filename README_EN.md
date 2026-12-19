@@ -246,6 +246,26 @@ The daemon adds and removes directories without a restart. If you change the lan
 >
 > **Fix:** set `CODE_INDEX_HOME` explicitly in the `env` section of the client's MCP config, using the **same absolute path** the daemon uses (`$HOME` is not expanded there — use a real path). Restart the client and verify with `code-index daemon status`.
 
+### Update checks
+
+The check is disabled by default. To enable it, add the setting to the existing `[daemon]` section of `daemon.toml`.
+
+```toml
+[daemon]
+check_for_updates = true
+# Check period in minutes, a positive integer. Default: 360.
+# update_check_interval_minutes = 360
+```
+
+The daemon checks GitHub for a stable release immediately on start or when the setting is enabled, then at the configured period (every 6 hours by default). Setting `update_check_interval_minutes` alone does not enable the check. Changes apply on `daemon reload` or the automatic `daemon.toml` reload; no restart is needed. A new release appears in the daemon log and in the `update` field of the MCP `health` tool. Full `health` also reports `update_reindex_required` for local paths with a known index version. A `null` value in `update.index_data_version` means the release has no index version metadata. Use your normal installation procedure to update the binary.
+
+**Agent reminder.** When the daemon has found a newer stable release, `serve` adds a separate text block to the next successful tool response in each session. The block states the new version, the release URL and the index format status: raised, unchanged or unknown. It also notes that full `health` shows which local repositories need a reindex. The main response content and `structuredContent` stay unchanged, and the block never enters the cache. Errors and service refusals (`daemon_offline`, `indexing` and others) do not get the reminder.
+
+- Within one session, the reminder for the same version repeats at most once every 6 hours. A newer version is announced immediately.
+- A stdio process is one session. Over HTTP, the session is identified by the `Mcp-Session-Id` header; a session restored after idling keeps its reminder history. Requests without a session share one record per process.
+- `serve` refreshes the result from the daemon every five seconds in the background. This request stays local to the daemon. If the daemon is unavailable or the check is disabled, there is no reminder.
+- Installation and restart remain manual.
+
 ### One-shot indexing (no daemon)
 
 ```bash

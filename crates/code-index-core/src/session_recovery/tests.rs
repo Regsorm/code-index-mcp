@@ -26,6 +26,7 @@ fn recovery(max_saved: usize) -> Arc<Recovery> {
             ..Default::default()
         },
         Arc::new(SessionDedup::new(true)),
+        Arc::default(),
     )
     .unwrap()
 }
@@ -66,6 +67,33 @@ async fn restored_handshake_preserves_parameters_and_history() {
     assert!(s.load("unknown").await.unwrap().is_none());
     s.delete("a").await.unwrap();
     assert_eq!(s.stats()["bytes"], 0);
+}
+
+#[tokio::test]
+async fn restored_session_keeps_update_reminder_until_handshake_is_dropped() {
+    use crate::daemon_core::ipc::UpdateStatus;
+    let s = recovery(1);
+    let release = UpdateStatus::Available {
+        checked_at: "now".into(),
+        latest_version: "999.0.0".into(),
+        release_url: String::new(),
+        index_data_version: None,
+        raises_index_data_version: None,
+    };
+    s.notices.observe_for(Some(&release), "1.0.0", 1);
+    let notice = s.notices.pending().unwrap();
+    let now = std::time::Instant::now();
+    s.store("a", &handshake("a")).await.unwrap();
+    assert!(s.notices.claim(Some("a"), &notice, now));
+    // A cold worker restored from the saved handshake is the same session.
+    assert!(s.load("a").await.unwrap().is_some());
+    assert!(!s.notices.is_due(Some("a"), &notice, now));
+    // Eviction drops the record together with the handshake.
+    s.store("b", &handshake("b")).await.unwrap();
+    assert!(s.notices.is_due(Some("a"), &notice, now));
+    assert!(s.notices.claim(Some("b"), &notice, now));
+    s.delete("b").await.unwrap();
+    assert!(s.notices.is_due(Some("b"), &notice, now));
 }
 
 #[tokio::test]
@@ -151,7 +179,7 @@ fn config_defaults_and_validation() {
         "max_saved=0",
     ] {
         let c: SessionSettings = toml::from_str(settings).unwrap();
-        assert!(Recovery::new(c, Arc::new(SessionDedup::new(false))).is_err());
+        assert!(Recovery::new(c, Arc::new(SessionDedup::new(false)), Arc::default()).is_err());
     }
 }
 
@@ -260,6 +288,7 @@ async fn default_capacity_keeps_one_thousand_most_recent_sessions() {
     let store = Recovery::new(
         SessionSettings::default(),
         Arc::new(SessionDedup::new(true)),
+        Arc::default(),
     )
     .unwrap();
     let params = handshake("test");

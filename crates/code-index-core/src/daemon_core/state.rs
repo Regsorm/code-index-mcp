@@ -33,6 +33,8 @@ pub(super) fn utc_rfc3339(timestamp: Timestamp) -> String {
 #[derive(Clone)]
 pub struct DaemonState {
     inner: Arc<RwLock<DaemonStateInner>>,
+    pub(crate) update_settings: tokio::sync::watch::Sender<Option<std::time::Duration>>,
+    pub(crate) update_status: tokio::sync::watch::Sender<Option<super::updates::UpdateStatus>>,
 }
 
 struct DaemonStateInner {
@@ -99,6 +101,8 @@ impl DaemonState {
                 started_at_rfc3339,
                 paths: HashMap::new(),
             })),
+            update_settings: tokio::sync::watch::Sender::new(None),
+            update_status: tokio::sync::watch::Sender::new(None),
         }
     }
 
