@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.20.6] - 2026-12-19
+
 ### Added
 
 - `git_changed_functions` maps Git diff lines to declarations in both revisions. For 1C repositories, it can perform a bounded traversal to entry points using the current call graph.
