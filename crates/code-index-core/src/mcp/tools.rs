@@ -4939,8 +4939,8 @@ mod tests {
 
     /// Главное свойство mass_map: элементы исполняются КОНКУРРЕНТНО (каждый со
     /// своим соединением из пула), а порядок результатов = порядку items.
-    /// 4 элемента по 100мс на пуле из 4 соединений обязаны уложиться сильно
-    /// быстрее последовательных 400мс.
+    /// Каждая задача ждёт запуска остальных. Тайм-аут освобождает задачи,
+    /// если параллельность нарушена, чтобы тест не повис.
     #[tokio::test]
     async fn mass_map_runs_concurrently_and_preserves_order() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -4955,21 +4955,28 @@ mod tests {
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
-        let start = Instant::now();
-        let rows = mass_map(&pool, vec![0usize, 1, 2, 3], |_st, it| {
-            std::thread::sleep(Duration::from_millis(100));
-            it
+        let started = std::sync::Mutex::new(0);
+        let all_started = std::sync::Condvar::new();
+        let arrivals = std::sync::Arc::new((started, all_started));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let rows = mass_map(&pool, vec![0usize, 1, 2, 3], move |_, item| {
+            let (started, all_started) = &*arrivals;
+            let mut count = started.lock().unwrap();
+            *count += 1;
+            all_started.notify_all();
+            let (count, _) = all_started
+                .wait_timeout_while(
+                    count,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |count| *count < 4,
+                )
+                .unwrap();
+            (item, *count == 4)
         })
         .await;
-        let elapsed = start.elapsed();
 
-        let values: Vec<usize> = rows.into_iter().map(|r| r.unwrap()).collect();
-        assert_eq!(values, vec![0, 1, 2, 3], "порядок = порядку items");
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "4×100мс заняли {}мс — mass_map исполняет последовательно (ожидалась параллель)",
-            elapsed.as_millis()
-        );
+        let values: Vec<_> = rows.into_iter().map(Result::unwrap).collect();
+        assert_eq!(values, vec![(0, true), (1, true), (2, true), (3, true)]);
     }
 
     /// Пул из одного соединения (StoragePool::single) — деградация до
