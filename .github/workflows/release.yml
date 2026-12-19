@@ -232,6 +232,12 @@ jobs:
               print("Russian version of the changelog: [CHANGELOG.md](CHANGELOG.md).")
           else:
               print(f"See [CHANGELOG_EN.md](CHANGELOG_EN.md) for {version}.")
+          schema = pathlib.Path("crates/code-index-core/src/storage/schema.rs").read_text(encoding="utf-8")
+          data_versions = re.findall(r"^pub const INDEX_DATA_VERSION: u32 = ([0-9]+);$", schema, re.M)
+          if len(data_versions) != 1:
+              sys.exit("Cannot identify the index data version for this release")
+          print()
+          print(f"<!-- code-index-index-data-version: {data_versions[0]} -->")
           PY
           echo "--- release notes ---"
           head -5 release-notes.md

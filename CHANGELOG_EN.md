@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Each GitHub release includes the index format version in its description for compatibility checks.
+
 ## [1.20.6] - 2026-12-19
 
 ### Added
