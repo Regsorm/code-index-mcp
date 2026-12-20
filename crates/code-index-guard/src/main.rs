@@ -185,7 +185,7 @@ fn emit_roots(started: std::time::Instant) {
     let mut text = format!(
         "Каталоги в индексе code-index. В них хук отклоняет ТОЛЬКО чтение файлов, поиск по \
          содержимому и обход каталогов нативными средствами: Read, Grep, Glob; Bash cat/head/tail/\
-         grep/rg/find/ls; PowerShell Get-Content/Select-String/Get-ChildItem/findstr. \
+         sed/awk/grep/rg/find/ls; PowerShell Get-Content/Select-String/Get-ChildItem/findstr. \
          Вместо них сразу бери инструменты code-index (repo = алиас справа): {}, {}, \
          {}, {}, {}. Всё прочее по этим путям не затронуто — запуск, сборка, \
          git, копирование, правка файлов (Edit/Write). Путей, которых нет в списке, запрет не касается.\n\n",
@@ -556,10 +556,12 @@ fn decide_bash(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
         return None;
     }
     // Пути в команде — по правилу регистра системы; имена команд сверяются отдельно,
-    // на копии звена в нижнем регистре (`head` ниже).
-    let lower = fold_path(&normalize_msys_drives(&cmd.replace('\\', "/")));
+    // на копии звена в нижнем регистре (`head` ниже). Исходное написание нужно запросу
+    // к индексу (см. `original_word`).
+    let original = normalize_msys_drives(&cmd.replace('\\', "/"));
+    let lower = fold_path(&original);
 
-    // Пер-файловое чтение: cat / head / tail <файл> по индексированному файлу →
+    // Пер-файловое чтение: cat / head / tail / sed / awk <файл> по индексированному файлу →
     // перенаправить в read_file (с той же проверкой serveable+свежесть, что у Read).
     if let Some(d) = decide_bash_file_read(cmd, &lower, cwd) {
         return Some(d);
@@ -609,7 +611,7 @@ fn decide_bash(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
             break;
         }
     }
-    redirect_for_link(&link?, &base, "Bash-чтение")
+    redirect_for_link(&link?, &original, &base, "Bash-чтение")
 }
 
 /// Простое присваивание в начале звена: `root="/c/tmp"` (bash) или `$root = "C:/tmp"`
@@ -787,7 +789,7 @@ fn expand_vars(text: &str, vars: &std::collections::HashMap<String, String>) -> 
 /// Общий хвост redirect-веток Bash и PowerShell: найти индексированный корень по
 /// звену команды (или по рабочему каталогу для bare-команды), отсеять исключения
 /// проекта и выдать Deny с подсказкой про MCP. `tool_label` — начало текста отказа.
-fn redirect_for_link(link: &str, base: &str, tool_label: &str) -> Option<Decision> {
+fn redirect_for_link(link: &str, original: &str, base: &str, tool_label: &str) -> Option<Decision> {
     // Нераскрытая подстановка ($var из окружения, $(...), обратные кавычки) — цель звена
     // неизвестна. Воздерживаемся: подставить вместо неё каталог сессии значит отказать по
     // репозиторию, к которому команда может не иметь отношения.
@@ -829,7 +831,9 @@ fn redirect_for_link(link: &str, base: &str, tool_label: &str) -> Option<Decisio
             if word.starts_with('-') {
                 continue;
             }
-            let clean = word.trim_matches('"').trim_matches('\'');
+            let clean = original_word(word, original)
+                .trim_matches('"')
+                .trim_matches('\'');
             if clean.is_empty() {
                 continue;
             }
@@ -857,13 +861,38 @@ fn redirect_for_link(link: &str, base: &str, tool_label: &str) -> Option<Decisio
     )))
 }
 
-/// Пер-файловое чтение cat/head/tail по ОДНОМУ индексированному файлу → Deny с
+/// Слово звена в исходном написании команды. Звено разобрано в свёртке регистра
+/// (`fold_path`), а индекс хранит путь как есть.
+///
+/// ⚠️ На Windows и macOS свёрнутый путь уходил в `files.path = ?1 COLLATE NOCASE`, а NOCASE в
+/// SQLite сворачивает только ASCII: `заказклиента` не находил `ЗаказКлиента`, файл считался
+/// неиндексированным, и `grep` по кириллическому пути проходил мимо гарда (issue #119).
+/// Слово, которого в исходной команде нет (раскрытая переменная), остаётся свёрнутым.
+fn original_word<'a>(word: &'a str, original: &'a str) -> &'a str {
+    original
+        .split_whitespace()
+        .find(|t| fold_path(t) == word)
+        .unwrap_or(word)
+}
+
+/// Пер-файловое чтение cat/head/tail/sed/awk по ОДНОМУ индексированному файлу → Deny с
 /// подсказкой read_file. Возвращает None (воздержаться) на всём, что сложнее
-/// простого чтения: пайпы/редиректы/подстановки/glob (| > < ` $ ; && || * ? ~),
-/// несколько файлов, неизвестные флаги, -f (tail follow), -c (байты), а также
+/// простого чтения: пайпы/редиректы/подстановки/glob (| > < ` $ ; && || * ? ~) вне
+/// кавычек, несколько файлов, неизвестные флаги, -f (tail follow), -c (байты), правка
+/// на месте (sed -i), скрипты sed/awk сложнее вывода строк по номерам, а также
 /// если файл не индексирован или индекс отстал (read_is_blockable=false).
 fn decide_bash_file_read(cmd: &str, lower: &str, cwd: Option<&str>) -> Option<Decision> {
     let s = lower.trim_start().to_lowercase();
+    // sed/awk: скрипт в кавычках содержит `<`, `$`, `&&` — разбор слов с учётом кавычек.
+    if s.starts_with("sed ") || s.starts_with("awk ") {
+        let words = shell_words(cmd)?;
+        let (util, (lines, file)) = if s.starts_with("sed ") {
+            ("sed", sed_read(words.get(1..)?)?)
+        } else {
+            ("awk", awk_read(words.get(1..)?)?)
+        };
+        return deny_bash_file_read(util, &file.replace('\\', "/"), lines, cwd);
+    }
     let util = if s.starts_with("cat ") {
         "cat"
     } else if s.starts_with("head ") {
@@ -924,7 +953,37 @@ fn decide_bash_file_read(cmd: &str, lower: &str, cwd: Option<&str>) -> Option<De
     if n <= 0 {
         return None;
     }
+    let lines = match util {
+        "head" => Lines::Range(1, Some(n)),
+        "tail" => Lines::Last(n),
+        _ => Lines::All,
+    };
+    deny_bash_file_read(util, file, lines, cwd)
+}
 
+/// Какие строки файла выводит простое чтение — для подсказки `read_file`.
+enum Lines {
+    /// Весь файл: `cat`, `awk '1'`.
+    All,
+    /// Строки с первой по вторую включительно; второй нет — до конца файла.
+    Range(i64, Option<i64>),
+    /// Последние N строк: `tail`, `sed -n '$p'`.
+    Last(i64),
+}
+
+/// Отказ в Bash-чтении ОДНОГО файла с подсказкой `read_file` на те же строки. Воздерживается,
+/// если файл не индексирован, индекс отстал или диапазон пуст.
+fn deny_bash_file_read(
+    util: &str,
+    file: &str,
+    lines: Lines,
+    cwd: Option<&str>,
+) -> Option<Decision> {
+    if let Lines::Range(start, end) = lines {
+        if start < 1 || end.is_some_and(|e| e < start) {
+            return None;
+        }
+    }
     // Абсолютный путь — как есть; относительный — от cwd сессии.
     let abs = if file.contains(":/") || file.starts_with('/') {
         file.to_string()
@@ -938,25 +997,169 @@ fn decide_bash_file_read(cmd: &str, lower: &str, cwd: Option<&str>) -> Option<De
         return None; // не индексирован / oversize / индекс отстал → воздержаться
     }
 
-    let how = match util {
-        "head" => {
-            format!(
-                "{}(repo=\"{alias}\", path=\"{rel}\", line_start=1, line_end={n})",
-                tool("read_file")
-            )
-        }
-        "tail" => format!(
+    let how = match lines {
+        Lines::Range(start, Some(end)) => format!(
+            "{}(repo=\"{alias}\", path=\"{rel}\", line_start={start}, line_end={end})",
+            tool("read_file")
+        ),
+        Lines::Range(start, None) => format!(
+            "{}(repo=\"{alias}\", path=\"{rel}\", line_start={start})",
+            tool("read_file")
+        ),
+        Lines::Last(n) => format!(
             "{}(repo=\"{alias}\", path=\"{rel}\") для lines_total, затем \
              {}(repo=\"{alias}\", path=\"{rel}\", line_start=lines_total-{n}+1)",
             tool("stat_file"),
             tool("read_file")
         ),
-        _ => format!("{}(repo=\"{alias}\", path=\"{rel}\")", tool("read_file")),
+        Lines::All => format!("{}(repo=\"{alias}\", path=\"{rel}\")", tool("read_file")),
     };
     Some(Decision::Deny(format!(
         "Bash-чтение '{util}' по индексированному файлу (repo='{alias}') запрещено. \
          MCP отдаёт дешевле и точнее, инструментами code-index: {how}."
     )))
+}
+
+/// Слова простой команды с учётом кавычек: `awk 'NR<3' f` → `awk`, `NR<3`, `f`. Вне кавычек
+/// конвейер, перенаправление, цепочка, подстановка, маска и `~` → None: это не простое чтение.
+/// В двойных кавычках `$` и обратная кавычка — подстановка → None. Незакрытая кавычка → None.
+fn shell_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '$' || c == '`' => return None,
+            Some(_) => cur.push(c),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | '~' => {
+                    return None;
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Some(words)
+}
+
+/// Номер строки в адресе sed: только цифры, без знака.
+fn line_number(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Простое чтение одним `sed` одного файла: `sed -n 'Np'`, `sed -n 'N,Mp'`, `sed -n 'N,$p'`,
+/// `sed -n '$p'`, `sed 'Nq'`. Ключи — только `-n`/`--quiet`/`--silent` и `-e <скрипт>`: всё прочее
+/// (`-i`, `--in-place`, `-ni.bak`, `-s`, `-z`, `-f`) меняет файл или вывод → None (воздержаться).
+fn sed_read(args: &[String]) -> Option<(Lines, &str)> {
+    let mut quiet = false;
+    let mut script: Option<&str> = None;
+    let mut file: Option<&str> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-n" | "--quiet" | "--silent" => quiet = true,
+            "-e" if script.is_none() => script = Some(it.next()?),
+            a if a.starts_with('-') => return None,
+            a if script.is_none() => script = Some(a),
+            a if file.is_none() => file = Some(a),
+            _ => return None,
+        }
+    }
+    let script: String = script?.chars().filter(|c| !c.is_whitespace()).collect();
+    let lines = if quiet {
+        let address = script.strip_suffix('p')?;
+        match address.split_once(',') {
+            None if address == "$" => Lines::Last(1),
+            None => {
+                let n = line_number(address)?;
+                Lines::Range(n, Some(n))
+            }
+            Some((start, "$")) => Lines::Range(line_number(start)?, None),
+            Some((start, end)) => Lines::Range(line_number(start)?, Some(line_number(end)?)),
+        }
+    } else {
+        Lines::Range(1, Some(line_number(script.strip_suffix('q')?)?))
+    };
+    Some((lines, file?))
+}
+
+/// Простое чтение одним `awk` одного файла: условие на `NR` без действия либо с `{print}` /
+/// `{print $0}` — `awk 'NR<3'`, `awk 'NR==5'`, `awk 'NR>=10 && NR<=20'`, `awk 'NR==10,NR==20'`;
+/// `awk '1'` и `awk '{print}'` — весь файл. Любой ключ (`-F`, `-v`, `-f`, `-i inplace`) и любое
+/// другое действие → None (воздержаться).
+fn awk_read(args: &[String]) -> Option<(Lines, &str)> {
+    let [program, file] = args else {
+        return None;
+    };
+    if program.starts_with('-') || file.starts_with('-') {
+        return None;
+    }
+    let program: String = program.chars().filter(|c| !c.is_whitespace()).collect();
+    if program.is_empty() {
+        return None; // `awk '' f` ничего не выводит
+    }
+    let cond = ["{print}", "{print$0}"]
+        .iter()
+        .find_map(|a| program.strip_suffix(a))
+        .unwrap_or(&program);
+    if cond.is_empty() || cond == "1" {
+        return Some((Lines::All, file));
+    }
+    // Диапазон-шаблон `NR==A,NR==B`.
+    if let Some((start, end)) = cond.split_once(',') {
+        let start = line_number(start.strip_prefix("NR==")?)?;
+        let end = line_number(end.strip_prefix("NR==")?)?;
+        return Some((Lines::Range(start, Some(end)), file));
+    }
+    let parts: Vec<&str> = cond.split("&&").collect();
+    if parts.len() > 2 {
+        return None;
+    }
+    let (mut start, mut end) = (1_i64, None::<i64>);
+    for part in parts {
+        let rest = part.strip_prefix("NR")?;
+        let (op, n) = ["<=", ">=", "==", "<", ">"]
+            .iter()
+            .find_map(|op| Some((*op, line_number(rest.strip_prefix(op)?)?)))?;
+        let (lo, hi) = match op {
+            "<" => (1, Some(n - 1)),
+            "<=" => (1, Some(n)),
+            // `NR>i64::MAX` не выполняется ни для одной строки: переполнение — воздержаться.
+            ">" => (n.checked_add(1)?, None),
+            ">=" => (n, None),
+            _ => (n, Some(n)),
+        };
+        start = start.max(lo);
+        end = match (end, hi) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Some((Lines::Range(start, end), file))
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +1178,8 @@ fn decide_powershell(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
     }
     let cmd = strip_here_strings(cmd);
     // Как у Bash: пути — по правилу регистра системы, командлеты — без учёта регистра.
-    let lower = fold_path(&normalize_msys_drives(&cmd.replace('\\', "/")));
+    let original = normalize_msys_drives(&cmd.replace('\\', "/"));
+    let lower = fold_path(&original);
 
     if let Some(d) = decide_ps_file_read(&cmd, &lower, cwd) {
         return Some(d);
@@ -1022,7 +1226,7 @@ fn decide_powershell(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
             break;
         }
     }
-    redirect_for_link(&link?, &base, "PowerShell-чтение")
+    redirect_for_link(&link?, &original, &base, "PowerShell-чтение")
 }
 
 /// Пер-файловое чтение Get-Content (алиасы gc/cat/type) по ОДНОМУ индексированному
@@ -1900,5 +2104,162 @@ mod case_tests {
         let upper = vec![(norm_prefix("/data/MyRepo"), "my".to_string())];
         assert!(match_indexed("/data/MyRepo/x.bsl", &upper).is_some());
         assert!(match_indexed("/data/myrepo/x.bsl", &upper).is_none());
+    }
+}
+
+#[cfg(test)]
+mod original_word_tests {
+    use super::*;
+
+    const ROOT: &str = "C:/IndexedProject";
+    const FILE: &str = "src/Модули/Пример/Module.bsl";
+
+    #[test]
+    fn path_word_keeps_cyrillic_spelling() {
+        for path in [format!("{ROOT}/{FILE}"), FILE.to_string()] {
+            let original = format!("grep -n Процедура {path}");
+            let link = fold_path(&original);
+            let words: Vec<&str> = link.split_whitespace().collect();
+            assert_eq!(original_word(words[3], &original), path);
+            assert_eq!(original_word(words[2], &original), "Процедура");
+        }
+    }
+
+    #[test]
+    fn word_missing_from_command_stays_folded() {
+        assert_eq!(original_word("c:/tmp/x", "ls $root"), "c:/tmp/x");
+    }
+
+    #[test]
+    fn indexed_rel_keeps_cyrillic_spelling() {
+        let paths = vec![(norm_prefix(ROOT), "example".to_string())];
+        let (alias, rel, _) = match_indexed(&format!("{ROOT}/{FILE}"), &paths).unwrap();
+        assert_eq!((alias.as_str(), rel.as_str()), ("example", FILE));
+    }
+}
+
+#[cfg(test)]
+mod sed_awk_tests {
+    use super::*;
+
+    fn args(cmd: &str) -> Vec<String> {
+        shell_words(cmd).unwrap().into_iter().skip(1).collect()
+    }
+
+    fn range(lines: Option<(Lines, &str)>) -> Option<(i64, Option<i64>, String)> {
+        match lines? {
+            (Lines::Range(s, e), f) => Some((s, e, f.to_string())),
+            (Lines::All, f) => Some((1, None, format!("all:{f}"))),
+            (Lines::Last(n), f) => Some((-n, None, f.to_string())),
+        }
+    }
+
+    #[test]
+    fn shell_words_respect_quotes() {
+        assert_eq!(
+            shell_words("awk 'NR>=2 && NR<$x' \"Папка/Файл.bsl\"").unwrap(),
+            ["awk", "NR>=2 && NR<$x", "Папка/Файл.bsl"]
+        );
+        for cmd in [
+            "sed -n 1p f | head",
+            "sed -n 1p f > out",
+            "sed -n 1p f && ls",
+            "sed -n 1p $f",
+            "sed -n 1p \"$f\"",
+            "sed -n 1p *.bsl",
+            "sed -n 1p ~/f",
+            "sed -n '1p f",
+        ] {
+            assert!(shell_words(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn sed_line_reads() {
+        let f = "base/Documents/ЗаказКлиента/Ext/ObjectModule.bsl";
+        let cases = [
+            (format!("sed -n '1,2p' {f}"), (1, Some(2))),
+            (format!("sed -n 5p {f}"), (5, Some(5))),
+            (format!("sed -n '10,$p' {f}"), (10, None)),
+            (format!("sed --quiet -e '3,4p' {f}"), (3, Some(4))),
+            (format!("sed 7q {f}"), (1, Some(7))),
+        ];
+        for (cmd, (s, e)) in cases {
+            assert_eq!(
+                range(sed_read(&args(&cmd))),
+                Some((s, e, f.to_string())),
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            range(sed_read(&args("sed -n '$p' f"))),
+            Some((-1, None, "f".into()))
+        );
+    }
+
+    #[test]
+    fn sed_edits_and_other_scripts_abstain() {
+        for cmd in [
+            "sed -i 's/a/b/' f",
+            "sed -i '1,2p' f",
+            "sed --in-place '1,2p' f",
+            "sed --in-place=.bak -n '1,2p' f",
+            "sed -ni.bak '1,2p' f",
+            "sed -n -i '1,2p' f",
+            "sed 's/a/b/' f",
+            "sed -n '/x/p' f",
+            "sed -n '1,2p' f g",
+            "sed -n '1,2p'",
+            "sed -n 1q f",
+            "sed -f script f",
+        ] {
+            assert!(sed_read(&args(cmd)).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn awk_line_reads() {
+        let cases = [
+            ("awk 'NR<3' f", (1, Some(2))),
+            ("awk 'NR <= 3' f", (1, Some(3))),
+            ("awk 'NR==5' f", (5, Some(5))),
+            ("awk 'NR>=10 && NR<=20' f", (10, Some(20))),
+            ("awk 'NR>1&&NR<4{print $0}' f", (2, Some(3))),
+            ("awk 'NR==2,NR==4' f", (2, Some(4))),
+            ("awk 'NR>3' f", (4, None)),
+        ];
+        for (cmd, (s, e)) in cases {
+            assert_eq!(
+                range(awk_read(&args(cmd))),
+                Some((s, e, "f".into())),
+                "{cmd}"
+            );
+        }
+        for cmd in ["awk 1 f", "awk '{print}' f", "awk '{ print $0 }' f"] {
+            assert_eq!(
+                range(awk_read(&args(cmd))),
+                Some((1, None, "all:f".into())),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn awk_other_programs_abstain() {
+        for cmd in [
+            "awk '{print $1}' f",
+            "awk -F: 'NR<3' f",
+            "awk -v n=3 'NR<n' f",
+            "awk -f prog.awk f",
+            "awk -i inplace 'NR<3' f",
+            "awk '' f",
+            "awk 'NR<3' f g",
+            "awk '/x/' f",
+            "awk 'NR<3 || NR>5' f",
+            "awk 'NR>9223372036854775807' f",
+            "awk 'NR>9223372036854775808' f",
+        ] {
+            assert!(awk_read(&args(cmd)).is_none(), "{cmd}");
+        }
     }
 }
