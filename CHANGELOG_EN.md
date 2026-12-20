@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-20
+
 ### Fixed
 
 - `code-index-guard` redirects simple `sed` and `awk` reads of indexed files to MCP and preserves Cyrillic path spelling in `grep` lookups. Edits via `sed -i` pass through (#119).
