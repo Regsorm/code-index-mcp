@@ -156,7 +156,7 @@ impl LanguageProcessor for BslLanguageProcessor {
             Arc::new(crate::tools::GetObjectProfileTool),
             // find_references — «карта влияния»: всё, что ссылается на объект,
             // одним вызовом (реверс data_links + metadata_code_usages +
-            // role_rights). Реверс get_data_links плюс код и права.
+            // role_rights), включая ссылки на члены объекта.
             Arc::new(crate::tools::FindReferencesTool),
             // get_dcs_schema — макет «Схема компоновки данных» за 1 вызов:
             // наборы данных с полями, текст запроса, связи наборов, параметры

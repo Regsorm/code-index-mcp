@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `find_references` now also lists, in `data_refs`, links to members of an object from the metadata inventory (attributes, tabular sections, dimensions, resources, commands, nested subsystems and others), such as a functional option on a tabular-section field; such a row carries `to_object`, and links to the object itself come first. On the "Управление нашей фирмой" configuration, `Catalog.Организации` goes from 864 to 918 rows. No reindex is needed.
+
 ## [1.21.2] - 2026-12-21
 
 ### Fixed
