@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `find_data_path` gained the `through_defined_types` parameter (default `false`): the path continues through the content of a `*DefinedType.X` defined type. Without it the traversal is unchanged, but the answer says so (`defined_types_skipped`) when a met type has a member the traversal did not visit (or the target is the type itself), or a path through a type is certainly shorter than the one found, and gives a call with the parameter. On the "Управление нашей фирмой" configuration, a "document → member of the defined type of its attribute (tabular-section attributes included)" path at `max_depth=4` was found for 320 of 1472 pairs, with the parameter for all of them; no reindex is needed.
+
 ## [1.21.2] - 2026-12-21
 
 ### Fixed
