@@ -464,6 +464,191 @@ fn write_exclude_dirs_fixture(repo: &Path) {
     );
 }
 
+/// Инкремент видит те же области выгрузки, что полный проход, на любой глубине.
+/// Прежде `src/cfe/<Имя>` он не находил, и правка объекта основы стирала из
+/// индекса реквизиты и связи расширения.
+#[test]
+fn incremental_keeps_extension_data_in_nested_layouts() {
+    let object = |name: &str, belonging: &str, attribute: &str, target: &str| {
+        format!(
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Catalog uuid="u"><Properties><ObjectBelonging>{belonging}</ObjectBelonging><Name>{name}</Name></Properties><ChildObjects><Attribute><Properties><Name>{attribute}</Name><Type><v8:Type>cfg:CatalogRef.{target}</v8:Type></Type></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>"#
+        )
+    };
+    let configuration = |names: &[&str]| {
+        let names: String = names
+            .iter()
+            .map(|name| format!("<Catalog>{name}</Catalog>"))
+            .collect();
+        format!("<MetaDataObject><Configuration><ChildObjects>{names}</ChildObjects></Configuration></MetaDataObject>")
+    };
+    let schema = |dataset: &str| {
+        format!(
+            r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"><dataSet><name>{dataset}</name><query>ВЫБРАТЬ 1 КАК Поле</query></dataSet></DataCompositionSchema>"#
+        )
+    };
+    // Всё, что собирается из копий объекта во всех областях.
+    let snapshot = |storage: &Storage| -> Vec<String> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT full_name || '|' || sub_config || '|' || COALESCE(attributes_json, '') \
+             FROM metadata_objects ORDER BY 1",
+            "SELECT from_object || '|' || from_path || '|' || to_object FROM data_links ORDER BY 1",
+        ] {
+            let mut stmt = storage.conn().prepare(sql).unwrap();
+            let found = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.extend(found.map(Result::unwrap));
+        }
+        rows
+    };
+
+    for (base, extension) in [
+        ("base", "extensions/Расш"),
+        ("src/cf", "src/cfe/Расш"),
+        ("a/b/c/main", "a/b/c/d/Extensions/Расш"),
+        ("", "cfe/Расш"),
+        // Расширение раньше основы по алфавиту.
+        ("src/main", "src/CFE/Расш"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        // Имя папки над репозиторием на порядок областей не влияет.
+        let repo = tmp.path().join("cfe/repo");
+        let (base_root, ext_root) = (repo.join(base), repo.join(extension));
+        write(
+            &base_root.join("Configuration.xml"),
+            &configuration(&["Товары"]).replace(
+                "</ChildObjects>",
+                "<CommonTemplate>Общая_Схема</CommonTemplate></ChildObjects>",
+            ),
+        );
+        write(
+            &ext_root.join("Configuration.xml"),
+            &configuration(&["Товары", "Расш_Свой"]).replace(
+                "</ChildObjects>",
+                "<CommonTemplate>Общая_Схема</CommonTemplate><CommonTemplate>Расш_Схема</CommonTemplate></ChildObjects>",
+            ),
+        );
+        write(
+            &ext_root.join("CommonTemplates/Расш_Схема.xml"),
+            "<MetaDataObject><CommonTemplate><Properties><Name>Расш_Схема</Name></Properties></CommonTemplate></MetaDataObject>",
+        );
+        write(
+            &ext_root.join("CommonTemplates/Расш_Схема/Ext/Template.xml"),
+            &schema("Набор"),
+        );
+        for (root, dataset) in [(&base_root, "Основа"), (&ext_root, "Расширение")] {
+            write(
+                &root.join("CommonTemplates/Общая_Схема.xml"),
+                "<MetaDataObject><CommonTemplate><Properties><Name>Общая_Схема</Name></Properties></CommonTemplate></MetaDataObject>",
+            );
+            write(
+                &root.join("CommonTemplates/Общая_Схема/Ext/Template.xml"),
+                &schema(dataset),
+            );
+        }
+        let base_xml = base_root.join("Catalogs/Товары.xml");
+        let own_xml = ext_root.join("Catalogs/Расш_Свой.xml");
+        write(&base_xml, &object("Товары", "", "Старый", "Товары"));
+        write(
+            &ext_root.join("Catalogs/Товары.xml"),
+            &object("Товары", "Adopted", "Расш_Ссылка", "Расш_Свой"),
+        );
+        write(&own_xml, &object("Расш_Свой", "Native", "Поле", "Товары"));
+
+        assert_eq!(
+            sub_config_roots(&repo),
+            RepoScan::build(&repo).sub_roots,
+            "{base}: области инкремента и полного прохода"
+        );
+        assert_eq!(
+            sub_config_roots(&repo),
+            [base_root.clone(), ext_root],
+            "{base}"
+        );
+
+        let mut storage = fresh_storage(&tmp);
+        run_index_extras(&repo, &mut storage).unwrap();
+        // Общий макет-схема есть только в расширении.
+        let schemas: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM dcs_schemas WHERE template_full_name = 'CommonTemplate.Расш_Схема'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schemas, 1, "{base}: схема общего макета расширения");
+        // Одноимённый макет берётся из основы при любом расположении расширения.
+        let source: String = storage
+            .conn()
+            .query_row(
+                "SELECT content_file FROM dcs_schemas WHERE template_full_name = 'CommonTemplate.Общая_Схема'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            repo.join(&source),
+            base_root.join("CommonTemplates/Общая_Схема/Ext/Template.xml"),
+            "{base}: источник общей схемы"
+        );
+        // Правка основы и собственного объекта расширения.
+        write(&base_xml, &object("Товары", "", "Новый", "Товары"));
+        write(
+            &own_xml,
+            &object("Расш_Свой", "Native", "ПолеНовое", "Товары"),
+        );
+        run_incremental_extras(&repo, &mut storage, &[base_xml, own_xml], &[]).unwrap();
+
+        let incremental = snapshot(&storage);
+        let text = incremental.join("\n");
+        for expected in ["Новый", "Расш_Ссылка", "ПолеНовое"] {
+            assert!(text.contains(expected), "{base}: нет {expected}\n{text}");
+        }
+        assert!(
+            incremental.iter().any(
+                |row| row.starts_with("Catalog.Товары|") && row.ends_with("|Catalog.Расш_Свой")
+            ),
+            "{base}: пропала связь расширения\n{text}"
+        );
+        let full_tmp = TempDir::new().unwrap();
+        let mut full = fresh_storage(&full_tmp);
+        run_index_extras(&repo, &mut full).unwrap();
+        assert_eq!(
+            incremental,
+            snapshot(&full),
+            "{base}: инкремент и полный проход"
+        );
+    }
+}
+
+/// Поиск областей не заходит внутрь выгрузки: в папках объектов лежат почти все
+/// её файлы, а других областей там нет. Папка с таким же именем вне выгрузки
+/// обходится как обычная.
+#[test]
+fn sub_config_roots_skip_dump_content() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    for path in [
+        "Configuration.xml",
+        "Catalogs/Х/Configuration.xml",
+        "Documents/Х/Configuration.xml",
+        "Ext/Configuration.xml",
+        // Проект EDT рядом с выгрузкой.
+        "edt/src/Configuration/Configuration.mdo",
+        "edt/src/Reports/Х/Configuration.xml",
+        "ERP/Reports/cf/Configuration.xml",
+    ] {
+        write(&repo.join(path), "<Configuration/>");
+    }
+    assert_eq!(
+        sub_config_roots(&repo),
+        [repo.clone(), repo.join("ERP/Reports/cf")]
+    );
+    // Репозиторий, открытый на самой папке объектов, обходится.
+    let inner = repo.join("Catalogs");
+    assert_eq!(sub_config_roots(&inner), [inner.join("Х")]);
+}
+
 /// Регресс: надстройка обходила дерево своим `WalkDir` без фильтра исключений,
 /// находила `cf_vendor/Configuration.xml` и индексировала исключённую папку как
 /// ещё одну конфигурацию — дубли во всех таблицах слоя. Теперь обход идёт с тем

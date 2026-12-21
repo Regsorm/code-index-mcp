@@ -449,17 +449,47 @@ impl DirFilter {
     }
 }
 
-/// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml` на
-/// глубине ≤ 3 (base/ + extensions/<name>/). base-роуты идут ПЕРВЫМИ — их
-/// структура приоритетна при мердже одноимённых реквизитов (см.
-/// `ObjectStructure::merge_from`).
+/// Поставить области расширений (`extensions/`, `cfe/` в пути) после основных;
+/// порядок внутри групп сохраняется. Папки выше корня репозитория не в счёт:
+/// сам репозиторий может лежать в `cfe/`.
+pub(crate) fn sort_base_first(repo_root: &Path, roots: &mut [std::path::PathBuf]) {
+    roots.sort_by_key(|p| {
+        let relative = p.strip_prefix(repo_root).unwrap_or(p);
+        u8::from(relative.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("extensions") || s.eq_ignore_ascii_case("cfe")
+            })
+        }))
+    });
+}
+
+/// Папка с содержимым выгрузки (`Catalogs`, `Ext`) рядом с `Configuration.xml`
+/// или проекта EDT рядом с `Configuration/Configuration.mdo`.
+/// Других областей внутри неё нет, а файлов — почти вся выгрузка.
+fn is_dump_content_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_dir()
+        && entry.file_name().to_str().is_some_and(|name| {
+            name == "Ext" || ALL_OBJECT_FOLDERS.iter().any(|(folder, _)| *folder == name)
+        })
+        && entry.path().parent().is_some_and(|p| {
+            p.join("Configuration.xml").is_file()
+                || p.join("Configuration/Configuration.mdo").is_file()
+        })
+}
+
+/// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml`, на любой
+/// глубине, в том же порядке, что у полного прохода (`RepoScan::sub_roots`).
+/// Разойдись наборы, правка объекта при работающем демоне стирала бы из индекса
+/// данные расширения, которого инкремент не видит.
+/// base-роуты идут ПЕРВЫМИ — их структура приоритетна при мердже одноимённых
+/// реквизитов (см. `ObjectStructure::merge_from`).
 pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     let filter = DirFilter::load(repo_root);
     for entry in WalkDir::new(repo_root)
-        .max_depth(3)
         .into_iter()
-        .filter_entry(|e| filter.allows(e))
+        .filter_entry(|e| filter.allows(e) && !is_dump_content_dir(e))
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_file() && entry.file_name().to_str() == Some("Configuration.xml") {
@@ -468,9 +498,7 @@ pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
             }
         }
     }
-    // base-роуты первыми: путь без компонента "extensions". sort_by_key стабилен,
-    // поэтому относительный порядок внутри групп сохраняется.
-    roots.sort_by_key(|p| u8::from(p.components().any(|c| c.as_os_str() == "extensions")));
+    sort_base_first(repo_root, &mut roots);
     roots
 }
 

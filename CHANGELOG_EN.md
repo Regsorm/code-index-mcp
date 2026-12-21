@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- With a running daemon, editing an object XML no longer erases the extension's attributes and links from the index when the extension lies deeper than three levels (`src/cf` + `src/cfe/<Name>`); composition schemas of its common templates get into a full index too, and a schema that shares its name with one in the base comes from the base for extensions in `cfe` too. The search for dump areas on update does not descend into object folders: 2.5 s → 6 ms for the 1C «Управление нашей фирмой» configuration in the repository root; a large unrelated tree next to the dump is walked in full. Data already lost comes back after `index --force`.
+
 ## [1.22.0] - 2026-12-21
 
 ### Added
