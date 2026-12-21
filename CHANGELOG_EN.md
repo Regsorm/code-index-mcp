@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- For Configurator dumps `get_function` shows extension overrides, and `git_changed_functions` with `include_entry_points` shows scheduled jobs, also when the base configuration lives in a subfolder (`src/cf`, `cf`) and the extensions in `cfe` or `extensions`; an extension's own jobs are found too. On a part of the 1C «Управление нашей фирмой» configuration in `src/cf`, an entry point was found for 99 of the 100 examined job methods instead of 0. No reindex is needed.
+
 ## [1.22.0] - 2026-12-21
 
 ### Added

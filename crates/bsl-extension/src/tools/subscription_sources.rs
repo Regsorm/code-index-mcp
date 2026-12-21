@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::xml::event_subscriptions::SourceTypes;
 
-pub(super) fn is_extension(owner: &str) -> bool {
+pub(crate) fn is_extension(owner: &str) -> bool {
     owner
         .split('/')
         .any(|p| p.eq_ignore_ascii_case("extensions") || p.eq_ignore_ascii_case("cfe"))
