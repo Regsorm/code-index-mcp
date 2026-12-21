@@ -69,7 +69,8 @@ pub struct DataLinkEdge {
     /// Цель: `Catalog.Контрагенты` (конкретная) либо `*CatalogRef` / `*AnyRef`
     /// / `*DefinedType.X` (обобщённая, терминал обхода).
     pub to_object: String,
-    /// Тип ребра: `attr` | `tabular_attr` | `register_dim` | `recorder`.
+    /// Тип ребра: `attr` | `tabular_attr` | `register_dim` | `recorder` |
+    /// `value_type` (тип значения характеристик ПВХ, `from_path = "Type"`).
     /// `recorder` — движение документа в регистр (документ → регистр),
     /// источник — `<RegisterRecords>` в XML документа. У него `from_path`
     /// пуст (это не реквизит), `to_object` — полное имя регистра.
@@ -161,12 +162,22 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     let mut in_owners = false;
     let mut text_target = TextTarget::None;
     let mut acc = String::new();
+    // Глубина тега: `MetaDataObject` — 1, корень объекта — 2, его
+    // `Properties` — 3. Корневой `<Type>` ПВХ лежит на 4-м уровне (#122).
+    let mut depth = 0usize;
+    let mut is_characteristic_types = false;
+    let mut in_root_type = false;
+    let mut root_types: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
+                if depth == 2 {
+                    is_characteristic_types = local == "ChartOfCharacteristicTypes";
+                }
                 match local {
                     "TabularSection" => {
                         // Имя ТЧ придёт в её Properties/Name.
@@ -231,6 +242,9 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         if raw == "Type" {
                             if field.is_some() {
                                 in_type = true;
+                            } else if is_characteristic_types && depth == 4 {
+                                // Тип значения характеристик ПВХ (#122).
+                                in_root_type = true;
                             }
                         } else if raw.ends_with(":Type") || raw.ends_with(":TypeSet") {
                             // <v8:Type> — значение типа. <v8:TypeSet> — тип-набор
@@ -238,6 +252,8 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                             // и потеря ребра DefinedType (W2).
                             if field.is_some() && in_type {
                                 text_target = TextTarget::TypeValue;
+                            } else if in_root_type {
+                                text_target = TextTarget::RootTypeValue;
                             }
                         }
                     }
@@ -321,9 +337,12 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                                 });
                             }
                         }
+                        TextTarget::RootTypeValue if !txt.is_empty() => {
+                            root_types.push(txt);
+                        }
                         // Прочие цели (свойства шапки/проведения, синонимы,
-                        // FillChecking, корневой Type) в парсере связей данных не
-                        // возникают — их обрабатывает parse_object_structure_xml.
+                        // FillChecking) в парсере связей данных не возникают —
+                        // их обрабатывает parse_object_structure_xml.
                         _ => {}
                     }
                     text_target = TextTarget::None;
@@ -349,9 +368,14 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     _ => {
                         if raw == "Type" {
                             in_type = false;
+                            if in_root_type && field.is_none() {
+                                in_root_type = false;
+                                out.extend(value_type_edges(&root_types));
+                            }
                         }
                     }
                 }
+                depth = depth.saturating_sub(1);
             }
             Ok(Event::Empty(_)) => {
                 text_target = TextTarget::None;
@@ -371,6 +395,24 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     }
 
     Ok(out)
+}
+
+/// `from_path` рёбер типа значения характеристик ПВХ.
+pub(crate) const VALUE_TYPE_PATH: &str = "Type";
+
+/// Рёбра `value_type` из типа значения характеристик ПВХ: ссылочные типы
+/// корневого `<Type>` (`cfg:CatalogRef.X` и т.п.). Дедупликация, обобщённые
+/// цели и свёртка больше [`MAX_COMPOSITE_TARGETS`] целей в `*Multiple` — те же,
+/// что у реквизитов (#122).
+pub(crate) fn value_type_edges(types: &[String]) -> Vec<DataLinkEdge> {
+    let mut out = Vec::new();
+    let field = FieldAccum {
+        name: Some(VALUE_TYPE_PATH.to_string()),
+        kind: "value_type",
+        types: types.to_vec(),
+    };
+    emit_field_edges(&field, None, &mut out);
+    out
 }
 
 /// Сформировать рёбра из накопленного поля и дописать в `out`.
@@ -929,6 +971,37 @@ pub fn parse_template_type(content: &str) -> Option<String> {
 /// непустой `<v8:content>`.
 pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<String>)> {
     parse_header(content, None)
+}
+
+/// Подписи синонима объекта по языкам: код языка → текст (#123). Порядок ключей
+/// фиксирован (`BTreeMap`), поэтому одинаковый набор подписей даёт одинаковый
+/// `synonyms_json` при полной и инкрементальной индексации.
+pub type SynonymLabels = std::collections::BTreeMap<String, String>;
+
+/// Шапка объекта вместе с подписями синонима по языкам. Тот же разбор, что у
+/// [`parse_object_header_xml`]: основной синоним выбирается по прежнему правилу,
+/// подписи собираются попутно из того же `<Synonym>`, файл повторно не читается.
+pub fn parse_object_header_xml_labels(
+    content: &str,
+) -> Option<(String, String, Option<String>, SynonymLabels)> {
+    let mut map = serde_json::Map::new();
+    let (meta_type, name, synonym) = parse_header(content, Some(&mut map))?;
+    let labels = map
+        .into_iter()
+        .filter_map(|(lang, v)| v.as_str().map(|s| (lang, s.to_string())))
+        .collect();
+    Some((meta_type, name, synonym, labels))
+}
+
+/// Значение колонки `metadata_objects.synonyms_json`: JSON-объект «язык →
+/// подпись» либо `None`, если подписей нет. Пустой набор всегда записывается как
+/// NULL, а не `{}` — так удаление перевода сходится в полном и инкрементальном пути.
+pub fn synonyms_json(labels: &SynonymLabels) -> Option<String> {
+    if labels.is_empty() {
+        None
+    } else {
+        serde_json::to_string(labels).ok()
+    }
 }
 
 fn parse_header(
@@ -1751,6 +1824,37 @@ mod tests {
         </Properties></Catalog></MetaDataObject>"#;
         let (_, _, synonym) = parse_object_header_xml(xml).unwrap();
         assert_eq!(synonym.as_deref(), Some("Отдел & Партнёры"));
+    }
+
+    #[test]
+    fn parse_header_labels_collects_all_languages_of_object_synonym() {
+        // #123: подписи всех языков из того же <Synonym>; основной синоним — по
+        // прежнему правилу (ru), синонимы реквизитов в подписи не попадают.
+        let xml = r#"<MetaDataObject xmlns:v8="v"><CommonModule><Properties>
+            <Name>ПодключаемоеОборудованиеРМКПовтИсп</Name>
+            <Synonym>
+              <v8:item><v8:lang>en</v8:lang><v8:content>TM peripherals</v8:content></v8:item>
+              <v8:item><v8:lang>ru</v8:lang><v8:content>Подключаемое оборудование РМК</v8:content></v8:item>
+              <v8:item><v8:lang>kk</v8:lang><v8:content></v8:content></v8:item>
+            </Synonym>
+            <Comment/>
+          </Properties><ChildObjects><Attribute><Properties><Name>А</Name>
+            <Synonym><v8:item><v8:lang>de</v8:lang><v8:content>Attr</v8:content></v8:item></Synonym>
+          </Properties></Attribute></ChildObjects></CommonModule></MetaDataObject>"#;
+        let (mt, name, syn, labels) = parse_object_header_xml_labels(xml).expect("header");
+        assert_eq!(mt, "CommonModule");
+        assert_eq!(name, "ПодключаемоеОборудованиеРМКПовтИсп");
+        assert_eq!(syn.as_deref(), Some("Подключаемое оборудование РМК"));
+        assert_eq!(parse_object_header_xml(xml).unwrap().2, syn);
+        assert_eq!(
+            synonyms_json(&labels).as_deref(),
+            Some(r#"{"en":"TM peripherals","ru":"Подключаемое оборудование РМК"}"#)
+        );
+        // Без синонима подписей нет, колонка получает NULL, а не `{}`.
+        let bare = r#"<MetaDataObject><Catalog><Properties><Name>Б</Name><Synonym/></Properties></Catalog></MetaDataObject>"#;
+        let (_, _, syn, labels) = parse_object_header_xml_labels(bare).unwrap();
+        assert_eq!(syn, None);
+        assert_eq!(synonyms_json(&labels), None);
     }
 
     #[test]
@@ -2806,5 +2910,145 @@ mod tests {
 </PredefinedData>"#;
         let names = parse_predefined_xml(xml);
         assert_eq!(names, vec!["Новый", "Брак"]);
+    }
+
+    // ── #122: тип значения характеристик ПВХ в графе ──────────────────────
+
+    fn characteristic_types_xml(root: &str, value_types: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<MetaDataObject xmlns:v8="http://v8.1c.ru/8.3/data/core">
+  <{root} uuid="root">
+    <Properties>
+      <Name>ВидыСубконто</Name>
+      <Type>{value_types}</Type>
+    </Properties>
+    <ChildObjects>
+      <Attribute uuid="a1"><Properties><Name>Владелец</Name>
+        <Type><v8:Type>cfg:CatalogRef.Склады</v8:Type></Type>
+      </Properties></Attribute>
+      <TabularSection uuid="t1"><Properties><Name>Строки</Name></Properties>
+        <ChildObjects><Attribute uuid="a2"><Properties><Name>Склад</Name>
+          <Type><v8:Type>cfg:CatalogRef.Склады</v8:Type></Type>
+        </Properties></Attribute></ChildObjects>
+      </TabularSection>
+    </ChildObjects>
+  </{root}>
+</MetaDataObject>"#
+        )
+    }
+
+    fn edge_tuples(edges: &[DataLinkEdge]) -> Vec<(String, String, &'static str, bool, bool)> {
+        let mut v: Vec<_> = edges
+            .iter()
+            .map(|e| {
+                (
+                    e.from_path.clone(),
+                    e.to_object.clone(),
+                    e.link_kind,
+                    e.is_composite,
+                    e.is_universal,
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn characteristic_value_type_gives_value_type_edges() {
+        // Ссылки, повтор, обобщённый тип и скаляр. Цель реквизита совпадает с
+        // одной из целей типа значения: оба ребра сохраняются.
+        let xml = characteristic_types_xml(
+            "ChartOfCharacteristicTypes",
+            "<v8:Type>cfg:CatalogRef.Склады</v8:Type>\
+             <v8:Type>cfg:DocumentRef.АвансовыйОтчет</v8:Type>\
+             <v8:Type>cfg:CatalogRef.Склады</v8:Type>\
+             <v8:Type>cfg:AnyRef</v8:Type>\
+             <v8:Type>xs:string</v8:Type>\
+             <v8:Type>xs:decimal</v8:Type>",
+        );
+        let s = |v: &str| v.to_string();
+        assert_eq!(
+            edge_tuples(&parse_object_attributes_xml(&xml).unwrap()),
+            vec![
+                (s("Type"), s("*AnyRef"), "value_type", true, true),
+                (s("Type"), s("Catalog.Склады"), "value_type", true, false),
+                (
+                    s("Type"),
+                    s("Document.АвансовыйОтчет"),
+                    "value_type",
+                    true,
+                    false
+                ),
+                (s("Владелец"), s("Catalog.Склады"), "attr", false, false),
+                (
+                    s("Строки.Склад"),
+                    s("Catalog.Склады"),
+                    "tabular_attr",
+                    false,
+                    false
+                ),
+            ]
+        );
+        // Один ссылочный тип — не составной; только скаляры — рёбер нет.
+        let single = characteristic_types_xml(
+            "ChartOfCharacteristicTypes",
+            "<v8:Type>cfg:CatalogRef.Организации</v8:Type><v8:Type>xs:boolean</v8:Type>",
+        );
+        assert!(
+            edge_tuples(&parse_object_attributes_xml(&single).unwrap()).contains(&(
+                s("Type"),
+                s("Catalog.Организации"),
+                "value_type",
+                false,
+                false
+            ))
+        );
+        let scalar =
+            characteristic_types_xml("ChartOfCharacteristicTypes", "<v8:Type>xs:string</v8:Type>");
+        assert!(parse_object_attributes_xml(&scalar)
+            .unwrap()
+            .iter()
+            .all(|e| e.link_kind != "value_type"));
+        // Корневой Type других видов (константа) в граф по-прежнему не идёт.
+        let constant =
+            characteristic_types_xml("Constant", "<v8:Type>cfg:CatalogRef.Организации</v8:Type>");
+        assert!(parse_object_attributes_xml(&constant)
+            .unwrap()
+            .iter()
+            .all(|e| e.link_kind != "value_type"));
+    }
+
+    #[test]
+    fn characteristic_value_type_keeps_composite_cap() {
+        let types = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("<v8:Type>cfg:CatalogRef.Спр{i}</v8:Type>"))
+                .collect()
+        };
+        let value_type = |xml: &str| -> Vec<DataLinkEdge> {
+            parse_object_attributes_xml(xml)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.link_kind == "value_type")
+                .collect()
+        };
+        // 30 различных целей — по ребру на каждую.
+        let thirty = value_type(&characteristic_types_xml(
+            "ChartOfCharacteristicTypes",
+            &types(MAX_COMPOSITE_TARGETS),
+        ));
+        assert_eq!(thirty.len(), MAX_COMPOSITE_TARGETS);
+        assert!(thirty.iter().all(|e| e.is_composite && !e.is_universal));
+        // 31 цель — одна свёртка `*Multiple`, как у реквизитов.
+        let over = value_type(&characteristic_types_xml(
+            "ChartOfCharacteristicTypes",
+            &types(MAX_COMPOSITE_TARGETS + 1),
+        ));
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].to_object, "*Multiple");
+        assert_eq!(over[0].from_path, VALUE_TYPE_PATH);
+        assert!(over[0].is_composite && over[0].is_universal);
     }
 }

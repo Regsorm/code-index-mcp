@@ -85,7 +85,12 @@ impl IndexTool for BslSqlTool {
          usage_kind: manager | ref_type | query | \
          common_picture | style_item | template_call | \
          common_template_call | template_call_via_manager | template_call_via_receiver | \
-         common_module_via_literal | template_call_non_literal; \
+         common_module_via_literal | template_call_non_literal | form_via_literal | \
+         predefined_via_literal; \
+         form_via_literal — полное имя формы прямым аргументом ОткрытьФорму/ПолучитьФорму/\
+         OpenForm/GetForm (object_ref — владелец, member_path = 'Form.<Имя>' или имя \
+         стандартной формы); predefined_via_literal — аргумент ПредопределенноеЗначение/\
+         PredefinedValue (object_ref — владелец, member_path — имя значения); \
          common_picture — обращение к общей картинке (object_ref = 'CommonPicture.X': \
          'БиблиотекаКартинок.X'/'CommonPicture.X' из кода и CommonPicture.X из XML выгрузки); \
          style_item — обращение к элементу стиля (object_ref = 'StyleItem.X': \
@@ -105,14 +110,16 @@ impl IndexTool for BslSqlTool {
          templates_count, *_count), dcs_datasets(template_full_name, data_set_name, kind, \
          data_source, object_name, query_text, fields_json, parent_set). \
          link_kind в data_links: объектные attr/tabular_attr/register_dim/recorder/owner \
-         (owner: подчинённый справочник → владелец); metadata_property — ссылка из \
+         (owner: подчинённый справочник → владелец); value_type — тип значения \
+         характеристик ПВХ (from_path = 'Type'); metadata_property — ссылка из \
          СВОЙСТВА метаданных (from_object — владелец свойства, from_path — имя свойства, \
          to_object — цель; сегодня это <MainDataCompositionSchema> отчёта → его макет); \
          dcs_query — макет СКД читает объект \
          (from_object — владелец макета, from_path — «<Макет>.<Набор>»); \
          конфиг-уровень subsystem_content/exchange_plan_content/defined_type_content/\
          functional_option_location/functional_option_content (from_object соответственно \
-         Subsystem.X/ExchangePlan.X/DefinedType.X/FunctionalOption.X; *_content у ФО — \
+         Subsystem.X (вложенная — цепочкой родителей Subsystem.A.Subsystem.B, как в \
+         role_rights)/ExchangePlan.X/DefinedType.X/FunctionalOption.X; *_content у ФО — \
          состав опции). В attributes_json у реквизитов есть synonym/required (когда заданы), \
          у объектов — секции owners/value_types/properties/enum_synonyms/commands \
          (commands — команды объекта: [{name, synonym?}]). Core-таблицы \

@@ -7,6 +7,15 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.21.2] - 2026-12-21
+
+### Fixed
+
+- A nested subsystem is stored in `metadata_objects` and `data_links` under its parent chain `Subsystem.<Parent>.Subsystem.<Name>`, as in role rights and the dump manifest. Same-named subsystems in different sections, and a top-level subsystem with a nested namesake, no longer merge into one node with shared content. Applies to full and incremental indexing, XML and EDT. Existing data requires reindexing (#120).
+- A full form name passed directly to `ОткрытьФорму`, `ПолучитьФорму`, `OpenForm` or `GetForm` is stored in `metadata_code_usages` with kind `form_via_literal` (`member_path` = `Form.<Name>` or the standard form name); an argument of `ПредопределенноеЗначение` and `PredefinedValue` is stored with kind `predefined_via_literal` (`member_path` is the value name). Previously both references were recorded as `query`, and the form name was lost. `ЗНАЧЕНИЕ(...)` inside query text remains `query`. A literal passed through a variable is not resolved (#121).
+- Reference types from the characteristic value type of a chart of characteristic types are written to `data_links` as `value_type` edges (`from_path` = `Type`) for Designer and EDT dumps, during full and incremental indexing. The edge is visible in both directions. The collapse threshold is unchanged: more than 30 distinct targets produce a single `*Multiple` edge. The root type of constants is still excluded from the graph (#122).
+- The `name_like` criterion of `get_object_structure` finds an object by a synonym label in any language of the dump, not only by the primary synonym. Labels are stored in the new column `metadata_objects.synonyms_json` (JSON "language code → text") and are collected in the same header parse of Designer XML and EDT, during full and incremental indexing; for an object with extensions, labels come from the same copy as the primary synonym. The matched language is reported in `matched_by` as `synonym:<language>`, e.g. `["synonym:en"]`; a label equal to the primary synonym yields only `synonym`. The primary `synonym` is unchanged. Template passports (`…Template.<Name>`) do not get language labels yet. The column is added by a migration when the indexer opens the index; on an index without the column, search by name and primary synonym works as before. Index data version is 17: search by translations and the fixes for #120–#122 require reindexing with `index --force` (#123).
+
 ## [1.21.1] - 2026-12-20
 
 ### Fixed

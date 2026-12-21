@@ -410,7 +410,7 @@ In `get_event_subscriptions`, `include_event_xml=true` adds `event_xml` with the
 
 When a BSL procedure or function body contains the full name of an exported common module method as a string, `get_callers` suggests searching with `grep_code` even if it found direct calls. The string does not increase the caller count. For example, for `Fill` try `grep_code {"pattern":"\"Alpha.Fill\"","language":"bsl"}`. The hint uses the repository-wide full-text index to find the first matching literal regardless of path filters. The search checks up to 64 records (modules and bodies combined) and 512 KiB of text. Reaching the search budget produces a warning. A missing hint does not rule out dynamic calls.
 
-For fields with more than 30 distinct reference targets, the index stores a single `*Multiple` target. In repositories with such fields, `get_data_links` for incoming links and `find_references` for `data_refs` return `collapsed_composites_in_repo: true`. Links to individual targets may be missing even on the last page. Both tool descriptions now document the graph limits. It omits root types of constants, filter criteria, session parameters and common attributes, as well as command parameter types and task addressing attributes. Defined type members are indexed separately as `defined_type_content`. To locate these fields, call `get_data_links {"object":"*Multiple","direction":"in"}`, then use `get_object_structure` on each `from_object` to check its field types. The flag applies to the whole repository and does not establish a link to a particular object.
+For fields and for the characteristic value type of a chart of characteristic types (`value_type` edge, `from_path` = `Type`) with more than 30 distinct reference targets, the index stores a single `*Multiple` target. In repositories with such fields, `get_data_links` for incoming links and `find_references` for `data_refs` return `collapsed_composites_in_repo: true`. Links to individual targets may be missing even on the last page. Both tool descriptions now document the graph limits. It omits root types of constants, filter criteria, session parameters and common attributes, as well as command parameter types and task addressing attributes. Defined type members are indexed separately as `defined_type_content`. To locate these fields, call `get_data_links {"object":"*Multiple","direction":"in"}`, then use `get_object_structure` on each `from_object` to check its field types. The flag applies to the whole repository and does not establish a link to a particular object.
 
 In BSL, `get_callers` and `get_callees` match names ignoring case and preserve the spelling in the source. Direct calls to common modules and local procedures use the definition spelling in new graph keys. In `get_form_handlers` and `get_callers`, set `include_event_xml=true` to include `event_xml` for matching events in indexed Form.xml files. The form response retains the stored owner and adds `canonical_owner_full_name`. On local repositories `find_symbol` and `get_callers` mark missing files with `file_annotations[path].missing_on_disk` for up to 100 paths.
 
@@ -1134,10 +1134,12 @@ synonym:
 - `%` — any sequence of characters, including an empty one;
 - `_` — exactly one Unicode character;
 - every other character is literal, a backslash does **not** escape;
-- both the object name and its synonym are matched.
+- both the object name and its synonym are matched, including synonym labels in
+  other languages (`metadata_objects.synonyms_json`, index data version 17).
 
 The reason of the match travels in every found object as `matched_by`: `["name"]`,
-`["synonym"]` or `["name", "synonym"]` (in that order). An object that matched both by name
+`["synonym"]` or `["name", "synonym"]` (in that order); a label in another
+language adds `synonym:<language>`, e.g. `["synonym:en"]`. An object that matched both by name
 and by synonym is returned **once**. The 50-object cap and `truncated` are
 unchanged, as are `full_name`/`full_names`, `names_only`, `sections`, `offset`
 and response budgeting. `get_object_profile` does not extend the criterion.

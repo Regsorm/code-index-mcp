@@ -54,7 +54,7 @@ use serde_json::{json, Value};
 
 macro_rules! data_link_scope {
     () => {
-        "Граф не учитывает корневой Type констант, критериев отбора, параметров сеанса и общих реквизитов, тип параметра команды (CommandParameterType) и реквизиты адресации задачи (AddressingAttribute). Состав определяемых типов учитывается отдельно (defined_type_content). "
+        "Граф не учитывает корневой Type констант, критериев отбора, параметров сеанса и общих реквизитов, тип параметра команды (CommandParameterType) и реквизиты адресации задачи (AddressingAttribute). Состав определяемых типов учитывается отдельно (defined_type_content). Тип значения характеристик ПВХ даёт рёбра value_type (from_path=Type); больше 30 целей свёртываются в *Multiple, как у реквизитов. "
     };
 }
 use data_link_scope;
@@ -185,8 +185,24 @@ fn add_descriptor_freshness(
     let Some(folder) = crate::index_extras::plural_folder(&kind) else {
         return;
     };
-    let xml = format!("{folder}/{name}.xml");
-    let mdo = format!("{folder}/{name}/{name}.mdo");
+    // Вложенная подсистема лежит по цепочке родителей (#120):
+    // `Subsystem.A.Subsystem.B` → `Subsystems/A/Subsystems/B.xml`.
+    let (xml, mdo) = match full_name
+        .strip_prefix("Subsystem.")
+        .filter(|chain| kind == "Subsystem" && chain.contains(".Subsystem."))
+    {
+        Some(chain) => {
+            let dir = chain.replace(".Subsystem.", "/Subsystems/");
+            (
+                format!("{folder}/{dir}.xml"),
+                format!("{folder}/{dir}/{name}.mdo"),
+            )
+        }
+        None => (
+            format!("{folder}/{name}.xml"),
+            format!("{folder}/{name}/{name}.mdo"),
+        ),
+    };
     let candidates = if owner.is_empty() {
         vec![format!("base/{xml}"), xml, format!("src/{mdo}"), mdo]
     } else {
@@ -373,24 +389,49 @@ pub(crate) fn expand_object_criterion(
 }
 
 /// Причина совпадения объекта с критерием-селектором.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MatchedBy {
+///
+/// Объект возвращается один раз, даже если совпало несколько полей.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MatchedBy {
     /// Совпало имя объекта (`metadata_objects.name`).
-    Name,
-    /// Совпал синоним (`metadata_objects.synonym`) при несовпавшем имени.
-    Synonym,
-    /// Совпали и имя, и синоним — объект всё равно возвращается один раз.
-    NameAndSynonym,
+    pub(crate) name: bool,
+    /// Совпал основной синоним (`metadata_objects.synonym`).
+    pub(crate) synonym: bool,
+    /// Языки подписей синонима (`metadata_objects.synonyms_json`), текст которых
+    /// совпал и отличается от основного синонима (#123). Отсортированы, без
+    /// повторов: подпись, равная основному синониму, даёт только `synonym`.
+    pub(crate) languages: Vec<String>,
 }
 
 impl MatchedBy {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            MatchedBy::Name => "name",
-            MatchedBy::Synonym => "synonym",
-            MatchedBy::NameAndSynonym => "name+synonym",
+    /// Метки для поля `matched_by`: `name`, `synonym` и `synonym:<язык>`.
+    pub(crate) fn tokens(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(2 + self.languages.len());
+        if self.name {
+            out.push("name".to_string());
         }
+        if self.synonym {
+            out.push("synonym".to_string());
+        }
+        out.extend(self.languages.iter().map(|l| format!("synonym:{l}")));
+        out
     }
+
+    fn is_empty(&self) -> bool {
+        !self.name && !self.synonym && self.languages.is_empty()
+    }
+}
+
+/// Есть ли в `metadata_objects` колонка `synonyms_json`. Индекс, собранный до
+/// #123, её не содержит, а сервер чтения схему не меняет — поиск тогда идёт по
+/// имени и основному синониму, как раньше.
+fn has_synonyms_json(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(metadata_objects)")?;
+    let found = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|c| c == "synonyms_json");
+    Ok(found)
 }
 
 /// LIKE-шаблон критерия, скомпилированный в Unicode-регистронезависимый regex.
@@ -469,14 +510,21 @@ pub(crate) fn expand_object_criterion_matched(
         // незачем: невалидный шаблон = «ничего не совпало».
         Err(_) => return Ok((Vec::new(), false)),
     };
-    let sql = if canon.is_some() {
-        "SELECT full_name, name, synonym FROM metadata_objects \
-         WHERE repo = 'default' AND meta_type = ?1 ORDER BY full_name"
+    let labels_col = if has_synonyms_json(conn)? {
+        "synonyms_json"
     } else {
-        "SELECT full_name, name, synonym FROM metadata_objects \
-         WHERE repo = 'default' ORDER BY full_name"
+        "NULL"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let filter = if canon.is_some() {
+        "AND meta_type = ?1 "
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT full_name, name, synonym, {labels_col} FROM metadata_objects \
+         WHERE repo = 'default' {filter}ORDER BY full_name"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = match &canon {
         Some(mt) => stmt.query(rusqlite::params![mt])?,
         None => stmt.query([])?,
@@ -491,18 +539,32 @@ pub(crate) fn expand_object_criterion_matched(
         let full_name: String = row.get(0)?;
         let name: Option<String> = row.get(1)?;
         let synonym: Option<String> = row.get(2)?;
-        let name_hit = name.as_deref().is_some_and(|n| pattern.is_match(n));
-        let synonym_hit = synonym
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .is_some_and(|s| pattern.is_match(s));
-        let matched_by = match (name_hit, synonym_hit) {
-            (true, true) => MatchedBy::NameAndSynonym,
-            (true, false) => MatchedBy::Name,
-            (false, true) => MatchedBy::Synonym,
-            // NULL и пустой синоним просто не совпадают — пропускаем строку.
-            (false, false) => continue,
+        let labels: Option<String> = row.get(3)?;
+        let mut matched_by = MatchedBy {
+            name: name.as_deref().is_some_and(|n| pattern.is_match(n)),
+            // NULL и пустой синоним просто не совпадают.
+            synonym: synonym
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| pattern.is_match(s)),
+            languages: Vec::new(),
         };
+        if let Some(labels) = labels.as_deref() {
+            // Повреждённый JSON — как отсутствие подписей, поиск не падает.
+            let map: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(labels).unwrap_or_default();
+            for (lang, text) in map {
+                if text.is_empty() || synonym.as_deref() == Some(text.as_str()) {
+                    continue;
+                }
+                if pattern.is_match(&text) {
+                    matched_by.languages.push(lang);
+                }
+            }
+        }
+        if matched_by.is_empty() {
+            continue;
+        }
         if out.len() >= cap {
             // Нашли `cap + 1`-й подходящий объект — набор шире потолка.
             truncated = true;
@@ -794,5 +856,163 @@ mod tests {
             expand_object_criterion(&conn, "НесуществующаяТема", None, 50).unwrap();
         assert!(names.is_empty());
         assert!(!truncated);
+    }
+
+    // ── #123: подписи синонима по языкам ─────────────────────────────────
+
+    /// Объекты с основным синонимом и подписями по языкам. Только `synonyms_json`
+    /// несёт английский текст: основной синоним — ru.
+    fn mem_db_with_labels() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        for ddl in crate::schema::SCHEMA_EXTENSIONS {
+            conn.execute_batch(ddl).unwrap();
+        }
+        let rows = [
+            (
+                "CommonModule.ПодключаемоеОборудованиеРМКПовтИсп",
+                "CommonModule",
+                "ПодключаемоеОборудованиеРМКПовтИсп",
+                Some("Подключаемое оборудование РМК"),
+                Some(r#"{"en":"TM peripherals","ru":"Подключаемое оборудование РМК"}"#),
+            ),
+            (
+                "Catalog.Периферия",
+                "Catalog",
+                "Периферия",
+                Some("Peripherals"),
+                // en совпадает с основным синонимом — дубля метки быть не должно.
+                Some(r#"{"en":"Peripherals","ru":"Peripherals"}"#),
+            ),
+            (
+                "Catalog.Мультиязычный",
+                "Catalog",
+                "Мультиязычный",
+                Some("Многоязычный"),
+                Some(r#"{"de":"Peripherie peripherals","en":"Peripherals","ru":"Многоязычный"}"#),
+            ),
+            (
+                "Catalog.ПериферийныеУстройства",
+                "Catalog",
+                "ПериферийныеУстройства",
+                Some("Периферийные устройства"),
+                None,
+            ),
+            ("Catalog.БезПодписей", "Catalog", "БезПодписей", None, None),
+        ];
+        for (fqn, mt, nm, syn, labels) in rows {
+            conn.execute(
+                "INSERT INTO metadata_objects \
+                 (repo, full_name, meta_type, name, synonym, synonyms_json) \
+                 VALUES ('default', ?, ?, ?, ?, ?)",
+                rusqlite::params![fqn, mt, nm, syn, labels],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn matched(conn: &Connection, like: &str, cap: usize) -> (Vec<(String, Vec<String>)>, bool) {
+        let (rows, truncated) = expand_object_criterion_matched(conn, like, None, cap).unwrap();
+        (
+            rows.into_iter().map(|(f, by)| (f, by.tokens())).collect(),
+            truncated,
+        )
+    }
+
+    #[test]
+    fn name_like_matches_translation_only_with_language() {
+        let conn = mem_db_with_labels();
+        let (rows, truncated) = matched(&conn, "TM peripherals", 50);
+        assert!(!truncated);
+        assert_eq!(
+            rows,
+            vec![(
+                "CommonModule.ПодключаемоеОборудованиеРМКПовтИсп".to_string(),
+                vec!["synonym:en".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn name_like_languages_without_duplicates() {
+        let conn = mem_db_with_labels();
+        let (rows, _) = matched(&conn, "peripheral", 50);
+        let got: std::collections::BTreeMap<String, Vec<String>> = rows.into_iter().collect();
+        let tokens = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Подпись, равная основному синониму, даёт только `synonym`.
+        assert_eq!(got["Catalog.Периферия"], tokens(&["synonym"]));
+        // Несколько языков: по одной метке на язык, в порядке кода языка.
+        assert_eq!(
+            got["Catalog.Мультиязычный"],
+            tokens(&["synonym:de", "synonym:en"])
+        );
+        assert_eq!(
+            got["CommonModule.ПодключаемоеОборудованиеРМКПовтИсп"],
+            tokens(&["synonym:en"])
+        );
+        assert_eq!(got.len(), 3, "{got:?}");
+        // Совпадение по имени и основному синониму работает как раньше.
+        let (rows, _) = matched(&conn, "периферийн", 50);
+        assert_eq!(
+            rows,
+            vec![(
+                "Catalog.ПериферийныеУстройства".to_string(),
+                tokens(&["name", "synonym"])
+            )]
+        );
+    }
+
+    #[test]
+    fn name_like_translation_hits_count_toward_cap() {
+        let conn = mem_db_with_labels();
+        // Три объекта совпадают по «peripheral», из них два — только по переводу.
+        let (rows, truncated) = matched(&conn, "peripheral", 2);
+        assert_eq!(rows.len(), 2);
+        assert!(truncated, "совпадение по переводу учитывается в потолке");
+        let (rows, truncated) = matched(&conn, "peripheral", 3);
+        assert_eq!(rows.len(), 3);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn name_like_works_on_index_without_synonyms_json() {
+        // Индекс версии до #123: колонки нет, сервер чтения схему не меняет.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata_objects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL,
+                full_name TEXT NOT NULL, meta_type TEXT NOT NULL, name TEXT NOT NULL,
+                synonym TEXT, attributes_json TEXT);
+             INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym)
+             VALUES ('default', 'Catalog.Периферия', 'Catalog', 'Периферия', 'Peripherals'),
+                    ('default', 'Catalog.Склады', 'Catalog', 'Склады', 'Места хранения');",
+        )
+        .unwrap();
+        let (rows, truncated) = matched(&conn, "peripheral", 50);
+        assert!(!truncated);
+        assert_eq!(
+            rows,
+            vec![("Catalog.Периферия".to_string(), vec!["synonym".to_string()])]
+        );
+        let (rows, _) = matched(&conn, "склад", 50);
+        assert_eq!(
+            rows,
+            vec![("Catalog.Склады".to_string(), vec!["name".to_string()])]
+        );
+    }
+
+    #[test]
+    fn name_like_ignores_broken_synonyms_json() {
+        let conn = mem_db_with_labels();
+        conn.execute(
+            "UPDATE metadata_objects SET synonyms_json = 'не json' \
+             WHERE full_name = 'CommonModule.ПодключаемоеОборудованиеРМКПовтИсп'",
+            [],
+        )
+        .unwrap();
+        let (rows, _) = matched(&conn, "TM peripherals", 50);
+        assert!(rows.is_empty());
+        let (rows, _) = matched(&conn, "оборудование РМК", 50);
+        assert_eq!(rows.len(), 1);
     }
 }

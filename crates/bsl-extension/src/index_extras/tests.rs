@@ -609,7 +609,7 @@ fn nested_subsystem_synonym_filled() {
         Some("Продажи и оплаты")
     );
     assert_eq!(
-        syn("Subsystem.Розница").as_deref(),
+        syn("Subsystem.Продажи.Subsystem.Розница").as_deref(),
         Some("Розничные продажи"),
         "у вложенной подсистемы синоним обязан заполняться"
     );
@@ -2587,7 +2587,8 @@ fn nested_subsystem_registered_and_identifier_target_resolved() {
 
     let nested: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM metadata_objects WHERE full_name='Subsystem.Розница'",
+            "SELECT COUNT(*) FROM metadata_objects \
+             WHERE full_name='Subsystem.Продажи.Subsystem.Розница'",
             [],
             |r| r.get(0),
         )
@@ -2600,7 +2601,7 @@ fn nested_subsystem_registered_and_identifier_target_resolved() {
     let resolved: String = conn
         .query_row(
             "SELECT to_object FROM data_links WHERE link_kind='subsystem_content' \
-             AND from_object='Subsystem.Розница'",
+             AND from_object='Subsystem.Продажи.Subsystem.Розница'",
             [],
             |r| r.get(0),
         )
@@ -4625,12 +4626,12 @@ fn edt_layer_indexes_nested_subsystems() {
         "верхнеуровневая подсистема как и раньше в реестре"
     );
     assert_eq!(
-        synonym_of("Subsystem.Розница").as_deref(),
+        synonym_of("Subsystem.Продажи.Subsystem.Розница").as_deref(),
         Some("Синоним Розница"),
         "вложенная подсистема первого уровня обязана попасть в реестр"
     );
     assert_eq!(
-        synonym_of("Subsystem.Касса").as_deref(),
+        synonym_of("Subsystem.Продажи.Subsystem.Розница.Subsystem.Касса").as_deref(),
         Some("Синоним Касса"),
         "вложенная подсистема второго уровня обязана попасть в реестр"
     );
@@ -10323,4 +10324,1012 @@ fn edt_incremental_subscription_writes_adopted_flag() {
         )
         .unwrap();
     assert_eq!(row, (1, String::new(), String::new()));
+}
+
+// ── #120: одноимённые вложенные подсистемы ─────────────────────────────────
+
+#[test]
+fn subsystem_full_name_follows_parent_chain() {
+    let dir = Path::new("/r/Subsystems");
+    let full = |rel: &str| subsystem_full_name(dir, &dir.join(rel));
+    // Конфигуратор: верхний уровень, вложенная, второй уровень.
+    assert_eq!(full("A.xml").as_deref(), Some("Subsystem.A"));
+    assert_eq!(
+        full("A/Subsystems/B.xml").as_deref(),
+        Some("Subsystem.A.Subsystem.B")
+    );
+    assert_eq!(
+        full("A/Subsystems/B/Subsystems/C.xml").as_deref(),
+        Some("Subsystem.A.Subsystem.B.Subsystem.C")
+    );
+    // EDT: описание в каталоге своего имени.
+    assert_eq!(full("A/A.mdo").as_deref(), Some("Subsystem.A"));
+    assert_eq!(
+        full("A/Subsystems/B/B.mdo").as_deref(),
+        Some("Subsystem.A.Subsystem.B")
+    );
+    // Не описания подсистем: служебные файлы, чужая промежуточная папка,
+    // `.mdo` не в каталоге своего имени, путь вне папки `Subsystems`.
+    assert_eq!(full("A/Ext/CommandInterface.xml"), None);
+    assert_eq!(full("A/Forms/B.xml"), None);
+    assert_eq!(full("A/Subsystems/B/C.mdo"), None);
+    assert_eq!(full("A/Subsystems"), None);
+    assert_eq!(
+        subsystem_full_name(dir, Path::new("/r/Catalogs/A.xml")),
+        None
+    );
+}
+
+fn namesake_subsystem_xml(name: &str, synonym: &str, items: &[&str]) -> String {
+    let content: String = items
+        .iter()
+        .map(|i| format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{i}</xr:Item>"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?>\n<MetaDataObject xmlns:xr=\"x\" xmlns:xsi=\"y\" xmlns:v8=\"v\">\
+         <Subsystem><Properties><Name>{name}</Name>\
+         <Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>{synonym}</v8:content></v8:item></Synonym>\
+         <Content>{content}</Content></Properties><ChildObjects/></Subsystem></MetaDataObject>"
+    )
+}
+
+/// Путь относительно `Subsystems`, полное имя, синоним и состав подсистемы.
+type NamesakeSubsystem = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Пути описаний подсистем фикстуры тёзок относительно `Subsystems`, полные
+/// имена, синонимы и состав. «ЭлектронныеДокументы» — у трёх родителей (один
+/// на втором уровне), «Производство» — верхнеуровневая и вложенная тёзка,
+/// «Розница» — контроль без тёзок.
+const NAMESAKE_SUBSYSTEMS: &[NamesakeSubsystem] = &[
+    (
+        "Производство",
+        "Subsystem.Производство",
+        "Производство верх",
+        &["Catalog.Цеха"],
+    ),
+    ("Справочники", "Subsystem.Справочники", "Справочники", &[]),
+    (
+        "Справочники/Subsystems/Производство",
+        "Subsystem.Справочники.Subsystem.Производство",
+        "Производство в справочниках",
+        &["Catalog.Номенклатура"],
+    ),
+    (
+        "Продажи",
+        "Subsystem.Продажи",
+        "Продажи",
+        &["Document.Реализация"],
+    ),
+    (
+        "Продажи/Subsystems/ЭлектронныеДокументы",
+        "Subsystem.Продажи.Subsystem.ЭлектронныеДокументы",
+        "ЭД продаж",
+        &["Document.ЭДПродажи", "Catalog.Общий"],
+    ),
+    (
+        "Продажи/Subsystems/Розница",
+        "Subsystem.Продажи.Subsystem.Розница",
+        "Розница",
+        &["Catalog.Кассы"],
+    ),
+    (
+        "Продажи/Subsystems/Розница/Subsystems/ЭлектронныеДокументы",
+        "Subsystem.Продажи.Subsystem.Розница.Subsystem.ЭлектронныеДокументы",
+        "ЭД розницы",
+        &["Document.ЧекЭД"],
+    ),
+    ("Покупки", "Subsystem.Покупки", "Покупки", &[]),
+    (
+        "Покупки/Subsystems/ЭлектронныеДокументы",
+        "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы",
+        "ЭД покупок",
+        &["Document.ЭДПокупки", "Catalog.Общий"],
+    ),
+];
+
+fn leaf_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap()
+}
+
+fn config_dump_info_for(full_names: &[&str]) -> String {
+    let rows: String = full_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!(
+                "<Metadata name=\"{n}\" id=\"00000000-0000-0000-0000-{i:012}\" \
+                 configVersion=\"v{i}\"/>\n"
+            )
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?>\n<ConfigDumpInfo configVersion=\"v0\">\n{rows}</ConfigDumpInfo>"
+    )
+}
+
+fn write_namesake_subsystems_xml(repo: &Path) {
+    write(
+        &repo.join("Configuration.xml"),
+        r#"<?xml version="1.0"?>
+<MetaDataObject><Configuration><ChildObjects>
+  <Subsystem>Производство</Subsystem>
+  <Subsystem>Справочники</Subsystem>
+  <Subsystem>Продажи</Subsystem>
+  <Subsystem>Покупки</Subsystem>
+</ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    for (rel, _, synonym, items) in NAMESAKE_SUBSYSTEMS {
+        write(
+            &repo.join("Subsystems").join(format!("{rel}.xml")),
+            &namesake_subsystem_xml(leaf_name(rel), synonym, items),
+        );
+    }
+    let names: Vec<&str> = NAMESAKE_SUBSYSTEMS.iter().map(|s| s.1).collect();
+    write(
+        &repo.join("ConfigDumpInfo.xml"),
+        &config_dump_info_for(&names),
+    );
+    // Права ролей адресуют вложенные подсистемы той же цепочкой родителей.
+    write(
+        &repo
+            .join("Roles")
+            .join("Роль1")
+            .join("Ext")
+            .join("Rights.xml"),
+        r#"<?xml version="1.0"?>
+<Rights xmlns="r">
+<object><name>Subsystem.Производство</name><right><name>View</name><value>true</value></right></object>
+<object><name>Subsystem.Справочники.Subsystem.Производство</name><right><name>View</name><value>true</value></right></object>
+<object><name>Subsystem.Продажи.Subsystem.ЭлектронныеДокументы</name><right><name>View</name><value>true</value></right></object>
+<object><name>Subsystem.Покупки.Subsystem.ЭлектронныеДокументы</name><right><name>View</name><value>true</value></right></object>
+<object><name>Subsystem.Продажи.Subsystem.Розница.Subsystem.ЭлектронныеДокументы</name><right><name>View</name><value>true</value></right></object>
+</Rights>"#,
+    );
+}
+
+type SubsystemSnapshot = (Vec<(String, Option<String>)>, Vec<(String, String)>);
+
+/// Подсистемы реестра `(full_name, synonym)` и рёбра состава
+/// `(from_object, to_object)` — по порядку, для сравнения снимков.
+fn subsystem_snapshot(conn: &rusqlite::Connection) -> SubsystemSnapshot {
+    let mut st = conn
+        .prepare(
+            "SELECT full_name, synonym FROM metadata_objects \
+             WHERE meta_type = 'Subsystem' ORDER BY full_name",
+        )
+        .unwrap();
+    let objects = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut st = conn
+        .prepare(
+            "SELECT from_object, to_object FROM data_links \
+             WHERE link_kind = 'subsystem_content' ORDER BY from_object, to_object",
+        )
+        .unwrap();
+    let edges = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (objects, edges)
+}
+
+fn content_of(conn: &rusqlite::Connection, from: &str) -> Vec<String> {
+    let mut st = conn
+        .prepare(
+            "SELECT to_object FROM data_links WHERE link_kind = 'subsystem_content' \
+             AND from_object = ?1 ORDER BY to_object",
+        )
+        .unwrap();
+    st.query_map(params![from], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn assert_namesakes_separated(conn: &rusqlite::Connection, expected: &[NamesakeSubsystem]) {
+    let (objects, _) = subsystem_snapshot(conn);
+    let mut want: Vec<(String, Option<String>)> = expected
+        .iter()
+        .map(|(_, full, syn, _)| (full.to_string(), Some(syn.to_string())))
+        .collect();
+    want.sort();
+    assert_eq!(objects, want, "каждый родитель даёт собственный узел");
+    for (_, full, _, items) in expected {
+        let mut want: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(content_of(conn, full), want, "состав {full}");
+    }
+    // Листовые «призраки» тёзок не заводятся.
+    assert!(content_of(conn, "Subsystem.ЭлектронныеДокументы").is_empty());
+}
+
+#[test]
+fn nested_namesake_subsystems_keep_own_content_xml() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write_namesake_subsystems_xml(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let conn = storage.conn();
+
+    assert_namesakes_separated(conn, NAMESAKE_SUBSYSTEMS);
+    // Обратное направление: общий объект состава видит обоих владельцев.
+    let mut st = conn
+        .prepare(
+            "SELECT from_object FROM data_links WHERE link_kind = 'subsystem_content' \
+             AND to_object = 'Catalog.Общий' ORDER BY from_object",
+        )
+        .unwrap();
+    let owners: Vec<String> = st
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы".to_string(),
+            "Subsystem.Продажи.Subsystem.ЭлектронныеДокументы".to_string(),
+        ]
+    );
+    // Имя в правах ролей совпадает с ключом реестра для каждой подсистемы.
+    let unmatched: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT r.object_name) FROM role_rights r \
+             LEFT JOIN metadata_objects m ON m.full_name = r.object_name \
+             WHERE r.object_name LIKE 'Subsystem.%' AND m.full_name IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let granted: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT object_name) FROM role_rights WHERE object_name LIKE 'Subsystem.%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((granted, unmatched), (5, 0));
+}
+
+#[test]
+fn nested_namesake_subsystems_incremental_matches_full_xml() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write_namesake_subsystems_xml(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+
+    let full_of = |repo: &Path| {
+        let tmp = TempDir::new().unwrap();
+        let mut st = fresh_storage(&tmp);
+        run_index_extras(repo, &mut st).unwrap();
+        subsystem_snapshot(st.conn())
+    };
+
+    // Правка одной из тёзок: новый синоним и состав. Верхнеуровневая
+    // одноимённая и тёзка у другого родителя не должны измениться.
+    let purchases = repo
+        .join("Subsystems")
+        .join("Покупки/Subsystems/ЭлектронныеДокументы.xml");
+    write(
+        &purchases,
+        &namesake_subsystem_xml(
+            "ЭлектронныеДокументы",
+            "ЭД закупок",
+            &["Document.ЭДПокупки", "Catalog.Новый"],
+        ),
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&purchases), &[]).unwrap();
+    let after_edit = subsystem_snapshot(storage.conn());
+    assert_eq!(
+        after_edit,
+        full_of(&repo),
+        "правка: инкремент = полный пересбор"
+    );
+    let mut expected: Vec<NamesakeSubsystem> = NAMESAKE_SUBSYSTEMS.to_vec();
+    let edited: &[&str] = &["Document.ЭДПокупки", "Catalog.Новый"];
+    for e in expected.iter_mut() {
+        if e.1 == "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы" {
+            e.2 = "ЭД закупок";
+            e.3 = edited;
+        }
+    }
+    assert_namesakes_separated(storage.conn(), &expected);
+
+    // Удаление вложенной тёзки вместе с её строкой описи: каскад снимает
+    // только её узел и рёбра.
+    std::fs::remove_file(&purchases).unwrap();
+    let names: Vec<&str> = expected
+        .iter()
+        .map(|s| s.1)
+        .filter(|n| *n != "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы")
+        .collect();
+    let cdi = repo.join("ConfigDumpInfo.xml");
+    write(&cdi, &config_dump_info_for(&names));
+    run_incremental_extras(
+        &repo,
+        &mut storage,
+        std::slice::from_ref(&cdi),
+        std::slice::from_ref(&purchases),
+    )
+    .unwrap();
+    assert_eq!(
+        subsystem_snapshot(storage.conn()),
+        full_of(&repo),
+        "удаление: инкремент = полный пересбор"
+    );
+    expected.retain(|e| e.1 != "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы");
+    assert_namesakes_separated(storage.conn(), &expected);
+
+    // Вложенная тёзка верхнеуровневой подсистемы: правка, затем удаление.
+    // `Subsystem.Производство` сохраняет строку, синоним и состав.
+    let nested_prod = repo
+        .join("Subsystems")
+        .join("Справочники/Subsystems/Производство.xml");
+    write(
+        &nested_prod,
+        &namesake_subsystem_xml("Производство", "Цеха справочников", &["Catalog.Новый"]),
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&nested_prod), &[]).unwrap();
+    assert_eq!(subsystem_snapshot(storage.conn()), full_of(&repo));
+    assert_eq!(
+        content_of(storage.conn(), "Subsystem.Производство"),
+        vec!["Catalog.Цеха"]
+    );
+    std::fs::remove_file(&nested_prod).unwrap();
+    let names: Vec<&str> = names
+        .into_iter()
+        .filter(|n| *n != "Subsystem.Справочники.Subsystem.Производство")
+        .collect();
+    write(&cdi, &config_dump_info_for(&names));
+    run_incremental_extras(
+        &repo,
+        &mut storage,
+        std::slice::from_ref(&cdi),
+        std::slice::from_ref(&nested_prod),
+    )
+    .unwrap();
+    assert_eq!(subsystem_snapshot(storage.conn()), full_of(&repo));
+    expected.retain(|e| e.1 != "Subsystem.Справочники.Subsystem.Производство");
+    assert_namesakes_separated(storage.conn(), &expected);
+}
+
+#[test]
+fn leaf_named_subsystem_rows_of_old_index_removed_on_rebuild() {
+    // Индекс прежней версии хранил вложенную подсистему под листовым именем.
+    // Подъём версии фаз меняет отпечаток, и пересбор снимает такие строки:
+    // `Subsystem.Производство` остаётся только с собственным составом.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write_namesake_subsystems_xml(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    {
+        let conn = storage.conn();
+        conn.execute(
+            "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+             VALUES (?1, 'Subsystem.ЭлектронныеДокументы', 'Subsystem', 'ЭлектронныеДокументы')",
+            params![REPO_DEFAULT],
+        )
+        .unwrap();
+        for (from, to) in [
+            ("Subsystem.ЭлектронныеДокументы", "Document.ЭДПродажи"),
+            ("Subsystem.Производство", "Catalog.Номенклатура"),
+        ] {
+            conn.execute(
+                "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \
+                 VALUES (?1, ?2, '', ?3, 'subsystem_content', 0, 0)",
+                params![REPO_DEFAULT, from, to],
+            )
+            .unwrap();
+        }
+        // Отметка фаз прежней версии: отпечаток другой.
+        conn.execute(
+            "UPDATE index_state SET value = '0' WHERE key = 'extras_resume_fp'",
+            [],
+        )
+        .unwrap();
+    }
+    run_index_extras(&repo, &mut storage).unwrap();
+    let conn = storage.conn();
+    let ghost: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'Subsystem.ЭлектронныеДокументы'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ghost, 0);
+    assert_namesakes_separated(conn, NAMESAKE_SUBSYSTEMS);
+}
+
+fn namesake_subsystem_mdo(name: &str, synonym: &str, items: &[&str]) -> String {
+    let content: String = items
+        .iter()
+        .map(|i| format!("  <content>{i}</content>\n"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <mdclass:Subsystem xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"s\">\n\
+         <name>{name}</name>\n<synonym><key>ru</key><value>{synonym}</value></synonym>\n{content}\
+         </mdclass:Subsystem>"
+    )
+}
+
+fn namesake_mdo_path(repo: &Path, rel: &str) -> std::path::PathBuf {
+    repo.join("src")
+        .join("Subsystems")
+        .join(rel)
+        .join(format!("{}.mdo", leaf_name(rel)))
+}
+
+#[test]
+fn nested_namesake_subsystems_edt_full_and_incremental() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    edt_stand(&repo);
+    for (rel, _, synonym, items) in NAMESAKE_SUBSYSTEMS {
+        write(
+            &namesake_mdo_path(&repo, rel),
+            &namesake_subsystem_mdo(leaf_name(rel), synonym, items),
+        );
+    }
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    assert_namesakes_separated(storage.conn(), NAMESAKE_SUBSYSTEMS);
+
+    let full_of = |repo: &Path| {
+        let tmp = TempDir::new().unwrap();
+        let mut st = fresh_storage(&tmp);
+        run_index_extras(repo, &mut st).unwrap();
+        subsystem_snapshot(st.conn())
+    };
+
+    // Правка вложенной тёзки и удаление вложенной «Производство»:
+    // верхнеуровневая одноимённая сохраняет строку и состав.
+    let purchases = namesake_mdo_path(&repo, "Покупки/Subsystems/ЭлектронныеДокументы");
+    write(
+        &purchases,
+        &namesake_subsystem_mdo("ЭлектронныеДокументы", "ЭД закупок", &["Catalog.Новый"]),
+    );
+    let nested_prod = namesake_mdo_path(&repo, "Справочники/Subsystems/Производство");
+    std::fs::remove_file(&nested_prod).unwrap();
+    run_incremental_extras_edt(
+        &repo,
+        &mut storage,
+        std::slice::from_ref(&purchases),
+        std::slice::from_ref(&nested_prod),
+    )
+    .unwrap();
+    assert_eq!(subsystem_snapshot(storage.conn()), full_of(&repo));
+    let edited: &[&str] = &["Catalog.Новый"];
+    let mut expected: Vec<NamesakeSubsystem> = NAMESAKE_SUBSYSTEMS
+        .iter()
+        .copied()
+        .filter(|e| e.1 != "Subsystem.Справочники.Subsystem.Производство")
+        .collect();
+    for e in expected.iter_mut() {
+        if e.1 == "Subsystem.Покупки.Subsystem.ЭлектронныеДокументы" {
+            e.2 = "ЭД закупок";
+            e.3 = edited;
+        }
+    }
+    assert_namesakes_separated(storage.conn(), &expected);
+}
+
+// ── #122: тип значения характеристик ПВХ в графе связей ───────────────────
+
+fn value_type_ccv_xml(types: &[&str]) -> String {
+    let types: String = types
+        .iter()
+        .map(|t| format!("<v8:Type>{t}</v8:Type>"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?>\n<MetaDataObject xmlns:v8=\"v\">\
+         <ChartOfCharacteristicTypes uuid=\"c1\"><Properties><Name>ВидыСубконто</Name>\
+         <Type>{types}</Type></Properties><ChildObjects>\
+         <Attribute uuid=\"a1\"><Properties><Name>Склад</Name>\
+         <Type><v8:Type>cfg:CatalogRef.Склады</v8:Type></Type></Properties></Attribute>\
+         </ChildObjects></ChartOfCharacteristicTypes></MetaDataObject>"
+    )
+}
+
+/// Рёбра графа, касающиеся ПВХ: `(from_object, from_path, to_object, link_kind)`.
+fn ccv_edges(conn: &rusqlite::Connection) -> Vec<(String, String, String, String)> {
+    let mut st = conn
+        .prepare(
+            "SELECT from_object, from_path, to_object, link_kind FROM data_links \
+             WHERE from_object = 'ChartOfCharacteristicTypes.ВидыСубконто' \
+             ORDER BY link_kind, from_path, to_object",
+        )
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Кто ссылается на объект: `(from_object, link_kind)` — обратное направление.
+fn incoming(conn: &rusqlite::Connection, to: &str) -> Vec<(String, String)> {
+    let mut st = conn
+        .prepare(
+            "SELECT from_object, link_kind FROM data_links WHERE to_object = ?1 \
+             ORDER BY from_object, link_kind",
+        )
+        .unwrap();
+    st.query_map(params![to], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn characteristic_value_type_edges_full_and_incremental_xml() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(
+        &repo.join("Configuration.xml"),
+        r#"<?xml version="1.0"?>
+<MetaDataObject><Configuration><ChildObjects>
+  <ChartOfCharacteristicTypes>ВидыСубконто</ChartOfCharacteristicTypes>
+</ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    let ccv = repo
+        .join("ChartsOfCharacteristicTypes")
+        .join("ВидыСубконто.xml");
+    write(
+        &ccv,
+        &value_type_ccv_xml(&[
+            "cfg:CatalogRef.Склады",
+            "cfg:CatalogRef.Организации",
+            "xs:string",
+        ]),
+    );
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let ccv_name = "ChartOfCharacteristicTypes.ВидыСубконто".to_string();
+    let edge = |path: &str, to: &str, kind: &str| {
+        (
+            ccv_name.clone(),
+            path.to_string(),
+            to.to_string(),
+            kind.to_string(),
+        )
+    };
+    assert_eq!(
+        ccv_edges(storage.conn()),
+        vec![
+            edge("Склад", "Catalog.Склады", "attr"),
+            edge("Type", "Catalog.Организации", "value_type"),
+            edge("Type", "Catalog.Склады", "value_type"),
+        ]
+    );
+    // Обратное направление: справочник видит ПВХ и по реквизиту, и по типу.
+    assert_eq!(
+        incoming(storage.conn(), "Catalog.Склады"),
+        vec![
+            (ccv_name.clone(), "attr".to_string()),
+            (ccv_name.clone(), "value_type".to_string()),
+        ]
+    );
+
+    // Правка типа значения: инкремент совпадает с полным пересбором.
+    write(
+        &ccv,
+        &value_type_ccv_xml(&["cfg:DocumentRef.АвансовыйОтчет"]),
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&ccv), &[]).unwrap();
+    let tmp2 = TempDir::new().unwrap();
+    let mut full = fresh_storage(&tmp2);
+    run_index_extras(&repo, &mut full).unwrap();
+    assert_eq!(ccv_edges(storage.conn()), ccv_edges(full.conn()));
+    assert_eq!(
+        ccv_edges(storage.conn()),
+        vec![
+            edge("Склад", "Catalog.Склады", "attr"),
+            edge("Type", "Document.АвансовыйОтчет", "value_type"),
+        ]
+    );
+    assert!(incoming(storage.conn(), "Catalog.Организации").is_empty());
+}
+
+#[test]
+fn characteristic_value_type_edges_full_and_incremental_edt() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    edt_stand(&repo);
+    let mdo = |types: &[&str]| {
+        let types: String = types
+            .iter()
+            .map(|t| format!("<types>{t}</types>"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <mdclass:ChartOfCharacteristicTypes xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\">\n\
+             <name>ВидыСубконто</name>\n<type>{types}</type>\n\
+             <attributes><name>Склад</name><type><types>CatalogRef.Склады</types></type></attributes>\n\
+             </mdclass:ChartOfCharacteristicTypes>"
+        )
+    };
+    let path = repo
+        .join("src")
+        .join("ChartsOfCharacteristicTypes")
+        .join("ВидыСубконто")
+        .join("ВидыСубконто.mdo");
+    write(&path, &mdo(&["CatalogRef.Склады", "Boolean"]));
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let ccv_name = "ChartOfCharacteristicTypes.ВидыСубконто".to_string();
+    assert_eq!(
+        incoming(storage.conn(), "Catalog.Склады"),
+        vec![
+            (ccv_name.clone(), "attr".to_string()),
+            (ccv_name.clone(), "value_type".to_string()),
+        ]
+    );
+
+    write(&path, &mdo(&["CatalogRef.Организации"]));
+    run_incremental_extras_edt(&repo, &mut storage, std::slice::from_ref(&path), &[]).unwrap();
+    let tmp2 = TempDir::new().unwrap();
+    let mut full = fresh_storage(&tmp2);
+    run_index_extras(&repo, &mut full).unwrap();
+    assert_eq!(ccv_edges(storage.conn()), ccv_edges(full.conn()));
+    assert_eq!(
+        incoming(storage.conn(), "Catalog.Организации"),
+        vec![(ccv_name.clone(), "value_type".to_string())]
+    );
+    assert_eq!(
+        incoming(storage.conn(), "Catalog.Склады"),
+        vec![(ccv_name, "attr".to_string())]
+    );
+}
+
+// ── #123: подписи синонима по языкам ──────────────────────────────────────
+
+/// `(full_name, synonym, synonyms_json)` всех объектов — для сверки полного и
+/// инкрементального пути.
+fn synonym_snapshot(conn: &rusqlite::Connection) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut st = conn
+        .prepare(
+            "SELECT full_name, synonym, synonyms_json FROM metadata_objects \
+             WHERE repo = 'default' ORDER BY full_name",
+        )
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn labels_of(conn: &rusqlite::Connection, full_name: &str) -> (Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT synonym, synonyms_json FROM metadata_objects WHERE full_name = ?1",
+        params![full_name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn header_xml(kind: &str, name: &str, items: &[(&str, &str)], belonging: Option<&str>) -> String {
+    let items: String = items
+        .iter()
+        .map(|(l, t)| {
+            format!("<v8:item><v8:lang>{l}</v8:lang><v8:content>{t}</v8:content></v8:item>")
+        })
+        .collect();
+    let belonging = belonging
+        .map(|b| format!("<ObjectBelonging>{b}</ObjectBelonging>"))
+        .unwrap_or_default();
+    format!(
+        "<MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><{kind}><Properties>\
+         <Name>{name}</Name><Synonym>{items}</Synonym>{belonging}</Properties>\
+         <ChildObjects/></{kind}></MetaDataObject>"
+    )
+}
+
+fn translations_stand(repo: &Path) {
+    write(
+        &repo.join("base").join("Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Catalog>Товары</Catalog><CommonModule>ОборудованиеПовтИсп</CommonModule><Subsystem>Продажи</Subsystem></ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &repo.join("base").join("Catalogs").join("Товары.xml"),
+        &header_xml(
+            "Catalog",
+            "Товары",
+            &[("ru", "Товары"), ("en", "Goods")],
+            None,
+        ),
+    );
+    write(
+        &repo
+            .join("base")
+            .join("CommonModules")
+            .join("ОборудованиеПовтИсп.xml"),
+        &header_xml(
+            "CommonModule",
+            "ОборудованиеПовтИсп",
+            &[
+                ("en", "TM peripherals"),
+                ("ru", "Подключаемое оборудование"),
+            ],
+            None,
+        ),
+    );
+    write(
+        &repo.join("base").join("Subsystems").join("Продажи.xml"),
+        &header_xml("Subsystem", "Продажи", &[("ru", "Продажи")], None),
+    );
+    write(
+        &repo
+            .join("base")
+            .join("Subsystems")
+            .join("Продажи")
+            .join("Subsystems")
+            .join("Розница.xml"),
+        &header_xml(
+            "Subsystem",
+            "Розница",
+            &[("ru", "Розница"), ("en", "Retail")],
+            None,
+        ),
+    );
+    // Заимствованная копия в расширении со своими подписями: побеждает база.
+    write(
+        &repo
+            .join("extensions")
+            .join("EF_A")
+            .join("Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Catalog>Товары</Catalog></ChildObjects></Configuration></MetaDataObject>"#,
+    );
+    write(
+        &repo
+            .join("extensions")
+            .join("EF_A")
+            .join("Catalogs")
+            .join("Товары.xml"),
+        &header_xml(
+            "Catalog",
+            "Товары",
+            &[("ru", "Товары расш"), ("en", "Goods ext"), ("de", "Waren")],
+            Some("Adopted"),
+        ),
+    );
+}
+
+#[test]
+fn synonym_translations_xml_full_and_incremental_converge() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    translations_stand(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+
+    let full_of = |repo: &Path| {
+        let tmp = TempDir::new().unwrap();
+        let mut st = fresh_storage(&tmp);
+        run_index_extras(repo, &mut st).unwrap();
+        synonym_snapshot(st.conn())
+    };
+
+    let conn = storage.conn();
+    assert_eq!(
+        labels_of(conn, "CommonModule.ОборудованиеПовтИсп"),
+        (
+            Some("Подключаемое оборудование".to_string()),
+            Some(r#"{"en":"TM peripherals","ru":"Подключаемое оборудование"}"#.to_string())
+        ),
+        "основной синоним прежний (ru), подписи — все языки"
+    );
+    assert_eq!(
+        labels_of(conn, "Catalog.Товары"),
+        (
+            Some("Товары".to_string()),
+            Some(r#"{"en":"Goods","ru":"Товары"}"#.to_string())
+        ),
+        "base-first: подписи из той же копии, что и основной синоним"
+    );
+    assert_eq!(
+        labels_of(conn, "Subsystem.Продажи.Subsystem.Розница")
+            .1
+            .as_deref(),
+        Some(r#"{"en":"Retail","ru":"Розница"}"#),
+        "вложенная подсистема получает подписи"
+    );
+    let (found, _) =
+        crate::tools::expand_object_criterion_matched(conn, "peripherals", None, 50).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, "CommonModule.ОборудованиеПовтИсп");
+    assert_eq!(found[0].1.tokens(), vec!["synonym:en".to_string()]);
+
+    // Инкремент по каждому объекту даёт тот же снимок, что и полный проход.
+    let catalog_ext = repo
+        .join("extensions")
+        .join("EF_A")
+        .join("Catalogs")
+        .join("Товары.xml");
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&catalog_ext), &[]).unwrap();
+    assert_eq!(synonym_snapshot(storage.conn()), full_of(&repo));
+
+    // Удаление перевода: остаётся только ru.
+    let module = repo
+        .join("base")
+        .join("CommonModules")
+        .join("ОборудованиеПовтИсп.xml");
+    write(
+        &module,
+        &header_xml(
+            "CommonModule",
+            "ОборудованиеПовтИсп",
+            &[("ru", "Подключаемое оборудование")],
+            None,
+        ),
+    );
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&module), &[]).unwrap();
+    assert_eq!(synonym_snapshot(storage.conn()), full_of(&repo));
+    assert_eq!(
+        labels_of(storage.conn(), "CommonModule.ОборудованиеПовтИсп")
+            .1
+            .as_deref(),
+        Some(r#"{"ru":"Подключаемое оборудование"}"#)
+    );
+    let (found, _) =
+        crate::tools::expand_object_criterion_matched(storage.conn(), "peripherals", None, 50)
+            .unwrap();
+    assert!(found.is_empty(), "удалённый перевод больше не находится");
+
+    // Удаление синонима целиком: и synonym, и synonyms_json — NULL в обоих путях.
+    write(
+        &module,
+        &header_xml("CommonModule", "ОборудованиеПовтИсп", &[], None),
+    );
+    let nested = repo
+        .join("base")
+        .join("Subsystems")
+        .join("Продажи")
+        .join("Subsystems")
+        .join("Розница.xml");
+    write(
+        &nested,
+        &header_xml("Subsystem", "Розница", &[("ru", "Розница")], None),
+    );
+    run_incremental_extras(&repo, &mut storage, &[module.clone(), nested.clone()], &[]).unwrap();
+    assert_eq!(synonym_snapshot(storage.conn()), full_of(&repo));
+    assert_eq!(
+        labels_of(storage.conn(), "CommonModule.ОборудованиеПовтИсп"),
+        (None, None)
+    );
+}
+
+#[test]
+fn synonym_translations_edt_full_and_incremental_converge() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    edt_stand(&repo);
+    let mdo = repo
+        .join("src")
+        .join("Catalogs")
+        .join("Товары")
+        .join("Товары.mdo");
+    let mdo_with = |items: &[(&str, &str)]| -> String {
+        let syn: String = items
+            .iter()
+            .map(|(k, v)| format!("<synonym><key>{k}</key><value>{v}</value></synonym>"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mdclass:Catalog \
+             xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"cat\">\
+             <name>Товары</name>{syn}</mdclass:Catalog>"
+        )
+    };
+    write(
+        &mdo,
+        &mdo_with(&[("ru", "Товары"), ("en", "Goods"), ("de", "Waren")]),
+    );
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+
+    let full_of = |repo: &Path| {
+        let tmp = TempDir::new().unwrap();
+        let mut st = fresh_storage(&tmp);
+        run_index_extras(repo, &mut st).unwrap();
+        synonym_snapshot(st.conn())
+    };
+    assert_eq!(
+        labels_of(storage.conn(), "Catalog.Товары"),
+        (
+            Some("Товары".to_string()),
+            Some(r#"{"de":"Waren","en":"Goods","ru":"Товары"}"#.to_string())
+        )
+    );
+    let (found, _) =
+        crate::tools::expand_object_criterion_matched(storage.conn(), "good", None, 50).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1.tokens(), vec!["synonym:en".to_string()]);
+
+    // Удаление одного перевода.
+    write(&mdo, &mdo_with(&[("ru", "Товары"), ("en", "Goods")]));
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
+    assert_eq!(synonym_snapshot(storage.conn()), full_of(&repo));
+    assert_eq!(
+        labels_of(storage.conn(), "Catalog.Товары").1.as_deref(),
+        Some(r#"{"en":"Goods","ru":"Товары"}"#)
+    );
+
+    // Удаление всех подписей.
+    write(&mdo, &mdo_with(&[]));
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
+    assert_eq!(synonym_snapshot(storage.conn()), full_of(&repo));
+    assert_eq!(labels_of(storage.conn(), "Catalog.Товары"), (None, None));
+}
+
+#[test]
+fn synonym_translations_after_migrating_old_index() {
+    // Индекс прежней версии: строки есть, колонки `synonyms_json` нет. Индексатор
+    // при открытии зовёт миграцию (`migrate_repo_index` → `migrate_extensions`)
+    // до наблюдателя, после неё инкремент и полный проход пишут подписи.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    translations_stand(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    // Отпечаток прежнего бинарника: в него входит `EXTRAS_PHASES_VERSION`, у
+    // индекса версии до #123 он другой. Без подъёма версии фаз полный проход
+    // счёл бы фазы собранными и подписи не дописал бы.
+    storage
+        .conn()
+        .execute_batch(
+            "ALTER TABLE metadata_objects DROP COLUMN synonyms_json;
+             UPDATE index_state SET value = '0' WHERE key = 'extras_resume_fp';",
+        )
+        .unwrap();
+    let (found, _) =
+        crate::tools::expand_object_criterion_matched(storage.conn(), "Подключаемое", None, 50)
+            .unwrap();
+    assert_eq!(
+        found.len(),
+        1,
+        "старая схема: поиск по основному синониму работает"
+    );
+
+    crate::schema::migrate_extensions(storage.conn()).unwrap();
+    storage
+        .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+        .unwrap();
+    assert_eq!(
+        labels_of(storage.conn(), "CommonModule.ОборудованиеПовтИсп"),
+        (Some("Подключаемое оборудование".to_string()), None),
+        "миграция не трогает основной синоним, подписи пусты до индексации"
+    );
+
+    let module = repo
+        .join("base")
+        .join("CommonModules")
+        .join("ОборудованиеПовтИсп.xml");
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&module), &[]).unwrap();
+    assert_eq!(
+        labels_of(storage.conn(), "CommonModule.ОборудованиеПовтИсп")
+            .1
+            .as_deref(),
+        Some(r#"{"en":"TM peripherals","ru":"Подключаемое оборудование"}"#)
+    );
+
+    run_index_extras(&repo, &mut storage).unwrap();
+    let fresh = {
+        let tmp = TempDir::new().unwrap();
+        let mut st = fresh_storage(&tmp);
+        run_index_extras(&repo, &mut st).unwrap();
+        synonym_snapshot(st.conn())
+    };
+    assert_eq!(synonym_snapshot(storage.conn()), fresh);
 }

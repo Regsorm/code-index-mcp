@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::xml::object_attributes::parse_object_header_xml;
 use crate::xml::object_attributes::{
     parse_object_attributes_xml, parse_object_structure_content, DataLinkEdge, ObjectStructure,
 };
+use crate::xml::object_attributes::{parse_object_header_xml_labels, SynonymLabels};
 use crate::xml::object_uuid::{
     extract_all_command_uuids_from_str, extract_form_uuid_any_from_str,
     extract_object_uuid_from_str,
@@ -37,6 +37,8 @@ pub(crate) struct ObjectXmlEntry {
     /// синоним для них не заводится — как и в прежнем проходе синонимов.
     pub header: Option<(String, String)>,
     pub synonym: Option<String>,
+    /// Подписи синонима по языкам из того же `<Synonym>` (#123).
+    pub synonyms: SynonymLabels,
     /// Файл лежит в папке из [`OBJECT_FOLDERS`]: для него разобраны структура
     /// и рёбра связей данных.
     pub structured: bool,
@@ -116,9 +118,9 @@ impl XmlHarvest {
                     .unwrap_or("")
                     .nfc()
                     .collect();
-                let (header, synonym) = match parse_object_header_xml(&content) {
-                    Some((mt, nm, syn)) => (Some((mt, nm)), syn),
-                    None => (None, None),
+                let (header, synonym, synonyms) = match parse_object_header_xml_labels(&content) {
+                    Some((mt, nm, syn, labels)) => (Some((mt, nm)), syn, labels),
+                    None => (None, None, SynonymLabels::new()),
                 };
                 let structured = OBJECT_FOLDERS.iter().any(|(f, _)| *f == folder);
 
@@ -148,6 +150,7 @@ impl XmlHarvest {
                     stem,
                     header,
                     synonym,
+                    synonyms,
                     structured,
                     structure,
                     edges,

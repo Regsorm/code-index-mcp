@@ -179,6 +179,72 @@ pub(crate) fn object_full_name_any(xml_path: &Path) -> Option<(&'static str, Str
     None
 }
 
+/// Полное имя подсистемы по пути её описания внутри папки `Subsystems` области.
+///
+/// Вложенная подсистема адресуется цепочкой родителей — так её называют права
+/// ролей и опись выгрузки: `Subsystem.Продажи.Subsystem.НастройкиИСправочники`.
+/// Верхнеуровневая остаётся `Subsystem.<Имя>`. По листовому имени одноимённые
+/// подсистемы разных разделов (и верхнеуровневая с вложенной тёзкой) сливались
+/// в один узел с общим составом (#120).
+///
+/// Раскладки:
+///   * Конфигуратор — `A.xml`, `A/Subsystems/B.xml`, `A/Subsystems/B/Subsystems/C.xml`;
+///   * EDT — `A/A.mdo`, `A/Subsystems/B/B.mdo`.
+///
+/// `None` — путь не лежит под `subsystems_dir` или не повторяет эту раскладку
+/// (служебные файлы `Ext/…`, формы, справка).
+pub(crate) fn subsystem_full_name(subsystems_dir: &Path, descriptor: &Path) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let rel = descriptor.strip_prefix(subsystems_dir).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    let file = parts.pop()?;
+    let file_path = Path::new(&file);
+    let stem = file_path.file_stem()?.to_str()?.to_string();
+    match file_path.extension().and_then(|e| e.to_str()) {
+        Some("xml") => parts.push(stem),
+        // EDT: описание лежит в каталоге своего имени.
+        Some("mdo") if parts.last() == Some(&stem) => {}
+        _ => return None,
+    }
+    // Чётные позиции — имена, нечётные — папки `Subsystems` между ними.
+    if parts.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut names = Vec::with_capacity(parts.len() / 2 + 1);
+    for (i, part) in parts.iter().enumerate() {
+        if i % 2 == 1 {
+            if part != "Subsystems" {
+                return None;
+            }
+        } else if part.is_empty() {
+            return None;
+        } else {
+            names.push(part.nfc().collect::<String>());
+        }
+    }
+    Some(format!("Subsystem.{}", names.join(".Subsystem.")))
+}
+
+/// Папка `Subsystems` той области из `roots`, под которой лежит `path`
+/// (ближайшая — самая длинная). Нужна пофайловым веткам, где области
+/// выгрузки известны списком, а не готовым обходом.
+pub(crate) fn subsystems_dir_of(
+    roots: &[std::path::PathBuf],
+    path: &Path,
+) -> Option<std::path::PathBuf> {
+    roots
+        .iter()
+        .map(|r| r.join("Subsystems"))
+        .filter(|d| path.starts_with(d))
+        .max_by_key(|d| d.components().count())
+}
+
 /// Множественная папка выгрузки по singular meta_type (обратный поиск в
 /// `ALL_OBJECT_FOLDERS`): `Document` → `Documents`, `Report` → `Reports`.
 /// `metadata_forms.owner_full_name` и `metadata_modules.object_name` хранят имя в

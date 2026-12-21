@@ -466,8 +466,8 @@ fn run_edt_metadata_layer(
 
     let mut ins_obj = conn.prepare(
         "INSERT OR IGNORE INTO metadata_objects \
-         (repo, full_name, meta_type, name, synonym, attributes_json) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         (repo, full_name, meta_type, name, synonym, attributes_json, synonyms_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )?;
     let mut ins_link = conn.prepare(
         "INSERT OR IGNORE INTO data_links \
@@ -550,12 +550,26 @@ fn run_edt_metadata_layer(
                     continue;
                 }
             };
-            // meta_type из корневого тега `mdclass:<Тип>`; синоним из шапки.
-            let (meta_type, synonym) = match edt_mdo::parse_mdo_header(&content) {
-                Some((mt, _name, syn)) => (mt, syn),
+            // meta_type из корневого тега `mdclass:<Тип>`; синоним и подписи
+            // по языкам (#123) из шапки, в том же чтении.
+            let (meta_type, synonym, synonyms) = match edt_mdo::parse_mdo_header_labels(&content) {
+                Some((mt, _name, syn, labels)) => (
+                    mt,
+                    syn,
+                    crate::xml::object_attributes::synonyms_json(&labels),
+                ),
                 None => continue,
             };
-            let full_name = format!("{}.{}", meta_type, obj_name);
+            // Вложенная подсистема — под цепочкой родителей, как в правах
+            // ролей (#120); остальные объекты — `<Тип>.<Имя>`.
+            let full_name = if meta_type == "Subsystem" {
+                match subsystem_full_name(&type_dir, &mdo) {
+                    Some(n) => n,
+                    None => continue,
+                }
+            } else {
+                format!("{}.{}", meta_type, obj_name)
+            };
             let attributes_json = match edt_mdo::parse_mdo_structure_xml(&content) {
                 Ok(s) if !s.is_empty() => Some(s.to_json().to_string()),
                 Ok(_) => None,
@@ -571,6 +585,7 @@ fn run_edt_metadata_layer(
                 &obj_name,
                 synonym,
                 attributes_json,
+                synonyms,
             ])?;
             objects += 1;
 

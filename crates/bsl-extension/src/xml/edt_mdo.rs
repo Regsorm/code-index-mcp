@@ -32,7 +32,8 @@ use super::forms::FormHandler;
 use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
 
 use super::object_attributes::{
-    classify_type, pretty_types, DataLinkEdge, ObjectStructure, StructField, StructTabular,
+    classify_type, pretty_types, value_type_edges, DataLinkEdge, ObjectStructure, StructField,
+    StructTabular,
 };
 
 /// Имя тега без namespace-префикса (`mdclass:Catalog` → `Catalog`).
@@ -518,6 +519,8 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
         /// Свойство шапки, значение которого — ссылка на другой объект
         /// (`<mainDataCompositionSchema>`; см. [`PROPERTY_REF_MAIN_DCS`]).
         PropertyRef,
+        /// `<types>` типа значения характеристик ПВХ (#122).
+        ValueType,
     }
 
     let mut in_std = false;
@@ -528,12 +531,22 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     let mut in_type = false;
     let mut tt = T::None;
     let mut acc = String::new();
+    // Корневой тег объекта — 1, его прямые дети — 2: `<type>` на втором уровне
+    // у ПВХ — тип значения характеристик (#122).
+    let mut depth = 0usize;
+    let mut is_characteristic_types = false;
+    let mut in_obj_type = false;
+    let mut obj_types: Vec<String> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
+                if depth == 1 {
+                    is_characteristic_types = local == "ChartOfCharacteristicTypes";
+                }
                 if local == "standardAttributes" {
                     in_std = true;
                     buf.clear();
@@ -581,11 +594,15 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     "type" => {
                         if field.is_some() {
                             in_type = true;
+                        } else if is_characteristic_types && depth == 2 {
+                            in_obj_type = true;
                         }
                     }
                     "types" => {
                         if field.is_some() && in_type {
                             tt = T::TypeValue;
+                        } else if field.is_none() && in_obj_type {
+                            tt = T::ValueType;
                         }
                     }
                     "registerRecords" if field.is_none() => {
@@ -676,10 +693,16 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                                 });
                             }
                         }
+                        T::ValueType => {
+                            if !txt.is_empty() {
+                                obj_types.push(edt_type_to_cfg(&txt));
+                            }
+                        }
                         T::None => {}
                     }
                     tt = T::None;
                 }
+                depth = depth.saturating_sub(1);
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
                 if local == "standardAttributes" {
@@ -728,7 +751,13 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         cur_tab_name = None;
                         expecting_tab_name = false;
                     }
-                    "type" => in_type = false,
+                    "type" => {
+                        in_type = false;
+                        if in_obj_type && field.is_none() {
+                            in_obj_type = false;
+                            edges.extend(value_type_edges(&obj_types));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -749,6 +778,21 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
 /// объекта (`<name>` — прямой ребёнок корня) и синоним (`<synonym><value>` ru).
 /// Возвращает `None`, если корневой тег/имя не распознаны.
 pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>)> {
+    parse_mdo_header_labels(content).map(|(mt, nm, syn, _)| (mt, nm, syn))
+}
+
+/// Шапка `.mdo` вместе с подписями синонима по языкам (#123). EDT пишет каждый
+/// язык отдельным `<synonym><key>…</key><value>…</value></synonym>`. Основной
+/// синоним остаётся прежним — первое непустое значение, подписи собираются
+/// попутно в том же чтении.
+pub fn parse_mdo_header_labels(
+    content: &str,
+) -> Option<(
+    String,
+    String,
+    Option<String>,
+    crate::xml::object_attributes::SynonymLabels,
+)> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
     // только после сборки.
@@ -760,9 +804,14 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
     let mut name: Option<String> = None;
     let mut synonym: Option<String> = None;
 
+    let mut labels = crate::xml::object_attributes::SynonymLabels::new();
+
     let mut want_name = false; // ждём текст прямого <name> объекта (depth 2)
     let mut in_obj_synonym = false; // внутри прямого <synonym> объекта
+    let mut want_syn_key = false;
     let mut want_syn_value = false;
+    let mut syn_key: Option<String> = None;
+    let mut syn_value: Option<String> = None;
     let mut acc = String::new();
 
     loop {
@@ -790,21 +839,25 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
                     }
                     if local == "name" && name.is_none() {
                         want_name = true;
-                    } else if local == "synonym" && synonym.is_none() {
+                    } else if local == "synonym" {
                         in_obj_synonym = true;
+                        syn_key = None;
+                        syn_value = None;
                     }
+                } else if depth == 3 && in_obj_synonym && local == "key" {
+                    want_syn_key = true;
                 } else if depth == 3 && in_obj_synonym && local == "value" {
                     want_syn_value = true;
                 }
             }
             Ok(Event::Text(t)) => {
-                if want_name || want_syn_value {
+                if want_name || want_syn_key || want_syn_value {
                     let txt = t.unescape().unwrap_or_default();
                     acc.push_str(&txt);
                 }
             }
             Ok(Event::GeneralRef(r)) => {
-                if want_name || want_syn_value {
+                if want_name || want_syn_key || want_syn_value {
                     acc.push_str(&general_ref_text(&r));
                 }
             }
@@ -815,20 +868,31 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
                         name = Some(txt);
                     }
                     want_name = false;
+                } else if want_syn_key {
+                    syn_key = (!txt.is_empty()).then_some(txt);
+                    want_syn_key = false;
                 } else if want_syn_value {
                     if !txt.is_empty() {
-                        synonym = Some(txt);
+                        // Основной синоним — как раньше: первое непустое значение.
+                        if synonym.is_none() {
+                            synonym = Some(txt.clone());
+                        }
+                        syn_value = Some(txt);
                     }
                     want_syn_value = false;
                 }
                 let raw = String::from_utf8_lossy(e.name().into_inner());
-                if local_name(&raw) == "synonym" {
+                if depth == 2 && in_obj_synonym && local_name(&raw) == "synonym" {
                     in_obj_synonym = false;
+                    if let (Some(k), Some(v)) = (syn_key.take(), syn_value.take()) {
+                        labels.insert(k, v);
+                    }
                 }
                 depth -= 1;
             }
             Ok(Event::Empty(_)) => {
                 want_name = false;
+                want_syn_key = false;
                 want_syn_value = false;
                 acc.clear();
             }
@@ -840,7 +904,7 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
     }
 
     match (meta_type, name) {
-        (Some(mt), Some(nm)) => Some((mt, nm, synonym)),
+        (Some(mt), Some(nm)) => Some((mt, nm, synonym, labels)),
         _ => None,
     }
 }
@@ -1631,6 +1695,33 @@ mod tests {
         assert_eq!(header.2.as_deref(), Some("Отдел & Партнёры А"));
     }
 
+    /// #123: EDT пишет каждый язык отдельным `<synonym>`. Подписи собираются все,
+    /// основной синоним остаётся прежним — первое непустое значение, даже если
+    /// первым идёт не ru. Синонимы реквизитов в подписи объекта не попадают.
+    #[test]
+    fn header_labels_collect_every_language() {
+        let xml = r#"<mdclass:CommonModule xmlns:mdclass="m">
+          <name>ПодключаемоеОборудованиеРМКПовтИсп</name>
+          <synonym><key>en</key><value>TM peripherals</value></synonym>
+          <synonym><key>ru</key><value>Подключаемое оборудование &amp; РМК</value></synonym>
+          <synonym><key>kk</key><value></value></synonym>
+          <attributes><name>А</name><synonym><key>de</key><value>Attr</value></synonym></attributes>
+        </mdclass:CommonModule>"#;
+        let (mt, name, syn, labels) = parse_mdo_header_labels(xml).unwrap();
+        assert_eq!(mt, "CommonModule");
+        assert_eq!(name, "ПодключаемоеОборудованиеРМКПовтИсп");
+        assert_eq!(syn.as_deref(), Some("TM peripherals"));
+        assert_eq!(parse_mdo_header(xml).unwrap().2, syn);
+        assert_eq!(
+            crate::xml::object_attributes::synonyms_json(&labels).as_deref(),
+            Some(r#"{"en":"TM peripherals","ru":"Подключаемое оборудование & РМК"}"#)
+        );
+        // Прежняя выборка основного синонима сохранена на эталонном описании.
+        let (_, _, syn, labels) = parse_mdo_header_labels(CATALOG_MDO).unwrap();
+        assert_eq!(syn.as_deref(), Some("Присоединенные файлы"));
+        assert_eq!(labels.len(), 1);
+    }
+
     #[test]
     fn structure_skips_standard_attrs_and_reads_user_attrs() {
         let s = parse_mdo_structure_xml(CATALOG_MDO).unwrap();
@@ -2165,5 +2256,80 @@ mod tests {
   <synonym><key>ru</key><value>Товары</value></synonym>
 </mdclass:Catalog>"#;
         assert!(parse_mdo_templates(mdo).is_empty());
+    }
+
+    // ── #122: тип значения характеристик ПВХ в графе ──────────────────────
+
+    fn characteristic_types_mdo(root: &str, value_types: &[&str]) -> String {
+        let types: String = value_types
+            .iter()
+            .map(|t| format!("    <types>{t}</types>\n"))
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <mdclass:{root} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\">\n\
+             <name>ВидыСубконто</name>\n\
+             <type>\n{types}</type>\n\
+             <attributes><name>Владелец</name><type><types>CatalogRef.Склады</types></type></attributes>\n\
+             <predefined><items id=\"a1\"><name>Прочий</name>\
+             <type><types>CatalogRef.Номенклатура</types></type></items></predefined>\n\
+             </mdclass:{root}>"
+        )
+    }
+
+    #[test]
+    fn characteristic_value_type_gives_value_type_edges_edt() {
+        let mdo = characteristic_types_mdo(
+            "ChartOfCharacteristicTypes",
+            &[
+                "CatalogRef.Склады",
+                "DocumentRef.АвансовыйОтчет",
+                "CatalogRef.Склады",
+                "String",
+            ],
+        );
+        let mut edges: Vec<(String, String, &str, bool)> = parse_mdo_datalinks_xml(&mdo)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.from_path, e.to_object, e.link_kind, e.is_composite))
+            .collect();
+        edges.sort();
+        let s = |v: &str| v.to_string();
+        // Повтор схлопнут, скаляр отброшен, тип предопределённого элемента не
+        // попадает, ребро реквизита с той же целью сохраняется.
+        assert_eq!(
+            edges,
+            vec![
+                (s("Type"), s("Catalog.Склады"), "value_type", true),
+                (s("Type"), s("Document.АвансовыйОтчет"), "value_type", true),
+                (s("Владелец"), s("Catalog.Склады"), "attr", false),
+            ]
+        );
+        // Корневой тип константы в граф не идёт.
+        let constant = characteristic_types_mdo("Constant", &["CatalogRef.Организации"]);
+        assert!(parse_mdo_datalinks_xml(&constant)
+            .unwrap()
+            .iter()
+            .all(|e| e.link_kind != "value_type"));
+    }
+
+    #[test]
+    fn characteristic_value_type_keeps_composite_cap_edt() {
+        let names: Vec<String> = (0..31).map(|i| format!("CatalogRef.Спр{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let value_type = |types: &[&str]| -> Vec<DataLinkEdge> {
+            parse_mdo_datalinks_xml(&characteristic_types_mdo(
+                "ChartOfCharacteristicTypes",
+                types,
+            ))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.link_kind == "value_type")
+            .collect()
+        };
+        assert_eq!(value_type(&refs[..30]).len(), 30);
+        let over = value_type(&refs);
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].to_object, "*Multiple");
     }
 }

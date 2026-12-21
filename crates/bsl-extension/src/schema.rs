@@ -104,6 +104,10 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         name TEXT NOT NULL,
         synonym TEXT,
         attributes_json TEXT,
+        -- Подписи синонима по языкам: JSON-объект «код языка → текст» (#123).
+        -- NULL — подписей нет либо индекс собран версией без этой колонки.
+        -- Основной synonym не меняется: он по-прежнему ru-представление.
+        synonyms_json TEXT,
         -- Владелец объекта в multi-config выгрузке: '' — базовая конфигурация
         -- (или объект расширения с ObjectBelonging=Adopted, т.е. заимствованный
         -- из базовой); 'Extensions/<EF_X>' — собственный (Native) объект
@@ -437,6 +441,9 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //   * `tabular_attr`  — ссылочный реквизит табличной части.
     //   * `register_dim`  — измерение регистра.
     //   * `recorder`      — движение: документ → регистр (этап 2).
+    //   * `value_type`    — тип значения характеристик ПВХ: ссылочные типы
+    //     корневого `<Type>`, `from_path` = `Type` (#122). Больше 30 целей
+    //     свёртываются в `*Multiple`, как у реквизитов.
     //   * `owner`         — подчинённый справочник → владелец (W6, 0.32):
     //     `from_object` = подчинённый, `to_object` = владелец, from_path пуст.
     //   * `metadata_property` — ссылка из СВОЙСТВА метаданных (C2):
@@ -450,7 +457,9 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     неиспользуемых объектов.
     //   ── связи конфигурационного уровня (xml::metadata_refs, этап 3.1) ──
     //   * `subsystem_content`          — подсистема → объект её состава.
-    //     `from_object` = `Subsystem.<Имя>` (листовое имя подсистемы).
+    //     `from_object` = `Subsystem.<Имя>` у верхнеуровневой и цепочка
+    //     родителей `Subsystem.<Родитель>.Subsystem.<Имя>` у вложенной — та же
+    //     форма, что в правах ролей и описи выгрузки (#120).
     //   * `exchange_plan_content`      — план обмена → объект состава.
     //     `from_object` = `ExchangePlan.<Имя>`.
     //   * `defined_type_content`       — определяемый тип → конкретный тип.
@@ -624,7 +633,10 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     (метод-форма с нераспознанным приёмником — счётчик непокрытой формы) |
     //     `common_picture`/`style_item` (общие картинки и элементы стиля) |
     //     `common_module_via_literal` (`ОбщийМодуль("X")`/`CommonModule("X")`,
-    //     object_ref = "CommonModule.X").
+    //     object_ref = "CommonModule.X") | `form_via_literal` (полное имя формы
+    //     прямым аргументом `ОткрытьФорму`/`ПолучитьФорму`, member_path =
+    //     `Form.<Имя>` или имя стандартной формы) | `predefined_via_literal`
+    //     (аргумент `ПредопределенноеЗначение`, member_path — имя значения) (#121).
     //   * `file_path`      — путь модуля относительно корня репо (forward slash).
     //   * `line`           — номер строки (1-based).
     //
@@ -828,6 +840,9 @@ pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         "full_name_key",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    // Подписи синонима по языкам (#123): старый индекс получает пустую колонку,
+    // заполнит её следующая индексация. Повторный вызов — no-op.
+    ensure_column(conn, "metadata_objects", "synonyms_json", "TEXT")?;
     backfill_metadata_object_keys(conn)?;
     ensure_trigram_tokenizer(conn)?;
     // Индекс по `call_type` раньше покрывал ВСЕ рёбра (миллионы на большой
@@ -1186,6 +1201,44 @@ mod tests {
     }
 
     #[test]
+    fn migrate_extensions_adds_synonyms_json_keeping_synonym() {
+        // Индекс до #123: колонки подписей по языкам нет. Миграция добавляет её
+        // пустой, основной синоним и прочие данные строк не трогает; повтор — no-op.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata_objects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL, full_name TEXT NOT NULL,
+                meta_type TEXT NOT NULL, name TEXT NOT NULL,
+                synonym TEXT, attributes_json TEXT,
+                UNIQUE(repo, full_name));
+             INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym)
+             VALUES ('default', 'Catalog.Склады', 'Catalog', 'Склады', 'Места хранения');",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "metadata_objects", "synonyms_json"));
+
+        for _ in 0..2 {
+            super::migrate_extensions(&conn).unwrap();
+            for ddl in SCHEMA_EXTENSIONS {
+                conn.execute_batch(ddl)
+                    .expect("DDL после migrate_extensions не должен падать");
+            }
+        }
+        assert!(column_exists(&conn, "metadata_objects", "synonyms_json"));
+        let (synonym, labels): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT synonym, synonyms_json FROM metadata_objects \
+                 WHERE full_name = 'Catalog.Склады'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(synonym.as_deref(), Some("Места хранения"));
+        assert_eq!(labels, None);
+    }
+
+    #[test]
     fn fresh_schema_has_sub_config_column() {
         // Свежая БД: колонку создаёт сразу CREATE TABLE из SCHEMA_EXTENSIONS,
         // без ALTER.
@@ -1194,6 +1247,7 @@ mod tests {
             conn.execute_batch(ddl).unwrap();
         }
         assert!(column_exists(&conn, "metadata_objects", "sub_config"));
+        assert!(column_exists(&conn, "metadata_objects", "synonyms_json"));
     }
 
     #[test]

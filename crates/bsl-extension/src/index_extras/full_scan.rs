@@ -13,7 +13,8 @@ use crate::xml::metadata_refs::{
     parse_role_access_file, parse_subsystem_content_file,
 };
 use crate::xml::object_attributes::{
-    parse_object_belonging, parse_object_header_xml, parse_template_type, ObjectStructure,
+    parse_object_belonging, parse_object_header_xml, parse_object_header_xml_labels,
+    parse_template_type, synonyms_json, ObjectStructure,
 };
 use anyhow::Result;
 use rusqlite::params;
@@ -191,6 +192,12 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
                 Some(s) => s,
                 None => continue,
             };
+            // Вложенная — под цепочкой родителей (#120): по листовому имени
+            // тёзки из разных разделов сливались в одну строку.
+            let full_name = match subsystem_full_name(&sub_dir, path) {
+                Some(n) => n,
+                None => continue,
+            };
             // Верхнеуровневые уже вставлены из Configuration.xml — IGNORE вернёт 0.
             // Владелец — как у прочих объектов: собственный (Native) узел
             // расширения получает путь области, база/заимствованный — ''.
@@ -210,7 +217,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
             };
             nested_subsystems += stmt.execute(params![
                 REPO_DEFAULT,
-                &format!("Subsystem.{}", stem.nfc().collect::<String>()),
+                &full_name,
                 "Subsystem",
                 stem.nfc().collect::<String>(),
                 &sub_config,
@@ -371,11 +378,12 @@ pub(crate) fn index_metadata_refs(scan: &RepoScan, conn: &rusqlite::Connection) 
                 .iter()
                 .filter(|p| p.starts_with(&sub_dir))
             {
-                let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s,
+                // Узел — полное имя с цепочкой родителей: у одноимённых
+                // подсистем разных разделов собственный состав (#120).
+                let from_object = match subsystem_full_name(&sub_dir, path) {
+                    Some(n) => n,
                     None => continue,
                 };
-                let from_object = format!("Subsystem.{}", stem.nfc().collect::<String>());
                 match parse_subsystem_content_file(path) {
                     Ok(items) => {
                         for to_object in items {
@@ -948,6 +956,10 @@ pub(crate) fn index_object_attributes(
 /// `<ChildObjects>`, поэтому дёшев. UPDATE по full_name: записи уже созданы
 /// `index_metadata_objects`; для отсутствующих UPDATE — no-op. base-приоритет
 /// (sub_roots: base первым → его synonym не перетирается расширением).
+///
+/// Подписи по языкам (`synonyms_json`, #123) берутся из той же копии, что и
+/// основной синоним, и пишутся тем же UPDATE: отдельного прохода по файлам и
+/// отдельной записи на объект нет.
 pub(crate) fn index_object_synonyms(
     scan: &RepoScan,
     harvest: &XmlHarvest,
@@ -957,7 +969,9 @@ pub(crate) fn index_object_synonyms(
     if sub_roots.is_empty() {
         return Ok(());
     }
-    let mut syn: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // full_name → (основной синоним, synonyms_json той же копии).
+    let mut syn: std::collections::HashMap<String, (String, Option<String>)> =
+        std::collections::HashMap::new();
     for sub_root in sub_roots {
         // Шапки корневых XML всех папок типов области уже разобраны единым
         // чтением (`harvest.rs`) — берём готовые (meta_type, name, synonym).
@@ -970,7 +984,7 @@ pub(crate) fn index_object_synonyms(
                 if let Some(s) = &obj.synonym {
                     if !s.is_empty() {
                         syn.entry(format!("{}.{}", mt, nm))
-                            .or_insert_with(|| s.clone());
+                            .or_insert_with(|| (s.clone(), synonyms_json(&obj.synonyms)));
                     }
                 }
             }
@@ -992,9 +1006,16 @@ pub(crate) fn index_object_synonyms(
                     Ok(c) => c,
                     Err(_) => continue,
                 };
-                if let Some((mt, nm, Some(s))) = parse_object_header_xml(&content) {
+                // Ключ — полное имя по пути, а не имя из шапки: у тёзок из
+                // разных разделов шапка одинаковая (#120).
+                let Some(full_name) = subsystem_full_name(&subsystems_dir, p) else {
+                    continue;
+                };
+                if let Some((_mt, _nm, Some(s), labels)) = parse_object_header_xml_labels(&content)
+                {
                     if !s.is_empty() {
-                        syn.entry(format!("{}.{}", mt, nm)).or_insert(s);
+                        syn.entry(full_name)
+                            .or_insert_with(|| (s, synonyms_json(&labels)));
                     }
                 }
             }
@@ -1003,11 +1024,13 @@ pub(crate) fn index_object_synonyms(
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
-    let mut stmt =
-        conn.prepare("UPDATE metadata_objects SET synonym = ? WHERE repo = ? AND full_name = ?")?;
+    let mut stmt = conn.prepare(
+        "UPDATE metadata_objects SET synonym = ?, synonyms_json = ? \
+         WHERE repo = ? AND full_name = ?",
+    )?;
     let mut filled = 0usize;
-    for (full_name, synonym) in &syn {
-        filled += stmt.execute(params![synonym, REPO_DEFAULT, full_name])?;
+    for (full_name, (synonym, labels)) in &syn {
+        filled += stmt.execute(params![synonym, labels, REPO_DEFAULT, full_name])?;
     }
     drop(stmt);
     conn.execute("COMMIT", [])?;

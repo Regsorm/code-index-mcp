@@ -6,7 +6,8 @@ use crate::xml::config_dump_info::parse_config_dump_info_rows;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
 use crate::xml::forms::parse_form_file;
 use crate::xml::object_attributes::{
-    parse_object_attributes_file, parse_object_belonging, parse_object_header_xml,
+    parse_object_attributes_file, parse_object_belonging, parse_object_header_xml_labels,
+    synonyms_json,
 };
 use anyhow::Result;
 use code_index_core::storage::Storage;
@@ -151,30 +152,49 @@ pub(crate) fn upsert_metadata_object(
     roots: &[std::path::PathBuf],
     xml_path: &Path,
 ) -> Result<()> {
-    let (meta_type, full_name) = match object_full_name_any(xml_path) {
+    let (meta_type, mut full_name) = match object_full_name_any(xml_path) {
         Some(x) => x,
-        None => return Ok(()),
-    };
-    let folder = match xml_path
-        .parent()
-        .and_then(|d| d.file_name())
-        .and_then(|s| s.to_str())
-    {
-        Some(s) => s.to_string(),
         None => return Ok(()),
     };
     let stem = match xml_path.file_stem().and_then(|s| s.to_str()) {
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
+    // Путь копии внутри области. У подсистемы он берётся целиком от папки
+    // `Subsystems`, а имя — цепочкой родителей (#120): вложенная лежит глубже
+    // и по листовому имени совпала бы с тёзкой из другого раздела.
+    let rel_in_root: std::path::PathBuf = if meta_type == "Subsystem" {
+        let Some(dir) = subsystems_dir_of(roots, xml_path) else {
+            return Ok(());
+        };
+        let Some(chain) = subsystem_full_name(&dir, xml_path) else {
+            return Ok(());
+        };
+        full_name = chain;
+        match xml_path.strip_prefix(dir.parent().unwrap_or(&dir)) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => return Ok(()),
+        }
+    } else {
+        match xml_path
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+        {
+            Some(folder) => Path::new(folder).join(format!("{}.xml", stem)),
+            None => return Ok(()),
+        }
+    };
 
     let mut synonym: Option<String> = None;
+    // Подписи по языкам (#123) — из той же копии, что и основной синоним, как в
+    // полном проходе `index_object_synonyms`.
+    let mut synonyms: Option<String> = None;
     let mut owner = String::new();
     let mut owner_is_base = false;
     let mut any_copy = false;
     for sub_root in roots {
-        let Some(cand) = equivalent_path(&sub_root.join(&folder).join(format!("{}.xml", stem)))
-        else {
+        let Some(cand) = equivalent_path(&sub_root.join(&rel_in_root)) else {
             continue;
         };
         if !cand.is_file() {
@@ -187,9 +207,10 @@ pub(crate) fn upsert_metadata_object(
         any_copy = true;
         // Синоним base-first: первый непустой (roots идут base-first).
         if synonym.is_none() {
-            if let Some((_mt, _nm, Some(s))) = parse_object_header_xml(&content) {
+            if let Some((_mt, _nm, Some(s), labels)) = parse_object_header_xml_labels(&content) {
                 if !s.is_empty() {
                     synonym = Some(s);
+                    synonyms = synonyms_json(&labels);
                 }
             }
         }
@@ -215,12 +236,14 @@ pub(crate) fn upsert_metadata_object(
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
     conn.execute(
-        "INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym, sub_config) \
-         VALUES (?, ?, ?, ?, ?, ?) \
+        "INSERT INTO metadata_objects \
+         (repo, full_name, meta_type, name, synonym, synonyms_json, sub_config) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(repo, full_name) DO UPDATE SET \
              meta_type = excluded.meta_type, \
              name = excluded.name, \
              synonym = excluded.synonym, \
+             synonyms_json = excluded.synonyms_json, \
              sub_config = excluded.sub_config",
         params![
             REPO_DEFAULT,
@@ -228,6 +251,7 @@ pub(crate) fn upsert_metadata_object(
             meta_type,
             stem.nfc().collect::<String>(),
             synonym,
+            synonyms,
             &owner
         ],
     )?;
@@ -1125,6 +1149,7 @@ pub(crate) fn remerge_object(
     repo_root: &Path,
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
+    full_name: &str,
     meta_type: &str,
     name: &str,
     cfgver_cache: &mut std::collections::HashMap<
@@ -1136,7 +1161,18 @@ pub(crate) fn remerge_object(
         Some(f) => f,
         None => return Ok(()),
     };
-    let rel = format!("{}/{}.xml", folder, name);
+    // Вложенная подсистема лежит по цепочке родителей (#120):
+    // `Subsystem.A.Subsystem.B` → `Subsystems/A/Subsystems/B.xml`.
+    let rel = match full_name
+        .strip_prefix("Subsystem.")
+        .filter(|_| meta_type == "Subsystem")
+    {
+        Some(chain) => format!(
+            "Subsystems/{}.xml",
+            chain.replace(".Subsystem.", "/Subsystems/")
+        ),
+        None => format!("{}/{}.xml", folder, name),
+    };
     let xml_path = roots
         .iter()
         .map(|root| root.join(&rel))
@@ -1221,7 +1257,15 @@ pub(crate) fn reconcile_area(
                 delete_object_cascade(conn, full_name, &meta_type, &name)?;
                 stats.deleted_objects += 1;
             } else {
-                remerge_object(repo_root, conn, roots, &meta_type, &name, &mut cfgver_cache)?;
+                remerge_object(
+                    repo_root,
+                    conn,
+                    roots,
+                    full_name,
+                    &meta_type,
+                    &name,
+                    &mut cfgver_cache,
+                )?;
                 stats.remerged_objects += 1;
             }
         }
@@ -1427,6 +1471,29 @@ fn edt_object_from_mdo(path: &Path) -> Option<(String, String)> {
     Some((folder.to_string(), stem.to_string()))
 }
 
+/// Полное имя объекта EDT по пути его `.mdo`. Подсистема — с цепочкой
+/// родителей (`Subsystem.A.Subsystem.B`, #120): папка `Subsystems` берётся у
+/// основного проекта, а без него — самая верхняя папка с этим именем в пути.
+fn edt_full_name(
+    primary: Option<&Path>,
+    mdo_path: &Path,
+    meta_type: &str,
+    obj_name: &str,
+) -> Option<String> {
+    if meta_type != "Subsystem" {
+        return Some(format!("{}.{}", meta_type, obj_name));
+    }
+    let dir = match primary.map(|src| src.join("Subsystems")) {
+        Some(d) if mdo_path.starts_with(&d) => d,
+        _ => mdo_path
+            .ancestors()
+            .filter(|a| a.file_name().and_then(|s| s.to_str()) == Some("Subsystems"))
+            .last()?
+            .to_path_buf(),
+    };
+    subsystem_full_name(&dir, mdo_path)
+}
+
 /// Имя роли по пути `Roles/<Имя>/Rights.rights`.
 fn edt_role_name(path: &Path) -> Option<String> {
     let role_dir = path.parent()?;
@@ -1443,6 +1510,7 @@ fn edt_role_name(path: &Path) -> Option<String> {
 /// относительно корня репозитория.
 fn upsert_edt_object(
     repo_root: &Path,
+    primary: Option<&Path>,
     conn: &rusqlite::Connection,
     mdo_path: &Path,
     obj_name: &str,
@@ -1456,11 +1524,13 @@ fn upsert_edt_object(
             return Ok(());
         }
     };
-    let (meta_type, synonym) = match edt_mdo::parse_mdo_header(&content) {
-        Some((mt, _name, syn)) => (mt, syn),
+    let (meta_type, synonym, synonyms) = match edt_mdo::parse_mdo_header_labels(&content) {
+        Some((mt, _name, syn, labels)) => (mt, syn, synonyms_json(&labels)),
         None => return Ok(()),
     };
-    let full_name = format!("{}.{}", meta_type, obj_name);
+    let Some(full_name) = edt_full_name(primary, mdo_path, &meta_type, obj_name) else {
+        return Ok(());
+    };
     let attributes_json = match edt_mdo::parse_mdo_structure_xml(&content) {
         Ok(s) if !s.is_empty() => Some(s.to_json().to_string()),
         Ok(_) => None,
@@ -1474,20 +1544,22 @@ fn upsert_edt_object(
     conn.execute("BEGIN", [])?;
     conn.execute(
         "INSERT INTO metadata_objects \
-         (repo, full_name, meta_type, name, synonym, attributes_json) \
-         VALUES (?, ?, ?, ?, ?, ?) \
+         (repo, full_name, meta_type, name, synonym, attributes_json, synonyms_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(repo, full_name) DO UPDATE SET \
              meta_type = excluded.meta_type, \
              name = excluded.name, \
              synonym = excluded.synonym, \
-             attributes_json = excluded.attributes_json",
+             attributes_json = excluded.attributes_json, \
+             synonyms_json = excluded.synonyms_json",
         params![
             REPO_DEFAULT,
             &full_name,
             &meta_type,
             obj_name,
             synonym,
-            attributes_json
+            attributes_json,
+            synonyms
         ],
     )?;
 
@@ -1615,12 +1687,20 @@ fn upsert_edt_object(
 
 /// Убрать объект EDT, чей `.mdo` исчез: строку перечня, его связи, модули и
 /// подписку. Формы обновляются отдельно по вкладам всех проектов.
-fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) -> Result<()> {
+fn delete_edt_object(
+    conn: &rusqlite::Connection,
+    primary: Option<&Path>,
+    mdo_path: &Path,
+    folder: &str,
+    obj_name: &str,
+) -> Result<()> {
     let meta_type = match edt_meta_type_by_folder(folder) {
         Some(t) => t,
         None => return Ok(()),
     };
-    let full_name = format!("{}.{}", meta_type, obj_name);
+    let Some(full_name) = edt_full_name(primary, mdo_path, meta_type, obj_name) else {
+        return Ok(());
+    };
     let owner_key = format!("{}.{}", folder, obj_name);
 
     let _ = conn.execute("ROLLBACK", []);
@@ -1871,12 +1951,12 @@ fn run_edt_batch(
         })
     };
     for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
-        if let Err(e) = delete_edt_object(conn, folder, name) {
+        if let Err(e) = delete_edt_object(conn, primary, path, folder, name) {
             tracing::warn!("edt delete {}: {}", path.display(), e);
         }
     }
     for (path, _folder, name) in objects.iter().filter(|(p, _, _)| in_primary(p)) {
-        if let Err(e) = upsert_edt_object(repo_root, conn, path, name) {
+        if let Err(e) = upsert_edt_object(repo_root, primary, conn, path, name) {
             tracing::warn!("edt upsert {}: {}", path.display(), e);
         }
     }

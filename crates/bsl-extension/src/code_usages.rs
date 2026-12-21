@@ -81,7 +81,8 @@ pub struct CodeUsage {
     pub member_path: Option<String>,
     /// Вид обращения: `manager` | `ref_type` | `query` | `template_call` |
     /// `common_template_call` | `template_call_via_manager` |
-    /// `template_call_via_receiver` | `common_module_via_literal`.
+    /// `template_call_via_receiver` | `common_module_via_literal` |
+    /// `form_via_literal` | `predefined_via_literal`.
     pub usage_kind: &'static str,
     /// Номер строки в модуле (1-based).
     pub line: usize,
@@ -1722,6 +1723,102 @@ pub const QUERY_VIRTUAL_TABLES: &[&str] = &[
     "Changes",
 ];
 
+/// Литералы — прямые первые аргументы вызовов, которые принимают полное имя
+/// формы (`ОткрытьФорму`, `ПолучитьФорму`, `OpenForm`, `GetForm`) или
+/// предопределённого значения (`ПредопределенноеЗначение`, `PredefinedValue`):
+/// номер литерала в строке и вид обращения (#121).
+///
+/// Такой литерал — не текст запроса. Берётся только голая форма вызова (метод
+/// чужого объекта может значить другое) и литерал, за которым сразу идёт `,`
+/// или `)`; склейка, переменная и перенос аргумента на другую строку не
+/// разбираются.
+fn literal_call_args(code: &str) -> Vec<(usize, &'static str)> {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if !is_word(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && is_word(chars[i]) {
+            i += 1;
+        }
+        let ident: String = chars[start..i].iter().collect();
+        let kind = match ident.to_lowercase().as_str() {
+            "открытьформу" | "получитьформу" | "openform" | "getform" => {
+                "form_via_literal"
+            }
+            "предопределенноезначение" | "predefinedvalue" => {
+                "predefined_via_literal"
+            }
+            _ => continue,
+        };
+        if start > 0 && chars[start - 1] == '.' {
+            continue;
+        }
+        let mut j = i;
+        while j < n && is_space(chars[j]) {
+            j += 1;
+        }
+        if j >= n || chars[j] != '(' {
+            continue;
+        }
+        j += 1;
+        while j < n && is_space(chars[j]) {
+            j += 1;
+        }
+        if j >= n || chars[j] != STRING_MARKER {
+            continue;
+        }
+        let ordinal = chars[..j].iter().filter(|c| **c == STRING_MARKER).count();
+        j += 1;
+        while j < n && is_space(chars[j]) {
+            j += 1;
+        }
+        if j < n && (chars[j] == ',' || chars[j] == ')') {
+            out.push((ordinal, kind));
+        }
+    }
+    out
+}
+
+/// Обращение по полному имени из литерала [`literal_call_args`].
+///
+///   * `form_via_literal`: `<Тип>.<Объект>.Форма.<Имя>` → `member_path =
+///     "Form.<Имя>"`; стандартная форма `<Тип>.<Объект>.<ИмяФормы>` →
+///     `member_path = "<ИмяФормы>"`; `<Тип>.<Объект>` → без `member_path`;
+///   * `predefined_via_literal`: `<Тип>.<Объект>.<Значение>` →
+///     `member_path = "<Значение>"`.
+///
+/// `object_ref` — канонический объект-владелец. Неразобранная строка (`None`)
+/// остаётся прежнему разбору литерала.
+fn literal_call_usage(kind: &'static str, literal: &str, line: usize) -> Option<CodeUsage> {
+    let parts: Vec<&str> = literal.trim().split('.').collect();
+    if parts.len() < 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(is_word))
+    {
+        return None;
+    }
+    let canon = *query_map().get(&parts[0].to_lowercase())?;
+    let member = match (kind, parts.as_slice()) {
+        ("form_via_literal", [_, _]) => None,
+        ("form_via_literal", [_, _, form]) => Some(form.to_string()),
+        ("form_via_literal", [_, _, seg, form])
+            if matches!(seg.to_lowercase().as_str(), "форма" | "form") =>
+        {
+            Some(format!("Form.{form}"))
+        }
+        ("predefined_via_literal", [_, _, value]) => Some(value.to_string()),
+        _ => return None,
+    };
+    Some(make_usage(canon, parts[1], member, kind, line))
+}
+
 /// Извлечь обращения к объектам метаданных из тела `.bsl`-модуля.
 ///
 /// Базовые каналы: `manager` (пары «коллекция.объект» в коде), `ref_type` и
@@ -1756,8 +1853,24 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         // ref_type / query — только внутри строковых литералов.
         let literal_base = literals_before;
         literals_before += strings.len();
+        let call_args = if strings.is_empty() {
+            Vec::new()
+        } else {
+            literal_call_args(&code)
+        };
         for (k, content) in strings.iter().enumerate() {
             if !content.contains('.') {
+                continue;
+            }
+            // Полное имя формы или предопределённого значения в аргументе
+            // вызова — своя категория, а не `query` (#121). Неразобранный
+            // литерал остаётся прежнему разбору.
+            if let Some(usage) = call_args
+                .iter()
+                .find(|(ordinal, _)| *ordinal == k)
+                .and_then(|&(_, kind)| literal_call_usage(kind, content, lineno))
+            {
+                out.push(usage);
                 continue;
             }
             for (g1, g2, g3) in path_triples(content) {
@@ -4153,5 +4266,146 @@ mod tests {
         );
         // Пустой идентификатор после маркера не даёт обращения.
         assert!(extract_xml_usages("<a>style:</a>").is_empty());
+    }
+
+    // ── #121: полные имена формы и предопределённого значения ──────────────
+
+    fn usage(
+        object_ref: &str,
+        member: Option<&str>,
+        kind: &'static str,
+    ) -> (String, Option<String>, &'static str) {
+        (object_ref.to_string(), member.map(str::to_string), kind)
+    }
+
+    #[test]
+    fn form_full_name_in_call_argument_is_not_query() {
+        // Реальные строки УТ: БизнесСетьКлиент, строка 195.
+        assert_eq!(
+            kinds(
+                "\tОткрытьФорму(\"Обработка.БизнесСеть.Форма.ПоискДокументаПоQRКоду\", , ЭтотОбъект);"
+            ),
+            vec![usage(
+                "DataProcessor.БизнесСеть",
+                Some("Form.ПоискДокументаПоQRКоду"),
+                "form_via_literal"
+            )]
+        );
+        assert_eq!(
+            kinds("Ф = ПолучитьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента\");"),
+            vec![usage(
+                "Document.ЗаказКлиента",
+                Some("Form.ФормаДокумента"),
+                "form_via_literal"
+            )]
+        );
+        // Английские функции и сегмент `Form`.
+        assert_eq!(
+            kinds("OpenForm(\"Catalog.Items.Form.ItemForm\", Params);"),
+            vec![usage(
+                "Catalog.Items",
+                Some("Form.ItemForm"),
+                "form_via_literal"
+            )]
+        );
+        assert_eq!(
+            kinds("F = GetForm(\"Document.Order.ListForm\");"),
+            vec![usage(
+                "Document.Order",
+                Some("ListForm"),
+                "form_via_literal"
+            )]
+        );
+        // Стандартная форма без сегмента `Форма` и объект без формы.
+        assert_eq!(
+            kinds("ОткрытьФорму(\"Справочник.Номенклатура.ФормаСписка\");"),
+            vec![usage(
+                "Catalog.Номенклатура",
+                Some("ФормаСписка"),
+                "form_via_literal"
+            )]
+        );
+        assert_eq!(
+            kinds("ОткрытьФорму(\"Отчет.Продажи\");"),
+            vec![usage("Report.Продажи", None, "form_via_literal")]
+        );
+    }
+
+    #[test]
+    fn predefined_value_full_name_in_call_argument_is_not_query() {
+        // Реальная строка УТ: АнкетированиеКлиент, строка 213.
+        assert_eq!(
+            kinds(
+                "\t\tЕсли Вопрос.ТипОтвета = ПредопределенноеЗначение(\"Перечисление.ТипыОтветовНаВопрос.ОдинВариантИз\") Тогда"
+            ),
+            vec![usage(
+                "Enum.ТипыОтветовНаВопрос",
+                Some("ОдинВариантИз"),
+                "predefined_via_literal"
+            )]
+        );
+        assert_eq!(
+            kinds("X = PredefinedValue(\"Catalog.Currencies.EmptyRef\");"),
+            vec![usage(
+                "Catalog.Currencies",
+                Some("EmptyRef"),
+                "predefined_via_literal"
+            )]
+        );
+    }
+
+    #[test]
+    fn query_and_manager_keep_their_kind_next_to_literal_calls() {
+        // ЗНАЧЕНИЕ внутри текста запроса остаётся `query`.
+        assert_eq!(
+            kinds(
+                "Запрос.Текст = \"ГДЕ Т.Статус = ЗНАЧЕНИЕ(Перечисление.ТипыОтветовНаВопрос.ОдинВариантИз)\";"
+            ),
+            vec![usage("Enum.ТипыОтветовНаВопрос", Some("ОдинВариантИз"), "query")]
+        );
+        // Настоящий запрос к тому же объекту в одной строке с вызовом.
+        assert_eq!(
+            kinds(
+                "ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента\"); Т = \"ВЫБРАТЬ * ИЗ Документ.ЗаказКлиента\";"
+            ),
+            vec![
+                usage("Document.ЗаказКлиента", Some("Form.ФормаДокумента"), "form_via_literal"),
+                usage("Document.ЗаказКлиента", None, "query"),
+            ]
+        );
+        // Обращение через менеджер сохраняет вид.
+        assert_eq!(
+            kinds("Ф = Документы.ЗаказКлиента.ПолучитьФорму(\"ФормаДокумента\");"),
+            vec![usage("Document.ЗаказКлиента", None, "manager")]
+        );
+        // Вне прямого аргумента известного вызова прежняя разметка: переменная,
+        // склейка, второй аргумент и метод чужого объекта.
+        for src in [
+            "Имя = \"Документ.ЗаказКлиента.Форма.ФормаДокумента\"; ОткрытьФорму(Имя);",
+            "ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.\" + Имя);",
+            "Объект.ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента\");",
+            "Сообщить(\"Перечисление.ТипыОтветовНаВопрос.ОдинВариантИз\");",
+        ] {
+            assert!(
+                kinds(src).iter().all(|(_, _, kind)| *kind == "query"),
+                "{src}: {:?}",
+                kinds(src)
+            );
+        }
+        // Неразобранный аргумент сохраняет прежний разбор: точка маршрута,
+        // лишний сегмент формы.
+        assert_eq!(
+            kinds("X = ПредопределенноеЗначение(\"БизнесПроцесс.Задание.ТочкаМаршрута.Старт\");"),
+            vec![usage(
+                "BusinessProcess.Задание",
+                Some("ТочкаМаршрута"),
+                "query"
+            )]
+        );
+        assert_eq!(
+            kinds("ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента.Лишний\");"),
+            vec![usage("Document.ЗаказКлиента", Some("Форма"), "query")]
+        );
+        assert!(kinds("ОткрытьФорму(\"Неизвестно.X.Форма.Y\");").is_empty());
     }
 }
