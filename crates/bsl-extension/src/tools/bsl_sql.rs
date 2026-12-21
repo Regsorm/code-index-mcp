@@ -107,15 +107,18 @@ impl IndexTool for BslSqlTool {
          terms, signature), direct_edge_files(caller, callee, source_file), \
          dcs_schemas(template_full_name, owner_full_name, content_file, data_sets_json, \
          links_json, calculated_fields_json, totals_json, parameters_json, variants_json, \
-         templates_count, *_count), dcs_datasets(template_full_name, data_set_name, kind, \
-         data_source, object_name, query_text, fields_json, parent_set). \
+         templates_count, *_count, nested_schemas_json; секции и счётчики — корневой схемы), \
+         dcs_datasets(template_full_name, data_set_name, kind, \
+         data_source, object_name, query_text, fields_json, parent_set, nested_schema — путь \
+         вложенной схемы через точку, '' у корня). \
          link_kind в data_links: объектные attr/tabular_attr/register_dim/recorder/owner \
          (owner: подчинённый справочник → владелец); value_type — тип значения \
          характеристик ПВХ (from_path = 'Type'); metadata_property — ссылка из \
          СВОЙСТВА метаданных (from_object — владелец свойства, from_path — имя свойства, \
          to_object — цель; сегодня это <MainDataCompositionSchema> отчёта → его макет); \
          dcs_query — макет СКД читает объект \
-         (from_object — владелец макета, from_path — «<Макет>.<Набор>»); \
+         (from_object — владелец макета, from_path — «<Макет>.<Набор>», у вложенной схемы \
+         «<Макет>.<ПутьВложеннойСхемы>.<Набор>»); \
          конфиг-уровень subsystem_content/exchange_plan_content/defined_type_content/\
          functional_option_location/functional_option_content (from_object соответственно \
          Subsystem.X (вложенная — цепочкой родителей Subsystem.A.Subsystem.B, как в \

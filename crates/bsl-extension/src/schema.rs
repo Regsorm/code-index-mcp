@@ -691,6 +691,9 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     инструмент отвечает счётчиками, не разбирая JSON.
     //   * `templates_count` — сколько макетов оформления объявлено в схеме
     //     (их содержимое `.mxlx`/`.mxl` в индекс не берётся).
+    //   * `nested_schemas_json` — вложенные схемы (`<nestedSchema>`) со своими
+    //     секциями, рекурсивно; наборы без текстов запросов. Секции и счётчики
+    //     выше относятся только к корневой схеме макета.
     //
     // UNIQUE(repo, template_full_name): полное имя макета — его канонический
     // идентификатор в перечне (`metadata_objects.full_name`), и повторный
@@ -717,6 +720,7 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         totals_count INTEGER NOT NULL DEFAULT 0,
         parameters_count INTEGER NOT NULL DEFAULT 0,
         variants_count INTEGER NOT NULL DEFAULT 0,
+        nested_schemas_json TEXT,
         UNIQUE(repo, template_full_name)
     );
     ",
@@ -740,6 +744,8 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     поля из папок лежат в том же плоском списке с `is_folder`.
     //   * `parent_set` — имя родителя для SQL-клиентов; `parent_id` —
     //     идентификатор его строки. В XML имена наборов могут повторяться.
+    //   * `nested_schema` — путь вложенной схемы, которой принадлежит набор
+    //     (имена `<nestedSchema>` от корня через точку); `''` — корневая схема.
     // Перед записью строки макета удаляются целиком в той же транзакции.
     DCS_DATASETS_DDL,
     DCS_DATASETS_INDEX,
@@ -757,7 +763,8 @@ const DCS_DATASETS_DDL: &str = "
         query_text TEXT,
         fields_json TEXT,
          parent_set TEXT NOT NULL DEFAULT '',
-         parent_id INTEGER
+         parent_id INTEGER,
+         nested_schema TEXT NOT NULL DEFAULT ''
     );
      ";
 const DCS_DATASETS_INDEX: &str =
@@ -799,6 +806,14 @@ fn migrate_dcs_datasets(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 /// Безопасно на свежей БД (таблиц ещё нет — ALTER пропускается) и при повторе.
 pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     migrate_dcs_datasets(conn)?;
+    // Принадлежность набора вложенной схеме (#126). Старые строки — корневые.
+    ensure_column(
+        conn,
+        "dcs_datasets",
+        "nested_schema",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(conn, "dcs_schemas", "nested_schemas_json", "TEXT")?;
     migrate_event_subscriptions(conn)?;
     // Признак подписки, заимствованной расширением.
     ensure_column(

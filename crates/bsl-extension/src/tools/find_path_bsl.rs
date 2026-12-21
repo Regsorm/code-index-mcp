@@ -56,6 +56,11 @@ impl IndexTool for FindPathBslTool {
          Возвращает первый найденный \
          путь (BFS) длиной до max_depth (по умолчанию 3) — массив рёбер с \
          caller/callee/callee_key/call_type. Пустой массив, если пути нет. \
+         from_found/to_found и from_check/to_check: определена ли процедура в \
+         коде (defined, definitions — число одноимённых определений) и есть ли \
+         она в графе (in_graph: вызывающая для from, вызываемая для to — так \
+         учитываются и платформенные вызовы без определения). При false обход не \
+         выполняется: путь не найдётся ни при какой max_depth. \
          BSL-вариант (с видом вызова) универсального find_path. \
          For BSL/1C repositories only."
     }
@@ -158,8 +163,11 @@ impl IndexTool for FindPathBslTool {
                 // Кандидатов держим немного: каждый — отдельный обход графа,
                 // а тёзок в конфигурации бывают десятки.
                 let mut stmt = match conn.prepare(
+                    // Окончание ключа сравнивается буквально: в LIKE знак `_`
+                    // имени процедуры — подстановка любого символа.
                     "SELECT DISTINCT caller_proc_key FROM proc_call_graph \
-                     WHERE repo = ?1 AND caller_proc_key LIKE '%::' || ?2 LIMIT 5",
+                     WHERE repo = ?1 \
+                     AND substr(caller_proc_key, -length('::' || ?2)) = '::' || ?2 LIMIT 5",
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -180,6 +188,54 @@ impl IndexTool for FindPathBslTool {
                 keys.extend(collected);
                 keys
             };
+
+            // Существование концов до обхода: процедура определена в коде либо
+            // есть в графе (для from — вызывающей, для to — вызываемой, в том
+            // числе нерезолвленным платформенным вызовом). Неизвестный конец —
+            // опечатка: путь не найдётся ни при какой max_depth.
+            let from_check = match endpoint_check(conn, &from, &from_keys, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({ "error": format!("database error: {}", e) }),
+                    );
+                }
+            };
+            let to_check = match endpoint_check(conn, &to, std::slice::from_ref(&to), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({ "error": format!("database error: {}", e) }),
+                    );
+                }
+            };
+            let from_found = from_check.found();
+            let to_found = to_check.found();
+            if !from_found || !to_found {
+                let unknown: Vec<String> = [(from_found, &from), (to_found, &to)]
+                    .into_iter()
+                    .filter(|(found, _)| !found)
+                    .map(|(_, name)| format!("'{name}'"))
+                    .collect();
+                let value = json!({
+                    "from": from,
+                    "to": to,
+                    "found": false,
+                    "path": [],
+                    "max_depth": max_depth,
+                    "from_found": from_found,
+                    "to_found": to_found,
+                    "from_check": from_check.to_json(),
+                    "to_check": to_check.to_json(),
+                    "hint": format!(
+                        "{} нет ни среди определений процедур, ни в графе вызовов: путь не \
+                         найдётся ни при какой max_depth. Проверьте имя (search_terms или \
+                         find_symbol) либо задайте полный ключ '<путь>::<имя>'.",
+                        unknown.join(" и ")
+                    ),
+                });
+                return crate::tools::wrap_with_meta("find_path_bsl", value, Vec::new());
+            }
 
             // Обход в ширину с памятью о посещённых узлах, потолком и бюджетом
             // времени. Рекурсивный запрос SQLite здесь держать нельзя: он не
@@ -301,6 +357,8 @@ impl IndexTool for FindPathBslTool {
                     "to": to,
                     "found": true,
                     "path": path,
+                    "from_found": true,
+                    "to_found": true,
                 })
             } else {
                 // Обход мог оборваться — тогда «пути нет» значит лишь «не
@@ -312,12 +370,11 @@ impl IndexTool for FindPathBslTool {
                     "Обход остановлен на потолке узлов — «пути нет» отсюда НЕ следует. \
                      Уменьшите max_depth либо задайте более точный конец пути."
                 } else if steps.is_empty() {
-                    // Ни одного исходящего ребра ни у одного стартового ключа —
-                    // значит такой вызывающей процедуры в графе нет. Считать по
-                    // числу стартовых ключей нельзя: у точного ключа кандидат
-                    // всегда один, и подсказка врала на каждом таком вызове.
-                    "Процедура 'from' не найдена среди вызывающих: проверьте имя \
-                     (search_terms или find_symbol) либо задайте полный ключ '<путь>::<имя>'."
+                    // Процедура определена, но исходящих вызовов в графе у неё
+                    // нет: это не ошибка имени, и глубина тут не поможет.
+                    "Процедура 'from' есть, но исходящих вызовов в графе у неё нет — \
+                     пути от неё нет ни при какой max_depth. Если имя неоднозначно, \
+                     задайте полный ключ '<путь>::<имя>'."
                 } else {
                     "Пути нет в пределах max_depth: увеличьте max_depth либо проверьте имя 'to'."
                 };
@@ -331,10 +388,98 @@ impl IndexTool for FindPathBslTool {
                     "walk_stopped_by_time": stopped_by_time,
                     "walk_nodes_capped": nodes_capped,
                     "visited_nodes": visited.len(),
+                    "from_found": true,
+                    "to_found": true,
+                    "from_check": from_check.to_json(),
+                    "to_check": to_check.to_json(),
                     "hint": hint,
                 })
             };
             crate::tools::wrap_with_meta("find_path_bsl", result_value, Vec::new())
         })
     }
+}
+
+/// Есть ли конец пути: определения процедуры в коде и присутствие в графе.
+struct EndpointCheck {
+    /// Число определений процедуры с таким именем (у полного ключа — в его
+    /// модуле).
+    definitions: i64,
+    /// Есть в графе: для начала пути — вызывающей, для цели — вызываемой.
+    in_graph: bool,
+}
+
+impl EndpointCheck {
+    fn found(&self) -> bool {
+        self.definitions > 0 || self.in_graph
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "defined": self.definitions > 0,
+            "definitions": self.definitions,
+            "in_graph": self.in_graph,
+        })
+    }
+}
+
+/// Проверить конец пути. `name` — как передан: полный ключ `<путь>::<имя>`
+/// либо голое имя. `keys` — ключи, по которым ищется вызывающая (начало) или
+/// вызываемая (цель) с теми же правилами совпадения, что у обхода.
+fn endpoint_check(
+    conn: &rusqlite::Connection,
+    name: &str,
+    keys: &[String],
+    caller: bool,
+) -> rusqlite::Result<EndpointCheck> {
+    let definitions: i64 = match name.split_once("::") {
+        Some((path, proc_name)) => conn.query_row(
+            "SELECT COUNT(*) FROM functions f JOIN files fi ON fi.id = f.file_id \
+             WHERE fi.path = ?1 AND f.name = ?2",
+            params![path, proc_name],
+            |r| r.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM functions WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )?,
+    };
+    let mut in_graph = false;
+    if caller {
+        for key in keys {
+            in_graph = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM proc_call_graph \
+                 WHERE repo = 'default' AND caller_proc_key = ?1)",
+                params![key],
+                |r| r.get(0),
+            )?;
+            if in_graph {
+                break;
+            }
+        }
+    } else {
+        // Адрес цели — по индексу; голое имя без определения (платформенный
+        // или нерезолвленный вызов) — по имени вызова и окончанию ключа, как
+        // совпадение в обходе (`ends_with`): буквально, без подстановок LIKE.
+        in_graph = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proc_call_graph \
+             WHERE repo = 'default' AND callee_proc_key = ?1)",
+            params![name],
+            |r| r.get(0),
+        )?;
+        if !in_graph && definitions == 0 && !name.contains("::") {
+            in_graph = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM proc_call_graph WHERE repo = 'default' \
+                 AND (callee_proc_name = ?1 \
+                 OR substr(callee_proc_key, -length('::' || ?1)) = '::' || ?1))",
+                params![name],
+                |r| r.get(0),
+            )?;
+        }
+    }
+    Ok(EndpointCheck {
+        definitions,
+        in_graph,
+    })
 }

@@ -25,7 +25,7 @@ use anyhow::Result;
 use rusqlite::params;
 
 use crate::code_usages::extract_query_usages;
-use crate::xml::dcs::{self, DcsDataSet, DcsSchema};
+use crate::xml::dcs::{self, DcsDataSet, DcsNestedSchema, DcsSchema};
 
 use super::common::{like_escape, rel_path, sub_config_roots, REPO_DEFAULT};
 use super::full_scan::template_content_in_dir;
@@ -328,16 +328,26 @@ fn write_dcs_schema(
         let mut ins = conn.prepare(
             "INSERT INTO dcs_datasets \
              (repo, template_full_name, data_set_name, kind, data_source, object_name, \
-              query_text, fields_json, parent_set, parent_id) \
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              query_text, fields_json, parent_set, parent_id, nested_schema) \
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
-        insert_datasets(
+        let root = insert_datasets(
             &mut ins,
             &target.template_full_name,
             &schema.data_sets,
             "",
             None,
-        )?
+            "",
+        )?;
+        // Наборы вложенных схем — те же строки с путём вложенной схемы в
+        // `nested_schema`; в счётчики корня (`data_sets_count`) не входят.
+        insert_nested_datasets(
+            &mut ins,
+            &target.template_full_name,
+            &schema.nested_schemas,
+            "",
+        )?;
+        root
     };
 
     let (_, template_name) = split_template_full_name(&target.template_full_name);
@@ -348,8 +358,8 @@ fn write_dcs_schema(
          (repo, template_full_name, owner_full_name, title, content_file, data_sets_json, \
           links_json, calculated_fields_json, totals_json, parameters_json, variants_json, \
           templates_count, data_sets_count, fields_count, links_count, calculated_fields_count, \
-          totals_count, parameters_count, variants_count) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+          totals_count, parameters_count, variants_count, nested_schemas_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             REPO_DEFAULT,
             &target.template_full_name,
@@ -370,6 +380,7 @@ fn write_dcs_schema(
             schema.totals.len() as i64,
             schema.parameters.len() as i64,
             schema.variants.len() as i64,
+            &serde_json::to_string(&strip_nested_queries(&schema.nested_schemas))?,
         ],
     )?;
 
@@ -401,12 +412,14 @@ fn write_dcs_schema(
 
 /// Записать наборы в порядке XML; дочерние наборы ссылаются на строку
 /// объединения, даже если на том же уровне есть одноимённое объединение.
+/// `nested_schema` — путь вложенной схемы через точку (`''` у корня).
 fn insert_datasets(
     ins: &mut rusqlite::Statement<'_>,
     template: &str,
     sets: &[DcsDataSet],
     parent_name: &str,
     parent_id: Option<i64>,
+    nested_schema: &str,
 ) -> Result<(usize, usize)> {
     let mut count = 0;
     let mut fields = 0;
@@ -422,14 +435,39 @@ fn insert_datasets(
             &ds.query,
             fields_json,
             parent_name,
-            parent_id
+            parent_id,
+            nested_schema
         ])?;
         let (children, child_fields) =
-            insert_datasets(ins, template, &ds.items, &ds.name, Some(id))?;
+            insert_datasets(ins, template, &ds.items, &ds.name, Some(id), nested_schema)?;
         count += 1 + children;
         fields += ds.fields.len() + child_fields;
     }
     Ok((count, fields))
+}
+
+/// Наборы вложенных схем на любой глубине, каждый — с путём своей схемы.
+fn insert_nested_datasets(
+    ins: &mut rusqlite::Statement<'_>,
+    template: &str,
+    nested: &[DcsNestedSchema],
+    parent_path: &str,
+) -> Result<()> {
+    for n in nested {
+        let path = nested_path(parent_path, &n.name);
+        insert_datasets(ins, template, &n.schema.data_sets, "", None, &path)?;
+        insert_nested_datasets(ins, template, &n.schema.nested_schemas, &path)?;
+    }
+    Ok(())
+}
+
+/// Путь вложенной схемы: имена от корня через точку.
+fn nested_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}.{name}")
+    }
 }
 
 /// Копия наборов БЕЗ текстов запросов: в `dcs_schemas.data_sets_json` тексты
@@ -445,26 +483,54 @@ fn strip_queries(sets: &[DcsDataSet]) -> Vec<DcsDataSet> {
         .collect()
 }
 
+/// Вложенные схемы для `dcs_schemas.nested_schemas_json`: наборы без текстов
+/// запросов, как у корня.
+fn strip_nested_queries(nested: &[DcsNestedSchema]) -> Vec<DcsNestedSchema> {
+    nested
+        .iter()
+        .map(|n| {
+            let mut c = n.clone();
+            c.schema.data_sets = strip_queries(&n.schema.data_sets);
+            c.schema.nested_schemas = strip_nested_queries(&n.schema.nested_schemas);
+            c
+        })
+        .collect()
+}
+
 /// Рёбра «макет читает объект»: рекурсивно по наборам (включая `items`
-/// объединений) — `extract_query_usages` по тексту запроса, `from_path` =
-/// `«<ИмяМакета>.<ИмяНабора>»`, `to_object` = найденный объект.
-/// `BTreeSet` даёт схлопывание дублей (один объект в разных строках запроса —
-/// одно ребро).
+/// объединений и наборы вложенных схем) — `extract_query_usages` по тексту
+/// запроса, `from_path` = `«<ИмяМакета>.<ИмяНабора>»`, у вложенной схемы —
+/// `«<ИмяМакета>.<ПутьВложеннойСхемы>.<ИмяНабора>»`, `to_object` = найденный
+/// объект. `BTreeSet` даёт схлопывание дублей (один объект в разных строках
+/// запроса — одно ребро).
 fn dcs_query_edges(schema: &DcsSchema, template_name: &str) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
     collect_edges(&schema.data_sets, template_name, &mut out);
+    collect_nested_edges(&schema.nested_schemas, template_name, &mut out);
     out
 }
 
-fn collect_edges(sets: &[DcsDataSet], template_name: &str, out: &mut BTreeSet<(String, String)>) {
+fn collect_nested_edges(
+    nested: &[DcsNestedSchema],
+    prefix: &str,
+    out: &mut BTreeSet<(String, String)>,
+) {
+    for n in nested {
+        let path = nested_path(prefix, &n.name);
+        collect_edges(&n.schema.data_sets, &path, out);
+        collect_nested_edges(&n.schema.nested_schemas, &path, out);
+    }
+}
+
+fn collect_edges(sets: &[DcsDataSet], prefix: &str, out: &mut BTreeSet<(String, String)>) {
     for ds in sets {
         if let Some(q) = &ds.query {
-            let from_path = format!("{}.{}", template_name, ds.name);
+            let from_path = format!("{}.{}", prefix, ds.name);
             for u in extract_query_usages(q) {
                 out.insert((from_path.clone(), u.object_ref));
             }
         }
-        collect_edges(&ds.items, template_name, out);
+        collect_edges(&ds.items, prefix, out);
     }
 }
 
@@ -668,6 +734,14 @@ mod tests {
             [],
         )
         .unwrap();
+        let owners: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dcs_datasets WHERE nested_schema = ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owners, 2, "старые строки после миграции — корневые");
     }
 
     #[test]
@@ -742,6 +816,104 @@ mod tests {
             ),
             ["Catalog.Второй", "Catalog.Первый"]
         );
+    }
+
+    /// Наборы вложенных схем пишутся с путём своей схемы, одноимённые наборы
+    /// разных вложений дают разные строки и разные `from_path` рёбер, счётчики
+    /// корня вложенные наборы не включают.
+    #[test]
+    fn nested_schema_datasets_keep_owner_and_edges() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let conn = storage.conn();
+        let target = DcsTarget {
+            template_full_name: "Report.Test.Template.Schema".into(),
+            owner_full_name: "Report.Test".into(),
+            content_abs: "Template.xml".into(),
+            content_rel: "Template.xml".into(),
+        };
+        let query_set = |name: &str, query: &str| DcsDataSet {
+            name: name.into(),
+            kind: "query".into(),
+            query: Some(query.into()),
+            ..Default::default()
+        };
+        let nested =
+            |name: &str, sets: Vec<DcsDataSet>, inner: Vec<DcsNestedSchema>| DcsNestedSchema {
+                name: name.into(),
+                title: None,
+                schema: DcsSchema {
+                    data_sets: sets,
+                    nested_schemas: inner,
+                    ..Default::default()
+                },
+            };
+        let schema = DcsSchema {
+            data_sets: vec![query_set("Root", "ВЫБРАТЬ 1 ИЗ Справочник.Корень")],
+            nested_schemas: vec![
+                nested(
+                    "First",
+                    vec![query_set("Set", "ВЫБРАТЬ 1 ИЗ Справочник.Первый")],
+                    vec![nested(
+                        "Deep",
+                        vec![query_set("Set", "ВЫБРАТЬ 1 ИЗ Документ.Глубокий")],
+                        Vec::new(),
+                    )],
+                ),
+                nested(
+                    "Second",
+                    vec![query_set("Set", "ВЫБРАТЬ 1 ИЗ Справочник.Второй")],
+                    Vec::new(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let (sets, edges) =
+            with_dcs_savepoint(conn, || write_dcs_schema(conn, &target, &schema)).unwrap();
+        assert_eq!(sets, 1, "счётчик корня без вложенных наборов");
+        assert_eq!(edges, 4);
+        let rows = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows("SELECT nested_schema || '|' || data_set_name FROM dcs_datasets ORDER BY id"),
+            ["|Root", "First|Set", "First.Deep|Set", "Second|Set"]
+        );
+        assert_eq!(
+            rows(
+                "SELECT from_path || '>' || to_object FROM data_links \
+                 WHERE link_kind = 'dcs_query' ORDER BY from_path"
+            ),
+            [
+                "Schema.First.Deep.Set>Document.Глубокий",
+                "Schema.First.Set>Catalog.Первый",
+                "Schema.Root>Catalog.Корень",
+                "Schema.Second.Set>Catalog.Второй",
+            ]
+        );
+        let json = rows("SELECT nested_schemas_json FROM dcs_schemas");
+        let value: serde_json::Value = serde_json::from_str(&json[0]).unwrap();
+        assert_eq!(value[0]["name"], "First");
+        assert_eq!(value[0]["schema"]["nested_schemas"][0]["name"], "Deep");
+        assert!(
+            value[0]["schema"]["data_sets"][0].get("query").is_none(),
+            "тексты запросов только в dcs_datasets"
+        );
+        assert_eq!(
+            rows("SELECT CAST(data_sets_count AS TEXT) FROM dcs_schemas"),
+            ["1"]
+        );
+        // Удаление схемы уносит и рёбра вложенных наборов.
+        delete_dcs_for_template(conn, &target.template_full_name).unwrap();
+        assert!(rows("SELECT from_path FROM data_links").is_empty());
+        assert!(rows("SELECT data_set_name FROM dcs_datasets").is_empty());
     }
 
     #[test]

@@ -2,13 +2,15 @@
 // одним вызовом. Объединяет три источника обратных ссылок, собранных
 // index_extras:
 //
-//   * data_links (реверс по to_object, idx_dl_to) — кто ссылается на объект
+//   * data_links (по to_object_key, idx_dl_to_key) — кто ссылается на объект
 //     через реквизиты/измерения (attr/tabular_attr/register_dim), движения
 //     (recorder), владение (owner), ссылки из СВОЙСТВ метаданных
 //     (metadata_property: `<MainDataCompositionSchema>` отчёта → его макет),
 //     а также состав подсистем/планов обмена и определяемые типы
 //     (subsystem_content/exchange_plan_content/defined_type_content) —
-//     «структурные» ссылки из метаданных-XML;
+//     «структурные» ссылки из метаданных-XML; сюда же идут ссылки на члены
+//     объекта из перечня (`Document.X.Attribute.Y`, состав функциональной
+//     опции) — см. [`DATA_REFS_WHERE`];
 //   * metadata_code_usages (по object_ref) — обращения В КОДЕ (.bsl): менеджер
 //     коллекции, тип-ссылка в литерале, путь метаданных в тексте запроса,
 //     обращения к общим картинкам (`CommonPicture.X`) и элементам стиля
@@ -22,8 +24,9 @@
 //     на ключе владельца с именем макета в member_path;
 //   * role_rights (по object_name) — какие роли выдают права на объект.
 //
-// Заменяет три отдельных запроса (get_data_links direction=in + bsl_sql по
-// metadata_code_usages + bsl_sql по role_rights) одним компактным ответом —
+// Заменяет три отдельных запроса (get_data_links direction=in — он ищет точное
+// имя, без членов объекта, — bsl_sql по metadata_code_usages и bsl_sql по
+// role_rights) одним компактным ответом —
 // «карта влияния» объекта: что сломается/затронется при его изменении.
 //
 // Счётчики (total + разбивка по видам) считаются точно по строкам
@@ -78,7 +81,12 @@ impl IndexTool for FindReferencesTool {
          влияния» (что затронется при изменении объекта). Объединяет три источника: \
          data_refs — структурные ссылки из метаданных (реквизиты/измерения других \
          объектов, движения, владение, состав подсистем/планов обмена, определяемые \
-         типы). При collapsed_composites_in_repo=true в data_refs могут отсутствовать \
+         типы), в том числе ссылки на члены объекта из перечня метаданных (реквизиты, \
+         табличные части, измерения, ресурсы, команды, вложенные подсистемы и др.) — у таких \
+         строк цель в поле to_object (например, функциональная опция, в состав которой \
+         входит 'Document.X.Attribute.Y'); в sample сначала идут ссылки на сам объект. \
+         Для имени вне перечня на входе (например, табличной части) ссылки на его реквизиты не \
+         собираются: ищется только точное имя. При collapsed_composites_in_repo=true в data_refs могут отсутствовать \
          поля с более чем 30 разными ссылочными целями, свёрнутые в '*Multiple'. \
          ",
             super::data_link_scope!(),
@@ -94,9 +102,9 @@ impl IndexTool for FindReferencesTool {
          этом считают строки индекса. У каждой \
          секции total + разбивка по видам + примеры (sample, ограничены параметром \
          limit). Объект задаётся канонически: 'Document.РеализацияТоваровУслуг', \
-         'Catalog.Контрагенты', 'AccumulationRegister.ТоварыНаСкладах'. Реверс \
-         data_links здесь — это direction=in у get_data_links плюс ещё code_usages и \
-         role_rights в одном ответе. found показывает наличие имени в перечне \
+         'Catalog.Контрагенты', 'AccumulationRegister.ТоварыНаСкладах'. data_refs \
+         шире get_data_links(direction=in, depth=1): тот ищет точное имя и ссылок на члены \
+         объекта не видит. found показывает наличие имени в перечне \
          метаданных. У подчинённых объектов вне перечня тоже бывают ссылки. Если \
          имя отсутствует и все секции пусты, см. did_you_mean. For BSL/1C repositories only."
         )
@@ -176,6 +184,9 @@ impl IndexTool for FindReferencesTool {
             // но в ответе показываем имя так, как оно записано в конфигурации:
             // модель копирует его в следующий вызов, и там регистр уже важен.
             let (object, found) = crate::tools::resolve_object(conn, &object);
+            // Члены ищутся только у объекта из перечня: иначе имя вида
+            // `Document` собрало бы ссылки на все документы.
+            let member_owner = found.then_some(object.as_str());
 
             // interrupt-таймаут против runaway COUNT/GROUP BY на больших
             // data_links / metadata_code_usages (центральные объекты — десятки
@@ -197,7 +208,14 @@ impl IndexTool for FindReferencesTool {
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize),
                 );
-                let page = query_section_page(conn, &object_key, section, offset, budget.applied);
+                let page = query_section_page(
+                    conn,
+                    &object_key,
+                    member_owner,
+                    section,
+                    offset,
+                    budget.applied,
+                );
                 timer.abort();
                 return match page {
                     Ok(Some(SectionPage { items, page, next })) => {
@@ -254,7 +272,7 @@ impl IndexTool for FindReferencesTool {
                 };
             }
 
-            let data_refs = match query_data_refs(conn, &object_key, limit) {
+            let data_refs = match query_data_refs(conn, &object_key, member_owner, limit) {
                 Ok(v) => v,
                 Err(e) => {
                     timer.abort();
@@ -323,6 +341,7 @@ const PAGE_ROWS: i64 = 2_000;
 fn query_section_page(
     conn: &rusqlite::Connection,
     object_key: &str,
+    object: Option<&str>,
     section: &str,
     offset: usize,
     budget: usize,
@@ -330,40 +349,43 @@ fn query_section_page(
     if section == "code_usages" {
         return query_code_usages_section(conn, object_key, offset, budget).map(Some);
     }
+    // У обеих секций один набор параметров: `?3` (имя объекта из перечня или
+    // NULL) нужен только условию `data_refs`, страница — `?4`/`?5`. Запрос берёт из набора
+    // столько, сколько в нём параметров.
     let (count_sql, rows_sql) = match section {
         "data_refs" => (
-            "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND to_object_key = ?2",
-            "SELECT from_object, from_path, link_kind FROM data_links \
-             WHERE repo = ?1 AND to_object_key = ?2 \
-             ORDER BY link_kind, from_object LIMIT ?3 OFFSET ?4",
+            format!("SELECT COUNT(*) FROM data_links WHERE {DATA_REFS_WHERE}"),
+            format!(
+                "SELECT from_object, from_path, link_kind, \
+                 CASE WHEN to_object_key <> ?2 THEN to_object END \
+                 FROM data_links WHERE {DATA_REFS_WHERE} \
+                 ORDER BY to_object_key <> ?2, link_kind, from_object LIMIT ?4 OFFSET ?5"
+            ),
         ),
         "role_rights" => (
-            "SELECT COUNT(*) FROM role_rights WHERE repo = ?1 AND object_name_key = ?2",
+            "SELECT COUNT(*) FROM role_rights WHERE repo = ?1 AND object_name_key = ?2".to_string(),
             "SELECT role_name, right_name FROM role_rights \
              WHERE repo = ?1 AND object_name_key = ?2 \
-             ORDER BY role_name, right_name LIMIT ?3 OFFSET ?4",
+             ORDER BY role_name, right_name LIMIT ?4 OFFSET ?5"
+                .to_string(),
         ),
         _ => return Ok(None),
     };
 
-    let total: i64 = conn.query_row(count_sql, params!["default", object_key], |r| r.get(0))?;
-    let mut stmt = conn.prepare(rows_sql)?;
-    let rows = stmt.query_map(
-        params!["default", object_key, PAGE_ROWS, offset as i64],
-        |r| {
-            Ok(match section {
-                "data_refs" => json!({
-                    "from_object": r.get::<_, String>(0)?,
-                    "from_path": r.get::<_, String>(1)?,
-                    "link_kind": r.get::<_, String>(2)?,
-                }),
-                _ => json!({
-                    "role_name": r.get::<_, String>(0)?,
-                    "right_name": r.get::<_, String>(1)?,
-                }),
-            })
-        },
-    )?;
+    let offset_param = offset as i64;
+    let args: [&dyn rusqlite::ToSql; 5] =
+        [&"default", &object_key, &object, &PAGE_ROWS, &offset_param];
+    let mut count_stmt = conn.prepare(&count_sql)?;
+    let count_args = &args[..count_stmt.parameter_count()];
+    let total: i64 = count_stmt.query_row(count_args, |r| r.get(0))?;
+    let mut stmt = conn.prepare(&rows_sql)?;
+    let rows = stmt.query_map(&args[..stmt.parameter_count()], |r| match section {
+        "data_refs" => data_ref_row(r),
+        _ => Ok(json!({
+            "role_name": r.get::<_, String>(0)?,
+            "right_name": r.get::<_, String>(1)?,
+        })),
+    })?;
     let mut items = Vec::new();
     for row in rows {
         items.push(row?);
@@ -456,13 +478,17 @@ fn query_code_usages_section(
 
 /// Есть ли на объект хоть одна ссылка любого вида — те же три набора, что
 /// считает общий режим. Поиск по индексированным ключам, до первой строки.
+/// Вызывается только для имени вне перечня, поэтому ссылки на члены не
+/// считаются: `?3` равен NULL, и условие — точный ключ.
 fn has_any_reference(conn: &rusqlite::Connection, object_key: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM data_links WHERE repo = ?1 AND to_object_key = ?2) \
-             OR EXISTS(SELECT 1 FROM metadata_code_usages \
-                       WHERE repo = ?1 AND object_ref_key = ?2) \
-             OR EXISTS(SELECT 1 FROM role_rights WHERE repo = ?1 AND object_name_key = ?2)",
-        params!["default", object_key],
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM data_links WHERE {DATA_REFS_WHERE}) \
+                 OR EXISTS(SELECT 1 FROM metadata_code_usages \
+                           WHERE repo = ?1 AND object_ref_key = ?2) \
+                 OR EXISTS(SELECT 1 FROM role_rights WHERE repo = ?1 AND object_name_key = ?2)"
+        ),
+        params!["default", object_key, Option::<&str>::None],
         |r| r.get(0),
     )
 }
@@ -475,10 +501,51 @@ struct SectionPage {
     next: Option<usize>,
 }
 
-/// Структурные ссылки на объект (реверс data_links по to_object).
+/// Рёбра `data_links`, которые ссылаются на объект: на сам объект или на его
+/// член — реквизит, табличную часть, реквизит табличной части, макет, команду,
+/// вложенную подсистему
+/// (`Document.D.Attribute.A`, `Document.D.TabularSection.T.Attribute.A`). Так в
+/// карту влияния попадают функциональные опции, в состав которых входит поле
+/// объекта, а не объект целиком.
+///
+/// Параметры: `?1` — repo, `?2` — ключ объекта (нижний регистр), `?3` — имя
+/// объекта из перечня метаданных или NULL, если его там нет: тогда остаются
+/// только ссылки на сам объект, и диапазон сужается до одного ключа
+/// (`[?2, ?2 || char(1))`) — иначе имя вида (`Document`) прошло бы по всем ключам
+/// документов. Ключи членов лежат в диапазоне `[?2, ?2 || '/')` индекса
+/// `idx_dl_to_key`: за ключом члена идёт `.`, а `/` — следующий за ним символ;
+/// соседние объекты (`Document.Заявки`, `Document.ЗаявкаНаОплату` для
+/// `Document.Заявка`) лежат за верхней границей.
+/// Проверка `substr` отсекает ключи, у которых после имени стоит символ меньше
+/// `.` (пробел, `-`, `,`): в именах 1С их нет, это страховка. Ссылки объекта на
+/// свои же члены (`metadata_property`: отчёт → свой макет) пропускаются — это
+/// не влияние извне; прямые ссылки объекта на себя остаются.
+const DATA_REFS_WHERE: &str = "repo = ?1 AND to_object_key >= ?2 \
+     AND to_object_key < ?2 || CASE WHEN ?3 IS NULL THEN char(1) ELSE '/' END \
+     AND (to_object_key = ?2 \
+          OR (substr(to_object_key, length(?2) + 1, 1) = '.' AND from_object <> ?3))";
+
+/// Строка `data_refs`: ссылка на член объекта несёт цель (`to_object`), ссылка
+/// на сам объект — нет (у неё цель и есть объект; запрос отдаёт NULL).
+fn data_ref_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut row = json!({
+        "from_object": r.get::<_, String>(0)?,
+        "from_path": r.get::<_, String>(1)?,
+        "link_kind": r.get::<_, String>(2)?,
+    });
+    if let Some(member) = r.get::<_, Option<String>>(3)? {
+        row["to_object"] = json!(member);
+    }
+    Ok(row)
+}
+
+/// Структурные ссылки на объект (data_links по to_object_key). В выборке
+/// `sample` сначала ссылки на сам объект, затем на члены: при лимите строки на
+/// члены занимают только оставшиеся места.
 fn query_data_refs(
     conn: &rusqlite::Connection,
     object_key: &str,
+    object: Option<&str>,
     limit: i64,
 ) -> rusqlite::Result<Value> {
     // Фильтр по to_object_key (= lower(to_object)): регистронезависимо по
@@ -486,11 +553,11 @@ fn query_data_refs(
     let mut by_kind = Map::new();
     let mut total: i64 = 0;
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT link_kind, COUNT(*) FROM data_links \
-             WHERE repo = ?1 AND to_object_key = ?2 GROUP BY link_kind ORDER BY link_kind",
-        )?;
-        let rows = stmt.query_map(params!["default", object_key], |r| {
+             WHERE {DATA_REFS_WHERE} GROUP BY link_kind ORDER BY link_kind"
+        ))?;
+        let rows = stmt.query_map(params!["default", object_key, object], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         for row in rows {
@@ -501,17 +568,13 @@ fn query_data_refs(
     }
     let mut sample = Vec::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT from_object, from_path, link_kind FROM data_links \
-             WHERE repo = ?1 AND to_object_key = ?2 ORDER BY link_kind, from_object LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params!["default", object_key, limit], |r| {
-            Ok(json!({
-                "from_object": r.get::<_, String>(0)?,
-                "from_path": r.get::<_, String>(1)?,
-                "link_kind": r.get::<_, String>(2)?,
-            }))
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT from_object, from_path, link_kind, \
+             CASE WHEN to_object_key <> ?2 THEN to_object END FROM data_links \
+             WHERE {DATA_REFS_WHERE} ORDER BY to_object_key <> ?2, link_kind, from_object \
+             LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map(params!["default", object_key, object, limit], data_ref_row)?;
         for row in rows {
             sample.push(row?);
         }
@@ -669,7 +732,13 @@ mod tests {
         .unwrap();
 
         // Вызов с lowercase-ключом (как делает execute: object.to_lowercase()).
-        let dr = query_data_refs(&conn, "document.заказклиента", 20).unwrap();
+        let dr = query_data_refs(
+            &conn,
+            "document.заказклиента",
+            Some("Document.ЗаказКлиента"),
+            20,
+        )
+        .unwrap();
         assert_eq!(
             dr["total"],
             json!(1),
@@ -683,7 +752,8 @@ mod tests {
         );
 
         // Несуществующий ключ — пусто (sanity).
-        let none = query_data_refs(&conn, "document.нетакого", 20).unwrap();
+        let none =
+            query_data_refs(&conn, "document.нетакого", Some("Document.НеТакого"), 20).unwrap();
         assert_eq!(none["total"], json!(0));
     }
 
@@ -701,9 +771,16 @@ mod tests {
         }
 
         // Первая страница ограничена бюджетом, но знает полный размер набора.
-        let page = query_section_page(&conn, "catalog.организации", "data_refs", 0, 4_000)
-            .unwrap()
-            .expect("секция известна");
+        let page = query_section_page(
+            &conn,
+            "catalog.организации",
+            Some("Catalog.Организации"),
+            "data_refs",
+            0,
+            4_000,
+        )
+        .unwrap()
+        .expect("секция известна");
         let shown = page.page.shown;
         assert!(shown > 0 && shown < 120, "страница по бюджету: {shown}");
         assert_eq!(page.page.total, 120);
@@ -717,9 +794,16 @@ mod tests {
         let mut guard = 0;
         while guard < 20 {
             guard += 1;
-            let p = query_section_page(&conn, "catalog.организации", "data_refs", offset, 4_000)
-                .unwrap()
-                .unwrap();
+            let p = query_section_page(
+                &conn,
+                "catalog.организации",
+                Some("Catalog.Организации"),
+                "data_refs",
+                offset,
+                4_000,
+            )
+            .unwrap()
+            .unwrap();
             offset += p.page.shown;
             if !p.page.has_more {
                 break;
@@ -728,10 +812,249 @@ mod tests {
         assert_eq!(offset, 120, "обход собрал весь набор");
 
         // Неизвестная секция — понятный отказ, а не паника.
-        assert!(
-            query_section_page(&conn, "catalog.организации", "нет", 0, 4_000)
+        assert!(query_section_page(
+            &conn,
+            "catalog.организации",
+            Some("Catalog.Организации"),
+            "нет",
+            0,
+            4_000
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    /// Страница `role_rights` с середины набора: порядок роль → право, поля на
+    /// своих местах. Страница `data_refs`: сначала строки на сам объект, внутри —
+    /// по виду ссылки, затем по источнику; выборка — в том же порядке.
+    #[test]
+    fn section_pages_keep_order_and_fields() {
+        let conn = mem();
+        for (role, right) in [
+            ("Б", "Read"),
+            ("А", "Update"),
+            ("В", "Edit"),
+            ("А", "Read"),
+            ("Б", "Delete"),
+        ] {
+            conn.execute(
+                "INSERT INTO role_rights \
+                 (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES ('default', ?1, 'Document.Заявка', ?2, 'document.заявка')",
+                params![role, right],
+            )
+            .unwrap();
+        }
+        let page = query_section_page(
+            &conn,
+            "document.заявка",
+            Some("Document.Заявка"),
+            "role_rights",
+            2,
+            64_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(page.page.total, 5);
+        assert_eq!(
+            page.items,
+            json!([
+                {"role_name": "Б", "right_name": "Delete"},
+                {"role_name": "Б", "right_name": "Read"},
+                {"role_name": "В", "right_name": "Edit"},
+            ])
+        );
+
+        // Порядок источников обратен порядку видов ссылки.
+        for (from, to, kind) in [
+            ("Subsystem.А", "Document.Заявка", "subsystem_content"),
+            ("Task.Я", "Document.Заявка", "attr"),
+            (
+                "Subsystem.Б",
+                "Document.Заявка.Attribute.Сумма",
+                "subsystem_content",
+            ),
+            ("Task.Ю", "Document.Заявка.Attribute.Сумма", "attr"),
+        ] {
+            conn.execute(
+                "INSERT INTO data_links \
+                 (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+                 VALUES ('default', ?1, '', ?2, ?3, ?4)",
+                params![from, to, kind, to.to_lowercase()],
+            )
+            .unwrap();
+        }
+        let expected = ["Task.Я", "Subsystem.А", "Task.Ю", "Subsystem.Б"];
+        let order = |rows: &Value| -> Vec<String> {
+            rows.as_array()
                 .unwrap()
-                .is_none()
+                .iter()
+                .map(|r| r["from_object"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let dr = query_data_refs(&conn, "document.заявка", Some("Document.Заявка"), 20).unwrap();
+        assert_eq!(order(&dr["sample"]), expected, "{dr}");
+        let page = query_section_page(
+            &conn,
+            "document.заявка",
+            Some("Document.Заявка"),
+            "data_refs",
+            0,
+            64_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(order(&page.items), expected);
+    }
+
+    /// Ссылка на реквизит или реквизит табличной части объекта — ссылка на
+    /// объект: функциональная опция, в состав которой входит только поле
+    /// документа, должна быть в его карте влияния.
+    #[test]
+    fn data_refs_include_links_to_object_members() {
+        let conn = mem();
+        for (from, path, to, kind) in [
+            (
+                "FunctionalOption.Целиком",
+                "",
+                "Document.Заявка",
+                "functional_option_content",
+            ),
+            (
+                "FunctionalOption.Лимиты",
+                "",
+                "Document.Заявка.Attribute.Сумма",
+                "functional_option_content",
+            ),
+            (
+                "FunctionalOption.Направления",
+                "",
+                "Document.Заявка.TabularSection.Расходы.Attribute.Направление",
+                "functional_option_content",
+            ),
+            // Прямая ссылка объекта на себя — в ответе.
+            ("Document.Заявка", "Основание", "Document.Заявка", "attr"),
+            // Ссылка объекта на свой член — не влияние извне.
+            (
+                "Document.Заявка",
+                "DefaultObjectForm",
+                "Document.Заявка.Form.ФормаДокумента",
+                "metadata_property",
+            ),
+            // Другие объекты с тем же началом имени — не члены: длиннее и той
+            // же длины (без верхней границы диапазона второй попал бы в ответ).
+            (
+                "FunctionalOption.Чужая",
+                "",
+                "Document.ЗаявкаНаОплату.Attribute.Сумма",
+                "functional_option_content",
+            ),
+            (
+                "FunctionalOption.Соседняя",
+                "",
+                "Document.Заявки.Attribute.Сумма",
+                "functional_option_content",
+            ),
+            // Сосед той же длины ниже по алфавиту: за нижней границей.
+            (
+                "FunctionalOption.Нижняя",
+                "",
+                "Document.Заявиа.Attribute.Сумма",
+                "functional_option_content",
+            ),
+            // После имени символ меньше '.': в диапазон попадает, отсекает substr.
+            (
+                "FunctionalOption.Дефис",
+                "",
+                "Document.Заявка-1",
+                "functional_option_content",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO data_links \
+                 (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+                 VALUES ('default', ?1, ?2, ?3, ?4, ?5)",
+                params![from, path, to, kind, to.to_lowercase()],
+            )
+            .unwrap();
+        }
+
+        let dr = query_data_refs(&conn, "document.заявка", Some("Document.Заявка"), 20).unwrap();
+        assert_eq!(dr["total"], json!(4), "{dr}");
+        assert_eq!(
+            dr["by_link_kind"],
+            json!({"attr": 1, "functional_option_content": 3}),
+            "{dr}"
+        );
+        let rows = dr["sample"].as_array().unwrap();
+        let target = |from: &str| {
+            rows.iter()
+                .find(|r| r["from_object"] == from)
+                .unwrap_or_else(|| panic!("{from} нет в ответе: {dr}"))
+                .get("to_object")
+                .cloned()
+        };
+        // Ссылка на сам объект цели не несёт.
+        assert_eq!(target("FunctionalOption.Целиком"), None);
+        assert_eq!(target("Document.Заявка"), None);
+        assert_eq!(
+            target("FunctionalOption.Лимиты"),
+            Some(json!("Document.Заявка.Attribute.Сумма"))
+        );
+        assert_eq!(
+            target("FunctionalOption.Направления"),
+            Some(json!(
+                "Document.Заявка.TabularSection.Расходы.Attribute.Направление"
+            ))
+        );
+
+        // Страница секции считает и отдаёт то же.
+        let page = query_section_page(
+            &conn,
+            "document.заявка",
+            Some("Document.Заявка"),
+            "data_refs",
+            0,
+            64_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(page.page.total, 4);
+        assert_eq!(page.items, dr["sample"]);
+
+        // Имя вне перечня: ссылка на его член не в счёт, ссылок нет.
+        assert!(!has_any_reference(&conn, "document.заявканаоплату").unwrap());
+        // Прямая ссылка в `data_links` — ссылка есть.
+        assert!(has_any_reference(&conn, "document.заявка").unwrap());
+
+        // Отбор идёт диапазоном индекса по ключу, без полного прохода.
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT from_object FROM data_links WHERE {DATA_REFS_WHERE}"
+            ))
+            .unwrap()
+            .query_map(
+                params!["default", "document.заявка", "Document.Заявка"],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("idx_dl_to_key")
+                && p.contains("to_object_key>? AND to_object_key<?")),
+            "{plan:?}"
+        );
+
+        // Объекта нет в перечне (`?3` — NULL): только точное совпадение ключа,
+        // члены не собираются. Так имя вида `Document` не берёт все документы.
+        let class = query_data_refs(&conn, "document", None, 20).unwrap();
+        assert_eq!(class["total"], json!(0), "{class}");
+        let exact = query_data_refs(&conn, "document.заявка", None, 20).unwrap();
+        assert_eq!(
+            exact["by_link_kind"],
+            json!({"attr": 1, "functional_option_content": 1}),
+            "{exact}"
         );
     }
 
@@ -843,5 +1166,160 @@ mod tests {
             3,
             "повторов нет: {seen:?}"
         );
+    }
+
+    /// Через инструмент целиком: отсев своих членов идёт по имени из перечня
+    /// (вход в другом регистре), в sample ссылки на сам объект стоят раньше
+    /// ссылок на члены, а имя вида без объекта членов не собирает.
+    #[tokio::test]
+    async fn tool_uses_catalog_name_and_keeps_object_rows_first() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        {
+            let conn = storage.conn();
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym) \
+                 VALUES ('default', 'Report.Продажи', 'Report', 'Продажи', 'Продажи')",
+                [],
+            )
+            .unwrap();
+            crate::schema::backfill_metadata_object_keys(conn).unwrap();
+            for (from, path, to, kind) in [
+                // Вид прямых ссылок по алфавиту позже вида ссылок на члены.
+                (
+                    "Subsystem.Продажи",
+                    "",
+                    "Report.Продажи",
+                    "subsystem_content",
+                ),
+                (
+                    "Subsystem.Отчеты",
+                    "",
+                    "Report.Продажи",
+                    "subsystem_content",
+                ),
+                (
+                    "FunctionalOption.Аналитика",
+                    "",
+                    "Report.Продажи.Command.Открыть",
+                    "functional_option_content",
+                ),
+                (
+                    "Report.Продажи",
+                    "MainDataCompositionSchema",
+                    "Report.Продажи.Template.Схема",
+                    "metadata_property",
+                ),
+                // Ссылка на член члена: для отчёта она в ответе, для команды на
+                // входе — нет.
+                (
+                    "FunctionalOption.Детали",
+                    "",
+                    "Report.Продажи.Command.Открыть.Параметр",
+                    "functional_option_content",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO data_links \
+                     (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+                     VALUES ('default', ?1, ?2, ?3, ?4, ?5)",
+                    params![from, path, to, kind, to.to_lowercase()],
+                )
+                .unwrap();
+            }
+        }
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        let call = |args: Value| {
+            let pool = pool.clone();
+            async move {
+                let ctx = ToolContext {
+                    repo: "default",
+                    root_path: None,
+                    language: Some("bsl"),
+                    storage: &pool,
+                };
+                FindReferencesTool.execute(args, ctx).await["result"].clone()
+            }
+        };
+
+        let res = call(json!({"repo": "default", "object": "report.продажи"})).await;
+        let refs = &res["data_refs"];
+        // Своя схема отчёта не в ответе: сравнение идёт с именем из перечня.
+        assert_eq!(refs["total"], json!(4), "{res}");
+        assert_eq!(
+            refs["by_link_kind"],
+            json!({"functional_option_content": 2, "subsystem_content": 2}),
+            "{res}"
+        );
+
+        // При лимите строки на сам объект не вытесняются строками на члены.
+        let res = call(json!({"repo": "default", "object": "Report.Продажи", "limit": 2})).await;
+        let sample = res["data_refs"]["sample"].as_array().unwrap();
+        assert_eq!(sample.len(), 2, "{res}");
+        assert!(sample.iter().all(|r| r.get("to_object").is_none()), "{res}");
+
+        // Секция через инструмент: те же четыре строки, цель есть у строк на члены.
+        let res =
+            call(json!({"repo": "default", "object": "Report.Продажи", "section": "data_refs"}))
+                .await;
+        assert_eq!(res["items_total"], json!(4), "{res}");
+        let items = res["items"].as_array().unwrap();
+        let members: Vec<_> = items.iter().filter_map(|r| r.get("to_object")).collect();
+        assert_eq!(
+            members,
+            [
+                &json!("Report.Продажи.Command.Открыть"),
+                &json!("Report.Продажи.Command.Открыть.Параметр")
+            ],
+            "{res}"
+        );
+
+        // Имя вида без объекта: объекта нет, ссылок нет, есть подсказка.
+        let res = call(json!({"repo": "default", "object": "Report"})).await;
+        assert_eq!(res["found"], json!(false), "{res}");
+        assert_eq!(res["data_refs"]["total"], json!(0), "{res}");
+        assert!(res["did_you_mean"].is_array(), "{res}");
+
+        // Член объекта на входе: только точное имя, поле `to_object` не нужно.
+        let res =
+            call(json!({"repo": "default", "object": "Report.Продажи.Command.Открыть"})).await;
+        assert_eq!(res["data_refs"]["total"], json!(1), "{res}");
+        assert!(
+            res["data_refs"]["sample"][0].get("to_object").is_none(),
+            "{res}"
+        );
+
+        // `get_data_links(direction=in)` ищет точное имя: ссылки на член в нём нет.
+        let ctx = ToolContext {
+            repo: "default",
+            root_path: None,
+            language: Some("bsl"),
+            storage: &pool,
+        };
+        let links = super::super::get_data_links::GetDataLinksTool
+            .execute(
+                json!({"repo": "default", "object": "Report.Продажи", "direction": "in"}),
+                ctx,
+            )
+            .await;
+        let text = links.to_string();
+        assert!(
+            text.contains("Subsystem.Продажи") && text.contains("Subsystem.Отчеты"),
+            "{links}"
+        );
+        assert!(!text.contains("Command.Открыть"), "{links}");
+
+        // Описание говорит то же, что проверено выше.
+        let text = FindReferencesTool.description();
+        for claim in [
+            "у таких строк цель в поле to_object",
+            "в sample сначала идут ссылки на сам объект",
+            "ищется только точное имя",
+            "data_refs шире get_data_links(direction=in, depth=1): тот ищет точное имя и ссылок на члены объекта не видит",
+        ] {
+            assert!(text.contains(claim), "{claim}: {text}");
+        }
     }
 }

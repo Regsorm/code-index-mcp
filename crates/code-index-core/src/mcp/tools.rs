@@ -1981,8 +1981,60 @@ pub async fn find_path(
     language: Option<String>,
 ) -> String {
     bail_if_not_ready!(entry);
+    find_path_ready(entry, from, to, max_depth, language).await
+}
+
+/// Тело [`find_path`] после проверки готовности репозитория.
+async fn find_path_ready(
+    entry: &RepoEntry,
+    from: String,
+    to: String,
+    max_depth: Option<i64>,
+    language: Option<String>,
+) -> String {
     let depth = max_depth.unwrap_or(5);
     let storage = acquire_storage!(entry);
+    // Концы пути до обхода: символ объявлен функцией либо есть в графе вызовов
+    // (внешнее имя без объявления). Неизвестный конец — опечатка, и совет
+    // увеличить max_depth здесь вреден: обход не запускаем.
+    let ends = storage
+        .symbol_known(&from, language.as_deref())
+        .and_then(|f| {
+            storage
+                .symbol_known(&to, language.as_deref())
+                .map(|t| (f, t))
+        });
+    let (from_found, to_found) = match ends {
+        Ok(v) => v,
+        Err(e) => return format!("{{\"error\": \"find_path: {}\"}}", e),
+    };
+    if !from_found || !to_found {
+        let unknown: Vec<String> = [(from_found, &from), (to_found, &to)]
+            .into_iter()
+            .filter(|(found, _)| !found)
+            .map(|(_, name)| format!("'{name}'"))
+            .collect();
+        let result = serde_json::json!({
+            "from": from,
+            "to": to,
+            "found": false,
+            "path": [],
+            "max_depth": depth.clamp(1, 10),
+            "from_found": from_found,
+            "to_found": to_found,
+        });
+        let hint = format!(
+            "{} нет ни среди объявленных функций, ни в графе вызовов{}: путь не найдётся \
+             ни при какой max_depth. Проверьте точное имя (find_symbol, search_function).",
+            unknown.join(" и "),
+            if language.is_some() {
+                " (с учётом language=)"
+            } else {
+                ""
+            }
+        );
+        return wrap_with_meta_hint(&storage, &result, Vec::new(), Some(&hint));
+    }
     // Для 1С вызов с приёмником (`ОбработкаОбъект.Метод`) разворачиваем тем, к
     // чему его привязал граф, — иначе BFS обрывается на точном сравнении имён.
     // Проверяем именно язык: процессор есть и у других языков.
@@ -2029,6 +2081,8 @@ pub async fn find_path(
                 "found": found,
                 "path": path,
                 "max_depth": depth.clamp(1, 10),
+                "from_found": true,
+                "to_found": true,
             });
             // Обход мог оборваться — тогда «не найден» означает лишь «не
             // досмотрели». Признаки ставим только на пустом результате: на
@@ -5688,6 +5742,77 @@ mod tests {
             language: Some("bsl".to_string()),
             processor: None,
             git_config: Default::default(),
+        }
+    }
+
+    /// #128: `find_path` отличает неизвестный конец (опечатку) от отсутствия
+    /// пути и от цели за пределами глубины — на Rust и на 1С одинаково.
+    #[tokio::test]
+    async fn find_path_reports_unknown_ends() {
+        for language in ["rust", "bsl"] {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES (1, 'm', '', '{language}');
+                     INSERT INTO functions (file_id, name) VALUES (1, 'a'), (1, 'b'), (1, 'leaf');
+                     INSERT INTO calls (file_id, caller, callee, line) VALUES
+                        (1, 'a', 'b', 1), (1, 'b', 'external_call', 2);"
+                ))
+                .unwrap();
+            let root = tempfile::TempDir::new().unwrap();
+            let entry = crate::mcp::RepoEntry {
+                root_path: Some(root.path().to_path_buf()),
+                storage: Some(StoragePool::single(storage)),
+                ip: "127.0.0.1".to_string(),
+                port: crate::federation::client::DEFAULT_REMOTE_PORT,
+                is_local: true,
+                language: Some(language.to_string()),
+                processor: None,
+                git_config: Default::default(),
+            };
+            let run = |from: &str, to: &str, depth: i64| {
+                let entry = &entry;
+                let (from, to) = (from.to_string(), to.to_string());
+                async move {
+                    let raw = find_path_ready(entry, from, to, Some(depth), None).await;
+                    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    // Подсказка лежит рядом с `result`, на верхнем уровне.
+                    let mut result = value["result"].clone();
+                    result["hint"] = value["hint"].clone();
+                    result
+                }
+            };
+            // Положительный контроль: путь до внешнего вызова без объявления.
+            let ok = run("a", "external_call", 3).await;
+            assert_eq!(ok["found"], true, "{language}: {ok}");
+            assert_eq!(ok["to_found"], true, "{language}: {ok}");
+            // Цель за пределами глубины: обе точки известны, совет про глубину.
+            let short = run("a", "external_call", 1).await;
+            assert_eq!(short["found"], false, "{language}: {short}");
+            assert_eq!(short["to_found"], true, "{language}: {short}");
+            assert_eq!(short["walk_depth_exhausted"], true, "{language}: {short}");
+            // Опечатка в цели: признак, без совета увеличить глубину.
+            let typo = run("a", "opechatka", 3).await;
+            assert_eq!(typo["found"], false, "{language}: {typo}");
+            assert_eq!(typo["from_found"], true, "{language}: {typo}");
+            assert_eq!(typo["to_found"], false, "{language}: {typo}");
+            assert!(
+                typo.get("walk_depth_exhausted").is_none(),
+                "{language}: {typo}"
+            );
+            assert!(
+                typo["hint"].as_str().unwrap().contains("ни при какой"),
+                "{language}: {typo}"
+            );
+            // Объявленная функция без исходящих вызовов — известна.
+            let leaf = run("leaf", "a", 3).await;
+            assert_eq!(leaf["found"], false, "{language}: {leaf}");
+            assert_eq!(leaf["from_found"], true, "{language}: {leaf}");
+            assert_eq!(leaf["to_found"], true, "{language}: {leaf}");
+            // Неизвестное начало.
+            let from = run("nope", "b", 3).await;
+            assert_eq!(from["from_found"], false, "{language}: {from}");
         }
     }
 

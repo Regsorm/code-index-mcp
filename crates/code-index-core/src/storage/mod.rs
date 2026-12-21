@@ -3007,7 +3007,7 @@ impl Storage {
     /// в графе вызовов. Второе нужно для внешних имён (библиотечная функция
     /// своего объявления в репозитории не имеет, но в `calls` присутствует).
     /// `language` фильтрует так же, как в `find_call_path` — по языку файла.
-    fn symbol_known(&self, name: &str, language: Option<&str>) -> Result<bool> {
+    pub(crate) fn symbol_known(&self, name: &str, language: Option<&str>) -> Result<bool> {
         let queries: [&str; 3] = if language.is_some() {
             [
                 "SELECT 1 FROM functions f JOIN files fi ON fi.id = f.file_id \

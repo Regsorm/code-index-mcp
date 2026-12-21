@@ -95,7 +95,10 @@ impl IndexTool for GetRoleRightsTool {
          десятков вызовов. Имена прав — как в конфигурации (Read, Insert, Update, \
          View, Edit и т.д.). Ответ показывает RLS, явные запреты и настройки прав по умолчанию. \
          Это сведения из определений ролей. Ответ несёт счётчики (roles_count/objects_count) \
-         и признак обрезки. For BSL/1C repositories only."
+         и признак обрезки. object_found/role_found=false — имени нет ни в перечне \
+         метаданных (подчинённое имя — среди членов владельца), ни в правах ролей \
+         (вероятна опечатка, см. did_you_mean); пустой список при found=true — явных \
+         прав нет. For BSL/1C repositories only."
     }
 
     fn input_schema(&self) -> Value {
@@ -213,6 +216,33 @@ impl IndexTool for GetRoleRightsTool {
                     }));
                 }
                 let truncated = rows.len() as i64 > CAP;
+                // Подчинённое имя (`Catalog.X.Attribute.Y`) проверяется по
+                // владельцу: строки перечня у реквизита нет, а явных прав может
+                // не быть вовсе.
+                let parts: Vec<&str> = obj.split('.').collect();
+                let owner = (parts.len() > 2).then(|| parts[..2].join("."));
+                let owner_resolved = owner
+                    .as_deref()
+                    .and_then(|o| crate::tools::resolve_object_name(conn, o));
+                let member_found = resolved.is_none()
+                    && owner_resolved
+                        .as_deref()
+                        .is_some_and(|o| owner_member_exists(conn, o, &parts[2..]));
+                // Имя известно, если оно есть в перечне, у владельца либо в
+                // правах ролей.
+                let object_found = resolved.is_some()
+                    || member_found
+                    || !rows.is_empty()
+                    || (detail_index
+                        && conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM role_rights_details \
+                                 WHERE repo = 'default' AND object_name_key = ?1)",
+                                [&object_key],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false));
+                payload.insert("object_found".into(), json!(object_found));
                 let grouped = group(rows, CAP as usize);
                 let roles =
                     build_rights_entries("role", grouped, detail_index, conn, &object_key, None);
@@ -220,8 +250,14 @@ impl IndexTool for GetRoleRightsTool {
                     Ok((rows, denied, defaults, details_truncated)) => {
                         if detail_index {
                             payload.insert("explicit_denials".into(), json!(denied));
-                            payload
-                                .insert("roles_with_new_object_defaults".into(), json!(defaults));
+                            // Настройки для новых объектов к неизвестному имени
+                            // не относятся: они выдали бы права выдуманному объекту.
+                            if object_found {
+                                payload.insert(
+                                    "roles_with_new_object_defaults".into(),
+                                    json!(defaults),
+                                );
+                            }
                             if details_truncated {
                                 payload.insert("rights_details_truncated".into(), json!(true));
                             }
@@ -237,7 +273,34 @@ impl IndexTool for GetRoleRightsTool {
                 if truncated {
                     payload.insert("roles_truncated".into(), json!(true));
                 }
-                if roles.is_empty() {
+                if !object_found {
+                    // Подчинённое имя: сообщаем, есть ли владелец, и похожие
+                    // имена подбираем по владельцу.
+                    let owner_found = owner.as_ref().map(|_| owner_resolved.is_some());
+                    if let Some(found) = owner_found {
+                        payload.insert("owner_found".into(), json!(found));
+                    }
+                    let lookup = match (&owner, owner_found) {
+                        (Some(o), Some(false)) => o.as_str(),
+                        (Some(_), _) => "",
+                        _ => obj.as_str(),
+                    };
+                    if !lookup.is_empty() {
+                        payload.insert(
+                            "did_you_mean".into(),
+                            json!(crate::tools::similar_object_names(conn, lookup)),
+                        );
+                    }
+                    payload.insert(
+                        "hint".into(),
+                        json!(format!(
+                            "Имени '{obj}' нет ни в перечне метаданных (у подчинённого \
+                             имени — среди членов владельца), ни в правах ролей: проверьте \
+                             тип и имя (похожие — в did_you_mean). Настройки прав по \
+                             умолчанию к неизвестному имени не применяются."
+                        )),
+                    );
+                } else if roles.is_empty() {
                     payload.insert(
                         "hint".into(),
                         json!(
@@ -268,6 +331,19 @@ impl IndexTool for GetRoleRightsTool {
                         Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
                     }
                 }
+                // Роль известна, если она есть в перечне либо в правах.
+                let role_found =
+                    crate::tools::resolve_object_name(conn, &format!("Role.{role_name}")).is_some()
+                        || conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM role_rights \
+                                 WHERE repo = 'default' AND role_name = ?1)",
+                                [&role_name],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                        || !summary.denied.is_empty();
+                payload.insert("role_found".into(), json!(role_found));
                 payload.insert("role".into(), json!(role_name));
                 payload.insert("objects_count".into(), json!(summary.objects.len()));
                 if summary.truncated {
@@ -280,7 +356,24 @@ impl IndexTool for GetRoleRightsTool {
                         payload.insert("objects_next_offset".into(), json!(next_offset));
                     }
                 }
-                if summary.objects.is_empty()
+                if !role_found {
+                    let similar: Vec<String> =
+                        crate::tools::similar_object_names(conn, &format!("Role.{role_name}"))
+                            .into_iter()
+                            .filter_map(|n| n.strip_prefix("Role.").map(str::to_string))
+                            .collect();
+                    payload.insert("role_did_you_mean".into(), json!(similar));
+                    let text = format!(
+                        "Роли '{role_name}' нет ни в перечне метаданных, ни в правах: \
+                         проверьте имя (похожие — в role_did_you_mean)."
+                    );
+                    // Подсказку по объекту из того же вызова не затираем.
+                    let hint = match payload.get("hint").and_then(Value::as_str) {
+                        Some(previous) => format!("{previous} {text}"),
+                        None => text,
+                    };
+                    payload.insert("hint".into(), json!(hint));
+                } else if summary.objects.is_empty()
                     && page.is_none_or(|page| page.offset == 0)
                     && !payload.contains_key("set_for_new_objects")
                 {
@@ -599,6 +692,57 @@ fn build_rights_entries(
         .map(|(name, rights)| json!({ (key): name, "rights": rights }))
         .collect();
     Ok((granted, denied, defaults, truncated))
+}
+
+/// Член `member` (`[Attribute, Y]`, `[TabularSection, T]`,
+/// `[TabularSection, T, Attribute, Y]`, а также `Dimension`, `Resource`,
+/// `Command`) есть у владельца `owner` по его `attributes_json`. Имена
+/// сравниваются без учёта регистра. Вид, которого в `attributes_json` нет
+/// (`StandardAttribute` и др.), и владелец без структуры дают `false`:
+/// такое имя известно, только если по нему есть права.
+fn owner_member_exists(conn: &Connection, owner: &str, member: &[&str]) -> bool {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT attributes_json FROM metadata_objects \
+             WHERE repo = 'default' AND full_name = ?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let Some(structure) = json.and_then(|j| serde_json::from_str::<Value>(&j).ok()) else {
+        return false;
+    };
+    let find = |node: &Value, kind: &str, name: &str| -> Option<Value> {
+        let section = match kind {
+            "Attribute" => "attributes",
+            "Dimension" => "dimensions",
+            "Resource" => "resources",
+            "TabularSection" => "tabular_sections",
+            "Command" => "commands",
+            _ => return None,
+        };
+        let key = crate::tools::name_key(name);
+        node.get(section)?
+            .as_array()?
+            .iter()
+            .find(|item| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| crate::tools::name_key(n) == key)
+            })
+            .cloned()
+    };
+    match member {
+        [kind, name] => find(&structure, kind, name).is_some(),
+        ["TabularSection", table, "Attribute", name] => {
+            let table = find(&structure, "TabularSection", table);
+            table.is_some_and(|t| find(&t, "Attribute", name).is_some())
+        }
+        _ => false,
+    }
 }
 
 /// Схлопнуть пары в «ключ → список прав», не больше `cap` строк на входе.

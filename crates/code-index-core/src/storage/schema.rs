@@ -353,7 +353,13 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// `value_type` (#122). Колонка добавляется миграцией при открытии индексатором;
 /// база версии 16 читается, поиск по переводам и новые сведения появятся после
 /// `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 17;
+/// 18 — схемы компоновки сохраняют вложенные схемы (`<nestedSchema>`, #126):
+/// наборы с принадлежностью схеме (`dcs_datasets.nested_schema`), их секции
+/// (`dcs_schemas.nested_schemas_json`) и рёбра `dcs_query`; поля псевдонима
+/// таблицы в тексте запроса СКД (`Документ.Дата` при `КАК Документ`) больше не
+/// дают рёбер `dcs_query` (#127). Колонки добавляет миграция; база версии 17
+/// читается, новые сведения появятся после `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 18;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";

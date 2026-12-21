@@ -2104,25 +2104,355 @@ pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeU
 ///   * `usage_kind = "query"`;
 ///   * третий сегмент пути, совпавший с виртуальной таблицей платформы
 ///     ([`QUERY_VIRTUAL_TABLES`]), не является членом объекта —
-///     `member_path = None`.
+///     `member_path = None`;
+///   * путь, первый сегмент которого объявлен псевдонимом таблицы
+///     (`… КАК Документ`), — поле этого псевдонима, а не объект, если он стоит
+///     вне позиции источника (см. [`query_code_paths`]). Псевдоним виден в
+///     своей области запроса (пакет до `;`, часть `ОБЪЕДИНИТЬ`, подзапрос в
+///     скобках) и во вложенных подзапросах, в том числе до места объявления.
+///
+/// Комментарии и строковые литералы внутри запроса разбираются как раньше —
+/// без учёта псевдонимов.
 pub fn extract_query_usages(text: &str) -> Vec<CodeUsage> {
+    let mut found: Vec<(usize, usize, String, String, Option<String>)> = Vec::new();
+    let (tokens, side) = query_tokens(text);
+    for (offset, line, g1, g2, g3) in query_code_paths(&tokens) {
+        found.push((offset, line, g1, g2, g3));
+    }
+    for (offset, line, piece) in side {
+        for (g1, g2, g3) in path_triples(&piece) {
+            found.push((offset, line, g1, g2, g3));
+        }
+    }
+    found.sort_by_key(|(offset, ..)| *offset);
     let mut out: Vec<CodeUsage> = Vec::new();
-    for (idx, raw) in text.split('\n').enumerate() {
-        let lineno = idx + 1;
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        if !raw.contains('.') {
+    for (_, line, g1, g2, g3) in found {
+        let Some(&canon) = query_map().get(&g1.to_lowercase()) else {
+            continue;
+        };
+        let member = match g3 {
+            Some(t) if is_virtual_table(&t) => None,
+            other => other,
+        };
+        out.push(make_usage(canon, &g2, member, "query", line));
+    }
+    out
+}
+
+/// Лексема текста запроса: слово или одиночный символ, с позицией в тексте
+/// (символы) и номером строки.
+struct QueryToken {
+    word: Option<String>,
+    sym: char,
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+impl QueryToken {
+    fn is_sym(&self, c: char) -> bool {
+        self.word.is_none() && self.sym == c
+    }
+
+    /// Слово в нижнем регистре (Unicode) либо пустая строка у символа.
+    fn lower(&self) -> String {
+        self.word
+            .as_deref()
+            .map(str::to_lowercase)
+            .unwrap_or_default()
+    }
+}
+
+/// Лексемы кода запроса и отдельно — куски комментариев и строковых
+/// литералов `(позиция, строка, текст)`, по одной строке текста на кусок.
+fn query_tokens(text: &str) -> (Vec<QueryToken>, Vec<(usize, usize, String)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut tokens = Vec::new();
+    let mut side = Vec::new();
+    let mut line = 1usize;
+    let mut i = 0usize;
+    // Кусок комментария или литерала одной строки текста.
+    let push_side =
+        |side: &mut Vec<(usize, usize, String)>, from: usize, to: usize, line: usize| {
+            if to > from {
+                side.push((from, line, chars[from..to].iter().collect::<String>()));
+            }
+        };
+    while i < n {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+        } else if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+            let st = i;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            push_side(&mut side, st, i, line);
+        } else if c == '"' {
+            // Литерал запроса: кавычка внутри удваивается.
+            i += 1;
+            let mut st = i;
+            loop {
+                if i >= n {
+                    push_side(&mut side, st, i, line);
+                    break;
+                }
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        i += 2;
+                        continue;
+                    }
+                    push_side(&mut side, st, i, line);
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    push_side(&mut side, st, i, line);
+                    line += 1;
+                    st = i + 1;
+                }
+                i += 1;
+            }
+        } else if is_word(c) {
+            let st = i;
+            while i < n && is_word(chars[i]) {
+                i += 1;
+            }
+            tokens.push(QueryToken {
+                word: Some(chars[st..i].iter().collect()),
+                sym: ' ',
+                start: st,
+                end: i,
+                line,
+            });
+        } else {
+            tokens.push(QueryToken {
+                word: None,
+                sym: c,
+                start: i,
+                end: i + 1,
+                line,
+            });
+            i += 1;
+        }
+    }
+    (tokens, side)
+}
+
+/// Область видимости псевдонимов: пакет до `;`, часть `ОБЪЕДИНИТЬ`,
+/// подзапрос в скобках.
+struct QueryScope {
+    parent: Option<usize>,
+    aliases: HashSet<String>,
+    /// Сейчас идёт перечень таблиц (`ИЗ`, `ДЛЯ ИЗМЕНЕНИЯ`): запятая на уровне
+    /// области открывает следующий источник.
+    table_list: bool,
+    /// Открытые внутри области скобки, не являющиеся подзапросом.
+    parens: usize,
+}
+
+/// Пути `ident.ident(.ident)?` кода запроса, кроме полей псевдонимов:
+/// `(позиция, строка, сегмент1, сегмент2, сегмент3)`.
+///
+/// Путь в позиции источника или типа — после `ИЗ`/`FROM`,
+/// `СОЕДИНЕНИЕ`/`JOIN`, `ССЫЛКА`/`REFS`, `КАК`/`AS` (приведение типа),
+/// `ДЛЯ ИЗМЕНЕНИЯ`, после запятой в перечне таблиц и внутри `ТИП(…)` /
+/// `ЗНАЧЕНИЕ(…)` — всегда объект, даже если такое же имя объявлено
+/// псевдонимом. Вне этих позиций путь, первый сегмент которого объявлен
+/// псевдонимом в своей или внешней области, отбрасывается. Слово после
+/// `КАК`/`AS` считается псевдонимом, только если за ним не идёт точка или
+/// скобка (`ВЫРАЗИТЬ(… КАК Документ.Заказ)`, `КАК СТРОКА(10)`). Сегмент сразу
+/// после точки (`Т.Поле.Документ.Дата`) началом пути не считается.
+fn query_code_paths(tokens: &[QueryToken]) -> Vec<(usize, usize, String, String, Option<String>)> {
+    const SOURCE_WORDS: &[&str] = &[
+        "из",
+        "from",
+        "соединение",
+        "join",
+        "ссылка",
+        "refs",
+        "как",
+        "as",
+        "изменения",
+        "update",
+    ];
+    const CLAUSE_END: &[&str] = &[
+        "выбрать",
+        "select",
+        "где",
+        "where",
+        "сгруппировать",
+        "group",
+        "имеющие",
+        "having",
+        "упорядочить",
+        "order",
+        "индексировать",
+        "index",
+        "итоги",
+        "totals",
+        "по",
+        "on",
+        "поместить",
+        "into",
+    ];
+    let mut scopes = vec![QueryScope {
+        parent: None,
+        aliases: HashSet::new(),
+        table_list: false,
+        parens: 0,
+    }];
+    let mut stack: Vec<usize> = vec![0];
+    // Для каждой скобки: открыла ли она подзапрос.
+    let mut paren_kinds: Vec<bool> = Vec::new();
+    let mut token_scope = vec![0usize; tokens.len()];
+    let mut source = vec![false; tokens.len()];
+    // Предыдущая значимая лексема (фигурные скобки СКД прозрачны).
+    let mut prev: Option<usize> = None;
+    for (i, tok) in tokens.iter().enumerate() {
+        let scope = *stack.last().unwrap_or(&0);
+        token_scope[i] = scope;
+        if tok.is_sym('{') || tok.is_sym('}') {
             continue;
         }
-        for (g1, g2, g3) in path_triples(raw) {
-            let Some(&canon) = query_map().get(&g1.to_lowercase()) else {
-                continue;
+        if tok.word.is_some() {
+            source[i] = match prev {
+                Some(p) if tokens[p].word.is_some() => {
+                    SOURCE_WORDS.contains(&tokens[p].lower().as_str())
+                }
+                Some(p) if tokens[p].is_sym(',') => {
+                    scopes[scope].table_list && scopes[scope].parens == 0
+                }
+                Some(p) if tokens[p].is_sym('(') => p
+                    .checked_sub(1)
+                    .map(|q| {
+                        matches!(
+                            tokens[q].lower().as_str(),
+                            "тип" | "type" | "значение" | "value"
+                        )
+                    })
+                    .unwrap_or(false),
+                _ => false,
             };
-            let member = match g3 {
-                Some(t) if is_virtual_table(&t) => None,
-                other => other,
-            };
-            out.push(make_usage(canon, &g2, member, "query", lineno));
+            let low = tok.lower();
+            let alias_keyword =
+                prev.is_some_and(|p| matches!(tokens[p].lower().as_str(), "как" | "as"));
+            let next_is = |c: char| tokens.get(i + 1).is_some_and(|t| t.is_sym(c));
+            if alias_keyword && !next_is('.') && !next_is('(') {
+                scopes[scope].aliases.insert(low.clone());
+            }
+            if scopes[scope].parens == 0 {
+                match low.as_str() {
+                    "из" | "from" | "изменения" | "update" => {
+                        scopes[scope].table_list = true
+                    }
+                    "объединить" | "union" => {
+                        // Следующая часть объединения — своя область.
+                        let parent = scopes[scope].parent;
+                        scopes.push(QueryScope {
+                            parent,
+                            aliases: HashSet::new(),
+                            table_list: false,
+                            parens: 0,
+                        });
+                        let last = stack.len() - 1;
+                        stack[last] = scopes.len() - 1;
+                    }
+                    w if CLAUSE_END.contains(&w) => scopes[scope].table_list = false,
+                    _ => {}
+                }
+            }
+        } else if tok.is_sym('(') {
+            let subquery = tokens
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.lower().as_str(), "выбрать" | "select"));
+            paren_kinds.push(subquery);
+            if subquery {
+                scopes.push(QueryScope {
+                    parent: Some(scope),
+                    aliases: HashSet::new(),
+                    table_list: false,
+                    parens: 0,
+                });
+                stack.push(scopes.len() - 1);
+            } else {
+                scopes[scope].parens += 1;
+            }
+        } else if tok.is_sym(')') {
+            match paren_kinds.pop() {
+                Some(true) if stack.len() > 1 => {
+                    stack.pop();
+                }
+                Some(false) => scopes[scope].parens = scopes[scope].parens.saturating_sub(1),
+                _ => {}
+            }
+        } else if tok.is_sym(';') {
+            // Новый запрос пакета — новая корневая область.
+            scopes.push(QueryScope {
+                parent: None,
+                aliases: HashSet::new(),
+                table_list: false,
+                parens: 0,
+            });
+            stack.clear();
+            stack.push(scopes.len() - 1);
+            paren_kinds.clear();
         }
+        prev = Some(i);
+    }
+
+    let is_alias = |scope: usize, name: &str| {
+        let mut cur = Some(scope);
+        while let Some(s) = cur {
+            if scopes[s].aliases.contains(name) {
+                return true;
+            }
+            cur = scopes[s].parent;
+        }
+        false
+    };
+    // Обе лексемы должны существовать: запрос может обрываться на точке
+    // (`ИЗ Справочник.`), и обращение за концом массива паниковало.
+    let adjacent = |a: usize, b: usize| match (tokens.get(a), tokens.get(b)) {
+        (Some(x), Some(y)) => x.end == y.start,
+        _ => false,
+    };
+    let word_at = |k: usize| tokens.get(k).and_then(|t| t.word.clone());
+    let dot_at = |k: usize| tokens.get(k).is_some_and(|t| t.is_sym('.'));
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let Some(g1) = word_at(i) else {
+            i += 1;
+            continue;
+        };
+        if !(dot_at(i + 1) && adjacent(i, i + 1) && adjacent(i + 1, i + 2)) {
+            i += 1;
+            continue;
+        }
+        let Some(g2) = word_at(i + 2) else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + 3;
+        let mut g3 = None;
+        if dot_at(end) && adjacent(end - 1, end) && adjacent(end, end + 1) {
+            if let Some(w) = word_at(end + 1) {
+                g3 = Some(w);
+                end += 2;
+            }
+        }
+        let after_dot = i > 0 && tokens[i - 1].is_sym('.') && adjacent(i - 1, i);
+        let after_param = i > 0 && tokens[i - 1].is_sym('&') && adjacent(i - 1, i);
+        let alias_field = !source[i] && is_alias(token_scope[i], &g1.to_lowercase());
+        if !after_dot && !after_param && !alias_field {
+            out.push((tokens[i].start, tokens[i].line, g1, g2, g3));
+        }
+        i = end;
     }
     out
 }
@@ -3688,6 +4018,174 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].line, 3);
         assert_eq!(r[0].usage_kind, "query");
+    }
+
+    /// #127: запрос, оборванный на точке после имени, не паникует (лексемы
+    /// за концом массива нет) и даёт то, что успело собраться до точки.
+    #[test]
+    fn query_paths_cut_at_trailing_dot_do_not_panic() {
+        // Двухсегментное имя без второго сегмента: пути нет.
+        assert!(qkinds("ВЫБРАТЬ * ИЗ Справочник.").is_empty());
+        // Двухсегментное имя с точкой в конце: полный путь из двух сегментов.
+        assert_eq!(
+            qkinds("ВЫБРАТЬ * ИЗ Справочник.Номенклатура."),
+            vec![("Catalog.Номенклатура".to_string(), None, "query")]
+        );
+        // Трёхсегментное и оборванное четвёртым сегментом.
+        let member = vec![(
+            "Document.Заказ".to_string(),
+            Some("Товары".to_string()),
+            "query",
+        )];
+        assert_eq!(qkinds("ВЫБРАТЬ * ИЗ Документ.Заказ.Товары."), member);
+        assert_eq!(
+            qkinds("ВЫБРАТЬ * ИЗ Документ.Заказ.Товары.Номенклатура."),
+            member
+        );
+        // Контроль: после обычной точки код продолжается — ссылки прежние.
+        assert_eq!(
+            qkinds("ВЫБРАТЬ * ИЗ Документ.Заказ.Товары КАК Т ГДЕ Т.Ссылка = &Ссылка"),
+            member
+        );
+        assert_eq!(
+            qkinds("ВЫБРАТЬ * ИЗ Справочник.Номенклатура. КАК Т"),
+            vec![("Catalog.Номенклатура".to_string(), None, "query")]
+        );
+        // Комментарий и литерал с оборванным именем — как прежде.
+        assert_eq!(
+            qkinds("ВЫБРАТЬ * ИЗ Справочник.Номенклатура // Документ.Заказ.\n"),
+            vec![
+                ("Catalog.Номенклатура".to_string(), None, "query"),
+                ("Document.Заказ".to_string(), None, "query"),
+            ]
+        );
+        assert_eq!(
+            qkinds("ВЫБРАТЬ \"Документ.\" ИЗ Справочник.Номенклатура"),
+            vec![("Catalog.Номенклатура".to_string(), None, "query")]
+        );
+    }
+
+    /// #127: поле псевдонима таблицы (`Документ.Дата` при `КАК Документ`) —
+    /// не объект `Document.Дата`; источник `Документ.Invoice` сохраняется,
+    /// в том числе когда псевдоним объявлен после использования.
+    #[test]
+    fn query_alias_fields_are_not_objects() {
+        let q = "ВЫБРАТЬ\n\tДокумент.Дата КАК Дата,\n\tДокумент.Ссылка.Номер\nИЗ\n\tДокумент.Invoice КАК Документ";
+        assert_eq!(
+            qkinds(q),
+            vec![("Document.Invoice".to_string(), None, "query")]
+        );
+        // Английское написание и Unicode-имя псевдонима в другом регистре.
+        let q = "SELECT Document.Date FROM Document.Invoice AS document";
+        assert_eq!(
+            qkinds(q),
+            vec![("Document.Invoice".to_string(), None, "query")]
+        );
+        let q = "ВЫБРАТЬ ДОКУМЕНТ.Дата ИЗ Документ.Счет КАК документ";
+        assert_eq!(
+            qkinds(q),
+            vec![("Document.Счет".to_string(), None, "query")]
+        );
+        // Тип после ССЫЛКА, в ВЫРАЗИТЬ и ЗНАЧЕНИЕ остаётся объектом.
+        let q = "ВЫБРАТЬ ВЫРАЗИТЬ(Документ.Основание КАК Документ.Заказ) КАК Основание \
+                 ИЗ Документ.Встреча.Участники КАК Документ \
+                 ГДЕ Документ.Контакт ССЫЛКА Справочник.Партнеры \
+                 И Документ.Вид = ЗНАЧЕНИЕ(Перечисление.Виды.Первый)";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Document.Заказ".to_string(), None, "query"),
+                (
+                    "Document.Встреча".to_string(),
+                    Some("Участники".to_string()),
+                    "query"
+                ),
+                ("Catalog.Партнеры".to_string(), None, "query"),
+                ("Enum.Виды".to_string(), Some("Первый".to_string()), "query"),
+            ]
+        );
+        // Запятая в перечне таблиц открывает источник.
+        let q = "ВЫБРАТЬ 1 ИЗ Справочник.А КАК Справочник, Справочник.Б КАК Б";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Catalog.А".to_string(), None, "query"),
+                ("Catalog.Б".to_string(), None, "query"),
+            ]
+        );
+    }
+
+    /// Области видимости: псевдоним подзапроса не виден снаружи, псевдоним
+    /// внешнего запроса виден в подзапросе; пакет и части объединения —
+    /// отдельные области.
+    #[test]
+    fn query_alias_scopes() {
+        // Внутри подзапроса `Документ` — псевдоним, снаружи `Вложенный`.
+        let q = "ВЫБРАТЬ Вложенный.Дата ИЗ (ВЫБРАТЬ Документ.Дата КАК Дата \
+                 ИЗ Документ.Invoice КАК Документ) КАК Вложенный";
+        assert_eq!(
+            qkinds(q),
+            vec![("Document.Invoice".to_string(), None, "query")]
+        );
+        // Псевдоним внешнего запроса виден в коррелированном подзапросе.
+        let q = "ВЫБРАТЬ 1 ИЗ Документ.Заказ КАК Документ ГДЕ Документ.Ссылка В \
+                 (ВЫБРАТЬ Т.Ссылка ИЗ Документ.Счет КАК Т ГДЕ Т.Основание = Документ.Ссылка)";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Document.Заказ".to_string(), None, "query"),
+                ("Document.Счет".to_string(), None, "query"),
+            ]
+        );
+        // Псевдоним первого запроса пакета во втором не действует.
+        let q = "ВЫБРАТЬ 1 ИЗ Документ.Заказ КАК Документ;\nВЫБРАТЬ Документ.Счет.Номер";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Document.Заказ".to_string(), None, "query"),
+                (
+                    "Document.Счет".to_string(),
+                    Some("Номер".to_string()),
+                    "query"
+                ),
+            ]
+        );
+        // Каждая часть объединения — своя область; источники обеих частей целы.
+        let q = "ВЫБРАТЬ Документ.Дата ИЗ Документ.Встреча КАК Документ \
+                 ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Документ.Дата ИЗ Документ.Звонок КАК Документ";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Document.Встреча".to_string(), None, "query"),
+                ("Document.Звонок".to_string(), None, "query"),
+            ]
+        );
+    }
+
+    /// Регистр и его виртуальная таблица с параметрами: источник цел, путь
+    /// внутри параметров виртуальной таблицы — поле псевдонима.
+    #[test]
+    fn query_alias_keeps_register_virtual_table() {
+        let q = "ВЫБРАТЬ РегистрСведений.Цена ИЗ \
+                 РегистрСведений.Цены.СрезПоследних(&Дата, Вид = &Вид) КАК РегистрСведений \
+                 ЛЕВОЕ СОЕДИНЕНИЕ РегистрНакопления.Остатки.Остатки(, Склад В (ВЫБРАТЬ 1)) КАК О \
+                 ПО О.Номенклатура = РегистрСведений.Номенклатура";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("InformationRegister.Цены".to_string(), None, "query"),
+                ("AccumulationRegister.Остатки".to_string(), None, "query"),
+            ]
+        );
+        // Комментарий и параметр разбираются как раньше.
+        let q = "ВЫБРАТЬ &Документ.Дата // ИЗ Справочник.Старый\nИЗ Справочник.Новый КАК Документ";
+        assert_eq!(
+            qkinds(q),
+            vec![
+                ("Catalog.Старый".to_string(), None, "query"),
+                ("Catalog.Новый".to_string(), None, "query"),
+            ]
+        );
     }
 
     // ── template_call / common_template_call (Требование 2 ТЗ, C2) ──────────

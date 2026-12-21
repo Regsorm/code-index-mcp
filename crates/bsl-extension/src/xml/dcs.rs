@@ -50,6 +50,23 @@ pub struct DcsSchema {
     /// Сколько макетов оформления объявлено в схеме (`<template>`): их
     /// содержимое (`.mxlx`) индексу не нужно, важен сам факт и число.
     pub templates_count: usize,
+    /// Вложенные схемы (`<nestedSchema>`): у каждой свои наборы, связи,
+    /// параметры и варианты, которые с секциями этой схемы не смешиваются.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nested_schemas: Vec<DcsNestedSchema>,
+}
+
+/// Вложенная схема компоновки (`<nestedSchema>`): имя, представление и сама
+/// схема из `<schema>`. Вложенная схема может содержать свои вложенные.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct DcsNestedSchema {
+    /// Имя вложенной схемы (`<name>`).
+    pub name: String,
+    /// Представление (`<title>`, ru-представление).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Содержимое `<schema>`.
+    pub schema: DcsSchema,
 }
 
 /// Один набор данных схемы.
@@ -523,32 +540,48 @@ pub fn parse_dcs(content: &str) -> Result<DcsSchema> {
     if root.name != "DataCompositionSchema" {
         return Ok(DcsSchema::default());
     }
+    Ok(parse_schema(&root))
+}
+
+/// Секции одной схемы: корня `<DataCompositionSchema>` либо `<schema>`
+/// вложенной схемы. Берутся только прямые дети узла, поэтому параметры,
+/// варианты и связи вложенной схемы в секции внешней не попадают.
+fn parse_schema(node: &Node) -> DcsSchema {
     let mut schema = DcsSchema {
-        title: child(&root, "title").and_then(presentation_of),
-        templates_count: collect_elems(&root, "template").len(),
+        title: child(node, "title").and_then(presentation_of),
+        templates_count: collect_elems(node, "template").len(),
         ..Default::default()
     };
     // Источники данных отдельной секцией не храним: наборы ссылаются на них
     // по имени, а само имя источника индексу не нужно.
-    for ds in collect_elems(&root, "dataset") {
+    for ds in collect_elems(node, "dataset") {
         schema.data_sets.push(parse_dataset(ds));
     }
-    for l in collect_elems(&root, "datasetlink") {
+    for l in collect_elems(node, "datasetlink") {
         schema.links.push(parse_link(l));
     }
-    for f in collect_elems(&root, "calculatedfield") {
+    for f in collect_elems(node, "calculatedfield") {
         schema.calculated_fields.push(parse_calculated_field(f));
     }
-    for t in collect_elems(&root, "totalfield") {
+    for t in collect_elems(node, "totalfield") {
         schema.totals.push(parse_total_field(t));
     }
-    for p in collect_elems(&root, "parameter") {
+    for p in collect_elems(node, "parameter") {
         schema.parameters.push(parse_parameter(p));
     }
-    for v in collect_elems(&root, "settingsvariant") {
+    for v in collect_elems(node, "settingsvariant") {
         schema.variants.push(parse_variant(v));
     }
-    Ok(schema)
+    // Вложенная схема: `<nestedSchema>` с `<name>`, `<title>` и `<schema>`,
+    // внутри которой наборы лежат непосредственно (`<dataSet>`).
+    for n in collect_elems(node, "nestedschema") {
+        schema.nested_schemas.push(DcsNestedSchema {
+            name: child_text(n, "name").unwrap_or_default(),
+            title: child(n, "title").and_then(presentation_of),
+            schema: child(n, "schema").map(parse_schema).unwrap_or_default(),
+        });
+    }
+    schema
 }
 
 /// Является ли содержимое схеме компоновки данных: первый `Event::Start`
@@ -769,6 +802,96 @@ mod tests {
             s.data_sets[0].items[1].query.as_deref(),
             Some("ВЫБРАТЬ * ИЗ Справочник.Контрагенты")
         );
+    }
+
+    /// Фактическая форма выгрузки: `<nestedSchema>` с `<name>` и `<schema>`,
+    /// внутри `<schema>` наборы идут непосредственно. Секции вложенной схемы
+    /// не смешиваются с секциями корня, вложение глубже одного уровня
+    /// сохраняется, одноимённые наборы разных вложений остаются раздельными.
+    #[test]
+    fn разбирает_вложенные_схемы() {
+        let xml = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"
+    xmlns:v8="http://v8.1c.ru/8.1/data/core"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataSet xsi:type="DataSetQuery">
+    <name>Корень</name>
+    <query>ВЫБРАТЬ 1 ИЗ Справочник.Организации</query>
+  </dataSet>
+  <parameter><name>ПараметрКорня</name></parameter>
+  <nestedSchema>
+    <name>Первая</name>
+    <title xsi:type="v8:LocalStringType"><v8:item><v8:lang>ru</v8:lang><v8:content>Первая схема</v8:content></v8:item></title>
+    <schema>
+      <dataSource><name>ИсточникДанных1</name><dataSourceType>Local</dataSourceType></dataSource>
+      <dataSet xsi:type="DataSetQuery">
+        <name>НаборДанных1</name>
+        <field xsi:type="DataSetFieldField"><dataPath>Поле1</dataPath><field>Поле1</field></field>
+        <dataSource>ИсточникДанных1</dataSource>
+        <query>ВЫБРАТЬ 1 ИЗ Справочник.Контрагенты</query>
+      </dataSet>
+      <dataSetLink><sourceDataSet>НаборДанных1</sourceDataSet><destinationDataSet>НаборДанных1</destinationDataSet></dataSetLink>
+      <parameter><name>ПараметрПервой</name></parameter>
+      <settingsVariant><name>ВариантПервой</name></settingsVariant>
+      <nestedSchema>
+        <name>Глубокая</name>
+        <schema>
+          <dataSet xsi:type="DataSetQuery">
+            <name>НаборДанных1</name>
+            <query>ВЫБРАТЬ 1 ИЗ Документ.Заказ</query>
+          </dataSet>
+        </schema>
+      </nestedSchema>
+    </schema>
+    <settings/>
+  </nestedSchema>
+  <nestedSchema>
+    <name>Вторая</name>
+    <schema>
+      <dataSet xsi:type="DataSetQuery">
+        <name>НаборДанных1</name>
+        <query>ВЫБРАТЬ 1 ИЗ Справочник.Номенклатура</query>
+      </dataSet>
+    </schema>
+  </nestedSchema>
+  <settingsVariant><name>ВариантКорня</name></settingsVariant>
+</DataCompositionSchema>"#;
+        let s = parse_dcs(xml).unwrap();
+        assert_eq!(s.data_sets.len(), 1);
+        assert_eq!(s.data_sets[0].name, "Корень");
+        assert_eq!(
+            s.parameters.len(),
+            1,
+            "параметры вложенной схемы не в корне"
+        );
+        assert_eq!(s.parameters[0].name, "ПараметрКорня");
+        assert_eq!(s.variants.len(), 1);
+        assert!(s.links.is_empty(), "связи вложенной схемы не в корне");
+        assert_eq!(s.nested_schemas.len(), 2);
+        let first = &s.nested_schemas[0];
+        assert_eq!(first.name, "Первая");
+        assert_eq!(first.title.as_deref(), Some("Первая схема"));
+        assert_eq!(first.schema.data_sets.len(), 1);
+        assert_eq!(first.schema.data_sets[0].name, "НаборДанных1");
+        assert_eq!(first.schema.data_sets[0].fields.len(), 1);
+        assert_eq!(
+            first.schema.data_sets[0].query.as_deref(),
+            Some("ВЫБРАТЬ 1 ИЗ Справочник.Контрагенты")
+        );
+        assert_eq!(first.schema.links.len(), 1);
+        assert_eq!(first.schema.parameters[0].name, "ПараметрПервой");
+        assert_eq!(first.schema.variants[0].name, "ВариантПервой");
+        assert_eq!(first.schema.nested_schemas.len(), 1);
+        assert_eq!(first.schema.nested_schemas[0].name, "Глубокая");
+        assert_eq!(
+            first.schema.nested_schemas[0].schema.data_sets[0]
+                .query
+                .as_deref(),
+            Some("ВЫБРАТЬ 1 ИЗ Документ.Заказ")
+        );
+        let second = &s.nested_schemas[1];
+        assert_eq!(second.name, "Вторая");
+        assert_eq!(second.schema.data_sets[0].name, "НаборДанных1");
+        assert!(second.schema.parameters.is_empty());
     }
 
     #[test]

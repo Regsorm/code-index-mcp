@@ -47,8 +47,13 @@ impl IndexTool for GetDcsSchemaTool {
          общего макета ('CommonTemplate.Схема') и получи разобранную схему: наборы \
          данных с полями (имя, представление, тип, роль, папка) и текстами запросов, \
          вложенные наборы объединения, связи наборов, вычисляемые поля, итоги, \
-         параметры, варианты настроек и счётчики. Секция 'reads' — объекты, которые \
-         схема читает в текстах запросов (рёбра link_kind='dcs_query'). Данные уже \
+         параметры, варианты настроек и счётчики. Вложенные схемы (nestedSchema) идут \
+         секцией 'nested_schemas' — у каждой имя, путь и свои наборы, связи, параметры \
+         и варианты; счётчики верхнего уровня считают только корневую схему. \
+         Секция 'reads' — объекты из перечня метаданных, которые \
+         схема читает в текстах запросов (рёбра link_kind='dcs_query'); цели вне \
+         перечня (внешний макет другой конфигурации, имя, похожее на поле) идут \
+         отдельно в 'reads_unconfirmed' со статусом. Данные уже \
          разобраны в индексе (таблицы dcs_schemas/dcs_datasets) — читать \
          Template.xml по кускам НЕ нужно, это тот же ответ ценой десятков вызовов. \
          РАЗМЕР ОТВЕТА: опознание (template_full_name/owner/content_file) и счётчики \
@@ -75,9 +80,9 @@ impl IndexTool for GetDcsSchemaTool {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["data_sets", "fields", "links", "calculated_fields", "totals", "parameters", "variants"]
+                        "enum": ["data_sets", "fields", "links", "calculated_fields", "totals", "parameters", "variants", "nested_schemas"]
                     },
-                    "description": "Узкая выборка секций (как sections у get_object_structure): вернуть ТОЛЬКО указанные ключи. Без параметра — все секции. 'fields' (поля лежат внутри наборов) трактуется как 'data_sets'. Рычаг экономии контекста: ['parameters'] — только параметры, ['links'] — только связи наборов."
+                    "description": "Узкая выборка секций (как sections у get_object_structure): вернуть ТОЛЬКО указанные ключи. Без параметра — все секции. 'fields' (поля лежат внутри наборов) трактуется как 'data_sets'. Рычаг экономии контекста: ['parameters'] — только параметры, ['links'] — только связи наборов. 'nested_schemas' — вложенные схемы; внутри них действует тот же отбор секций."
                 },
                 "include_query": {
                     "type": "boolean",
@@ -310,25 +315,47 @@ fn schema_payload(
     map.insert("parameters_count".into(), json!(parameters_count));
     map.insert("variants_count".into(), json!(variants_count));
 
+    // Вложенные схемы: у старого индекса колонки нет — их там и не было.
+    let nested_json: Option<String> = conn
+        .query_row(
+            "SELECT nested_schemas_json FROM dcs_schemas \
+             WHERE repo = ?1 AND template_full_name = ?2",
+            params![REPO, template_full_name],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let nested = json_from_column(nested_json.as_deref());
+    let nested_count = count_nested(&nested);
+    if nested_count > 0 {
+        map.insert("nested_schemas_count".into(), json!(nested_count));
+    }
+
     // Объекты, которые схема читает в текстах запросов (рёбра dcs_query).
     let (_, template_name) = crate::index_extras::split_template_full_name(template_full_name);
-    let read_objects = reads(conn, &owner, &template_name);
+    let (read_objects, unconfirmed) = split_reads(conn, reads(conn, &owner, &template_name));
     if !read_objects.is_empty() {
         map.insert("reads".into(), json!(read_objects));
     }
+    if !unconfirmed.is_empty() {
+        map.insert("reads_unconfirmed".into(), json!(unconfirmed));
+    }
 
-    if want_data_sets(sections) {
-        // `sections=['data_sets']` без 'fields' — наборы без полей (у каждого
-        // остаётся `fields_count`); без параметра `sections` поля всегда есть.
-        map.insert(
-            "data_sets".into(),
-            load_datasets(
-                conn,
-                template_full_name,
-                include_query,
-                want_key(sections, "fields"),
-            ),
-        );
+    let want_sets = want_data_sets(sections);
+    let want_nested = nested_count > 0 && want_key(sections, "nested_schemas");
+    let mut rows = if want_sets || want_nested {
+        load_dataset_rows(conn, template_full_name)
+    } else {
+        Vec::new()
+    };
+    // `sections=['data_sets']` без 'fields' — наборы без полей (у каждого
+    // остаётся `fields_count`); без параметра `sections` поля всегда есть.
+    let view = SetsView {
+        include_query,
+        with_fields: want_key(sections, "fields"),
+    };
+    if want_sets {
+        map.insert("data_sets".into(), json!(take_sets(&mut rows, "", view)));
     }
     if want_key(sections, "links") {
         map.insert("links".into(), json_from_column(links_json.as_deref()));
@@ -354,8 +381,87 @@ fn schema_payload(
             json_from_column(variants_json.as_deref()),
         );
     }
+    if want_nested {
+        map.insert(
+            "nested_schemas".into(),
+            json!(nested_payload(&nested, "", &mut rows, sections, view)),
+        );
+    }
 
     Value::Object(map)
+}
+
+/// Сколько вложенных схем на всех уровнях.
+fn count_nested(nested: &Value) -> usize {
+    nested.as_array().map_or(0, |items| {
+        items
+            .iter()
+            .map(|n| 1 + count_nested(&n["schema"]["nested_schemas"]))
+            .sum()
+    })
+}
+
+/// Вложенные схемы для ответа: секции — из JSON схемы, наборы с текстами
+/// запросов — из строк `dcs_datasets` с путём этой схемы. Отбор `sections`
+/// действует так же, как у корня.
+fn nested_payload(
+    nested: &Value,
+    parent_path: &str,
+    rows: &mut Vec<DsRow>,
+    sections: Option<&[String]>,
+    view: SetsView,
+) -> Vec<Value> {
+    let Some(items) = nested.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for n in items {
+        let name = n["name"].as_str().unwrap_or_default();
+        let path = if parent_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{parent_path}.{name}")
+        };
+        let schema = &n["schema"];
+        let mut m = serde_json::Map::new();
+        m.insert("name".into(), json!(name));
+        m.insert("path".into(), json!(path));
+        if let Some(title) = n["title"].as_str() {
+            m.insert("title".into(), json!(title));
+        }
+        let sets = take_sets(rows, &path, view);
+        m.insert("data_sets_count".into(), json!(count_sets(&sets)));
+        if want_data_sets(sections) {
+            m.insert("data_sets".into(), json!(sets));
+        }
+        for section in [
+            "links",
+            "calculated_fields",
+            "totals",
+            "parameters",
+            "variants",
+        ] {
+            if want_key(sections, section) {
+                m.insert(
+                    section.into(),
+                    schema.get(section).cloned().unwrap_or_else(|| json!([])),
+                );
+            }
+        }
+        let inner = nested_payload(&schema["nested_schemas"], &path, rows, sections, view);
+        if !inner.is_empty() {
+            m.insert("nested_schemas".into(), json!(inner));
+        }
+        out.push(Value::Object(m));
+    }
+    out
+}
+
+/// Число наборов в дереве вместе с частями объединений.
+fn count_sets(sets: &[Value]) -> usize {
+    sets.iter()
+        .map(|s| 1 + s["items"].as_array().map_or(0, |items| count_sets(items)))
+        .sum()
 }
 
 /// Нужна ли секция при заданном `sections` (без параметра — нужны все).
@@ -394,29 +500,47 @@ struct DsRow {
     fields: Value,
     parent: String,
     parent_id: Option<i64>,
+    /// Путь вложенной схемы (`''` — корневая).
+    nested_schema: String,
 }
 
-/// Собрать наборы схемы в дерево: верхний уровень (`parent_set = ''`) и
-/// вложенные наборы объединения под своим родителем. Порядок — по rowid, т.е.
-/// по порядку в файле.
-fn load_datasets(
-    conn: &rusqlite::Connection,
-    template_full_name: &str,
+/// Как отдавать наборы: с текстами запросов и с полями или без.
+#[derive(Clone, Copy)]
+struct SetsView {
     include_query: bool,
     with_fields: bool,
-) -> Value {
+}
+
+/// Забрать из строк наборы одной схемы (путь `nested_schema`) и собрать их в
+/// дерево: верхний уровень (`parent_set = ''`) и вложенные наборы объединения
+/// под своим родителем. Порядок — по rowid, т.е. по порядку в файле.
+fn take_sets(rows: &mut Vec<DsRow>, nested_schema: &str, view: SetsView) -> Vec<Value> {
+    let (own, rest): (Vec<DsRow>, Vec<DsRow>) = std::mem::take(rows)
+        .into_iter()
+        .partition(|r| r.nested_schema == nested_schema);
+    *rows = rest;
+    let mut used = vec![false; own.len()];
+    build_sets(&own, None, &mut used, view.include_query, view.with_fields)
+}
+
+/// Строки наборов макета по порядку файла.
+fn load_dataset_rows(conn: &rusqlite::Connection, template_full_name: &str) -> Vec<DsRow> {
     let mut stmt = match conn.prepare(
         "SELECT * FROM dcs_datasets WHERE repo = ?1 AND template_full_name = ?2 ORDER BY id",
     ) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("get_dcs_schema: {}", e);
-            return json!([]);
+            return Vec::new();
         }
     };
-    // У старой базы, открытой read-only до миграции, колонки parent_id нет.
+    // У старой базы, открытой read-only до миграции, колонок parent_id и
+    // nested_schema нет: все её наборы — корневые.
     let parent_id_column = stmt.column_index("parent_id").ok();
-    let rows: Vec<DsRow> = match stmt.query_map(params![REPO, template_full_name], |r| {
+    let nested_column = stmt.column_index("nested_schema").ok();
+    // Результат — в переменную: хвостовое выражение продлило бы жизнь
+    // `MappedRows` дольше `stmt`.
+    let rows = match stmt.query_map(params![REPO, template_full_name], |r| {
         Ok(DsRow {
             id: r.get("id")?,
             name: r.get("data_set_name")?,
@@ -430,22 +554,19 @@ fn load_datasets(
                 .map(|column| r.get::<_, Option<i64>>(column))
                 .transpose()?
                 .flatten(),
+            nested_schema: nested_column
+                .map(|column| r.get::<_, String>(column))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }) {
         Ok(rows) => rows.flatten().collect(),
         Err(e) => {
             tracing::warn!("get_dcs_schema: {}", e);
-            return json!([]);
+            Vec::new()
         }
     };
-    let mut used = vec![false; rows.len()];
-    json!(build_sets(
-        &rows,
-        None,
-        &mut used,
-        include_query,
-        with_fields
-    ))
+    rows
 }
 
 /// Рекурсивно собрать наборы под родителем `parent` (индекс строки; `None` —
@@ -540,6 +661,68 @@ fn reads(conn: &rusqlite::Connection, owner: &str, template_name: &str) -> Vec<S
         }
     }
     out.into_iter().collect()
+}
+
+/// Разделить прочитанные цели на объекты из перечня метаданных и остальные.
+/// Отсутствие в перечне не доказывает ошибку извлечения: внешний макет читает
+/// объекты другой конфигурации, поэтому такие цели не выбрасываются, а идут
+/// со статусом: `standard_attribute_name` — имя совпадает со стандартным
+/// реквизитом (`ChartOfAccounts.DeletionMark`: скорее поле, чем объект),
+/// `not_in_metadata` — прочие.
+fn split_reads(conn: &rusqlite::Connection, targets: Vec<String>) -> (Vec<String>, Vec<Value>) {
+    let mut confirmed = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for target in targets {
+        if crate::tools::resolve_object_name(conn, &target).is_some() {
+            confirmed.push(target);
+            continue;
+        }
+        let name = target.split_once('.').map_or("", |(_, name)| name);
+        let status = if is_standard_attribute(name) {
+            "standard_attribute_name"
+        } else {
+            "not_in_metadata"
+        };
+        unconfirmed.push(json!({ "object": target, "status": status }));
+    }
+    (confirmed, unconfirmed)
+}
+
+/// Имя стандартного реквизита объектов (рус./англ., без учёта регистра).
+fn is_standard_attribute(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "ссылка",
+        "ref",
+        "пометкаудаления",
+        "deletionmark",
+        "код",
+        "code",
+        "наименование",
+        "description",
+        "дата",
+        "date",
+        "номер",
+        "number",
+        "проведен",
+        "posted",
+        "владелец",
+        "owner",
+        "родитель",
+        "parent",
+        "предопределенный",
+        "predefined",
+        "этогруппа",
+        "isfolder",
+        "регистратор",
+        "recorder",
+        "период",
+        "period",
+        "номерстроки",
+        "linenumber",
+        "активность",
+        "active",
+    ];
+    NAMES.contains(&name.to_lowercase().as_str())
 }
 
 /// Подсказка к «не найдено». Три разных случая — три разных действия:
@@ -811,6 +994,7 @@ mod tests {
             fields: json!([]),
             parent: parent.into(),
             parent_id: None,
+            nested_schema: String::new(),
         }
     }
 
@@ -881,6 +1065,138 @@ mod tests {
         assert_eq!(v[0]["items"][0]["name"].as_str(), Some("Вн"));
         assert_eq!(v[0]["items"][0]["items"][0]["name"].as_str(), Some("А"));
         assert_eq!(v[0]["items"][1]["name"].as_str(), Some("Б"));
+    }
+
+    /// Наборы вложенных схем не попадают в корень, одноимённые наборы разных
+    /// вложений остаются раздельными, отбор секций действует и внутри.
+    #[test]
+    fn вложенные_схемы_собирают_свои_наборы() {
+        let nested = json!([
+            {
+                "name": "Первая",
+                "title": "Первая схема",
+                "schema": {
+                    "templates_count": 0,
+                    "parameters": [ { "name": "П1", "available_as_field": true } ],
+                    "nested_schemas": [
+                        { "name": "Глубокая", "schema": { "templates_count": 0 } }
+                    ]
+                }
+            },
+            { "name": "Вторая", "schema": { "templates_count": 0 } }
+        ]);
+        assert_eq!(count_nested(&nested), 3);
+        let row = |id: i64, name: &str, nested: &str| DsRow {
+            id,
+            nested_schema: nested.into(),
+            query: Some(format!("ВЫБРАТЬ {id}")),
+            ..ds(name, "query", "")
+        };
+        let mut rows = vec![
+            row(1, "Корень", ""),
+            row(2, "НаборДанных1", "Первая"),
+            row(3, "НаборДанных1", "Первая.Глубокая"),
+            row(4, "НаборДанных1", "Вторая"),
+        ];
+        let view = SetsView {
+            include_query: true,
+            with_fields: true,
+        };
+        let root = take_sets(&mut rows, "", view);
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0]["name"], "Корень");
+        let out = nested_payload(&nested, "", &mut rows, None, view);
+        assert!(rows.is_empty(), "каждая строка досталась своей схеме");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["path"], "Первая");
+        assert_eq!(out[0]["title"], "Первая схема");
+        assert_eq!(out[0]["data_sets"][0]["query"], "ВЫБРАТЬ 2");
+        assert_eq!(out[0]["parameters"][0]["name"], "П1");
+        assert_eq!(out[0]["links"], json!([]));
+        assert_eq!(out[0]["nested_schemas"][0]["path"], "Первая.Глубокая");
+        assert_eq!(
+            out[0]["nested_schemas"][0]["data_sets"][0]["query"],
+            "ВЫБРАТЬ 3"
+        );
+        assert_eq!(out[1]["data_sets"][0]["query"], "ВЫБРАТЬ 4");
+        assert_eq!(out[1]["data_sets_count"], 1);
+
+        // Отбор секций: без data_sets — только счётчик, без parameters — без них.
+        let mut rows = vec![row(2, "НаборДанных1", "Первая")];
+        let only = ["variants".to_string()];
+        let out = nested_payload(&nested, "", &mut rows, Some(&only), view);
+        assert!(out[0].get("data_sets").is_none());
+        assert!(out[0].get("parameters").is_none());
+        assert_eq!(out[0]["data_sets_count"], 1);
+        assert_eq!(out[0]["variants"], json!([]));
+    }
+
+    /// Старый индекс (без колонок parent_id и nested_schema): все наборы
+    /// читаются корневыми, запрос не падает.
+    #[test]
+    fn строки_старого_индекса_читаются_корневыми() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dcs_datasets (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL,
+               template_full_name TEXT NOT NULL, data_set_name TEXT NOT NULL,
+               kind TEXT NOT NULL DEFAULT 'query', data_source TEXT, object_name TEXT,
+               query_text TEXT, fields_json TEXT, parent_set TEXT NOT NULL DEFAULT '');
+             INSERT INTO dcs_datasets (repo, template_full_name, data_set_name, query_text)
+             VALUES ('default', 'Report.Т.Template.С', 'Набор', 'ВЫБРАТЬ 1');",
+        )
+        .unwrap();
+        let mut rows = load_dataset_rows(&conn, "Report.Т.Template.С");
+        assert_eq!(rows.len(), 1);
+        let view = SetsView {
+            include_query: true,
+            with_fields: true,
+        };
+        let sets = take_sets(&mut rows, "", view);
+        assert_eq!(sets[0]["name"], "Набор");
+        assert_eq!(sets[0]["query"], "ВЫБРАТЬ 1");
+    }
+
+    /// #127: цель вне перечня не теряется, а уходит в отдельный список со
+    /// статусом; объект перечня в другом регистре подтверждается.
+    #[test]
+    fn reads_делятся_на_подтверждённые_и_прочие() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for ddl in crate::schema::SCHEMA_EXTENSIONS {
+            conn.execute_batch(ddl).unwrap();
+        }
+        for (full, kind, name) in [
+            ("InformationRegister.Цены", "InformationRegister", "Цены"),
+            ("Catalog.Номенклатура", "Catalog", "Номенклатура"),
+        ] {
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+                 VALUES ('default', ?1, ?2, ?3)",
+                rusqlite::params![full, kind, name],
+            )
+            .unwrap();
+        }
+        crate::schema::backfill_metadata_object_keys(&conn).unwrap();
+        let (confirmed, unconfirmed) = split_reads(
+            &conn,
+            vec![
+                "Catalog.номенклатура".into(),
+                "ChartOfAccounts.DeletionMark".into(),
+                "Document.ВнешнийДокумент".into(),
+                "InformationRegister.Цены".into(),
+            ],
+        );
+        assert_eq!(
+            confirmed,
+            ["Catalog.номенклатура", "InformationRegister.Цены"]
+        );
+        assert_eq!(
+            unconfirmed,
+            [
+                json!({ "object": "ChartOfAccounts.DeletionMark", "status": "standard_attribute_name" }),
+                json!({ "object": "Document.ВнешнийДокумент", "status": "not_in_metadata" }),
+            ]
+        );
     }
 
     #[test]
