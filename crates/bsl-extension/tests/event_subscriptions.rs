@@ -248,6 +248,11 @@ async fn subscriptions_match_sets_nested_defined_types_managers_and_scoped_exten
             .unwrap()
             .starts_with("source_not_found:"));
     }
+    // Модуля `M` нет в перечне метаданных, но подписки на него есть.
+    let handler = query(&pool, json!({"repo":"default","handler_module":"M"})).await;
+    assert_eq!(handler["handler_module_found"], true, "{handler}");
+    assert!(handler["total"].as_u64().unwrap() > 0, "{handler}");
+
     let typo = query(&pool, json!({"repo":"default","source":"Documnet.Заказ"})).await;
     assert_eq!(typo["total"], 0);
     assert_eq!(typo["complete"], false);
@@ -677,6 +682,113 @@ async fn adopted_subscription_module_filter_after_substitution() {
     // Хвост имени без точки модулем не считается: `Модуль1` — не `ОбщийМодуль1`.
     let tail = query(&pool, json!({"repo":"default","handler_module":"Модуль1"})).await;
     assert_eq!(tail["total"], 0, "{tail}");
+}
+
+/// Фильтр `handler_module` с именем, которого нет, отличается от модуля без
+/// подписок; русский вид типа приводится к виду индекса.
+#[tokio::test]
+async fn missing_handler_module_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><CommonModule>Продажи</CommonModule>\
+         <CommonModule>Закупки</CommonModule><Document>Продажи</Document>\
+         </ChildObjects></Configuration></MetaDataObject>",
+    );
+    write(
+        &root.join("EventSubscriptions/ПриЗаписиПродажи.xml"),
+        r#"<MetaDataObject xmlns:v8="urn:v8"><EventSubscription><Properties>
+            <Name>ПриЗаписиПродажи</Name><Source><v8:Type>cfg:DocumentObject.Продажи</v8:Type></Source>
+            <Event>OnWrite</Event><Handler>CommonModule.Продажи.ПриЗаписи</Handler>
+            </Properties></EventSubscription></MetaDataObject>"#,
+    );
+    let pool = index_repo(&tmp, &root);
+    // На пустом индексе подсказка говорит о нём, а не об имени модуля.
+    let empty = query(&pool, json!({"repo":"default","handler_module":"Продаж"})).await;
+    assert!(
+        !empty["hint"].as_str().unwrap().contains("Продаж"),
+        "{empty}"
+    );
+    pool.get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO files (path, content_hash, language) VALUES ('Configuration.xml', '', 'xml')",
+            [],
+        )
+        .unwrap();
+    let by = |module: &'static str| {
+        let pool = &pool;
+        async move { query(pool, json!({"repo":"default","handler_module":module})).await }
+    };
+    for module in [
+        "продажи",
+        "CommonModule.Продажи",
+        "CommonModules.Продажи",
+        "ОбщийМодуль.Продажи",
+        "ОбщиеМодули.Продажи",
+    ] {
+        let res = by(module).await;
+        assert_eq!(res["total"], 1, "{module}: {res}");
+        assert_eq!(res["handler_module_found"], true, "{module}: {res}");
+    }
+    // Модуль есть, подписок у него нет.
+    for module in ["Закупки", "ОбщийМодуль.закупки"] {
+        let res = by(module).await;
+        assert_eq!(res["total"], 0, "{module}: {res}");
+        assert_eq!(res["handler_module_found"], true, "{module}: {res}");
+        assert!(res.get("hint").is_none(), "{module}: {res}");
+    }
+    // Модуля нет: признак и похожие модули, без одноимённого документа.
+    for module in ["Продаж", "CommonModule.Продаж"] {
+        let res = by(module).await;
+        assert_eq!(res["total"], 0, "{module}: {res}");
+        assert_eq!(res["handler_module_found"], false, "{module}: {res}");
+        assert_eq!(
+            res["did_you_mean"],
+            json!(["CommonModule.Продажи"]),
+            "{module}: {res}"
+        );
+        assert!(
+            res["hint"].as_str().unwrap().contains("did_you_mean"),
+            "{module}: {res}"
+        );
+    }
+    // Одноимённый документ — не общий модуль.
+    let document = by("Document.Продажи").await;
+    assert_eq!(document["handler_module_found"], false, "{document}");
+    // Похожих нет — подсказка на них не ссылается.
+    let unlike = by("Ъъъ").await;
+    assert_eq!(unlike["handler_module_found"], false, "{unlike}");
+    assert_eq!(unlike["did_you_mean"], json!([]), "{unlike}");
+    assert!(
+        !unlike["hint"].as_str().unwrap().contains("did_you_mean"),
+        "{unlike}"
+    );
+    // Модуль известен только по подписке, а её отсеял другой фильтр.
+    pool.get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc) \
+             VALUES ('default', 'Чужая', 'OnWrite', 'CommonModule.НетВДампе', 'П')",
+            [],
+        )
+        .unwrap();
+    for module in ["НетВДампе", "ОбщийМодуль.НетВДампе"] {
+        let res = query(
+            &pool,
+            json!({"repo":"default","handler_module":module,"event":"BeforeWrite"}),
+        )
+        .await;
+        assert_eq!(res["total"], 0, "{module}: {res}");
+        assert_eq!(res["handler_module_found"], true, "{module}: {res}");
+    }
+    let all = query(&pool, json!({"repo":"default"})).await;
+    assert!(all.get("handler_module_found").is_none(), "{all}");
 }
 
 /// Основная конфигурация в репозитории есть, но одноимённой подписки в ней

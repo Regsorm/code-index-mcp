@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Исправлено
+
+- Ответ на ошибку в адресе отличается от пустого результата: `get_line_context` возвращает `line_found` и `lines_total`, `get_callers` с `callee_path_glob` — `callee_path_found` и пути определений, `get_event_subscriptions` с `handler_module` — `handler_module_found` и похожие имена. Фильтр `handler_module` принимает `ОбщийМодуль.X` и `CommonModules.X`: на «Управлении нашей фирмой» `ОбщийМодуль.РаботаСФайлами` даёт 15 подписок вместо 0. Переиндексация не нужна.
+
 ## [1.22.0] - 2026-12-21
 
 ### Добавлено

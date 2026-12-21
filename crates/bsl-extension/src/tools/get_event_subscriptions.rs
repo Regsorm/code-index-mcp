@@ -60,6 +60,19 @@ fn source_matches(sources: &Value, filter: &str) -> bool {
     })
 }
 
+/// Имя модуля из фильтра в виде индекса: `ОбщийМодуль.X` и `CommonModules.X`
+/// → `CommonModule.X`, короткое имя не меняется.
+fn module_ref(name: &str) -> String {
+    match name.split_once('.') {
+        Some((kind, rest))
+            if ["общиймодуль", "общиемодули"].contains(&crate::tools::name_key(kind).as_str()) =>
+        {
+            format!("CommonModule.{rest}")
+        }
+        _ => crate::code_usages::normalize_object_ref(name).into_owned(),
+    }
+}
+
 pub struct GetEventSubscriptionsTool;
 
 impl IndexTool for GetEventSubscriptionsTool {
@@ -83,6 +96,8 @@ impl IndexTool for GetEventSubscriptionsTool {
          или их несколько и событие либо обработчик у них различаются. \
          complete=false и warnings показывают нераскрытые источники, старый индекс \
          и заимствованные подписки, которые фильтр event/handler_module не может проверить. \
+         handler_module_found=false — модуля из фильтра нет ни в перечне метаданных, ни в \
+         подписках (вероятна опечатка, см. did_you_mean). \
          Выдача ПОСТРАНИЧНАЯ: в ответе subscriptions_shown/_total/_offset/_has_more, \
          а в hint — готовый следующий вызов с offset. Размер страницы ограничен \
          бюджетом ответа ([mcp].max_response_bytes, либо параметр max_response_bytes \
@@ -102,7 +117,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                 },
                 "handler_module": {
                     "type": "string",
-                    "description": "Опционально: вернуть только подписки с заданным handler_module"
+                    "description": "Опционально: общий модуль обработчика — короткое имя, CommonModule.X или ОбщийМодуль.X"
                 },
                 "event": {
                     "type": "string",
@@ -174,7 +189,7 @@ impl IndexTool for GetEventSubscriptionsTool {
             let handler_module = args
                 .get("handler_module")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(module_ref);
             let module_key = handler_module.as_deref().map(crate::tools::name_key);
             // D1: фильтр матчит и полное имя (`CommonModule.X`), и короткое
             // (`X`) — через суффиксный LIKE `%.X`. Строка владеющая, для ToSql.
@@ -569,6 +584,49 @@ impl IndexTool for GetEventSubscriptionsTool {
                 "warnings_count": warnings.len(),
                 "warnings": warnings.into_iter().take(80).collect::<Vec<_>>(),
             });
+            // Пустой ответ на имя модуля, которого нет, иначе не отличить от
+            // модуля без подписок.
+            let missing_module = handler_module.as_deref().and_then(|module| {
+                let full = if module.contains('.') {
+                    module.to_string()
+                } else {
+                    format!("CommonModule.{module}")
+                };
+                // Подписка модуля могла не пройти остальные фильтры.
+                let subscribed = || {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM event_subscriptions \
+                         WHERE lower(unicode_nfc(handler_module)) = ?1 \
+                            OR lower(unicode_nfc(handler_module)) LIKE ?2)",
+                        rusqlite::params![&module_key, &like_module],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                };
+                let listed = || {
+                    crate::tools::name_key(&full).starts_with("commonmodule.")
+                        && crate::tools::resolve_object_name(conn, &full).is_some()
+                };
+                let found = page.total > 0 || listed() || subscribed();
+                result["handler_module_found"] = json!(found);
+                (!found).then(|| {
+                    let similar: Vec<String> = crate::tools::similar_object_names(conn, &full)
+                        .into_iter()
+                        .filter(|name| name.starts_with("CommonModule."))
+                        .collect();
+                    let see = if similar.is_empty() {
+                        ""
+                    } else {
+                        " (похожие — в did_you_mean)"
+                    };
+                    result["did_you_mean"] = json!(similar);
+                    format!(
+                        "Общего модуля '{module}' нет ни в перечне метаданных, ни в подписках, \
+                         поэтому пустой ответ не означает, что подписок у модуля нет: проверьте \
+                         имя{see}."
+                    )
+                })
+            });
             if let Some(obj) = result.as_object_mut() {
                 page.annotate(obj, "subscriptions");
                 if budget.requested.is_some() {
@@ -612,8 +670,11 @@ impl IndexTool for GetEventSubscriptionsTool {
                         )),
                     );
                 } else if page.total == 0 {
-                    if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
-                        obj.insert("hint".into(), json!(hint));
+                    if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage)
+                        .map(|hint| json!(hint))
+                        .or_else(|| missing_module.map(|hint| json!(hint)))
+                    {
+                        obj.insert("hint".into(), hint);
                     }
                 }
             }

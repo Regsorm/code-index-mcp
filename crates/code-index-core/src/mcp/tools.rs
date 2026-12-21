@@ -1633,8 +1633,71 @@ fn empty_call_graph_extra(
     extra
 }
 
+/// Пути определений BSL с этим именем — те же, по которым `callee_path_glob`
+/// отбирает вызовы.
+fn bsl_definition_paths(
+    storage: &crate::storage::Storage,
+    name: &str,
+) -> anyhow::Result<Vec<String>> {
+    let conn = storage.conn();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT f.path FROM functions p JOIN files f ON f.id = p.file_id \
+         WHERE p.name = ?1 AND f.language = 'bsl' ORDER BY f.path",
+    )?;
+    let mut paths = std::collections::BTreeSet::new();
+    for spelling in crate::storage::bsl_spellings(conn, "function", name)? {
+        for path in stmt.query_map([&spelling], |row| row.get::<_, String>(0))? {
+            paths.insert(path?);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Дополнение к ПУСТОМУ ответу `get_callers` с `callee_path_glob`: имя
+/// определено, но glob не отобрал ни одного определения. Без признака такой
+/// ответ не отличить от «у метода нет вызовов».
+fn mark_callee_path(
+    storage: &crate::storage::Storage,
+    name: &str,
+    target: &globset::GlobSet,
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Ok(paths) = bsl_definition_paths(storage, name) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let found = paths.iter().any(|path| matches_with(target, path));
+    extra.insert("callee_path_found".into(), found.into());
+    if found {
+        return;
+    }
+    extra.insert("definitions_total".into(), paths.len().into());
+    extra.insert(
+        "definitions".into(),
+        paths
+            .iter()
+            .take(AMBIGUOUS_DEFS_SHOWN)
+            .map(|path| serde_json::json!({ "path": path }))
+            .collect(),
+    );
+    extra.insert(
+        "hint".into(),
+        format!(
+            "callee_path_glob не отобрал ни одного определения '{name}', поэтому пустой ответ не \
+             означает, что вызовов нет. Пути определений — в definitions, они считаются от корня индекса."
+        )
+        .into(),
+    );
+}
+
 pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> String {
     bail_if_not_ready!(entry);
+    get_callers_ready(entry, params).await
+}
+
+async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> String {
     let storage = acquire_storage!(entry);
     let super::FunctionNameParams {
         function_name,
@@ -1773,6 +1836,9 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
                         HINT_CALL_GRAPH_EMPTY
                     },
                 ));
+                if let Some(target) = &target {
+                    mark_callee_path(&storage, &function_name, target, &mut extra);
+                }
             }
             if total > 0 && language.as_deref().is_none_or(|lang| lang == "bsl") {
                 if let Some(hint) = entry
@@ -5814,6 +5880,112 @@ mod tests {
             let from = run("nope", "b", 3).await;
             assert_eq!(from["from_found"], false, "{language}: {from}");
         }
+    }
+
+    /// Процессор без единого подтверждённого вызова: ответ с `callee_path_glob`
+    /// всегда пуст, и различать его причины остаётся по признакам.
+    struct NoCallers;
+
+    impl crate::extension::LanguageProcessor for NoCallers {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn resolved_callers(
+            &self,
+            _storage: &Storage,
+            _name: &str,
+            _accept_path: &dyn Fn(&str) -> bool,
+        ) -> anyhow::Result<Vec<crate::storage::models::CallRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Пустой ответ `get_callers` отличает glob, не отобравший ни одного
+    /// определения, от метода без вызовов.
+    #[tokio::test]
+    async fn get_callers_reports_unmatched_callee_path_glob() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                    (1, 'CommonModules/Б/Ext/Module.bsl', '', 'bsl'),
+                    (2, 'CommonModules/А/Ext/Module.bsl', '', 'bsl'),
+                    (3, 'tools/run.py', '', 'python');
+                 INSERT INTO functions (file_id, name) VALUES
+                    (1, 'Выполнить'), (2, 'ВЫПОЛНИТЬ'), (3, 'Выполнить');",
+            )
+            .unwrap();
+        for id in 10..22 {
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES
+                        ({id}, 'CommonModules/М{id}/Ext/Module.bsl', '', 'bsl');
+                     INSERT INTO functions (file_id, name) VALUES ({id}, 'Частая');"
+                ))
+                .unwrap();
+        }
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(NoCallers)),
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        let run = |name: &str, glob: Option<&str>| {
+            let params: crate::mcp::CallerParams = serde_json::from_value(serde_json::json!({
+                "repo": "default", "function_name": name, "callee_path_glob": glob,
+            }))
+            .unwrap();
+            let entry = &entry;
+            async move {
+                let raw = get_callers_ready(entry, params).await;
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+            }
+        };
+        // Опечатка в пути: признак и пути определений 1С в любом регистре имени.
+        let typo = run("выполнить", Some("CommonModules/В/**")).await;
+        assert_eq!(typo["found"], true, "{typo}");
+        assert_eq!(typo["callee_path_found"], false, "{typo}");
+        assert_eq!(typo["definitions_total"], 2, "{typo}");
+        assert_eq!(
+            typo["definitions"],
+            serde_json::json!([
+                {"path": "CommonModules/А/Ext/Module.bsl"},
+                {"path": "CommonModules/Б/Ext/Module.bsl"},
+            ]),
+            "{typo}"
+        );
+        assert!(
+            typo["hint"].as_str().unwrap().contains("definitions"),
+            "{typo}"
+        );
+        // Перечень ограничен, полное число — в definitions_total.
+        let many = run("Частая", Some("CommonModules/В/**")).await;
+        assert_eq!(many["definitions_total"], 12, "{many}");
+        assert_eq!(
+            many["definitions"].as_array().unwrap().len(),
+            AMBIGUOUS_DEFS_SHOWN,
+            "{many}"
+        );
+        // Определение отобрано, вызовов нет: прежняя подсказка, без перечня.
+        let unused = run("выполнить", Some("CommonModules/А/**")).await;
+        assert_eq!(unused["callee_path_found"], true, "{unused}");
+        assert!(unused.get("definitions").is_none(), "{unused}");
+        assert!(
+            unused["hint"]
+                .as_str()
+                .unwrap()
+                .contains("подтверждённым адресом"),
+            "{unused}"
+        );
+        // Неизвестное имя: про glob сказать нечего, ответ прежний.
+        let unknown = run("НетТакой", Some("CommonModules/А/**")).await;
+        assert_eq!(unknown["found"], false, "{unknown}");
+        assert!(unknown.get("callee_path_found").is_none(), "{unknown}");
+        // Без фильтра полей нет.
+        let plain = run("НетТакой", None).await;
+        assert!(plain.get("callee_path_found").is_none(), "{plain}");
     }
 
     #[tokio::test]
