@@ -658,13 +658,15 @@ pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str)
     // прежний подбор по `name LIKE` не давал ни одной подсказки — при том
     // что объект отличается одной буквой.
     let prefix: String = short.chars().take(6).collect::<String>().to_lowercase();
-    let like_prefix = format!("%.{}%", prefix);
+    // Имя сравнивается буквально: `_` в LIKE — «любой символ», и чужие имена
+    // занимали бы места среди восьми подсказок.
+    let like_prefix = format!("%.{}%", crate::index_extras::like_escape(&prefix));
     let mut suggestions: Vec<String> = Vec::new();
     // 1) тот же meta_type + префикс имени
     if let Some(ref t) = mtype {
         if let Ok(mut s) = conn.prepare(
             "SELECT full_name FROM metadata_objects \
-             WHERE repo = 'default' AND meta_type = ?1 AND full_name_key LIKE ?2 \
+             WHERE repo = 'default' AND meta_type = ?1 AND full_name_key LIKE ?2 ESCAPE '\\' \
              ORDER BY name LIMIT 8",
         ) {
             if let Ok(rows) =
@@ -677,10 +679,10 @@ pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str)
     // 2) добор по подстроке имени без учёта meta_type
     if suggestions.len() < 8 {
         let sub: String = short.chars().take(8).collect::<String>().to_lowercase();
-        let like_sub = format!("%{}%", sub);
+        let like_sub = format!("%{}%", crate::index_extras::like_escape(&sub));
         if let Ok(mut s) = conn.prepare(
             "SELECT full_name FROM metadata_objects \
-             WHERE repo = 'default' AND full_name_key LIKE ?1 \
+             WHERE repo = 'default' AND full_name_key LIKE ?1 ESCAPE '\\' \
              ORDER BY name LIMIT 8",
         ) {
             if let Ok(rows) = s.query_map(rusqlite::params![like_sub], |r| r.get::<_, String>(0)) {
@@ -761,6 +763,31 @@ mod tests {
         // Как при индексации: ключи имён догоняются после вставок.
         crate::schema::backfill_metadata_object_keys(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn similar_names_treat_underscore_literally() {
+        // `_` в LIKE совпадает с любым символом: восемь чужих имён, стоящих раньше
+        // по алфавиту, занимали все места, и нужного имени в подсказке не было.
+        let conn = mem_db();
+        let foreign = (0..8).map(|n| format!("АБ{n}Заказ"));
+        for name in foreign.chain(["АБ_Заказы".to_string()]) {
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+                 VALUES ('default', 'Document.' || ?1, 'Document', ?1)",
+                [name],
+            )
+            .unwrap();
+        }
+        crate::schema::backfill_metadata_object_keys(&conn).unwrap();
+        // Тот же тип: начало имени. Другой тип: подстрока имени.
+        for typo in ["Document.АБ_Заказ", "Catalog.АБ_Заказ"] {
+            assert_eq!(
+                similar_object_names(&conn, typo),
+                vec!["Document.АБ_Заказы".to_string()],
+                "{typo}"
+            );
+        }
     }
 
     #[test]

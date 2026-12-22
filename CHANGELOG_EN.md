@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Similar name suggestions (`did_you_mean`) match `_` literally. Previously `_` in a name matched any character, so unrelated names could take all eight places and push out the wanted one.
+
 ## [1.23.0] - 2026-12-22
 
 ### Fixed
