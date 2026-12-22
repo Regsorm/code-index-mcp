@@ -4,9 +4,11 @@
     Установка code-index / bsl-indexer на Windows одной командой.
 
 .DESCRIPTION
-    Скачивает готовый архив нужного выпуска, распаковывает его в папку установки,
-    запоминает эту папку в переменной окружения CODE_INDEX_HOME, создаёт заготовку
-    файла настроек и печатает готовый блок для .mcp.json.
+    Скачивает готовый архив нужного выпуска, сверяет его сумму SHA-256 с той, что
+    GitHub публикует в сведениях выпуска (поле digest), и только после совпадения
+    распаковывает в папку установки. Суммы нет или она не совпала — установка
+    прерывается. Затем запоминает папку в переменной окружения CODE_INDEX_HOME,
+    создаёт заготовку файла настроек и печатает готовый блок для .mcp.json.
 
     По желанию регистрирует автозапуск: задачу для фонового индексатора и задачу
     для MCP-сервера, обе стартуют при входе в систему.
@@ -84,6 +86,31 @@ $serverPort = $Port
 function Write-Step([string] $Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 function Write-Note([string] $Text) { Write-Host "    $Text" -ForegroundColor DarkGray }
 
+# Ожидаемая сумма SHA-256 архива из сведений выпуска GitHub: поле digest вида
+# sha256:<64 шестнадцатеричных знака>. Без неё проверить скачанное нечем, и
+# установка прерывается.
+function Get-ReleaseAssetSha256($AssetInfo) {
+    $digest = [string] $AssetInfo.digest
+    if (-not ($digest -match '^sha256:(?<hex>[0-9a-fA-F]{64})$')) {
+        throw "У файла $($AssetInfo.name) в сведениях выпуска нет суммы SHA-256 (поле digest). Установка прервана: без суммы нельзя убедиться, что скачан именно опубликованный архив."
+    }
+    $Matches.hex.ToLowerInvariant()
+}
+
+# Распаковка только после сверки суммы: при отказе папка установки не создаётся
+# и не меняется.
+function Expand-VerifiedArchive([string] $Archive, [string] $ExpectedSha256, [string] $Destination) {
+    if ($ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw 'Не задана ожидаемая сумма SHA-256 архива. Установка прервана.'
+    }
+    $actual = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash
+    if ($actual -ne $ExpectedSha256) {
+        throw "Сумма SHA-256 скачанного архива не совпала с опубликованной: ожидалась $($ExpectedSha256.ToLowerInvariant()), получена $($actual.ToLowerInvariant()). Установка прервана, папка $Destination не изменена."
+    }
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Expand-Archive -LiteralPath $Archive -DestinationPath $Destination -Force
+}
+
 # --- 1. Найти архив нужного выпуска -----------------------------------------
 
 Write-Step "Ищу выпуск ($Version, сборка $Flavor)"
@@ -100,25 +127,27 @@ try {
     throw "Не удалось получить сведения о выпуске по адресу $apiUrl. Проверьте доступ в сеть. Исходная ошибка: $($_.Exception.Message)"
 }
 
-$downloadUrl = $release.assets |
+$assetInfo = $release.assets |
     Where-Object { $_.name -eq $asset } |
-    Select-Object -First 1 -ExpandProperty browser_download_url
+    Select-Object -First 1
 
-if (-not $downloadUrl) {
+if (-not $assetInfo -or -not $assetInfo.browser_download_url) {
     throw "В выпуске $($release.tag_name) нет файла $asset. Доступны: $(($release.assets.name) -join ', ')"
 }
 
+$downloadUrl = $assetInfo.browser_download_url
+$expectedSha256 = Get-ReleaseAssetSha256 $assetInfo
+
 Write-Note "выпуск $($release.tag_name), файл $asset"
 
-# --- 2. Скачать и распаковать ------------------------------------------------
+# --- 2. Скачать, сверить сумму и распаковать --------------------------------
 
-Write-Step "Скачиваю и распаковываю в $InstallDir"
+Write-Step "Скачиваю, сверяю SHA-256 и распаковываю в $InstallDir"
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "code-index-$([guid]::NewGuid().ToString('N')).zip"
 try {
     Invoke-WebRequest -Uri $downloadUrl -OutFile $tmp -UseBasicParsing
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Expand-Archive -Path $tmp -DestinationPath $InstallDir -Force
+    Expand-VerifiedArchive -Archive $tmp -ExpectedSha256 $expectedSha256 -Destination $InstallDir
 } finally {
     if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 }
