@@ -49,7 +49,8 @@
 //   * `style_item` — обращение к элементу стиля в коде (`ЦветаСтиля.X`,
 //     `ШрифтыСтиля.X`) и ссылка `style:X` в XML: `object_ref = "StyleItem.X"`.
 //   * `common_module_via_literal` — строковый доступ к общему модулю
-//     `ОбщийМодуль("Имя")` (EN: `CommonModule("Имя")`): `object_ref =
+//     `ОбщийМодуль("Имя")` (EN: `CommonModule("Имя")`), в том числе через
+//     модуль — `ОбщегоНазначения.ОбщийМодуль("Имя")` (#149): `object_ref =
 //     "CommonModule.<Имя>"`. Это обращение к САМОМУ объекту `CommonModule`;
 //     вызов его метода через переменную (`М = ОбщийМодуль("Имя"); М.Метод()`)
 //     адресует граф вызовов (`index_extras/module_variables.rs`).
@@ -59,7 +60,7 @@
 // Также не индексируются формы, перечисленные непокрытыми в описании `bsl_sql`:
 // нелитеральный аргумент (переменная/склейка/второй аргумент), `template_call_multiline` (вызов с
 // переносом строки до литерала), `common_module_via_qualified_or_expression`
-// (`ОбщийМодуль(Выражение)` и метод-форма `ОбщегоНазначения.ОбщийМодуль("X")`),
+// (`ОбщийМодуль(Выражение)`),
 // `common_module_calls_via_*` (вызов метода через переменную адресует граф
 // вызовов, см. `common_module_via_literal`).
 //
@@ -1499,12 +1500,13 @@ fn push_non_literal_marker(
 ///     `ОбщийМодуль("X" + Суффикс)`, `ОбщийМодуль("X", Второй)` цели не дают
 ///     (форма названа в `channels_not_applied` как
 ///     `common_module_via_qualified_or_expression`);
-///   * ГОЛАЯ форма — `ОбщийМодуль("Имя")`/`CommonModule("Имя")`; метод-форма
-///     (`Переменная.ОбщийМодуль("X")`) не извлекается: у произвольного объекта
-///     может быть СВОЙ метод с таким именем, платформенная функция тут ни при
-///     чём (та же строка `channels_not_applied`
-///     `common_module_via_qualified_or_expression`);
-///   * имя обязано быть похожим на идентификатор 1С (буквы/цифры/`_`).
+///   * слева может стоять модуль — `ОбщегоНазначения.ОбщийМодуль("Имя")`: так
+///     функцию БСП вызывают почти всегда (#149). Приёмник не проверяется: в УТ
+///     все 8291 вызов с точкой берёт модуль или менеджер, в том числе через
+///     переменную, где лежит `ОбщегоНазначения`;
+///   * имя обязано быть похожим на идентификатор 1С (буквы/цифры/`_`);
+///   * `"РегистрыСведений.Цены"` — менеджер объекта: `full_name_via_literal`, как
+///     у имени в единственном числе (его находит [`standalone_full_name_usage`]).
 ///
 /// EN-форма (`CommonModule("Имя")`) принята симметрично остальным формам этого
 /// модуля; в проверенных выгрузках (prod3, ЗУП) она не встречалась — там только
@@ -1527,11 +1529,6 @@ fn common_module_literals(code: &str, strings: &[String], line: usize) -> Vec<Co
         match ident.to_lowercase().as_str() {
             "общиймодуль" | "commonmodule" => {}
             _ => continue,
-        }
-        // Метод-форма: слева точка — это метод чужого объекта, не функция
-        // платформы.
-        if start > 0 && chars[start - 1] == '.' {
-            continue;
         }
         let mut j = i;
         while j < n && is_space(chars[j]) {
@@ -1558,17 +1555,24 @@ fn common_module_literals(code: &str, strings: &[String], line: usize) -> Vec<Co
             continue;
         }
         i = j + 1;
-        let name = match strings.get(ordinal) {
-            Some(name) if !name.is_empty() && name.chars().all(is_word) => name.clone(),
-            _ => continue,
+        let is_name = |name: &str| !name.is_empty() && name.chars().all(is_word);
+        let Some(literal) = strings.get(ordinal) else {
+            continue;
         };
-        out.push(make_usage(
-            "CommonModule",
-            &name,
-            None,
-            "common_module_via_literal",
-            line,
-        ));
+        let (kind, name, usage_kind) = match literal.split_once('.') {
+            None => (
+                "CommonModule",
+                literal.as_str(),
+                "common_module_via_literal",
+            ),
+            Some((manager, name)) => match manager_map().get(&manager.to_lowercase()) {
+                Some(&kind) => (kind, name, "full_name_via_literal"),
+                None => continue,
+            },
+        };
+        if is_name(name) {
+            out.push(make_usage(kind, name, None, usage_kind, line));
+        }
     }
     out
 }
@@ -4931,7 +4935,7 @@ mod tests {
     }
 
     /// Непокрытые формы не извлекаются вовсе: имя не литерал, склейка, второй
-    /// аргумент, метод чужого объекта, имя с пробелом, часть длинного
+    /// аргумент, имя с пробелом, часть длинного
     /// идентификатора (`ОбщегоНазначенияОбщийМодуль(…)` — обёртка БСП).
     #[test]
     fn common_module_literal_ignored_outside_real_code_or_without_single_literal() {
@@ -4940,10 +4944,53 @@ mod tests {
         assert!(extra_kinds("Модуль = ОбщийМодуль(\"Обмен\", Параметр);").is_empty());
         assert!(extra_kinds("Модуль = ОбщийМодуль(\"Обмен Данными\");").is_empty());
         assert!(extra_kinds("Модуль = ОбщийМодуль(\"\");").is_empty());
-        assert!(extra_kinds("Модуль = Переменная.ОбщийМодуль(\"Обмен\");").is_empty());
         assert!(extra_kinds("Модуль = ОбщегоНазначенияОбщийМодуль(\"Обмен\");").is_empty());
         assert!(extra_kinds("// ОбщийМодуль(\"Обмен\")").is_empty());
         assert!(extra_kinds("С = \"ОбщийМодуль(\"\"Обмен\"\")\";").is_empty());
+    }
+
+    /// #149: запись БСП с модулем слева и менеджер объекта во множественном числе.
+    /// Единственное число находит базовый разбор — вторая строка не появляется.
+    #[test]
+    fn common_module_literal_through_module_and_manager() {
+        for (code, expected) in [
+            (
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Цель\");",
+                ("CommonModule.Цель", "common_module_via_literal"),
+            ),
+            (
+                "M = Common.CommonModule(\"Target\");",
+                ("CommonModule.Target", "common_module_via_literal"),
+            ),
+            (
+                "М = ОбщегоНазначения.ОбщийМодуль(\"РегистрыСведений.Цены\");",
+                ("InformationRegister.Цены", "full_name_via_literal"),
+            ),
+            (
+                "М = ОбщийМодуль(\"Справочники.Организации\");",
+                ("Catalog.Организации", "full_name_via_literal"),
+            ),
+            (
+                "М = ОбщегоНазначения.ОбщийМодуль(\"РегистрСведений.Цены\");",
+                ("InformationRegister.Цены", "full_name_via_literal"),
+            ),
+        ] {
+            let found = extract_code_usages_for_index(code, None);
+            let got: Vec<_> = found
+                .iter()
+                .map(|u| (u.object_ref.as_str(), u.usage_kind))
+                .collect();
+            assert_eq!(got, [expected], "{code}");
+        }
+        for code in [
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Неизвестное.Имя\");",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Имя.Лишнее\");",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.\");",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Цель\" + Суффикс);",
+        ] {
+            let found = extract_code_usages_for_index(code, None);
+            assert!(found.is_empty(), "{code}: {found:?}");
+        }
     }
 
     /// Соседние извлечения на той же строке не ломаются (маркер литерала).

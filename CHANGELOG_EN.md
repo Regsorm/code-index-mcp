@@ -19,10 +19,11 @@ Versioning — [SemVer](https://semver.org/).
 - `get_object_structure` with `include_xml` returns `type_xml` and `synonyms_xml` for attributes, tabular sections and commands added by extensions. A field whose descriptor was not found is named in `xml_warning`. The label of a tabular section added by an extension is returned without `include_xml` as well (#141).
 - A data composition schema from a Designer dump is indexed at any size, like `Template.dcs` in EDT. The schema is recognised by the `<DataCompositionSchema>` root of `Template.xml`, so the template name does not matter. Print form templates remain subject to `max_file_size` (#144).
 - The order of dump areas no longer depends on the file system: the base comes first, then other areas, then extensions, sorted by path within each group. It decides which attribute wins when two extensions add the same one (#145).
+- `find_references` finds a common module obtained the SSL way, `ОбщегоНазначения.ОбщийМодуль("Name")`, and an object manager named in the plural: `ОбщийМодуль("РегистрыСведений.Name")`. A standard Trade Management configuration has over eight thousand such calls (#149).
 
 ### Index update
 
-#140 and #142–#145 need a full pass over 1C dumps. #141 and similar name suggestions work without reindexing.
+#140, #142–#145 and #149 need a full pass over 1C dumps. #141 and similar name suggestions work without reindexing.
 
 ## [1.23.0] - 2026-12-22
 
