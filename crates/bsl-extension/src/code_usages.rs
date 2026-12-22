@@ -1216,7 +1216,22 @@ pub(crate) const STRING_MARKER: char = '\u{0}';
 /// Возвращает `(code, strings, in_string_after)`. Каждому литералу в `code`
 /// отвечает маркер [`STRING_MARKER`] в порядке появления (нумерация маркеров
 /// совпадает с нумерацией `strings`), — это позволяет искать `Вызов("литерал")`.
+///
+/// Комментарии внутри многострочного литерала в фрагменты не попадают (#142):
+///   * строка модуля, начатая с `//`, закомментирована целиком: фрагмент пустой,
+///     кавычки в ней литерал не закрывают;
+///   * в строке, начатой с `|`, фрагмент кончается перед `//` вне константы
+///     запроса (`""…""`). Для самого модуля это обычный текст литерала, поэтому
+///     закрывающая кавычка ищется и после `//`.
 pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>, bool) {
+    let head = raw.trim_start();
+    if in_string && head.starts_with("//") {
+        return (STRING_MARKER.to_string(), vec![String::new()], true);
+    }
+    // Разбирается продолжение литерала, начатое с `|`.
+    let mut continuation = in_string && head.starts_with('|');
+    let mut in_query_constant = false;
+    let mut query_comment: Option<usize> = None;
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -1235,14 +1250,25 @@ pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>,
         if in_string {
             if ch == '"' {
                 if i + 1 < n && chars[i + 1] == '"' {
+                    in_query_constant = !in_query_constant;
                     i += 2; // экранированная "" — остаёмся в строке
                     continue;
                 }
-                strings.push(chars[seg_start as usize..i].iter().collect());
+                let seg_end = query_comment.take().unwrap_or(i);
+                strings.push(chars[seg_start as usize..seg_end].iter().collect());
                 in_string = false;
+                continuation = false;
                 seg_start = -1;
                 i += 1;
             } else {
+                if continuation
+                    && !in_query_constant
+                    && query_comment.is_none()
+                    && ch == '/'
+                    && chars.get(i + 1) == Some(&'/')
+                {
+                    query_comment = Some(i);
+                }
                 i += 1;
             }
         } else if ch == '"' {
@@ -1259,7 +1285,8 @@ pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>,
     }
     if in_string {
         // Литерал продолжается на следующей строке — отдаём фрагмент этой строки.
-        strings.push(chars[seg_start as usize..].iter().collect());
+        let seg_end = query_comment.unwrap_or(n);
+        strings.push(chars[seg_start as usize..seg_end].iter().collect());
     }
     (code, strings, in_string)
 }
@@ -4096,6 +4123,80 @@ mod tests {
         assert_eq!(r[0].object_ref, "Document.Заказ");
         assert_eq!(r[0].usage_kind, "query");
         assert_eq!(r[0].line, 2, "путь на 2-й физической строке литерала");
+    }
+
+    /// Обращения вида `(объект, вид, строка)` — для проверок по строкам модуля.
+    fn located(src: &str) -> Vec<(String, &'static str, usize)> {
+        extract_code_usages(src)
+            .into_iter()
+            .map(|u| (u.object_ref, u.usage_kind, u.line))
+            .collect()
+    }
+
+    #[test]
+    fn commented_query_lines_are_not_usages() {
+        // #142: соединение закомментировано в тексте запроса и в самом модуле.
+        for commented in [
+            "\t|\t// СОЕДИНЕНИЕ Справочник.Скидки КАК С",
+            "//\t|\tСОЕДИНЕНИЕ Справочник.Скидки КАК С",
+            "\t// |\tСОЕДИНЕНИЕ Справочник.Скидки КАК С",
+        ] {
+            let src = format!(
+                "Т =\n\"ВЫБРАТЬ * ИЗ Справочник.Товары КАК Т\n{commented}\n\t|\tСОЕДИНЕНИЕ Справочник.Цены КАК Ц\";"
+            );
+            assert_eq!(
+                located(&src),
+                vec![
+                    ("Catalog.Товары".to_string(), "query", 2),
+                    ("Catalog.Цены".to_string(), "query", 4),
+                ],
+                "{commented}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_before_trailing_comment_is_kept() {
+        let src = "Т =\n\"ВЫБРАТЬ *\n|ИЗ Справочник.Товары КАК Т // вместо Справочник.Скидки\n|\";";
+        assert_eq!(
+            located(src),
+            vec![("Catalog.Товары".to_string(), "query", 3)]
+        );
+    }
+
+    #[test]
+    fn quotes_in_commented_module_line_do_not_close_the_literal() {
+        // Кавычка закомментированной строки не закрывает литерал: иначе строка 4
+        // читалась бы как код, а код после литерала — как его текст.
+        let src = "Т =\n\"ВЫБРАТЬ * ИЗ Справочник.Товары КАК Т\n//|ГДЕ Т.Код = \"\n\
+                   |СОЕДИНЕНИЕ Справочник.Цены КАК Ц\";\nД = Документы.Заказ.Создать();";
+        assert_eq!(
+            located(src),
+            vec![
+                ("Catalog.Товары".to_string(), "query", 2),
+                ("Catalog.Цены".to_string(), "query", 4),
+                ("Document.Заказ".to_string(), "manager", 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_comment_does_not_hide_the_closing_quote() {
+        // `//` в тексте запроса — комментарий запроса, а не модуля.
+        let src = "Т =\n\"ВЫБРАТЬ 1\n|// ИЗ Справочник.Скидки\"; Д = Документы.Заказ.Создать();";
+        assert_eq!(
+            located(src),
+            vec![("Document.Заказ".to_string(), "manager", 3)]
+        );
+    }
+
+    #[test]
+    fn slashes_in_query_constant_are_not_a_comment() {
+        let src = "Т =\n\"ВЫБРАТЬ\n|\"\"http://a\"\" КАК Адрес ИЗ Справочник.Товары КАК Т\";";
+        assert_eq!(
+            located(src),
+            vec![("Catalog.Товары".to_string(), "query", 3)]
+        );
     }
 
     #[test]
