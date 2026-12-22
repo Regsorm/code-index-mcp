@@ -7,6 +7,27 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-22
+
+### Fixed
+
+- `find_references` distinguishes full names in string literals from references in queries. Form names, including arguments on the following line, use `form_via_literal`. Data lock additions use `data_lock_via_literal`, other standalone names use `full_name_via_literal`, and actual queries retain `query` (#129).
+- The indexer retains records in subtrees it cannot traverse. The daemon reports read errors at startup and after bulk updates and retries failed reads a limited number of times (#130).
+- The daemon and write commands share an OS lock per index directory. A competing `index --force` exits before modifying the database. A stale PID reused by another process no longer blocks startup. On Windows the parent waits for startup confirmation and reports early failure. The daemon logs the error (#131, #136).
+- The `bsl_sql` deadline works independently of available Tokio worker threads. On multithreaded runtimes synchronous execution yields the worker to other tasks (#132).
+- `get_line_context` returns `line_found` and `lines_total`. Empty `get_callers` responses with a definition path filter distinguish an unmatched path from a lack of callers. `get_event_subscriptions` reports `handler_module_found`, accepts Russian kind names and matches module names literally, including underscores (#133).
+- Overrides and scheduled jobs are resolved when the base configuration is in a subdirectory. Incremental updates retain attributes and links from deeply nested extensions. A base common template schema takes precedence over its namesake in `extensions` or `cfe` (#134, #135).
+- EDT metadata collection covers multiple projects. Identically named modules in the base and extension are assigned distinct owners (#137).
+- XML with a UTF-16LE or UTF-16BE byte order mark is read as text. Tools surface `parse_incomplete` for partially parsed objects, role rights or BSL procedures. A successful parse clears the flag (#138).
+
+### Security
+
+- Windows and npm installers verify SHA-256 before extraction and stop on a missing or mismatched digest. Publishing pins checksums for three archives in the npm package. Reruns for published versions proceed to MCP registration without republishing to npm (#139).
+
+### Index upgrade
+
+Data version is now 19. Older indexes remain readable. Fully reindex affected dumps to populate new information and restore previously lost links. Release the path from the daemon before running `index --force` manually.
+
 ## [1.22.0] - 2026-12-21
 
 ### Added
