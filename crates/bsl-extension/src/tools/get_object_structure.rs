@@ -29,7 +29,7 @@ impl IndexTool for GetObjectStructureTool {
     fn description(&self) -> &str {
         "Возвращает полную структуру объекта конфигурации 1С по полному имени \
          ('Catalog.Контрагенты', 'Document.РеализацияТоваровУслуг'): реквизиты с типами, \
-         табличные части с подписями из XML Конфигуратора, измерения/ресурсы регистров; 'enum_values' для перечислений \
+         табличные части с подписями из XML Конфигуратора, измерения/ресурсы регистров; 'addressing_attributes' — реквизиты адресации задачи; 'enum_values' для перечислений \
          (+'enum_synonyms' — UI-подписи значений); 'predefined' для объектов с \
          предопределёнными элементами; 'owners' — владельцы подчинённого справочника; \
          'value_types' — тип значения характеристик ПВХ (доступные аналитики) / константы; \
@@ -74,7 +74,7 @@ impl IndexTool for GetObjectStructureTool {
                 },
                 "sections": {
                     "type": "array",
-                    "items": { "type": "string", "enum": ["attributes", "tabular_sections", "dimensions", "resources", "posting", "enum_values", "predefined", "owners", "value_types", "properties", "enum_synonyms", "commands"] },
+                    "items": { "type": "string", "enum": ["attributes", "tabular_sections", "dimensions", "resources", "addressing_attributes", "posting", "enum_values", "predefined", "owners", "value_types", "properties", "enum_synonyms", "commands"] },
                     "description": "Узкая выборка секций структуры (как sections у get_object_profile): вернуть ТОЛЬКО указанные ключи. Без параметра — все секции. Рычаг экономии контекста: ['posting'] (поведение проведения, ~0.2 КБ вместо полного объекта), ['attributes'] (только реквизиты шапки без табличных частей), ['tabular_sections'], ['dimensions','resources'] (для регистров)."
                 },
                 "offset": {

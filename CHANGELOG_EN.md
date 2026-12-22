@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `get_object_structure` returns task addressing attributes in a separate `addressing_attributes` section: previously the `MainAddressingAttribute` property pointed to an attribute missing from the answer. Only tasks have the section, and `sections` accepts it; with `include_xml` its fields carry `type_xml` and `synonyms_xml`. Configurator and EDT dumps are both supported (#143).
+
 ### Fixed
 
 - `find_references` no longer reports the commented-out part of a query as a usage: a module line starting with `//` inside a multi-line literal, and the text after `//` in a line starting with `|`. A quote in a commented-out line no longer closes the literal, so the rest of the query and the code after it are read correctly. `//` inside a query constant is not a comment (#142).
