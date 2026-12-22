@@ -40,6 +40,17 @@ pub fn form_bindings(storage: &Storage, function_name: &str) -> Vec<Value> {
     }
 }
 
+/// Привязки процедуры, объявленной в модуле формы `module_path`.
+pub(crate) fn form_bindings_of_module(
+    storage: &Storage,
+    function_name: &str,
+    module_path: &str,
+) -> Vec<Value> {
+    FormLocation::from_module_path(module_path)
+        .map(|form| bindings_of_form(storage.conn(), &form, function_name))
+        .unwrap_or_default()
+}
+
 /// Формы, где процедура с таким именем ДЕЙСТВИТЕЛЬНО назначена обработчиком.
 ///
 /// Одноимённые процедуры в модулях форм — ещё не привязка: имя может просто

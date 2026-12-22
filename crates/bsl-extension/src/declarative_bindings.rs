@@ -36,10 +36,80 @@ pub fn declarative_bindings(storage: &Storage, function_name: &str) -> Vec<Value
     }
     let conn = storage.conn();
     let mut out = crate::form_bindings::form_bindings(storage, function_name);
-    out.extend(subscription_bindings(conn, function_name));
+    out.extend(subscription_bindings(conn, function_name, None));
     out.extend(override_bindings(conn, function_name));
     out.extend(convention_bindings(conn, function_name));
     out
+}
+
+/// Те же привязки, но только у процедуры, объявленной в файле `path`: по дереву
+/// вызовов вверх идут от конкретного определения, а не от имени (#151).
+pub fn bindings_of_definition(storage: &Storage, function_name: &str, path: &str) -> Vec<Value> {
+    let conn = storage.conn();
+    let mut out = crate::form_bindings::form_bindings_of_module(storage, function_name, path);
+    out.extend(subscription_bindings(conn, function_name, Some(path)));
+    // Сама процедура — перехватчик, либо её перехватывает расширение.
+    let own = storage
+        .get_file_id_by_path(path)
+        .ok()
+        .flatten()
+        .and_then(|file| storage.functions_in_file(file, function_name).ok());
+    for id in own.into_iter().flatten() {
+        let target = conn.query_row(
+            "SELECT override_target FROM functions WHERE id = ?1 AND override_type IS NOT NULL",
+            [id],
+            |r| r.get::<_, Option<String>>(0),
+        );
+        if let Ok(target) = target {
+            out.push(json!({
+                "caller": override_label(target.as_deref()),
+                "kind": "extension_override",
+                "callee": function_name,
+                "path": path,
+            }));
+        }
+    }
+    out.extend(
+        function_overrides(storage, function_name, path)
+            .iter()
+            .map(|o| {
+                let (name, kind) = (o["name"].as_str(), o["override_type"].as_str());
+                json!({
+                    "caller": override_target_label(name.unwrap_or_default(), kind),
+                    "kind": "extension_override_target",
+                    "callee": function_name,
+                    "path": o["path"],
+                })
+            }),
+    );
+    if let Some(desc) = crate::platform_conventions::convention(path, function_name) {
+        out.push(convention_binding(function_name, path, desc));
+    }
+    out
+}
+
+fn convention_binding(function_name: &str, path: &str, desc: &str) -> Value {
+    json!({
+        "caller": format!("Платформа вызывает по соглашению: {desc}"),
+        "kind": "platform_convention",
+        "callee": function_name,
+        "path": path,
+        "note": "Вызова в коде нет и быть не может — привязка держится на имени процедуры и виде модуля.",
+    })
+}
+
+fn override_label(target: Option<&str>) -> String {
+    format!(
+        "Перехват расширением: платформа зовёт базовую процедуру «{}», исполняется эта",
+        target.unwrap_or_default()
+    )
+}
+
+fn override_target_label(ext_proc: &str, otype: Option<&str>) -> String {
+    format!(
+        "Процедура перехвачена расширением: «{ext_proc}» ({})",
+        otype.unwrap_or("вид не указан")
+    )
 }
 
 /// Сколько определений имени просматриваем, прежде чем отдать примеры.
@@ -90,13 +160,7 @@ fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
         }
         if let Some(desc) = crate::platform_conventions::convention(&path, function_name) {
             matched += 1;
-            out.push(json!({
-                "caller": format!("Платформа вызывает по соглашению: {desc}"),
-                "kind": "platform_convention",
-                "callee": function_name,
-                "path": path,
-                "note": "Вызова в коде нет и быть не может — привязка держится на имени процедуры и виде модуля.",
-            }));
+            out.push(convention_binding(function_name, &path, desc));
         }
     }
     if matched > out.len() && !out.is_empty() {
@@ -117,8 +181,9 @@ fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
 /// Подписки на события, обработчиком которых назначена эта процедура.
 ///
 /// Модуль-обработчик берётся из самой подписки, поэтому привязка точная: имя
-/// процедуры в другом модуле не даёт ложного срабатывания.
-fn subscription_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
+/// процедуры в другом модуле не даёт ложного срабатывания. `only` — оставить
+/// подписки с обработчиком в этом файле.
+fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&str>) -> Vec<Value> {
     let sql = "SELECT s.event, s.handler_module, s.sources_json \
                FROM event_subscriptions s \
                WHERE s.repo = ?1 AND s.handler_proc = ?2 \
@@ -162,8 +227,8 @@ fn subscription_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
                 .query_row(
                     "SELECT mm.code_path FROM metadata_modules mm \
                      WHERE mm.repo = ?1 AND mm.module_type = 'Module' AND mm.object_name = ?2 \
-                       AND mm.code_path IS NOT NULL LIMIT 1",
-                    params![REPO_DEFAULT, cand],
+                       AND mm.code_path IS NOT NULL AND (?3 IS NULL OR mm.code_path = ?3) LIMIT 1",
+                    params![REPO_DEFAULT, cand, only],
                     |r| r.get(0),
                 )
                 .ok();
@@ -181,6 +246,9 @@ fn subscription_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
             if confirmed {
                 break;
             }
+        }
+        if only.is_some() && path.is_none() {
+            continue;
         }
         let sources: Value = sources_json
             .as_deref()
@@ -235,11 +303,7 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
         }) {
             for (target, otype, path) in rows.flatten() {
                 out.push(json!({
-                    "caller": format!(
-                        "Перехват расширением: платформа зовёт базовую процедуру «{}», \
-                         исполняется эта",
-                        target.clone().unwrap_or_default()
-                    ),
+                    "caller": override_label(target.as_deref()),
                     "kind": "extension_override",
                     "callee": function_name,
                     "override_target": target,
@@ -266,10 +330,7 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
         }) {
             for (ext_proc, otype, path) in rows.flatten() {
                 out.push(json!({
-                    "caller": format!(
-                        "Процедура перехвачена расширением: «{ext_proc}» ({})",
-                        otype.clone().unwrap_or_else(|| "вид не указан".into())
-                    ),
+                    "caller": override_target_label(&ext_proc, otype.as_deref()),
                     "kind": "extension_override_target",
                     "callee": function_name,
                     "extension_proc": ext_proc,
@@ -539,6 +600,49 @@ mod tests {
             .expect("перехватчик обязан находиться по своему имени");
         assert_eq!(ovr["override_target"], "П");
         assert_eq!(ovr["override_type"], "Вместо");
+    }
+
+    /// Привязки определения не смешиваются с привязками одноимённых процедур
+    /// других модулей (#151), копия модуля в расширении подписку не прячет.
+    #[test]
+    fn bindings_of_definition_ignore_namesakes() {
+        let tmp = TempDir::new().unwrap();
+        let storage = fresh_storage(&tmp);
+        let form = |name: &str| format!("Catalogs/Т/Forms/{name}/Ext/Form/Module.bsl");
+        let module = |name: &str| format!("base/CommonModules/{name}/Ext/Module.bsl");
+        let mut sql = String::from(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) VALUES
+                 ('default', 'Catalogs.Т', 'А', '[{\"event\":\"OnOpen\",\"handler\":\"П\"}]'),
+                 ('default', 'Catalogs.Т', 'Б', '[{\"event\":\"OnClose\",\"handler\":\"П\"}]');
+             INSERT INTO metadata_modules
+                 (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name) VALUES
+                 ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', 'u1', 'p', 'ext/CommonModules/М/Ext/Module.bsl', 'ext'),
+                 ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', 'u2', 'p', 'base/CommonModules/М/Ext/Module.bsl', ''),
+                 ('default', 'CommonModules.Н.Module', 'CommonModules.Н', 'Module', 'u3', 'p', 'base/CommonModules/Н/Ext/Module.bsl', '');
+             INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc) VALUES
+                 ('default', 'S1', 'ПриЗаписи', 'CommonModule.М', 'П'),
+                 ('default', 'S2', 'ПередУдалением', 'CommonModule.Н', 'П');",
+        );
+        for (id, path) in [form("А"), form("Б"), module("М"), module("Н")]
+            .iter()
+            .enumerate()
+        {
+            sql.push_str(&format!(
+                "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES ({id}, '{path}', 'h', 'bsl', 3);
+                 INSERT INTO functions (file_id, name, line_start, line_end) VALUES ({id}, 'П', 1, 3);"
+            ));
+        }
+        storage.conn().execute_batch(&sql).unwrap();
+        for (path, event) in [
+            (form("А"), "OnOpen"),
+            (form("Б"), "OnClose"),
+            (module("М"), "ПриЗаписи"),
+            (module("Н"), "ПередУдалением"),
+        ] {
+            let found = bindings_of_definition(&storage, "П", &path);
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            assert_eq!(found[0]["event"], event, "{path}");
+        }
     }
 
     #[test]

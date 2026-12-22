@@ -690,6 +690,7 @@ pub(crate) fn declarative_callers_of(
 
 /// Декларативные привязки как записи графа вызовов — для инструментов, которые
 /// ходят по рёбрам (`get_call_tree`), а не отдают готовые записи (`get_callers`).
+/// `path` задан — привязки только этого определения, иначе всех одноимённых.
 ///
 /// Источник ребра берётся по `path` из самой привязки: в `CallRecord` путь
 /// хранится идентификатором файла. Файла в индексе нет — ребро остаётся без
@@ -698,8 +699,13 @@ pub(crate) fn declarative_call_records(
     entry: &RepoEntry,
     storage: &crate::storage::Storage,
     function_name: &str,
+    path: Option<&str>,
 ) -> Vec<CallRecord> {
-    declarative_callers_of(entry, storage, function_name)
+    let bindings = match (path, entry.processor.as_ref()) {
+        (Some(path), Some(p)) => p.bindings_of_definition(storage, function_name, path),
+        _ => declarative_callers_of(entry, storage, function_name),
+    };
+    bindings
         .into_iter()
         .filter_map(|v| {
             let caller = v.get("caller")?.as_str()?.to_string();
@@ -1542,21 +1548,22 @@ fn ambiguous_name_note(
     if function_name.contains('.') {
         return None;
     }
-    let defs = storage.get_function_by_name(function_name).ok()?;
-    if defs.len() < 2 {
+    let (total, defs) = storage
+        .definition_places(function_name, AMBIGUOUS_DEFS_SHOWN)
+        .ok()?;
+    if total < 2 {
         return None;
     }
     let shown: Vec<serde_json::Value> = defs
-        .iter()
-        .take(AMBIGUOUS_DEFS_SHOWN)
-        .map(|f| {
+        .into_iter()
+        .map(|(file_id, line, qualified_name)| {
             let mut item = serde_json::Map::new();
             item.insert(
                 "path".into(),
-                serde_json::json!(lookup_path(storage, f.file_id)),
+                serde_json::json!(lookup_path(storage, file_id)),
             );
-            item.insert("line".into(), serde_json::json!(f.line_start));
-            if let Some(q) = f.qualified_name.as_deref() {
+            item.insert("line".into(), serde_json::json!(line));
+            if let Some(q) = qualified_name {
                 item.insert("qualified_name".into(), serde_json::json!(q));
             }
             serde_json::Value::Object(item)
@@ -1564,7 +1571,7 @@ fn ambiguous_name_note(
         .collect();
     Some(serde_json::json!({
         "name": function_name,
-        "definitions_total": defs.len(),
+        "definitions_total": total,
         "definitions": shown,
         "note": if bsl_callers && has_bsl_definition(&shown) {
             "Для прямых вызовов конкретного метода BSL передайте в callee_path_glob путь нужного определения из definitions[].path. \
@@ -2234,22 +2241,31 @@ pub(crate) async fn get_call_tree(
         && matches!(language.as_deref(), None | Some("bsl"));
     let tree = if bsl_bound {
         // Привязки берём целиком на процедуру и файл — см. find_path.
-        let bound: std::cell::RefCell<
-            std::collections::HashMap<(i64, String), std::collections::HashMap<String, String>>,
-        > = Default::default();
+        type Bound = std::collections::HashMap<String, crate::storage::CallTarget>;
+        let bound: std::cell::RefCell<std::collections::HashMap<(i64, String), Bound>> =
+            Default::default();
         storage.call_tree_walk(
             &root,
             down,
             depth,
             cap,
-            &|name| {
+            &|name, file| {
                 // Вверх «вызыватели» — это не только вызовы из кода: у
                 // платформенных точек входа (событие формы, подписка, перехват
                 // расширением, обработчик по соглашению об имени) вызова в коде
                 // нет, и в таблице `calls` их не найти. Без этого дерево вверх
                 // обрывалось на процедуре-обработчике.
-                let mut recs = qualified_callers_of(entry, &storage, name);
-                recs.extend(declarative_call_records(entry, &storage, name));
+                let path = file.map(|id| lookup_path(&storage, id));
+                let mut recs = match (&path, entry.processor.as_ref()) {
+                    (Some(path), Some(p)) => p.callers_of_definition(&storage, name, path),
+                    _ => qualified_callers_of(entry, &storage, name),
+                };
+                recs.extend(declarative_call_records(
+                    entry,
+                    &storage,
+                    name,
+                    path.as_deref(),
+                ));
                 recs
             },
             &|file_id, caller, callee| {
@@ -2259,7 +2275,7 @@ pub(crate) async fn get_call_tree(
                     .or_insert_with(|| {
                         bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
                             .into_iter()
-                            .map(|(written, (_, name))| (written, name))
+                            .map(|(written, (path, name))| (written, (name, path)))
                             .collect()
                     });
                 map.get(callee).cloned()
@@ -2278,7 +2294,7 @@ pub(crate) async fn get_call_tree(
             // Сколько уровней реально пришло: у горячей процедуры max_nodes
             // кончается на первом уровне, и совет «меньше уровней» там пуст.
             let levels = edges.iter().map(|e| e.depth).max().unwrap_or(1);
-            let (edges, tree) = fit_call_tree_to_budget(&root, down, edges, budget);
+            let (edges, tree) = fit_call_tree_to_budget(&root, down, bsl_bound, edges, budget);
             let size_cut = edges.len() < edges_total;
             // Признак берём до того, как дерево переместится в result: опущенное
             // дерево отмечаем в ответе, даже если рёбер осталось столько же.
@@ -2350,6 +2366,19 @@ pub(crate) async fn get_call_tree(
             } else {
                 None
             };
+            // Корень задан именем: первый уровень собран по всем его определениям.
+            let extra = match bsl_bound
+                .then(|| ambiguous_name_note(&storage, &root, true))
+                .flatten()
+            {
+                Some(mut note) => {
+                    note["note"] = serde_json::json!(CALL_TREE_AMBIGUOUS_ROOT_NOTE);
+                    let mut extra = extra.unwrap_or_else(|| serde_json::json!({}));
+                    extra["ambiguous_name"] = note;
+                    Some(extra)
+                }
+                None => extra,
+            };
             wrap_with_meta_extra(&storage, &result, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"get_call_tree: {}\"}}", e),
@@ -2358,6 +2387,12 @@ pub(crate) async fn get_call_tree(
 
 /// Запас бюджета `get_call_tree` под шапку ответа, служебные поля и подсказку.
 const CALL_TREE_OVERHEAD_BYTES: usize = 2_000;
+
+/// Пояснение к `ambiguous_name` в ответе `get_call_tree`.
+const CALL_TREE_AMBIGUOUS_ROOT_NOTE: &str =
+    "Имя корня носят несколько процедур: первый уровень собран по всем определениям, дальше каждая \
+     ветвь идёт по своему модулю (path, callee_path). Вызовы одного определения: get_callers с \
+     callee_path_glob или get_callees с path_glob.";
 
 /// Подсказка `get_call_tree`, когда поле `tree` опущено по размеру ответа.
 const CALL_TREE_OMITTED_HINT: &str =
@@ -2432,6 +2467,7 @@ fn call_tree_cut_hint(
 fn fit_call_tree_to_budget(
     root: &str,
     down: bool,
+    by_file: bool,
     mut edges: Vec<crate::storage::models::CallTreeEdge>,
     budget: usize,
 ) -> (
@@ -2444,7 +2480,7 @@ fn fit_call_tree_to_budget(
                 .map(|v| v.len())
                 .unwrap_or(usize::MAX)
         };
-    let tree = build_call_tree_json(root, down, &edges);
+    let tree = build_call_tree_json(root, down, by_file, &edges);
     if budget == 0 || edges.len() <= 1 {
         return (edges, Some(tree));
     }
@@ -2474,21 +2510,32 @@ fn fit_call_tree_to_budget(
 /// `get_call_tree`. Обход строго по уровням глубины (ребёнок узла на глубине d —
 /// это ребро глубины d+1 с этим узлом в роли родителя), поэтому дерево не глубже
 /// `max_depth` и циклы невозможны (глубина строго растёт). `down=true` — дети
-/// узла его callee; `down=false` — его caller.
+/// узла его callee; `down=false` — его caller. `by_file` — узлы различаются ещё и
+/// файлом определения (обход `call_tree_walk`), корень — только именем.
 fn build_call_tree_json(
     root: &str,
     down: bool,
+    by_file: bool,
     edges: &[crate::storage::models::CallTreeEdge],
 ) -> serde_json::Value {
     use std::collections::{BTreeSet, HashMap, HashSet};
-    type CallTreeLevels<'a> = HashMap<i64, HashMap<&'a str, BTreeSet<(&'a str, i64)>>>;
+    // Узел: имя и файл определения.
+    type Node<'a> = (&'a str, &'a str);
+    type CallTreeLevels<'a> = HashMap<i64, HashMap<Node<'a>, BTreeSet<(Node<'a>, i64)>>>;
+    fn node<'a>(by_file: bool, root: &str, name: &'a str, path: Option<&'a str>) -> Node<'a> {
+        let path = path.filter(|_| by_file && name != root);
+        (name, path.unwrap_or_default())
+    }
     // by_depth: глубина → родитель → отсортированное множество (ребёнок, line).
     let mut by_depth: CallTreeLevels<'_> = HashMap::new();
     for e in edges {
+        let caller = node(by_file, root, &e.caller, e.path.as_deref());
+        let callee_path = e.callee_path.as_deref().or(e.path.as_deref());
+        let callee = node(by_file, root, &e.callee, callee_path);
         let (parent, child) = if down {
-            (e.caller.as_str(), e.callee.as_str())
+            (caller, callee)
         } else {
-            (e.callee.as_str(), e.caller.as_str())
+            (callee, caller)
         };
         by_depth
             .entry(e.depth)
@@ -2503,19 +2550,19 @@ fn build_call_tree_json(
     // на разных путях) НЕ разворачивается заново → {name, repeated:true}. Иначе
     // при большой глубине дерево раздувается экспоненциально дублированием
     // поддеревьев (get_call_tree callers depth=5 на горячей функции = 178K токенов).
-    fn build(
-        node: &str,
+    fn build<'a>(
+        node: Node<'a>,
         depth: i64,
         max_d: i64,
-        by_depth: &CallTreeLevels<'_>,
-        expanded: &mut HashSet<String>,
+        by_depth: &CallTreeLevels<'a>,
+        expanded: &mut HashSet<Node<'a>>,
     ) -> serde_json::Value {
-        let first_time = expanded.insert(node.to_string());
+        let first_time = expanded.insert(node);
         let mut children = Vec::new();
         if first_time && depth < max_d {
-            if let Some(kids) = by_depth.get(&(depth + 1)).and_then(|m| m.get(node)) {
+            if let Some(kids) = by_depth.get(&(depth + 1)).and_then(|m| m.get(&node)) {
                 for (child, line) in kids {
-                    let mut sub = build(child, depth + 1, max_d, by_depth, expanded);
+                    let mut sub = build(*child, depth + 1, max_d, by_depth, expanded);
                     if let Some(obj) = sub.as_object_mut() {
                         obj.insert("line".to_string(), serde_json::json!(line));
                     }
@@ -2524,14 +2571,14 @@ fn build_call_tree_json(
             }
         }
         if first_time {
-            serde_json::json!({ "name": node, "children": children })
+            serde_json::json!({ "name": node.0, "children": children })
         } else {
-            serde_json::json!({ "name": node, "repeated": true })
+            serde_json::json!({ "name": node.0, "repeated": true })
         }
     }
 
     let mut expanded = HashSet::new();
-    build(root, 0, max_d, &by_depth, &mut expanded)
+    build((root, ""), 0, max_d, &by_depth, &mut expanded)
 }
 
 pub async fn find_symbol(
@@ -5322,6 +5369,7 @@ mod tests {
             line: 1,
             depth,
             path: Some("base/CommonModules/ОбщийМодуль/Ext/Module.bsl".to_string()),
+            callee_path: None,
         }
     }
 
@@ -5343,24 +5391,62 @@ mod tests {
         v
     }
 
+    /// Дети одноимённых процедур одного уровня не смешиваются (#151).
+    #[test]
+    fn call_tree_json_keeps_namesakes_apart() {
+        let edge = |caller: &str, path: &str, callee: &str, callee_path: Option<&str>, depth| {
+            crate::storage::models::CallTreeEdge {
+                path: Some(path.into()),
+                callee_path: callee_path.map(Into::into),
+                ..tree_edge(caller, callee, depth)
+            }
+        };
+        let down = [
+            edge("Корень", "к", "Fill", Some("а"), 1),
+            edge("Корень", "к", "Fill", Some("б"), 1),
+            edge("Fill", "а", "А", None, 2),
+            edge("Fill", "б", "Б", None, 2),
+        ];
+        let up = [
+            edge("Fill", "а", "Корень", Some("к"), 1),
+            edge("Fill", "б", "Корень", Some("к"), 1),
+            edge("А", "а", "Fill", None, 2),
+            edge("Б", "в", "Fill", Some("б"), 2),
+        ];
+        for (is_down, edges) in [(true, &down), (false, &up)] {
+            let tree = build_call_tree_json("Корень", is_down, true, edges);
+            let kids: Vec<_> = (0..2)
+                .map(|i| {
+                    let fill = &tree["children"][i];
+                    assert_eq!(fill["children"].as_array().unwrap().len(), 1, "{tree}");
+                    fill["children"][0]["name"].as_str().unwrap()
+                })
+                .collect();
+            assert_eq!(kids, ["А", "Б"], "{tree}");
+        }
+    }
+
     #[test]
     fn call_tree_within_budget_unchanged() {
         let edges = wide_tree();
         let before = serde_json::to_string(&edges).unwrap();
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, 10_000_000);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, edges, 10_000_000);
         assert_eq!(
             serde_json::to_string(&kept).unwrap(),
             before,
             "в бюджете рёбра и порядок не меняются"
         );
-        assert_eq!(tree, Some(build_call_tree_json("Корень", true, &kept)));
+        assert_eq!(
+            tree,
+            Some(build_call_tree_json("Корень", true, false, &kept))
+        );
     }
 
     #[test]
     fn call_tree_zero_budget_disables_cut() {
         let edges = wide_tree();
         let n = edges.len();
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, 0);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, edges, 0);
         assert_eq!(kept.len(), n, "бюджет 0 — страж выключен");
         assert!(tree.is_some(), "целый ответ отдаётся вместе с деревом");
     }
@@ -5370,7 +5456,7 @@ mod tests {
         let edges = wide_tree();
         let total = edges.len();
         let budget = 20_000;
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, edges, budget);
         assert!(
             kept.len() < total,
             "ответ сокращён: {} из {}",
@@ -5392,7 +5478,7 @@ mod tests {
 
     #[test]
     fn call_tree_cut_keeps_at_least_one_edge() {
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, wide_tree(), 100);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, wide_tree(), 100);
         assert_eq!(kept.len(), 1, "пустой ответ читался бы как «рёбер нет»");
         assert!(tree.is_none(), "сокращённый ответ отдаётся без дерева");
     }
@@ -5407,7 +5493,7 @@ mod tests {
         edges.sort_by_key(|e| e.depth);
         let mut n_with_tree = 0usize;
         for k in 1..=edges.len() {
-            let tree = build_call_tree_json("Корень", true, &edges[..k]);
+            let tree = build_call_tree_json("Корень", true, false, &edges[..k]);
             let size =
                 serde_json::to_vec(&serde_json::json!({ "edges": &edges[..k], "tree": tree }))
                     .unwrap()
@@ -5416,7 +5502,7 @@ mod tests {
                 n_with_tree = k;
             }
         }
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, edges, budget);
         assert!(tree.is_none(), "сокращённый ответ отдаётся без дерева");
         assert!(
             kept.len() > n_with_tree,
@@ -5434,13 +5520,13 @@ mod tests {
         let edges_only = serde_json::to_vec(&edges).unwrap().len();
         let with_tree = serde_json::to_vec(&serde_json::json!({
             "edges": &edges,
-            "tree": build_call_tree_json("Корень", true, &edges),
+            "tree": build_call_tree_json("Корень", true, false, &edges),
         }))
         .unwrap()
         .len();
         let budget = CALL_TREE_OVERHEAD_BYTES + edges_only + (with_tree - edges_only) / 2;
         assert!(with_tree > edges_only);
-        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, edges, budget);
         assert_eq!(kept.len(), 930, "все рёбра без дерева уложились");
         assert!(tree.is_none(), "дерево опущено по размеру ответа");
     }

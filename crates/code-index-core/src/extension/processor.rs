@@ -256,6 +256,27 @@ pub trait LanguageProcessor: Send + Sync {
         anyhow::bail!("callee_path_glob поддерживается только для BSL")
     }
 
+    /// Вызовы процедуры `name`, определённой в файле `path`, и только её:
+    /// одноимённые процедуры других модулей не в счёт. Default — пусто.
+    fn callers_of_definition(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+        _path: &str,
+    ) -> Vec<CallRecord> {
+        Vec::new()
+    }
+
+    /// Как [`Self::declarative_callers`], но для определения в файле `path`.
+    fn bindings_of_definition(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+        _path: &str,
+    ) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
     /// Все вызовы процедуры `caller` файла `caller_path`, которым граф вызовов
     /// языка проставил адрес: вызов как записан → `(путь файла определения, имя)`.
     /// Одним запросом на процедуру: обход графа спрашивает это на каждом узле.

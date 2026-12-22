@@ -621,6 +621,12 @@ impl PrefetchedFile {
     }
 }
 
+/// Адрес вызова в дереве: имя процедуры и путь файла её определения.
+pub type CallTarget = (String, String);
+
+/// Место определения функции: `(file_id, строка, qualified_name)`.
+pub type DefinitionPlace = (i64, i64, Option<String>);
+
 fn normalize_grep_line_endings(text: String) -> String {
     text.replace("\r\n", "\n")
 }
@@ -3352,89 +3358,206 @@ impl Storage {
                 line,
                 depth,
                 path: self.get_path_by_file_id(file_id).ok().flatten(),
+                callee_path: None,
             })
             .collect();
         Ok((rows, truncated))
     }
 
     /// Дерево вызовов для языков, где вызов записан с приёмником (1С): обход по
-    /// уровням с памятью о посещённых именах. Вверх — к `calls.callee = узел`
-    /// добавляются вызовы из `extra_callers(узел)` (с квалификатором); вниз —
-    /// вызов с точкой продолжается процедурой, к которой его привязал `bind`.
-    /// Узлы дерева — имена процедур, поэтому `callee` ребра — имя узла, а не
-    /// запись с приёмником: иначе дерево не связать по уровням.
+    /// уровням с памятью о посещённых процедурах.
+    ///
+    /// Узел — процедура вместе с файлом определения: одно имя носят процедуры
+    /// многих модулей, и по имени без файла в дерево попадали чужие ветви (#151).
+    /// Корень задан только именем, поэтому первый уровень собирается по всем
+    /// определениям этого имени. Вниз — вызовы из файла узла, адрес даёт `bind`
+    /// (имя и файл определения); вызов без адреса остаётся листом. Вверх —
+    /// `callers_of(имя, file_id)`: вызывающие именно этого определения, а для
+    /// корня (`None`) — добавка к вызовам по имени.
+    ///
+    /// `callee` ребра — имя узла, а не запись с приёмником: иначе дерево не
+    /// связать по уровням.
     pub fn call_tree_walk(
         &self,
         root: &str,
         down: bool,
         max_depth: i64,
         max_nodes: i64,
-        extra_callers: &dyn Fn(&str) -> Vec<CallRecord>,
-        bind: &dyn Fn(i64, &str, &str) -> Option<String>,
+        callers_of: &dyn Fn(&str, Option<i64>) -> Vec<CallRecord>,
+        bind: &dyn Fn(i64, &str, &str) -> Option<CallTarget>,
     ) -> Result<(Vec<CallTreeEdge>, bool)> {
-        use std::collections::HashSet;
+        use std::collections::{HashMap, HashSet};
+        type Node = (String, Option<i64>);
+        type Row = (String, String, i64, i64, Option<String>, Option<i64>);
         let depth = max_depth.clamp(1, 10);
         let cap = max_nodes.clamp(1, 5000);
-        let mut frontier: Vec<String> = vec![root.to_string()];
-        let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(root.to_string());
+        let mut frontier: Vec<Node> = vec![(root.to_string(), None)];
+        let mut visited: HashSet<Node> = HashSet::new();
+        let mut file_ids: HashMap<String, Option<i64>> = HashMap::new();
         let mut edges: Vec<CallTreeEdge> = Vec::new();
-        let mut truncated = false;
-        'levels: for d in 1..=depth {
-            if frontier.is_empty() {
-                break;
-            }
-            // Рёбра уровня: (caller, callee, line, file_id) + имена следующего уровня.
-            let mut level: Vec<(String, String, i64, i64)> = Vec::new();
-            let mut next_names: Vec<String> = Vec::new();
-            for node in &frontier {
+        for d in 1..=depth {
+            // Рёбра уровня: (caller, callee, line, файл вызова, вниз — вызов как
+            // записан, вверх — файл определения). Адрес определения ищется после
+            // отсечки по `max_nodes`: у частого имени вызовов десятки тысяч.
+            let mut level: Vec<Row> = Vec::new();
+            for (node, file) in &frontier {
                 if down {
-                    for cr in self.get_callees(node, None)? {
-                        let next = if cr.callee.contains('.') {
-                            bind(cr.file_id, node, &cr.callee).unwrap_or_else(|| cr.callee.clone())
-                        } else {
-                            cr.callee.clone()
-                        };
-                        level.push((node.clone(), next.clone(), cr.line as i64, cr.file_id));
-                        next_names.push(next);
+                    let calls = match file {
+                        Some(file) => self.calls_in_file(*file, "caller", node)?,
+                        None => self.get_callees(node, None)?,
+                    };
+                    for cr in calls {
+                        let shown = cr
+                            .callee
+                            .contains('.')
+                            .then(|| bind(cr.file_id, node, &cr.callee))
+                            .flatten()
+                            .map_or_else(|| cr.callee.clone(), |(name, _)| name);
+                        let written = Some(cr.callee);
+                        level.push((
+                            node.clone(),
+                            shown,
+                            cr.line as i64,
+                            cr.file_id,
+                            written,
+                            None,
+                        ));
                     }
                 } else {
-                    let mut callers = self.get_callers(node, None)?;
+                    let mut callers = match file {
+                        Some(_) => Vec::new(),
+                        None => self.get_callers(node, None)?,
+                    };
                     let mut seen_ids: HashSet<i64> = callers.iter().filter_map(|c| c.id).collect();
-                    for c in extra_callers(node) {
+                    for c in callers_of(node, *file) {
                         if c.id.is_none_or(|id| seen_ids.insert(id)) {
                             callers.push(c);
                         }
                     }
                     for cr in callers {
-                        level.push((cr.caller.clone(), node.clone(), cr.line as i64, cr.file_id));
-                        next_names.push(cr.caller.clone());
+                        let line = cr.line as i64;
+                        level.push((cr.caller, node.clone(), line, cr.file_id, None, *file));
                     }
                 }
             }
             level.sort();
             level.dedup();
-            for (caller, callee, line, file_id) in level {
-                // Рёбер больше, чем разрешено, — дальше обход не продолжаем.
-                if edges.len() as i64 == cap {
-                    truncated = true;
-                    break 'levels;
-                }
+            // Рёбер больше, чем разрешено, — дальше обход не продолжаем.
+            let room = cap as usize - edges.len();
+            let truncated = level.len() > room;
+            level.truncate(room);
+            frontier.clear();
+            for (caller, mut callee, line, file_id, written, mut def) in level {
+                let path = self.get_path_by_file_id(file_id).ok().flatten();
+                let next = if let Some(written) = written {
+                    if let Some((name, target)) = bind(file_id, &caller, &written) {
+                        callee = name;
+                        def = *file_ids
+                            .entry(target)
+                            .or_insert_with_key(|p| self.get_file_id_by_path(p).ok().flatten());
+                    } else if !self.functions_in_file(file_id, &callee)?.is_empty() {
+                        def = Some(file_id);
+                    }
+                    def.map(|def| (callee.clone(), Some(def)))
+                } else {
+                    Some((caller.clone(), Some(file_id)))
+                };
+                let callee_path = def
+                    .filter(|def| *def != file_id)
+                    .and_then(|def| self.get_path_by_file_id(def).ok().flatten());
                 edges.push(CallTreeEdge {
                     caller,
                     callee,
                     line,
                     depth: d,
-                    path: self.get_path_by_file_id(file_id).ok().flatten(),
+                    path,
+                    callee_path,
                 });
+                // Дальше идём только по ещё не посещённым процедурам (циклы не
+                // разворачиваем). Корень уже раскрыт по всем своим определениям.
+                frontier.extend(next.filter(|n| n.0 != root && visited.insert(n.clone())));
             }
-            // Дальше идём только по ещё не посещённым именам (циклы не разворачиваем).
-            frontier = next_names
-                .into_iter()
-                .filter(|n| visited.insert(n.clone()))
-                .collect();
+            if truncated {
+                return Ok((edges, true));
+            }
         }
-        Ok((edges, truncated))
+        Ok((edges, false))
+    }
+
+    /// Вызовы файла `file_id`, где `column` (`caller` или `callee`) равна `name`.
+    pub fn calls_in_file(&self, file_id: i64, column: &str, name: &str) -> Result<Vec<CallRecord>> {
+        let filter = self.name_in_file_filter("calls", column, name)?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, file_id, caller, callee, line FROM calls WHERE {filter} ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![file_id, name], |r| {
+            Ok(CallRecord {
+                id: Some(r.get(0)?),
+                file_id: r.get(1)?,
+                caller: r.get(2)?,
+                callee: r.get(3)?,
+                line: r.get::<_, i64>(4)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `id` функций с этим именем, определённых в файле.
+    pub fn functions_in_file(&self, file_id: i64, name: &str) -> Result<Vec<i64>> {
+        let filter = self.name_in_file_filter("functions", "name", name)?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("SELECT id FROM functions WHERE {filter}"))?;
+        let rows = stmt.query_map(params![file_id, name], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Условие «имя в файле» с выбором индекса: редкое имя ищется по имени, а
+    /// частое (`ПриСозданииНаСервере` — тысячи строк) — по файлу. Планировщик всегда
+    /// берёт имя; по файлу всегда — дорого у модулей с десятками тысяч вызовов.
+    fn name_in_file_filter(&self, table: &str, column: &str, name: &str) -> Result<String> {
+        let frequent = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {table} WHERE {column} = ?1 LIMIT 1 OFFSET 500"
+            ))?
+            .exists(params![name])?;
+        Ok(if frequent {
+            format!("file_id = ?1 AND +{column} = ?2")
+        } else {
+            format!("+file_id = ?1 AND {column} = ?2")
+        })
+    }
+
+    /// Сколько функций носят имя и где определены первые `limit`. Без чтения тел —
+    /// для пометок о неоднозначности.
+    pub fn definition_places(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<DefinitionPlace>)> {
+        let normalized: String = name.nfc().collect();
+        for (condition, name) in [
+            ("name = ?1", name),
+            ("unicode_nfc(name) = ?1", normalized.as_str()),
+        ] {
+            let total: i64 = self.conn.query_row(
+                &format!("SELECT COUNT(*) FROM functions WHERE {condition}"),
+                params![name],
+                |r| r.get(0),
+            )?;
+            if total > 0 {
+                let mut stmt = self.conn.prepare_cached(&format!(
+                    "SELECT file_id, line_start, qualified_name FROM functions \
+                     WHERE {condition} LIMIT ?2"
+                ))?;
+                let rows = stmt.query_map(params![name, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                return Ok((total as usize, rows.collect::<rusqlite::Result<_>>()?));
+            }
+        }
+        Ok((0, Vec::new()))
     }
 
     /// Объединённый поиск символа по имени (функции + классы + переменные + импорты)
@@ -7279,7 +7402,7 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         let fid = storage.upsert_file(&make_file("/t.py")).unwrap();
         seed_calls(&storage, fid, &[("Г", "Б")]);
-        let extra = |name: &str| -> Vec<CallRecord> {
+        let extra = |name: &str, _: Option<i64>| -> Vec<CallRecord> {
             if name == "Б" {
                 // `id` заведомо не совпадает с rowid вставленных вызовов,
                 // иначе запись отсеялась бы как дубль.
@@ -7322,9 +7445,9 @@ mod tests {
         seed_calls(&storage, fa, &[("А", "Объект.Б")]);
         seed_calls(&storage, fb, &[("Б", "В")]);
         let bind = |_: i64, caller: &str, callee: &str| {
-            (caller == "А" && callee == "Объект.Б").then(|| "Б".to_string())
+            (caller == "А" && callee == "Объект.Б").then(|| ("Б".to_string(), "/b.bsl".to_string()))
         };
-        let no_extra = |_: &str| -> Vec<CallRecord> { Vec::new() };
+        let no_extra = |_: &str, _: Option<i64>| -> Vec<CallRecord> { Vec::new() };
 
         let (edges, _) = storage
             .call_tree_walk("А", true, 2, 100, &no_extra, &bind)
@@ -7347,6 +7470,78 @@ mod tests {
         );
         assert_eq!(raw[0].caller, "А");
         assert_eq!(raw[0].callee, "Объект.Б");
+    }
+
+    /// Одноимённые процедуры разных файлов — разные узлы (#151).
+    #[test]
+    fn call_tree_walk_keeps_namesakes_apart() {
+        let storage = Storage::open_in_memory().unwrap();
+        let [start, goods, namesake] = ["/start.bsl", "/goods.bsl", "/namesake.bsl"]
+            .map(|path| storage.upsert_file(&make_file(path)).unwrap());
+        seed_calls(
+            &storage,
+            start,
+            &[("Main", "Goods.Fill"), ("Main", "Close")],
+        );
+        seed_calls(&storage, goods, &[("Fill", "Load"), ("Load", "Main")]);
+        seed_calls(&storage, namesake, &[("Fill", "Чужой"), ("Close", "Чужой")]);
+        for (file, name) in [
+            (goods, "Fill"),
+            (goods, "Load"),
+            (namesake, "Fill"),
+            (namesake, "Close"),
+        ] {
+            storage
+                .insert_functions(&[make_function(file, name)])
+                .unwrap();
+        }
+        let bind = |_: i64, _: &str, callee: &str| match callee {
+            "Goods.Fill" => Some(("Fill".to_string(), "/goods.bsl".to_string())),
+            "Main" => Some(("Main".to_string(), "/start.bsl".to_string())),
+            _ => None,
+        };
+        let none = |_: &str, _: Option<i64>| Vec::new();
+        let (edges, _) = storage
+            .call_tree_walk("Main", true, 10, 100, &none, &bind)
+            .unwrap();
+        let got: Vec<_> = edges
+            .iter()
+            .map(|e| {
+                (
+                    e.depth,
+                    e.caller.as_str(),
+                    e.callee.as_str(),
+                    e.callee_path.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "Main", "Close", None),
+                (1, "Main", "Fill", Some("/goods.bsl")),
+                (2, "Fill", "Load", None),
+                (3, "Load", "Main", Some("/start.bsl")),
+            ],
+            "вызов без адреса — лист, корень повторно не раскрывается"
+        );
+
+        // Вверх дальше корня спрашиваются вызывающие конкретного определения.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let callers = |name: &str, file: Option<i64>| {
+            asked.borrow_mut().push((name.to_string(), file));
+            Vec::new()
+        };
+        storage
+            .call_tree_walk("Load", false, 3, 100, &callers, &bind)
+            .unwrap();
+        assert_eq!(
+            *asked.borrow(),
+            [
+                ("Load".to_string(), None),
+                ("Fill".to_string(), Some(goods))
+            ]
+        );
     }
 
     #[test]

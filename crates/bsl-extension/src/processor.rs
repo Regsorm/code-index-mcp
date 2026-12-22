@@ -304,6 +304,19 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::qualified_callers::qualified_callers(storage, function_name)
     }
 
+    fn callers_of_definition(&self, storage: &Storage, name: &str, path: &str) -> Vec<CallRecord> {
+        crate::qualified_callers::callers_of_definition(storage, name, path)
+    }
+
+    fn bindings_of_definition(
+        &self,
+        storage: &Storage,
+        name: &str,
+        path: &str,
+    ) -> Vec<serde_json::Value> {
+        crate::declarative_bindings::bindings_of_definition(storage, name, path)
+    }
+
     /// Все вызовы процедуры, которым граф проставил адрес определения
     /// (`ОбработкаОбъект.Метод` из формы): вызов как записан →
     /// `(путь файла, имя процедуры)`.

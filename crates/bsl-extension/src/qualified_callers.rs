@@ -157,31 +157,7 @@ fn collect(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v
     };
-    let pairs = crate::code_usages::collection_folder_pairs();
-    let mut spellings: BTreeSet<String> = BTreeSet::new();
-    for (kind, owner, folder) in &decls {
-        if kind == "common" {
-            // Общий модуль: вызов `Модуль.Метод`.
-            if let Some(owner) = owner {
-                spellings.insert(format!("{owner}.{function_name}"));
-            }
-        } else if kind == "manager" {
-            // Модуль менеджера: вызов `Коллекция.Объект.Метод`, обе формы
-            // обращения (RU `Справочники` и EN `Catalogs`) ведут в одну папку.
-            if let (Some(owner), Some(folder)) = (owner, folder) {
-                for (coll, f) in &pairs {
-                    if *f == folder.as_str() {
-                        spellings.insert(format!("{coll}.{owner}.{function_name}"));
-                    }
-                }
-            }
-        }
-    }
-    let mut variants = BTreeSet::new();
-    for spelling in &spellings {
-        variants.extend(bsl_spellings(conn, "callee", spelling)?);
-    }
-    spellings = variants;
+    let spellings = call_spellings(conn, &decls, function_name)?;
     for spelling in &spellings {
         let mut st =
             conn.prepare("SELECT c.id,c.file_id,c.caller,c.callee,c.line FROM calls c JOIN files f ON f.id=c.file_id WHERE c.callee=?1 AND f.language='bsl'")?;
@@ -216,6 +192,115 @@ fn collect(
         v
     };
     append_edges(conn, &edges, &spellings, &mut seen, out)
+}
+
+/// Написания вызова `Модуль.Метод` / `Коллекция.Объект.Метод` по объявлениям
+/// `(вид, владелец, папка)` из `exported_procs`, в регистре, как в коде.
+fn call_spellings(
+    conn: &rusqlite::Connection,
+    decls: &[(String, Option<String>, Option<String>)],
+    function_name: &str,
+) -> Result<BTreeSet<String>> {
+    let pairs = crate::code_usages::collection_folder_pairs();
+    let mut spellings: BTreeSet<String> = BTreeSet::new();
+    for (kind, owner, folder) in decls {
+        if kind == "common" {
+            // Общий модуль: вызов `Модуль.Метод`.
+            if let Some(owner) = owner {
+                spellings.insert(format!("{owner}.{function_name}"));
+            }
+        } else if kind == "manager" {
+            // Модуль менеджера: вызов `Коллекция.Объект.Метод`, обе формы
+            // обращения (RU `Справочники` и EN `Catalogs`) ведут в одну папку.
+            if let (Some(owner), Some(folder)) = (owner, folder) {
+                for (coll, f) in &pairs {
+                    if *f == folder.as_str() {
+                        spellings.insert(format!("{coll}.{owner}.{function_name}"));
+                    }
+                }
+            }
+        }
+    }
+    let mut variants = BTreeSet::new();
+    for spelling in &spellings {
+        variants.extend(bsl_spellings(conn, "callee", spelling)?);
+    }
+    Ok(variants)
+}
+
+/// Вызовы процедуры `name`, определённой в файле `path`: по голому имени в этом
+/// же файле и рёбра графа с этим адресом. Метод, который экспортирует и копия
+/// модуля в расширении, адреса не имеет — тогда добавляются вызовы без адреса,
+/// записанные как `Модуль.Метод`. Привязанные к другому определению не входят.
+pub fn callers_of_definition(storage: &Storage, name: &str, path: &str) -> Vec<CallRecord> {
+    let collect = || -> Result<Vec<CallRecord>> {
+        let Some(file_id) = storage.get_file_id_by_path(path)? else {
+            return Ok(Vec::new());
+        };
+        let conn = storage.conn();
+        let mut out = storage.calls_in_file(file_id, "callee", name)?;
+        let mut seen: HashSet<i64> = out.iter().filter_map(|c| c.id).collect();
+        let own = format!("{path}::");
+        let mut edges: Vec<(String, String)> = conn
+            .prepare_cached(
+                "SELECT caller_proc_key, callee_proc_name FROM proc_call_graph \
+                 WHERE repo = ?1 AND callee_proc_key = ?2 AND call_type = 'direct'",
+            )?
+            .query_map(params![REPO_DEFAULT, format!("{own}{name}")], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        edges.retain(|(caller, callee)| callee != name || !caller.starts_with(&own));
+        append_edges(conn, &edges, &BTreeSet::new(), &mut seen, &mut out)?;
+
+        let mut decls: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        let mut others = Vec::new();
+        let mut exports = conn.prepare_cached(
+            "SELECT kind, owner, folder, path FROM exported_procs WHERE repo = ?1 AND name = ?2",
+        )?;
+        let mut rows = exports.query(params![REPO_DEFAULT, name])?;
+        while let Some(r) = rows.next()? {
+            let decl = (r.get(0)?, r.get(1)?, r.get(2)?);
+            if r.get_ref(3)?.as_str()? == path {
+                decls.push(decl);
+            } else {
+                others.push(decl);
+            }
+        }
+        let owner = |d: &(String, Option<String>, Option<String>)| {
+            d.1.as_deref().map(crate::tools::name_key)
+        };
+        decls.retain(|d| {
+            others
+                .iter()
+                .any(|o| o.0 == d.0 && o.2 == d.2 && owner(o) == owner(d))
+        });
+        if decls.is_empty() {
+            return Ok(out);
+        }
+        let mut unbound = conn.prepare_cached(
+            "SELECT c.id, c.file_id, c.caller, c.callee, c.line \
+             FROM calls c JOIN files f ON f.id = c.file_id \
+             WHERE c.callee = ?1 AND f.language = 'bsl' \
+               AND NOT EXISTS (SELECT 1 FROM proc_call_graph g WHERE g.repo = ?2 \
+                   AND g.caller_proc_key = f.path || '::' || c.caller \
+                   AND g.callee_proc_name = c.callee AND g.call_type = 'direct' \
+                   AND g.callee_proc_key IS NOT NULL) ORDER BY c.id",
+        )?;
+        for spelling in call_spellings(conn, &decls, name)? {
+            for call in unbound.query_map(params![spelling, REPO_DEFAULT], read_call)? {
+                let call = call?;
+                if call.id.is_none_or(|id| seen.insert(id)) {
+                    out.push(call);
+                }
+            }
+        }
+        Ok(out)
+    };
+    collect().unwrap_or_else(|e| {
+        tracing::warn!("callers_of_definition({name}, {path}): {e}");
+        Vec::new()
+    })
 }
 
 /// Читаем рёбра по индексу callee_proc_key для отобранных определений.
