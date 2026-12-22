@@ -23,7 +23,7 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Index update
 
-#140, #142–#145 and #149 need a full pass over 1C dumps. #141 and similar name suggestions work without reindexing.
+Data version is now 20. Older indexes remain readable but are marked stale until a full pass (`data_version.stale` in `get_stats`), including indexes without 1C code. #140, #142–#145 and #149 need a full pass over 1C dumps. #141 and similar name suggestions work without reindexing. Release the path from the daemon before running `index --force` manually.
 
 ## [1.23.0] - 2026-12-22
 
