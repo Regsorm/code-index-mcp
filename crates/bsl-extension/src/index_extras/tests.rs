@@ -646,6 +646,61 @@ fn sort_base_first_does_not_depend_on_walk_order() {
     assert_eq!(rotated, expected);
 }
 
+/// Из одноимённых макетов остаётся один и тот же при любом порядке обхода:
+/// сначала основа, затем копии вне областей по пути (#145).
+#[test]
+fn duplicate_template_choice_does_not_depend_on_walk_order() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(
+        &repo.join("base/Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects/></Configuration></MetaDataObject>",
+    );
+    for (area, name) in [
+        ("External/Обработка", "Внешний"),
+        ("External/Обработка 2", "Внешний"),
+        ("External/Обработка", "Общий"),
+        ("base", "Общий"),
+    ] {
+        let templates = repo.join(area).join("DataProcessors/Обмен/Templates");
+        write(
+            &templates.join(format!("{name}.xml")),
+            &format!(
+                "<MetaDataObject><Template><Properties><Name>{name}</Name>\
+                 <TemplateType>SpreadsheetDocument</TemplateType></Properties></Template></MetaDataObject>"
+            ),
+        );
+        write(
+            &templates.join(name).join("Ext/Template.xml"),
+            "<Document/>",
+        );
+    }
+    let storage = fresh_storage(&tmp);
+    let mut scan = RepoScan::build(&repo);
+    assert_eq!(scan.template_descriptors.len(), 4);
+    scan.template_descriptors.sort();
+    for _ in 0..2 {
+        index_object_templates(&scan, storage.conn()).unwrap();
+        for (name, area) in [("Внешний", "External/Обработка"), ("Общий", "base")]
+        {
+            let file: String = storage
+                .conn()
+                .query_row(
+                    "SELECT json_extract(attributes_json, '$.content_file') \
+                     FROM metadata_objects WHERE full_name = ?1",
+                    params![format!("DataProcessor.Обмен.Template.{name}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                file,
+                format!("{area}/DataProcessors/Обмен/Templates/{name}/Ext/Template.xml")
+            );
+        }
+        scan.template_descriptors.reverse();
+    }
+}
+
 /// #140: Конфигуратор не пишет `ObjectBelonging` собственным объектам
 /// расширения. Владелец — область расширения, одинаково для полного прохода и
 /// инкремента; объекты второй основной конфигурации остаются за основой.

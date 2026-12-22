@@ -1461,8 +1461,23 @@ pub(crate) fn index_object_templates(scan: &RepoScan, conn: &rusqlite::Connectio
     // в эту категорию не относит. Файлы независимы — разбираем параллельно,
     // пишем серийно (SQLite — один писатель).
     use rayon::prelude::*;
-    let rows: Vec<TemplateRow> = scan
-        .template_descriptors
+    // При одинаковом полном имени остаётся первая запись, поэтому порядок задан
+    // явно: по областям (основа первой), файлы вне областей — последними, внутри
+    // групп — по пути. Иначе выбор копии зависел бы от обхода каталога (#145).
+    let area_rank: std::collections::HashMap<&Path, usize> = scan
+        .sub_roots
+        .iter()
+        .enumerate()
+        .map(|(rank, root)| (root.as_path(), rank))
+        .collect();
+    let mut descriptors: Vec<&std::path::PathBuf> = scan.template_descriptors.iter().collect();
+    descriptors.sort_by_cached_key(|path| {
+        let rank = scan
+            .sub_root_of(path)
+            .and_then(|root| area_rank.get(root).copied());
+        (rank.unwrap_or(usize::MAX), path.to_path_buf())
+    });
+    let rows: Vec<TemplateRow> = descriptors
         .par_iter()
         .filter_map(|path| template_row_from_path(repo_root, path))
         .collect();
