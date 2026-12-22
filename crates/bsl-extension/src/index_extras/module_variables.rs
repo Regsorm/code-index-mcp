@@ -1319,38 +1319,44 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     }
 
     // Экспортные процедуры названных модулей: (модуль, метод) по ключу имени →
-    // адрес. Модуль берётся, только если он с этим ключом один: общий модуль с
-    // этим именем или модуль менеджера этого объекта.
+    // адрес. Модулей с одним именем бывает несколько: общий модуль основы и его
+    // копия с кодом в расширении. Адрес есть, если метод экспортирует ровно один
+    // из них (#150), — то же правило, что у прямого вызова `Модуль.Метод`.
     let literals: HashSet<String> = caller_vars
         .iter()
         .flat_map(|(_, v)| v.values())
         .map(|m| name_key(m))
         .collect();
-    let mut methods: HashMap<(String, String), String> = HashMap::new();
+    let mut methods: HashMap<(String, String), Option<String>> = HashMap::new();
     {
         // По пути: `owner` справочника — первый сегмент за `CommonModules/`
         // (общий модуль) или имя объекта (модуль менеджера).
         let mut by_path =
             conn.prepare("SELECT name FROM exported_procs WHERE repo = ?1 AND path = ?2")?;
         for literal in literals {
-            let Some([path]) = module_paths.get(&literal).map(Vec::as_slice) else {
+            let Some(paths) = module_paths.get(&literal) else {
                 continue;
             };
             // `CommonModules` в пути дважды: справочник и правило (в) считают
             // модулем другой сегмент, адрес был бы спорным.
-            let nested = path
-                .split('/')
-                .filter(|s| s.eq_ignore_ascii_case("CommonModules"));
-            if nested.count() > 1 {
+            let nested = |path: &String| {
+                path.split('/')
+                    .filter(|s| s.eq_ignore_ascii_case("CommonModules"))
+                    .count()
+                    > 1
+            };
+            if paths.iter().any(nested) {
                 continue;
             }
-            let mut rows = by_path.query(params![REPO_DEFAULT, path])?;
-            while let Some(r) = rows.next()? {
-                let name: String = r.get(0)?;
-                methods.insert(
-                    (literal.clone(), name_key(&name)),
-                    format!("{path}::{name}"),
-                );
+            for path in paths {
+                let mut rows = by_path.query(params![REPO_DEFAULT, path])?;
+                while let Some(r) = rows.next()? {
+                    let name: String = r.get(0)?;
+                    methods
+                        .entry((literal.clone(), name_key(&name)))
+                        .and_modify(|target| *target = None)
+                        .or_insert_with(|| Some(format!("{path}::{name}")));
+                }
             }
         }
     }
@@ -1368,7 +1374,7 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             };
             let target =
                 module.and_then(|module| methods.get(&(name_key(module), name_key(method))));
-            if let Some(key) = target {
+            if let Some(Some(key)) = target {
                 pairs.push((caller, callee, key));
             }
         }

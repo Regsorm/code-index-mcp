@@ -8036,6 +8036,14 @@ fn local_module_factory_and_parameter_edges() {
 #[test]
 fn module_variable_calls_get_address() {
     let cases = [
+        // Метод экспортирует только один из одноимённых модулей (#150).
+        MvCase {
+            expect: Some("cfgA/CommonModules/Утилиты/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "одноимённый модуль без метода",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\nМ.Открыть();",
+            )
+        },
         yes(
             "сначала Неопределено",
             "М = Неопределено;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
@@ -8261,10 +8269,6 @@ fn module_variable_calls_stay_without_address() {
         no(
             "неоднозначный модуль",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Двойной\");\nМ.Открыть();",
-        ),
-        no(
-            "одноимённый модуль без метода",
-            "М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\nМ.Открыть();",
         ),
         no(
             "Выполнить в другой строке",
@@ -8579,6 +8583,8 @@ fn module_variable_callee_side_edit_matches_full_rebuild() {
     let not_exported: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "Открыть", "()");
     let exported: CalleeSideFile =
         |c, path| set_func(c, ensure_file(c, path), "Открыть", "() Экспорт");
+    let other_export: CalleeSideFile =
+        |c, path| set_func(c, ensure_file(c, path), "Прочее", "() Экспорт");
     let factory: CalleeSideFile =
         |c, path| set_func(c, ensure_file(c, path), "ОбщийМодуль", "(Имя) Экспорт");
     let factory_two: CalleeSideFile = |c, path| {
@@ -8627,7 +8633,7 @@ fn module_variable_callee_side_edit_matches_full_rebuild() {
         app: "src/Configuration/ManagedApplicationModule.bsl",
     };
     for (p, is_edt) in [(&cfg, false), (&edt, true)] {
-        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 7] = [
+        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 9] = [
             (
                 "Экспорт добавлен",
                 p.files,
@@ -8646,6 +8652,18 @@ fn module_variable_callee_side_edit_matches_full_rebuild() {
                 p.twin,
                 None,
                 Some(exported),
+            ),
+            (
+                "у копии модуля появился тот же метод",
+                p.twin,
+                Some(other_export),
+                Some(exported),
+            ),
+            (
+                "у копии модуля метода не стало",
+                p.twin,
+                Some(exported),
+                Some(other_export),
             ),
             (
                 "глобальная переменная с именем переменной",
@@ -10457,10 +10475,10 @@ fn manager_variable_callee_side_edit_matches_full_rebuild() {
             ("Экспорт снят", manager, Some(exported), Some(not_exported)),
             ("модуль удалён", manager, Some(exported), None),
             ("модуль появился", manager, None, Some(exported)),
-            // Второй модуль менеджера объекта (расширение): адреса больше нет,
-            // и он возвращается, когда второй модуль удалён.
+            // Второй модуль менеджера объекта (расширение) экспортирует тот же
+            // метод: адреса больше нет, он возвращается после удаления модуля.
             ("второй модуль добавлен", ext, None, Some(exported)),
-            ("второй модуль удалён", ext, Some(not_exported), None),
+            ("второй модуль удалён", ext, Some(exported), None),
         ];
         for (name, changed, before, after) in cases {
             let full = |state| {
