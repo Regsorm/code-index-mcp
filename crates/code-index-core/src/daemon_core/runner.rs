@@ -53,7 +53,11 @@ type StoppingWorkerMap = HashMap<PathBuf, tokio::task::JoinHandle<()>>;
 /// они могли применить `schema_extensions()` и `index_extras()` для
 /// своих репо. `None` — universal-only сборка без BSL.
 pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<()> {
-    let _pid_lock = lock::acquire()?;
+    // Ошибки запуска пишутся в журнал явно: у отвязанного от консоли процесса
+    // stderr никуда не ведёт, и без этой записи отказ выглядел бы как тишина.
+    let _pid_lock = lock::acquire().inspect_err(|e| {
+        tracing::error!("демон не запущен: {e:#}");
+    })?;
     let started_at = std::time::Instant::now();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let pid = std::process::id();
@@ -90,7 +94,11 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
         .http_host
         .parse()
         .unwrap_or_else(|_| "127.0.0.1".parse().unwrap());
-    let listener = TcpListener::bind(SocketAddr::new(host, cfg.daemon.http_port)).await?;
+    let bind_addr = SocketAddr::new(host, cfg.daemon.http_port);
+    let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
+        tracing::error!("демон не запущен: не удалось занять адрес {bind_addr}: {e}");
+        anyhow::anyhow!("не удалось занять адрес {bind_addr}: {e}")
+    })?;
     let actual_addr = listener.local_addr()?;
 
     write_runtime_info(&actual_addr, pid, &version)?;

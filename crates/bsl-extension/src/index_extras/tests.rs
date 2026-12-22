@@ -464,6 +464,191 @@ fn write_exclude_dirs_fixture(repo: &Path) {
     );
 }
 
+/// Инкремент видит те же области выгрузки, что полный проход, на любой глубине.
+/// Прежде `src/cfe/<Имя>` он не находил, и правка объекта основы стирала из
+/// индекса реквизиты и связи расширения.
+#[test]
+fn incremental_keeps_extension_data_in_nested_layouts() {
+    let object = |name: &str, belonging: &str, attribute: &str, target: &str| {
+        format!(
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"><Catalog uuid="u"><Properties><ObjectBelonging>{belonging}</ObjectBelonging><Name>{name}</Name></Properties><ChildObjects><Attribute><Properties><Name>{attribute}</Name><Type><v8:Type>cfg:CatalogRef.{target}</v8:Type></Type></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>"#
+        )
+    };
+    let configuration = |names: &[&str]| {
+        let names: String = names
+            .iter()
+            .map(|name| format!("<Catalog>{name}</Catalog>"))
+            .collect();
+        format!("<MetaDataObject><Configuration><ChildObjects>{names}</ChildObjects></Configuration></MetaDataObject>")
+    };
+    let schema = |dataset: &str| {
+        format!(
+            r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"><dataSet><name>{dataset}</name><query>ВЫБРАТЬ 1 КАК Поле</query></dataSet></DataCompositionSchema>"#
+        )
+    };
+    // Всё, что собирается из копий объекта во всех областях.
+    let snapshot = |storage: &Storage| -> Vec<String> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT full_name || '|' || sub_config || '|' || COALESCE(attributes_json, '') \
+             FROM metadata_objects ORDER BY 1",
+            "SELECT from_object || '|' || from_path || '|' || to_object FROM data_links ORDER BY 1",
+        ] {
+            let mut stmt = storage.conn().prepare(sql).unwrap();
+            let found = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.extend(found.map(Result::unwrap));
+        }
+        rows
+    };
+
+    for (base, extension) in [
+        ("base", "extensions/Расш"),
+        ("src/cf", "src/cfe/Расш"),
+        ("a/b/c/main", "a/b/c/d/Extensions/Расш"),
+        ("", "cfe/Расш"),
+        // Расширение раньше основы по алфавиту.
+        ("src/main", "src/CFE/Расш"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        // Имя папки над репозиторием на порядок областей не влияет.
+        let repo = tmp.path().join("cfe/repo");
+        let (base_root, ext_root) = (repo.join(base), repo.join(extension));
+        write(
+            &base_root.join("Configuration.xml"),
+            &configuration(&["Товары"]).replace(
+                "</ChildObjects>",
+                "<CommonTemplate>Общая_Схема</CommonTemplate></ChildObjects>",
+            ),
+        );
+        write(
+            &ext_root.join("Configuration.xml"),
+            &configuration(&["Товары", "Расш_Свой"]).replace(
+                "</ChildObjects>",
+                "<CommonTemplate>Общая_Схема</CommonTemplate><CommonTemplate>Расш_Схема</CommonTemplate></ChildObjects>",
+            ),
+        );
+        write(
+            &ext_root.join("CommonTemplates/Расш_Схема.xml"),
+            "<MetaDataObject><CommonTemplate><Properties><Name>Расш_Схема</Name></Properties></CommonTemplate></MetaDataObject>",
+        );
+        write(
+            &ext_root.join("CommonTemplates/Расш_Схема/Ext/Template.xml"),
+            &schema("Набор"),
+        );
+        for (root, dataset) in [(&base_root, "Основа"), (&ext_root, "Расширение")] {
+            write(
+                &root.join("CommonTemplates/Общая_Схема.xml"),
+                "<MetaDataObject><CommonTemplate><Properties><Name>Общая_Схема</Name></Properties></CommonTemplate></MetaDataObject>",
+            );
+            write(
+                &root.join("CommonTemplates/Общая_Схема/Ext/Template.xml"),
+                &schema(dataset),
+            );
+        }
+        let base_xml = base_root.join("Catalogs/Товары.xml");
+        let own_xml = ext_root.join("Catalogs/Расш_Свой.xml");
+        write(&base_xml, &object("Товары", "", "Старый", "Товары"));
+        write(
+            &ext_root.join("Catalogs/Товары.xml"),
+            &object("Товары", "Adopted", "Расш_Ссылка", "Расш_Свой"),
+        );
+        write(&own_xml, &object("Расш_Свой", "Native", "Поле", "Товары"));
+
+        assert_eq!(
+            sub_config_roots(&repo),
+            RepoScan::build(&repo).sub_roots,
+            "{base}: области инкремента и полного прохода"
+        );
+        assert_eq!(
+            sub_config_roots(&repo),
+            [base_root.clone(), ext_root],
+            "{base}"
+        );
+
+        let mut storage = fresh_storage(&tmp);
+        run_index_extras(&repo, &mut storage).unwrap();
+        // Общий макет-схема есть только в расширении.
+        let schemas: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM dcs_schemas WHERE template_full_name = 'CommonTemplate.Расш_Схема'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schemas, 1, "{base}: схема общего макета расширения");
+        // Одноимённый макет берётся из основы при любом расположении расширения.
+        let source: String = storage
+            .conn()
+            .query_row(
+                "SELECT content_file FROM dcs_schemas WHERE template_full_name = 'CommonTemplate.Общая_Схема'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            repo.join(&source),
+            base_root.join("CommonTemplates/Общая_Схема/Ext/Template.xml"),
+            "{base}: источник общей схемы"
+        );
+        // Правка основы и собственного объекта расширения.
+        write(&base_xml, &object("Товары", "", "Новый", "Товары"));
+        write(
+            &own_xml,
+            &object("Расш_Свой", "Native", "ПолеНовое", "Товары"),
+        );
+        run_incremental_extras(&repo, &mut storage, &[base_xml, own_xml], &[]).unwrap();
+
+        let incremental = snapshot(&storage);
+        let text = incremental.join("\n");
+        for expected in ["Новый", "Расш_Ссылка", "ПолеНовое"] {
+            assert!(text.contains(expected), "{base}: нет {expected}\n{text}");
+        }
+        assert!(
+            incremental.iter().any(
+                |row| row.starts_with("Catalog.Товары|") && row.ends_with("|Catalog.Расш_Свой")
+            ),
+            "{base}: пропала связь расширения\n{text}"
+        );
+        let full_tmp = TempDir::new().unwrap();
+        let mut full = fresh_storage(&full_tmp);
+        run_index_extras(&repo, &mut full).unwrap();
+        assert_eq!(
+            incremental,
+            snapshot(&full),
+            "{base}: инкремент и полный проход"
+        );
+    }
+}
+
+/// Поиск областей не заходит внутрь выгрузки: в папках объектов лежат почти все
+/// её файлы, а других областей там нет. Папка с таким же именем вне выгрузки
+/// обходится как обычная.
+#[test]
+fn sub_config_roots_skip_dump_content() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    for path in [
+        "Configuration.xml",
+        "Catalogs/Х/Configuration.xml",
+        "Documents/Х/Configuration.xml",
+        "Ext/Configuration.xml",
+        // Проект EDT рядом с выгрузкой.
+        "edt/src/Configuration/Configuration.mdo",
+        "edt/src/Reports/Х/Configuration.xml",
+        "ERP/Reports/cf/Configuration.xml",
+    ] {
+        write(&repo.join(path), "<Configuration/>");
+    }
+    assert_eq!(
+        sub_config_roots(&repo),
+        [repo.clone(), repo.join("ERP/Reports/cf")]
+    );
+    // Репозиторий, открытый на самой папке объектов, обходится.
+    let inner = repo.join("Catalogs");
+    assert_eq!(sub_config_roots(&inner), [inner.join("Х")]);
+}
+
 /// Регресс: надстройка обходила дерево своим `WalkDir` без фильтра исключений,
 /// находила `cf_vendor/Configuration.xml` и индексировала исключённую папку как
 /// ещё одну конфигурацию — дубли во всех таблицах слоя. Теперь обход идёт с тем
@@ -4607,7 +4792,7 @@ fn edt_layer_indexes_nested_subsystems() {
     );
 
     let st = fresh_storage(&tmp);
-    run_edt_metadata_layer(tmp.path(), &src, st.conn()).unwrap();
+    run_edt_metadata_layer(tmp.path(), std::slice::from_ref(&src), st.conn()).unwrap();
 
     let synonym_of = |full_name: &str| -> Option<String> {
         st.conn()
@@ -4678,7 +4863,7 @@ fn edt_layer_indexes_role_rights() {
     std::fs::create_dir_all(src.join("Roles").join("ПустаяРоль")).unwrap();
 
     let st = fresh_storage(&tmp);
-    run_edt_role_rights(&src, st.conn()).unwrap();
+    run_edt_role_rights(tmp.path(), std::slice::from_ref(&src), st.conn()).unwrap();
 
     let total: i64 = st
         .conn()
@@ -4783,7 +4968,7 @@ fn edt_layer_indexes_modules() {
     );
 
     let st = fresh_storage(&tmp);
-    index_metadata_modules_edt(tmp.path(), &src, st.conn()).unwrap();
+    index_metadata_modules_edt(tmp.path(), std::slice::from_ref(&src), st.conn()).unwrap();
 
     let mut rows: Vec<(String, String, String, Option<String>)> = st
         .conn()
@@ -11332,4 +11517,546 @@ fn synonym_translations_after_migrating_old_index() {
         synonym_snapshot(st.conn())
     };
     assert_eq!(synonym_snapshot(storage.conn()), fresh);
+}
+
+/// Issue #137: второй проект EDT (собственный объект расширения, роль, модуль,
+/// общий макет-схема) учитывается и в полном, и в инкрементальном пути;
+/// объект основы не перекрывается одноимённым заимствованным; результат не
+/// зависит от порядка проектов; одиночный проект — без изменений.
+#[test]
+fn edt_second_project_objects_rights_modules_and_dcs_are_indexed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    edt_stand(repo);
+    let ext = repo.join("extensions").join("Feature");
+    edt_stand(&ext);
+    // Расширение по признаку в Configuration.mdo.
+    write(
+        &ext.join("src")
+            .join("Configuration")
+            .join("Configuration.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="ext">
+  <name>Фича</name>
+  <configurationExtensionPurpose>AddOn</configurationExtensionPurpose>
+  <namePrefix>ф_</namePrefix>
+</mdclass:Configuration>"#,
+    );
+    // Заимствованный справочник расширения с другим синонимом.
+    write(
+        &ext.join("src")
+            .join("Catalogs")
+            .join("Товары")
+            .join("Товары.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="cat2">
+  <name>Товары</name>
+  <synonym><key>ru</key><value>Заимствованный</value></synonym>
+</mdclass:Catalog>"#,
+    );
+    // Собственный объект расширения с модулем.
+    write(
+        &ext.join("src")
+            .join("Catalogs")
+            .join("ф_Склады")
+            .join("ф_Склады.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="wh">
+  <name>ф_Склады</name>
+  <synonym><key>ru</key><value>Склады</value></synonym>
+</mdclass:Catalog>"#,
+    );
+    write(
+        &ext.join("src")
+            .join("Catalogs")
+            .join("ф_Склады")
+            .join("ObjectModule.bsl"),
+        "Процедура ПриЗаписи(Отказ) КонецПроцедуры",
+    );
+    // Роль расширения.
+    write(
+        &ext.join("src")
+            .join("Roles")
+            .join("ф_Роль")
+            .join("Rights.rights"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights">
+  <setForNewObjects>false</setForNewObjects>
+  <object><name>Catalog.ф_Склады</name><right><name>Read</name><value>true</value></right></object>
+</Rights>"#,
+    );
+
+    let count =
+        |st: &Storage, sql: &str| -> i64 { st.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let snapshot = |st: &Storage| {
+        (
+            count(st, "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'Catalog.ф_Склады'"),
+            st.conn()
+                .query_row(
+                    "SELECT synonym FROM metadata_objects WHERE full_name = 'Catalog.Товары'",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap(),
+            count(
+                st,
+                "SELECT COUNT(*) FROM role_rights WHERE role_name = 'ф_Роль' AND object_name = 'Catalog.ф_Склады'",
+            ),
+            count(
+                st,
+                "SELECT COUNT(*) FROM metadata_modules WHERE object_name = 'Catalogs.ф_Склады'",
+            ),
+        )
+    };
+
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(repo, &mut storage).unwrap();
+    // Расширение глубже основы и раньше её по имени каталога: порядок задаёт
+    // владелец, а не обход.
+    assert_eq!(
+        edt_srcs_known(repo, storage.conn()),
+        vec![repo.join("src"), ext.join("src")],
+        "основа первой, расширение вторым"
+    );
+    let full = snapshot(&storage);
+    assert_eq!(full, (1, Some("Товары".to_string()), 1, 1), "{full:?}");
+
+    // Инкремент: правка объекта второго проекта видна и совпадает с полным.
+    write(
+        &ext.join("src")
+            .join("Catalogs")
+            .join("ф_Склады")
+            .join("ф_Склады.mdo"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="wh">
+  <name>ф_Склады</name>
+  <synonym><key>ru</key><value>Склады новые</value></synonym>
+</mdclass:Catalog>"#,
+    );
+    let changed = ext
+        .join("src")
+        .join("Catalogs")
+        .join("ф_Склады")
+        .join("ф_Склады.mdo");
+    run_incremental_extras(repo, &mut storage, &[changed], &[]).unwrap();
+    let synonym: Option<String> = storage
+        .conn()
+        .query_row(
+            "SELECT synonym FROM metadata_objects WHERE full_name = 'Catalog.ф_Склады'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(synonym.as_deref(), Some("Склады новые"));
+    let mut fresh = fresh_storage(&tmp);
+    run_index_extras(repo, &mut fresh).unwrap();
+    assert_eq!(snapshot(&storage), snapshot(&fresh));
+
+    // Одноимённый модуль основы и расширения: обе строки на месте, у них разный
+    // владелец — `extension_name`.
+    let same_name_rows = |st: &Storage| -> Vec<(String, String)> {
+        let mut stmt = st
+            .conn()
+            .prepare(
+                "SELECT extension_name, code_path FROM metadata_modules \
+                 WHERE object_name = 'Catalogs.Товары' AND module_type = 'ObjectModule' \
+                 ORDER BY extension_name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let both = vec![
+        (
+            String::new(),
+            "src/Catalogs/Товары/ObjectModule.bsl".to_string(),
+        ),
+        (
+            "extensions/Feature/src".to_string(),
+            "extensions/Feature/src/Catalogs/Товары/ObjectModule.bsl".to_string(),
+        ),
+    ];
+    assert_eq!(same_name_rows(&fresh), both, "полный проход");
+    assert_eq!(same_name_rows(&storage), both, "после инкремента");
+    // Точечная правка каждого из одноимённых модулей не снимает соседний.
+    let base_module = repo
+        .join("src")
+        .join("Catalogs")
+        .join("Товары")
+        .join("ObjectModule.bsl");
+    let ext_module = ext
+        .join("src")
+        .join("Catalogs")
+        .join("Товары")
+        .join("ObjectModule.bsl");
+    write(
+        &base_module,
+        "Процедура ПередЗаписью(Отказ) Возврат; КонецПроцедуры",
+    );
+    write(&ext_module, "Процедура ПриЗаписи(Отказ) КонецПроцедуры");
+    run_incremental_extras(repo, &mut storage, std::slice::from_ref(&base_module), &[]).unwrap();
+    assert_eq!(same_name_rows(&storage), both, "правка модуля основы");
+    run_incremental_extras(repo, &mut storage, std::slice::from_ref(&ext_module), &[]).unwrap();
+    assert_eq!(same_name_rows(&storage), both, "правка модуля расширения");
+
+    // Новый модуль во втором проекте точечным путём совпадает с полным.
+    let new_module = ext
+        .join("src")
+        .join("Catalogs")
+        .join("ф_Склады")
+        .join("ManagerModule.bsl");
+    write(&new_module, "Процедура Обработка() КонецПроцедуры");
+    run_incremental_extras(repo, &mut storage, &[new_module], &[]).unwrap();
+    let mut fresh = fresh_storage(&tmp);
+    run_index_extras(repo, &mut fresh).unwrap();
+    let modules = |st: &Storage| -> i64 {
+        st.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM metadata_modules WHERE object_name = 'Catalogs.ф_Склады'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(modules(&storage), modules(&fresh));
+    assert_eq!(modules(&fresh), 2);
+
+    // Удаление роли второго проекта инкрементом.
+    let rights = ext
+        .join("src")
+        .join("Roles")
+        .join("ф_Роль")
+        .join("Rights.rights");
+    std::fs::remove_file(&rights).unwrap();
+    run_incremental_extras(repo, &mut storage, &[], &[rights]).unwrap();
+    assert_eq!(snapshot(&storage).2, 0);
+
+    // Удаление объекта основы инкрементом уносит только её модуль: одноимённый
+    // модуль расширения остаётся, как и при полном проходе.
+    let base_mdo = repo
+        .join("src")
+        .join("Catalogs")
+        .join("Товары")
+        .join("Товары.mdo");
+    std::fs::remove_file(&base_mdo).unwrap();
+    std::fs::remove_file(&base_module).unwrap();
+    run_incremental_extras(repo, &mut storage, &[], &[base_mdo, base_module]).unwrap();
+    let ext_only = vec![both[1].clone()];
+    assert_eq!(
+        same_name_rows(&storage),
+        ext_only,
+        "удаление объекта основы"
+    );
+    let mut fresh = fresh_storage(&tmp);
+    run_index_extras(repo, &mut fresh).unwrap();
+    assert_eq!(
+        same_name_rows(&fresh),
+        ext_only,
+        "полный проход после удаления"
+    );
+}
+
+/// Контроль #137: один проект EDT индексируется как прежде.
+#[test]
+fn edt_single_project_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    edt_stand(tmp.path());
+    assert_eq!(
+        crate::xml::edt_mdo::detect_edt_srcs(tmp.path()),
+        vec![tmp.path().join("src")]
+    );
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(tmp.path(), &mut storage).unwrap();
+    let n: i64 = storage
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'Catalog.Товары'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// #138: частичный разбор XML выгрузки отличается от пустого и полного.
+/// Права с ошибкой разметки, каталог в UTF-16LE с BOM, оборванный XML основы
+/// при целой копии расширения; исправление файла снимает признак; база без
+/// таблицы признаков отвечает как прежде.
+#[tokio::test]
+async fn partial_xml_is_reported_and_cleared() {
+    use code_index_core::extension::{IndexTool, ToolContext};
+    use code_index_core::storage::StoragePool;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    const REPO: &str = "default";
+    async fn run_tool(tool: &dyn IndexTool, storage: &Arc<StoragePool>, args: Value) -> Value {
+        let ctx = ToolContext {
+            repo: REPO,
+            root_path: None,
+            language: Some("bsl"),
+            storage,
+        };
+        tool.execute(args, ctx).await["result"].clone()
+    }
+    use crate::tools::{GetObjectStructureTool, GetRoleRightsTool};
+
+    fn put(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    fn utf16le(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            out.extend(unit.to_le_bytes());
+        }
+        out
+    }
+    fn catalog(name: &str, attrs: &[&str], belonging: &str) -> String {
+        let attrs: String = attrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(
+                    "<Attribute uuid=\"a{i}\"><Properties><Name>{a}</Name>\
+                     <Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute>\n"
+                )
+            })
+            .collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <MetaDataObject xmlns:v8=\"http://v8.1c.ru/8.3/data/core\">\n\
+             <Catalog uuid=\"{name}\"><Properties><Name>{name}</Name>{belonging}</Properties>\n\
+             <ChildObjects>\n{attrs}</ChildObjects></Catalog></MetaDataObject>"
+        )
+    }
+    fn rights(objects: &[&str], broken: bool) -> String {
+        let mut body = String::new();
+        for (i, object) in objects.iter().enumerate() {
+            let close = if broken && i == 1 {
+                "</valu>"
+            } else {
+                "</value>"
+            };
+            body.push_str(&format!(
+                "<object><name>{object}</name><right><name>Read</name><value>true{close}</right></object>\n"
+            ));
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <Rights xmlns=\"http://v8.1c.ru/8.2/roles\"><setForNewObjects>false</setForNewObjects>\n{body}</Rights>"
+        )
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = repo.join("base");
+    let ext = repo.join("extensions").join("Доп");
+    put(
+        &base.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><Catalog>Товары</Catalog>\
+         <Catalog>Склады</Catalog><Role>Сломанная</Role><Role>Пустая</Role>\
+         </ChildObjects></Configuration></MetaDataObject>"
+            .as_bytes(),
+    );
+    put(
+        &ext.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><Catalog>Товары</Catalog>\
+         </ChildObjects></Configuration></MetaDataObject>"
+            .as_bytes(),
+    );
+    let base_goods = base.join("Catalogs").join("Товары.xml");
+    let full_goods = catalog("Товары", &["Артикул", "Остаток"], "");
+    // Обрыв посреди тега второго реквизита.
+    let cut = full_goods.find("<Attribute uuid=\"a1\"").unwrap() + 15;
+    put(&base_goods, &full_goods.as_bytes()[..cut]);
+    put(
+        &ext.join("Catalogs").join("Товары.xml"),
+        catalog(
+            "Товары",
+            &["ДопПоле"],
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+        )
+        .as_bytes(),
+    );
+    put(
+        &base.join("Catalogs").join("Склады.xml"),
+        &utf16le(&catalog("Склады", &["Адрес"], "")),
+    );
+    let broken_rights = base
+        .join("Roles")
+        .join("Сломанная")
+        .join("Ext")
+        .join("Rights.xml");
+    put(
+        &broken_rights,
+        rights(&["Catalog.Товары", "Catalog.Склады"], true).as_bytes(),
+    );
+    put(
+        &base
+            .join("Roles")
+            .join("Пустая")
+            .join("Ext")
+            .join("Rights.xml"),
+        rights(&[], false).as_bytes(),
+    );
+
+    let db = tmp.path().join("test.db");
+    let open = || {
+        let storage = Storage::open_file(&db).unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        storage
+    };
+    let mut storage = open();
+    run_index_extras(&repo, &mut storage).unwrap();
+    let pool = StoragePool::single(storage);
+    let structure = |pool: Arc<StoragePool>, name: &'static str| async move {
+        run_tool(
+            &GetObjectStructureTool,
+            &pool,
+            json!({"repo": REPO, "full_name": name}),
+        )
+        .await
+    };
+    let role_rights = |pool: Arc<StoragePool>, args: Value| async move {
+        run_tool(&GetRoleRightsTool, &pool, args).await
+    };
+    let names = |value: &Value| -> Vec<String> {
+        value["attributes"]["attributes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|f| f["name"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Оборванная основа: её прочитанная часть и поля расширения, с признаком.
+    let goods = structure(pool.clone(), "Catalog.Товары").await;
+    assert_eq!(names(&goods), ["Артикул", "ДопПоле"], "{goods}");
+    assert_eq!(
+        goods["parse_incomplete"][0]["path"], "base/Catalogs/Товары.xml",
+        "{goods}"
+    );
+    // UTF-16LE с BOM: структура прочитана полностью, признака нет.
+    let stores = structure(pool.clone(), "Catalog.Склады").await;
+    assert_eq!(names(&stores), ["Адрес"], "{stores}");
+    assert!(stores.get("parse_incomplete").is_none(), "{stores}");
+    // Права с ошибкой разметки: права до ошибки и признак, а не пустая роль.
+    let broken = role_rights(pool.clone(), json!({"repo": REPO, "role": "Сломанная"})).await;
+    assert_eq!(broken["role_found"], true, "{broken}");
+    assert_eq!(broken["objects"][0]["object"], "Catalog.Товары", "{broken}");
+    assert_eq!(broken["objects_count"], 1, "{broken}");
+    assert_eq!(
+        broken["parse_incomplete"][0]["path"], "base/Roles/Сломанная/Ext/Rights.xml",
+        "{broken}"
+    );
+    // Пустая валидная роль — без признака.
+    let empty = role_rights(pool.clone(), json!({"repo": REPO, "role": "Пустая"})).await;
+    assert!(empty.get("parse_incomplete").is_none(), "{empty}");
+    // По объекту: права могли остаться в сломанной роли.
+    let by_object = role_rights(
+        pool.clone(),
+        json!({"repo": REPO, "object": "Catalog.Склады"}),
+    )
+    .await;
+    assert_eq!(by_object["roles_count"], 0, "{by_object}");
+    assert_eq!(
+        by_object["roles_parse_incomplete"][0]["role"], "Сломанная",
+        "{by_object}"
+    );
+
+    // Исправление файлов снимает признаки инкрементом.
+    drop(pool);
+    put(&base_goods, full_goods.as_bytes());
+    put(
+        &broken_rights,
+        rights(&["Catalog.Товары", "Catalog.Склады"], false).as_bytes(),
+    );
+    let mut storage = open();
+    run_incremental_extras(
+        &repo,
+        &mut storage,
+        &[base_goods.clone(), broken_rights.clone()],
+        &[],
+    )
+    .unwrap();
+    let pool = StoragePool::single(storage);
+    let goods = structure(pool.clone(), "Catalog.Товары").await;
+    assert_eq!(names(&goods), ["Артикул", "Остаток", "ДопПоле"], "{goods}");
+    assert!(goods.get("parse_incomplete").is_none(), "{goods}");
+    let fixed = role_rights(pool.clone(), json!({"repo": REPO, "role": "Сломанная"})).await;
+    assert_eq!(fixed["objects_count"], 2, "{fixed}");
+    assert!(fixed.get("parse_incomplete").is_none(), "{fixed}");
+    let by_object = role_rights(
+        pool.clone(),
+        json!({"repo": REPO, "object": "Catalog.Склады"}),
+    )
+    .await;
+    assert_eq!(by_object["roles_count"], 1, "{by_object}");
+    assert!(
+        by_object.get("roles_parse_incomplete").is_none(),
+        "{by_object}"
+    );
+
+    // Нечитаемая копия (оборванная пара байтов UTF-16): признак без
+    // абсолютного пути машины.
+    drop(pool);
+    let stores_path = base.join("Catalogs").join("Склады.xml");
+    let mut odd = utf16le(&catalog("Склады", &["Адрес"], ""));
+    odd.push(0x20);
+    put(&stores_path, &odd);
+    let mut storage = open();
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&stores_path), &[]).unwrap();
+    let pool = StoragePool::single(storage);
+    let stores = structure(pool.clone(), "Catalog.Склады").await;
+    let message = stores["parse_incomplete"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("UTF-16LE"), "{stores}");
+    assert!(!message.contains(&*repo.to_string_lossy()), "{stores}");
+    drop(pool);
+    put(&stores_path, &utf16le(&catalog("Склады", &["Адрес"], "")));
+    let mut storage = open();
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&stores_path), &[]).unwrap();
+    let pool = StoragePool::single(storage);
+    assert!(structure(pool.clone(), "Catalog.Склады")
+        .await
+        .get("parse_incomplete")
+        .is_none());
+
+    // Повторная поломка основы инкрементом ставит признак снова.
+    drop(pool);
+    put(&base_goods, &full_goods.as_bytes()[..cut]);
+    let mut storage = open();
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&base_goods), &[]).unwrap();
+    let pool = StoragePool::single(storage);
+    let goods = structure(pool.clone(), "Catalog.Товары").await;
+    assert_eq!(
+        goods["parse_incomplete"][0]["path"], "base/Catalogs/Товары.xml",
+        "{goods}"
+    );
+
+    // База прежней версии без таблицы признаков: ответы без ключей и ошибок.
+    pool.get()
+        .await
+        .unwrap()
+        .conn()
+        .execute_batch("DROP TABLE metadata_parse_issues;")
+        .unwrap();
+    let goods = structure(pool.clone(), "Catalog.Товары").await;
+    assert!(
+        goods.get("parse_incomplete").is_none() && goods.get("error").is_none(),
+        "{goods}"
+    );
+    let role = role_rights(pool.clone(), json!({"repo": REPO, "role": "Сломанная"})).await;
+    assert!(
+        role.get("parse_incomplete").is_none() && role.get("error").is_none(),
+        "{role}"
+    );
 }

@@ -86,11 +86,20 @@ impl IndexTool for BslSqlTool {
          common_picture | style_item | template_call | \
          common_template_call | template_call_via_manager | template_call_via_receiver | \
          common_module_via_literal | template_call_non_literal | form_via_literal | \
-         predefined_via_literal; \
-         form_via_literal — полное имя формы прямым аргументом ОткрытьФорму/ПолучитьФорму/\
-         OpenForm/GetForm (object_ref — владелец, member_path = 'Form.<Имя>' или имя \
+         predefined_via_literal | data_lock_via_literal | full_name_via_literal; \
+         form_via_literal — полное имя формы аргументом ОткрытьФорму/ПолучитьФорму/\
+         OpenForm/GetForm (в том числе с переносом строки перед литералом) или отдельной \
+         строкой (присваивание, сравнение) вида '<Тип>.<Объект>.Форма.<Имя>' либо со \
+         стандартной формой ФормаОбъекта/ФормаСписка/ФормаВыбора/ObjectForm/ListForm/ChoiceForm… \
+         (object_ref — владелец, member_path = 'Form.<Имя>' или имя \
          стандартной формы); predefined_via_literal — аргумент ПредопределенноеЗначение/\
          PredefinedValue (object_ref — владелец, member_path — имя значения); \
+         data_lock_via_literal — аргумент Добавить/Add у переменной, созданной \
+         Новый БлокировкаДанных/New DataLock в той же процедуре; full_name_via_literal — \
+         прочая строка, целиком равная полному имени объекта, вне текста запроса \
+         (Метаданные.НайтиПоПолномуИмени(\"Справочник.X\"), Массив.Добавить(\"Документ.X\")), \
+         member_path — третий сегмент; путь внутри текста запроса, в многострочном \
+         литерале и в склейке через + остаётся query; \
          common_picture — обращение к общей картинке (object_ref = 'CommonPicture.X': \
          'БиблиотекаКартинок.X'/'CommonPicture.X' из кода и CommonPicture.X из XML выгрузки); \
          style_item — обращение к элементу стиля (object_ref = 'StyleItem.X': \
@@ -132,7 +141,8 @@ impl IndexTool for BslSqlTool {
          ВОПРОС «ЧТО В КОНФИГУРАЦИИ НЕ ИСПОЛЬЗУЕТСЯ» (объекты без ссылок) отвечается рецептом, \
          без отдельного инструмента: WITH used AS (SELECT object_ref_key AS k FROM \
          metadata_code_usages UNION SELECT object_ref || '.Template.' || member_path FROM \
-         metadata_code_usages WHERE member_path IS NOT NULL AND usage_kind = 'query' UNION \
+         metadata_code_usages WHERE member_path IS NOT NULL AND usage_kind IN \
+         ('query', 'full_name_via_literal') UNION \
          SELECT object_ref || '.Template.' || lower(member_path) FROM metadata_code_usages \
          WHERE member_path IS NOT NULL AND usage_kind = 'template_call_via_manager'), \
          owners AS (SELECT DISTINCT object_ref_key AS ok FROM metadata_code_usages \
@@ -254,126 +264,227 @@ impl IndexTool for BslSqlTool {
                 }
             };
             let conn = storage.conn();
-
-            let mut stmt = match conn.prepare(sql) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Схема жёсткая и известна — обогащаем ошибку prepare
-                    // фактическими колонками таблиц запроса + did_you_mean,
-                    // чтобы агент исправился тем же ходом (находка бенча
-                    // 2026-06-11: голое «no such column» стоит хода разведки).
-                    return crate::tools::wrap_error(enrich_prepare_error(
-                        conn,
-                        sql,
-                        &e.to_string(),
-                    ));
-                }
+            // Запрос выполняется синхронно. На многопоточной среде поток
+            // уступается остальным задачам (`block_in_place`), чтобы долгий
+            // SELECT не держал HTTP-обработчики соседних запросов; срок при
+            // этом соблюдает отдельный поток ОС, а не таймер среды.
+            let query = || {
+                run_sql(
+                    conn,
+                    sql,
+                    bound,
+                    limit,
+                    &normalized_literals,
+                    Duration::from_secs(QUERY_TIMEOUT_SECS),
+                )
             };
-
-            // Авторитетный guard: запрос не должен ничего менять.
-            if !stmt.readonly() {
-                return crate::tools::wrap_error(json!({
-                    "error": "statement is not read-only — only SELECT/WITH queries are allowed"
-                }));
-            }
-
-            // interrupt-таймаут: handle живёт в отдельной задаче, по истечении
-            // дёргает sqlite3_interrupt. После сбора строк задачу гасим.
-            let handle = conn.get_interrupt_handle();
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(QUERY_TIMEOUT_SECS)).await;
-                handle.interrupt();
-            });
-
-            // Текстовые параметры пригодятся термовому fallback'у при пустой
-            // выборке (bound уходит в collect_rows по значению).
-            let text_params: Vec<String> = bound
-                .iter()
-                .filter_map(|v| match v {
-                    SqlValue::Text(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            let result = collect_rows(&mut stmt, bound, limit);
-            timer.abort();
-
-            match result {
-                Ok((columns, rows, truncated)) => {
-                    let row_count = rows.len();
-                    let mut payload = json!({
-                        "columns": columns,
-                        "rows": rows,
-                        "row_count": row_count,
-                        "truncated": truncated,
-                        "limit": limit,
-                    });
-                    if !normalized_literals.is_empty() {
-                        payload["normalized_literals"] = normalized_literals
-                            .iter()
-                            .map(|(from, to)| json!({ "from": from, "to": to }))
-                            .collect();
-                    }
-                    // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
-                    // `truncated` считается только от лимита инструмента. Если
-                    // строк ровно N, предупреждаем: возможно, есть ещё.
-                    if !truncated {
-                        if let Some(n) = sql_limit_value(sql) {
-                            if row_count as u64 == n {
-                                payload["hint"] = json!(format!(
-                                    "строк ровно LIMIT {} из текста запроса — выдача, \
-                                     возможно, обрезана вашим SQL LIMIT (truncated отражает \
-                                     только лимит инструмента); поднимите LIMIT в SQL или \
-                                     передайте параметр limit",
-                                    n
-                                ));
-                            }
-                        }
-                    }
-                    // 0.33: пустая выборка — куда идти дальше. Если запрос искал
-                    // ПРОЦЕДУРУ (таблицы functions/proc_call_graph/procedure_enrichment)
-                    // и не нашёл — зовём в search_terms (модель устойчиво ходит в
-                    // bsl_sql LIKE по имени, а обработчик живёт в общем модуле БСП под
-                    // другим именем — точный SQL промахивается; находка бенча 11.06).
-                    if row_count == 0 && payload.get("hint").is_none() {
-                        // Эксперимент 12.06: модель не идёт в search_terms даже по
-                        // hint'у (5 живых прогонов 11.06) — поэтому при пустой
-                        // выборке по таблицам процедур термовый поиск выполняется
-                        // автоматически здесь же, выдача — в terms_fallback.
-                        // Без hint'а: имя поля и структура самодокументируются.
-                        let fb = if searched_proc_tables(sql) {
-                            terms_fallback_for_sql(conn, sql, &text_params)
-                        } else {
-                            None
-                        };
-                        match fb {
-                            Some(fb) => payload["terms_fallback"] = fb,
-                            None => payload["hint"] = json!(empty_result_hint(sql)),
-                        }
-                    }
-                    crate::tools::wrap_with_meta("bsl_sql", payload, Vec::new())
-                }
-                Err(e) => {
-                    let interrupted = matches!(
-                        &e,
-                        rusqlite::Error::SqliteFailure(err, _)
-                            if err.code == ErrorCode::OperationInterrupted
-                    );
-                    let msg = if interrupted {
-                        format!(
-                            "query timed out after {}s and was interrupted",
-                            QUERY_TIMEOUT_SECS
-                        )
-                    } else {
-                        format!("SQL execution error: {}", e)
-                    };
-                    crate::tools::wrap_error(json!({
-                        "error": msg,
-                        "interrupted": interrupted,
-                    }))
-                }
+            let multi_thread = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if multi_thread {
+                tokio::task::block_in_place(query)
+            } else {
+                query()
             }
         })
+    }
+}
+
+/// Сторож срока запроса в отдельном потоке ОС. По истечении срока вызывает
+/// `sqlite3_interrupt`. Таймер async-среды здесь не годится: запрос идёт
+/// синхронно в потоке среды, и при занятых потоках таймер не срабатывал
+/// вовремя (issue #132). `finish` гасит и дожидается сторожа, поэтому
+/// запоздалое прерывание не достаётся следующему запросу на том же соединении
+/// из пула.
+struct QueryDeadline {
+    cancel: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl QueryDeadline {
+    fn start(handle: rusqlite::InterruptHandle, timeout: Duration) -> Self {
+        let cancel = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let watched = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, cvar) = &*watched;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (cancelled, _) = cvar
+                .wait_timeout_while(guard, timeout, |cancelled| !*cancelled)
+                .unwrap_or_else(|e| e.into_inner());
+            if *cancelled {
+                false
+            } else {
+                handle.interrupt();
+                true
+            }
+        });
+        Self {
+            cancel,
+            thread: Some(thread),
+        }
+    }
+
+    /// Погасить сторожа и дождаться его. `true` — срок истёк и прерывание
+    /// было послано.
+    fn finish(&mut self) -> bool {
+        let Some(thread) = self.thread.take() else {
+            return false;
+        };
+        {
+            let (lock, cvar) = &*self.cancel;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+        thread.join().unwrap_or(false)
+    }
+}
+
+impl Drop for QueryDeadline {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Выполнить проверенный по префиксу запрос под сроком `timeout`. Срок
+/// покрывает и выборку, и термовый fallback при пустом результате.
+fn run_sql(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    bound: Vec<SqlValue>,
+    limit: u64,
+    normalized_literals: &[(String, String)],
+    timeout: Duration,
+) -> Value {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            // Схема жёсткая и известна — обогащаем ошибку prepare
+            // фактическими колонками таблиц запроса + did_you_mean,
+            // чтобы агент исправился тем же ходом (находка бенча
+            // 2026-06-11: голое «no such column» стоит хода разведки).
+            return crate::tools::wrap_error(enrich_prepare_error(conn, sql, &e.to_string()));
+        }
+    };
+
+    // Авторитетный guard: запрос не должен ничего менять.
+    if !stmt.readonly() {
+        return crate::tools::wrap_error(json!({
+            "error": "statement is not read-only — only SELECT/WITH queries are allowed"
+        }));
+    }
+
+    let mut deadline = QueryDeadline::start(conn.get_interrupt_handle(), timeout);
+
+    // Текстовые параметры пригодятся термовому fallback'у при пустой
+    // выборке (bound уходит в collect_rows по значению).
+    let text_params: Vec<String> = bound
+        .iter()
+        .filter_map(|v| match v {
+            SqlValue::Text(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let result = collect_rows(&mut stmt, bound, limit);
+    drop(stmt);
+
+    let payload = match result {
+        Ok((columns, rows, truncated)) => {
+            let row_count = rows.len();
+            let mut payload = json!({
+                "columns": columns,
+                "rows": rows,
+                "row_count": row_count,
+                "truncated": truncated,
+                "limit": limit,
+            });
+            if !normalized_literals.is_empty() {
+                payload["normalized_literals"] = normalized_literals
+                    .iter()
+                    .map(|(from, to)| json!({ "from": from, "to": to }))
+                    .collect();
+            }
+            // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
+            // `truncated` считается только от лимита инструмента. Если
+            // строк ровно N, предупреждаем: возможно, есть ещё.
+            if !truncated {
+                if let Some(n) = sql_limit_value(sql) {
+                    if row_count as u64 == n {
+                        payload["hint"] = json!(format!(
+                            "строк ровно LIMIT {} из текста запроса — выдача, \
+                             возможно, обрезана вашим SQL LIMIT (truncated отражает \
+                             только лимит инструмента); поднимите LIMIT в SQL или \
+                             передайте параметр limit",
+                            n
+                        ));
+                    }
+                }
+            }
+            // 0.33: пустая выборка — куда идти дальше. Если запрос искал
+            // ПРОЦЕДУРУ (таблицы functions/proc_call_graph/procedure_enrichment)
+            // и не нашёл — зовём в search_terms (модель устойчиво ходит в
+            // bsl_sql LIKE по имени, а обработчик живёт в общем модуле БСП под
+            // другим именем — точный SQL промахивается; находка бенча 11.06).
+            if row_count == 0 && payload.get("hint").is_none() {
+                // Эксперимент 12.06: модель не идёт в search_terms даже по
+                // hint'у (5 живых прогонов 11.06) — поэтому при пустой
+                // выборке по таблицам процедур термовый поиск выполняется
+                // автоматически здесь же, выдача — в terms_fallback.
+                // Без hint'а: имя поля и структура самодокументируются.
+                // Fallback идёт под тем же сроком, что и сам запрос.
+                let fb = if searched_proc_tables(sql) {
+                    terms_fallback_for_sql(conn, sql, &text_params)
+                } else {
+                    None
+                };
+                match fb {
+                    Some(fb) => payload["terms_fallback"] = fb,
+                    None => payload["hint"] = json!(empty_result_hint(sql)),
+                }
+            }
+            Ok(payload)
+        }
+        Err(e) => Err(e),
+    };
+    // Сторож гасится до возврата соединения в пул.
+    let fired = deadline.finish();
+
+    match payload {
+        Ok(mut payload) => {
+            if fired {
+                // Выборка собрана, срок истёк на термовом поиске: его выдача
+                // неполна, и об этом надо сказать, а не молчать.
+                payload["terms_fallback_timed_out"] = json!(true);
+            }
+            crate::tools::wrap_with_meta("bsl_sql", payload, Vec::new())
+        }
+        Err(e) => {
+            let interrupted = matches!(
+                &e,
+                rusqlite::Error::SqliteFailure(err, _)
+                    if err.code == ErrorCode::OperationInterrupted
+            );
+            let msg = if interrupted || fired {
+                format!(
+                    "query timed out after {} and was interrupted",
+                    format_timeout(timeout)
+                )
+            } else {
+                format!("SQL execution error: {}", e)
+            };
+            crate::tools::wrap_error(json!({
+                "error": msg,
+                "interrupted": interrupted,
+            }))
+        }
+    }
+}
+
+/// Срок для текста ошибки: целые секунды как раньше («8s»), доли — в мс.
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
     }
 }
 
@@ -788,6 +899,108 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    const ENDLESS: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                           SELECT count(*) FROM c";
+
+    fn is_timeout(v: &Value) -> bool {
+        v.to_string().contains("timed out")
+    }
+
+    /// Срок соблюдается, даже когда запрос держит единственный поток
+    /// однопоточной среды: таймер-задача среды в этой ситуации не срабатывала.
+    #[test]
+    fn deadline_holds_on_busy_current_thread_runtime() {
+        let conn = mem_db();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let v = rt.block_on(async {
+            run_sql(
+                &conn,
+                ENDLESS,
+                Vec::new(),
+                10,
+                &[],
+                Duration::from_millis(150),
+            )
+        });
+        assert!(is_timeout(&v), "{v}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "срок 150 мс, прошло {:?}",
+            started.elapsed()
+        );
+        // Следующий запрос на том же соединении не получает запоздалое
+        // прерывание.
+        std::thread::sleep(Duration::from_millis(300));
+        let v = run_sql(
+            &conn,
+            "SELECT 1",
+            Vec::new(),
+            10,
+            &[],
+            Duration::from_millis(150),
+        );
+        assert!(!is_timeout(&v), "{v}");
+        assert!(v.to_string().contains("row_count"), "{v}");
+    }
+
+    /// Короткий запрос укладывается в срок, сторож гасится без прерывания.
+    #[test]
+    fn short_query_is_not_interrupted() {
+        let conn = mem_db();
+        for _ in 0..20 {
+            let v = run_sql(
+                &conn,
+                "SELECT full_name FROM metadata_objects",
+                Vec::new(),
+                10,
+                &[],
+                Duration::from_millis(50),
+            );
+            assert!(!is_timeout(&v), "{v}");
+        }
+    }
+
+    /// Пока один запрос стоит до срока, соседний инструмент на многопоточной
+    /// среде отвечает: поток уступается через `block_in_place`.
+    #[test]
+    fn neighbour_task_stays_responsive_during_long_query() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let long = tokio::spawn(async {
+                let conn = mem_db();
+                tokio::task::block_in_place(|| {
+                    run_sql(
+                        &conn,
+                        ENDLESS,
+                        Vec::new(),
+                        10,
+                        &[],
+                        Duration::from_millis(1500),
+                    )
+                })
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            let quick = tokio::spawn(async { 1 + 1 }).await.unwrap();
+            assert_eq!(quick, 2);
+            assert!(
+                started.elapsed() < Duration::from_millis(1000),
+                "соседняя задача ждала {:?}",
+                started.elapsed()
+            );
+            let v = long.await.unwrap();
+            assert!(is_timeout(&v), "{v}");
+        });
     }
 
     #[test]

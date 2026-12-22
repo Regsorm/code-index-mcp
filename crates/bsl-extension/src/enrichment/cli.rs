@@ -98,6 +98,11 @@ pub async fn run_cli(argv: Vec<String>) -> Result<()> {
             args.path
         ));
     }
+    // Один писатель на базу (#131): та же блокировка, что у `index` и демона.
+    let _index_lock = code_index_core::daemon_core::lock::acquire_at(
+        abs_path.join(".code-index").join("index.lock"),
+        "Обогащение пути",
+    )?;
     let mut storage = Storage::open_file(&db_path)?;
     storage
         .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)

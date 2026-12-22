@@ -350,6 +350,7 @@ pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
+        incomplete: None,
     })
 }
 

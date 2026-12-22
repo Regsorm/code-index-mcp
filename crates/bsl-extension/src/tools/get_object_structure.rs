@@ -672,14 +672,25 @@ fn resolve_metadata(
                     .collect(),
                 _ => serde_json::Map::new(),
             };
-            json!({
+            let mut value = json!({
                 "full_name": full_name,
                 "meta_type": meta_type,
                 "name": name,
                 "synonym": synonym,
                 "attributes": attrs_value,
                 "counts": counts,
-            })
+            });
+            // Файл объекта (основы или расширения) разобран не до конца (#138):
+            // структура выше частичная, а не полная.
+            let broken = crate::index_extras::parse_issues(
+                conn,
+                crate::index_extras::ISSUE_OBJECT,
+                Some(full_name),
+            );
+            if !broken.is_empty() {
+                value["parse_incomplete"] = crate::index_extras::parse_issues_json(&broken, None);
+            }
+            value
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
             let suggestions = crate::tools::similar_object_names(conn, full_name);

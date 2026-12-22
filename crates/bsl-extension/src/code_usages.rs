@@ -82,7 +82,8 @@ pub struct CodeUsage {
     /// Вид обращения: `manager` | `ref_type` | `query` | `template_call` |
     /// `common_template_call` | `template_call_via_manager` |
     /// `template_call_via_receiver` | `common_module_via_literal` |
-    /// `form_via_literal` | `predefined_via_literal`.
+    /// `form_via_literal` | `predefined_via_literal` | `data_lock_via_literal` |
+    /// `full_name_via_literal`.
     pub usage_kind: &'static str,
     /// Номер строки в модуле (1-based).
     pub line: usize,
@@ -1724,18 +1725,25 @@ pub const QUERY_VIRTUAL_TABLES: &[&str] = &[
 ];
 
 /// Литералы — прямые первые аргументы вызовов, которые принимают полное имя
-/// формы (`ОткрытьФорму`, `ПолучитьФорму`, `OpenForm`, `GetForm`) или
-/// предопределённого значения (`ПредопределенноеЗначение`, `PredefinedValue`):
-/// номер литерала в строке и вид обращения (#121).
+/// формы (`ОткрытьФорму`, `ПолучитьФорму`, `OpenForm`, `GetForm`),
+/// предопределённого значения (`ПредопределенноеЗначение`, `PredefinedValue`)
+/// или пространства блокировки (`<Блокировка>.Добавить`/`.Add` на переменной,
+/// созданной `Новый БлокировкаДанных`/`New DataLock` в той же процедуре):
+/// номер литерала в строке и вид обращения (#121, #129).
 ///
-/// Такой литерал — не текст запроса. Берётся только голая форма вызова (метод
-/// чужого объекта может значить другое) и литерал, за которым сразу идёт `,`
-/// или `)`; склейка, переменная и перенос аргумента на другую строку не
-/// разбираются.
-fn literal_call_args(code: &str) -> Vec<(usize, &'static str)> {
+/// Такой литерал — не текст запроса. Формы и предопределённые значения
+/// берутся только голой формой вызова (метод чужого объекта может значить
+/// другое), литерал должен стоять первым аргументом, а за ним сразу идти `,`,
+/// `)` или конец строки. Вторым значением возвращается вид вызова, у которого
+/// открывающая скобка закрывает строку: его аргумент — на следующей строке.
+fn literal_call_args(
+    code: &str,
+    lock_vars: &HashSet<String>,
+) -> (Vec<(usize, &'static str)>, Option<&'static str>) {
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
     let mut out = Vec::new();
+    let mut trailing = None;
     let mut i = 0usize;
     while i < n {
         if !is_word(chars[i]) {
@@ -1747,18 +1755,19 @@ fn literal_call_args(code: &str) -> Vec<(usize, &'static str)> {
             i += 1;
         }
         let ident: String = chars[start..i].iter().collect();
+        let after_dot = start > 0 && chars[start - 1] == '.';
         let kind = match ident.to_lowercase().as_str() {
-            "открытьформу" | "получитьформу" | "openform" | "getform" => {
+            "открытьформу" | "получитьформу" | "openform" | "getform" if !after_dot => {
                 "form_via_literal"
             }
-            "предопределенноезначение" | "predefinedvalue" => {
+            "предопределенноезначение" | "predefinedvalue" if !after_dot => {
                 "predefined_via_literal"
+            }
+            "добавить" | "add" if after_dot && receiver_is_lock(&chars, start - 1, lock_vars) => {
+                "data_lock_via_literal"
             }
             _ => continue,
         };
-        if start > 0 && chars[start - 1] == '.' {
-            continue;
-        }
         let mut j = i;
         while j < n && is_space(chars[j]) {
             j += 1;
@@ -1770,7 +1779,11 @@ fn literal_call_args(code: &str) -> Vec<(usize, &'static str)> {
         while j < n && is_space(chars[j]) {
             j += 1;
         }
-        if j >= n || chars[j] != STRING_MARKER {
+        if j >= n {
+            trailing = Some(kind);
+            continue;
+        }
+        if chars[j] != STRING_MARKER {
             continue;
         }
         let ordinal = chars[..j].iter().filter(|c| **c == STRING_MARKER).count();
@@ -1778,11 +1791,206 @@ fn literal_call_args(code: &str) -> Vec<(usize, &'static str)> {
         while j < n && is_space(chars[j]) {
             j += 1;
         }
-        if j < n && (chars[j] == ',' || chars[j] == ')') {
+        if j >= n || chars[j] == ',' || chars[j] == ')' {
             out.push((ordinal, kind));
         }
     }
-    out
+    (out, trailing)
+}
+
+/// Приёмник `<Имя>.` перед точкой на позиции `dot` — переменная блокировки.
+fn receiver_is_lock(chars: &[char], dot: usize, lock_vars: &HashSet<String>) -> bool {
+    if lock_vars.is_empty() {
+        return false;
+    }
+    let mut s = dot;
+    while s > 0 && is_word(chars[s - 1]) {
+        s -= 1;
+    }
+    // Цепочка `А.Б.Добавить` — приёмник не голая переменная.
+    if s == dot || (s > 0 && chars[s - 1] == '.') {
+        return false;
+    }
+    let name: String = chars[s..dot].iter().collect();
+    lock_vars.contains(&name.to_lowercase())
+}
+
+/// Присваивания строки: `<Имя> = <выражение>`. Переменная, получившая
+/// `Новый БлокировкаДанных`/`New DataLock`, попадает в набор; получившая
+/// другое значение — уходит из него.
+fn track_lock_assignments(code: &str, lock_vars: &mut HashSet<String>) {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
+    for (eq, &c) in chars.iter().enumerate() {
+        if c != '=' {
+            continue;
+        }
+        // `<>`, `<=`, `>=` и сравнение `= =` не присваивание.
+        if eq > 0 && matches!(chars[eq - 1], '<' | '>') {
+            continue;
+        }
+        let mut e = eq;
+        while e > 0 && is_space(chars[e - 1]) {
+            e -= 1;
+        }
+        let mut s = e;
+        while s > 0 && is_word(chars[s - 1]) {
+            s -= 1;
+        }
+        if s == e {
+            continue;
+        }
+        // Слева от имени — только начало оператора: начало строки, `;` или пробелы.
+        let mut b = s;
+        while b > 0 && is_space(chars[b - 1]) {
+            b -= 1;
+        }
+        if b > 0 && chars[b - 1] != ';' {
+            continue;
+        }
+        let name: String = chars[s..e].iter().collect::<String>().to_lowercase();
+        let rest: String = chars[eq + 1..n].iter().collect::<String>().to_lowercase();
+        let mut words = rest.split(|c: char| !is_word(c)).filter(|w| !w.is_empty());
+        let is_lock = matches!(
+            (words.next(), words.next()),
+            (Some("новый" | "new"), Some("блокировкаданных" | "datalock"))
+        );
+        if is_lock {
+            lock_vars.insert(name);
+        } else {
+            lock_vars.remove(&name);
+        }
+    }
+}
+
+/// Начало или конец процедуры/функции: граница области переменных блокировки.
+fn is_method_boundary(code: &str) -> bool {
+    let low = code.trim_start().to_lowercase();
+    let low = low
+        .strip_prefix("асинх ")
+        .or_else(|| low.strip_prefix("async "))
+        .unwrap_or(&low)
+        .trim_start();
+    [
+        "процедура ",
+        "функция ",
+        "procedure ",
+        "function ",
+        "конецпроцедуры",
+        "конецфункции",
+        "endprocedure",
+        "endfunction",
+    ]
+    .iter()
+    .any(|kw| low.starts_with(kw))
+}
+
+/// Склеен ли литерал с номером `ordinal` в строке кода с соседним выражением
+/// через `+`: тогда это кусок собираемого текста (запроса), а не отдельное имя.
+fn literal_concatenated(code: &str, ordinal: usize) -> bool {
+    let chars: Vec<char> = code.chars().collect();
+    let Some(pos) = chars
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == STRING_MARKER)
+        .nth(ordinal)
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let mut l = pos;
+    while l > 0 && is_space(chars[l - 1]) {
+        l -= 1;
+    }
+    let mut r = pos + 1;
+    while r < chars.len() && is_space(chars[r]) {
+        r += 1;
+    }
+    (l > 0 && chars[l - 1] == '+') || (r < chars.len() && chars[r] == '+')
+}
+
+/// Имена стандартных форм объектов (третий сегмент полного имени формы).
+const STANDARD_FORM_NAMES: &[&str] = &[
+    "формаобъекта",
+    "формасписка",
+    "формавыбора",
+    "формагруппы",
+    "формавыборагруппы",
+    "формазаписи",
+    "формаотчета",
+    "формавыборагруппыисписка",
+    "формаварианта",
+    "форманастроек",
+    "objectform",
+    "listform",
+    "choiceform",
+    "folderform",
+    "folderchoiceform",
+    "recordform",
+    "reportform",
+    "variantform",
+    "settingsform",
+];
+
+/// Отдельный литерал — ровно полное имя объекта метаданных
+/// `<Тип>.<Объект>[.<Член>…]` (строка целиком, без текста вокруг):
+///   * форма (`<Тип>.<Объект>.Форма.<Имя>` или стандартная форма
+///     `<Тип>.<Объект>.ФормаСписка`) — `form_via_literal`;
+///   * всё прочее — `full_name_via_literal` с третьим сегментом в
+///     `member_path`, как у `query`.
+///
+/// `None` — литерал не полное имя (текст запроса, склейка, чужой тип).
+fn standalone_full_name_usage(literal: &str, line: usize) -> Option<CodeUsage> {
+    let parts: Vec<&str> = literal.trim().split('.').collect();
+    if parts.len() < 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(is_word))
+    {
+        return None;
+    }
+    let canon = *query_map().get(&parts[0].to_lowercase())?;
+    let form_member = match parts.as_slice() {
+        [_, _, form] if STANDARD_FORM_NAMES.contains(&form.to_lowercase().as_str()) => {
+            Some(form.to_string())
+        }
+        [_, _, seg, form] if matches!(seg.to_lowercase().as_str(), "форма" | "form") => {
+            Some(format!("Form.{form}"))
+        }
+        _ => None,
+    };
+    Some(match form_member {
+        Some(member) => make_usage(canon, parts[1], Some(member), "form_via_literal", line),
+        None => make_usage(
+            canon,
+            parts[1],
+            parts.get(2).map(|s| s.to_string()),
+            "full_name_via_literal",
+            line,
+        ),
+    })
+}
+
+/// Пространство блокировки `<Тип>.<Объект>[.<Член>]` из аргумента
+/// `<Блокировка>.Добавить("…")`.
+fn data_lock_usage(literal: &str, line: usize) -> Option<CodeUsage> {
+    let parts: Vec<&str> = literal.trim().split('.').collect();
+    if parts.len() < 2
+        || parts.len() > 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(is_word))
+    {
+        return None;
+    }
+    let canon = *query_map().get(&parts[0].to_lowercase())?;
+    Some(make_usage(
+        canon,
+        parts[1],
+        parts.get(2).map(|s| s.to_string()),
+        "data_lock_via_literal",
+        line,
+    ))
 }
 
 /// Обращение по полному имени из литерала [`literal_call_args`].
@@ -1834,12 +2042,23 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     // Строки `out` с полем через точку, имя которого может оказаться псевдонимом,
     // объявленным ниже по модулю, и номер литерала: решаются после прохода.
     let mut pending: Vec<(usize, String, usize)> = Vec::new();
+    // Вызов, аргумент которого перенесён на следующую строку (#129).
+    let mut pending_call: Option<&'static str> = None;
+    // Переменные `Новый БлокировкаДанных` текущей процедуры (#129).
+    let mut lock_vars: HashSet<String> = HashSet::new();
+    // Строка кода кончилась `+`: первый литерал следующей — продолжение склейки.
+    let mut prev_ends_plus = false;
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let started_in_string = in_string;
         let (code, strings, carry) = scan_line(raw, in_string);
         in_string = carry;
+        if !started_in_string && is_method_boundary(&code) {
+            lock_vars.clear();
+            pending_call = None;
+        }
 
         // manager — только в реальном коде (строки/комментарии вырезаны).
         if code.contains('.') {
@@ -1853,25 +2072,59 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         // ref_type / query — только внутри строковых литералов.
         let literal_base = literals_before;
         literals_before += strings.len();
-        let call_args = if strings.is_empty() {
-            Vec::new()
+        track_lock_assignments(&code, &mut lock_vars);
+        let (mut call_args, trailing) = if code.contains('(') {
+            literal_call_args(&code, &lock_vars)
         } else {
-            literal_call_args(&code)
+            (Vec::new(), None)
         };
+        // Аргумент вызова с прошлой строки: первый литерал строки, за которым
+        // сразу `,`, `)` или конец строки.
+        if let Some(kind) = pending_call.take() {
+            let head = code.trim_start_matches(is_gap);
+            if head.is_empty() {
+                pending_call = Some(kind);
+            } else if !started_in_string && head.starts_with(STRING_MARKER) {
+                let tail = head[STRING_MARKER.len_utf8()..].trim_start_matches(is_space);
+                if tail.is_empty() || tail.starts_with(',') || tail.starts_with(')') {
+                    call_args.push((0, kind));
+                }
+            }
+        }
+        if trailing.is_some() {
+            pending_call = trailing;
+        }
+        let last = strings.len().saturating_sub(1);
         for (k, content) in strings.iter().enumerate() {
             if !content.contains('.') {
                 continue;
             }
-            // Полное имя формы или предопределённого значения в аргументе
-            // вызова — своя категория, а не `query` (#121). Неразобранный
-            // литерал остаётся прежнему разбору.
+            // Полное имя формы, предопределённого значения или пространства
+            // блокировки в аргументе вызова — своя категория, а не `query`
+            // (#121, #129). Неразобранный литерал остаётся прежнему разбору.
             if let Some(usage) = call_args
                 .iter()
                 .find(|(ordinal, _)| *ordinal == k)
-                .and_then(|&(_, kind)| literal_call_usage(kind, content, lineno))
+                .and_then(|&(_, kind)| match kind {
+                    "data_lock_via_literal" => data_lock_usage(content, lineno),
+                    _ => literal_call_usage(kind, content, lineno),
+                })
             {
                 out.push(usage);
                 continue;
+            }
+            // Отдельный литерал целиком из полного имени — не текст запроса
+            // (#129). Куски многострочного литерала и склейки через `+` —
+            // части собираемого текста, их разбирает прежний путь.
+            let complete = !(k == 0 && started_in_string) && !(k == last && carry);
+            let glued_from_above = k == 0
+                && prev_ends_plus
+                && code.trim_start_matches(is_gap).starts_with(STRING_MARKER);
+            if complete && !glued_from_above && !literal_concatenated(&code, k) {
+                if let Some(usage) = standalone_full_name_usage(content, lineno) {
+                    out.push(usage);
+                    continue;
+                }
             }
             for (g1, g2, g3) in path_triples(content) {
                 let low = g1.to_lowercase();
@@ -1905,6 +2158,11 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                     out.push(make_usage(canon, &g2, None, "ref_type", lineno));
                 }
             }
+        }
+
+        let tail = code.trim_end_matches(is_gap);
+        if !tail.is_empty() {
+            prev_ends_plus = tail.ends_with('+');
         }
 
         // NB: каналы по строковому аргументу (голая/метод-формы
@@ -4876,34 +5134,237 @@ mod tests {
             kinds("Ф = Документы.ЗаказКлиента.ПолучитьФорму(\"ФормаДокумента\");"),
             vec![usage("Document.ЗаказКлиента", None, "manager")]
         );
-        // Вне прямого аргумента известного вызова прежняя разметка: переменная,
-        // склейка, второй аргумент и метод чужого объекта.
+        // Склейка остаётся частью собираемого текста — прежний разбор.
+        let src = "ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.\" + Имя);";
+        assert!(
+            kinds(src).iter().all(|(_, _, kind)| *kind == "query"),
+            "{src}: {:?}",
+            kinds(src)
+        );
+        // #129: отдельное полное имя формы вне вызова (переменная, метод чужого
+        // объекта) — форма; прочее отдельное имя — общий строковый вид.
         for src in [
             "Имя = \"Документ.ЗаказКлиента.Форма.ФормаДокумента\"; ОткрытьФорму(Имя);",
-            "ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.\" + Имя);",
             "Объект.ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента\");",
-            "Сообщить(\"Перечисление.ТипыОтветовНаВопрос.ОдинВариантИз\");",
         ] {
-            assert!(
-                kinds(src).iter().all(|(_, _, kind)| *kind == "query"),
-                "{src}: {:?}",
-                kinds(src)
+            assert_eq!(
+                kinds(src),
+                vec![usage(
+                    "Document.ЗаказКлиента",
+                    Some("Form.ФормаДокумента"),
+                    "form_via_literal"
+                )],
+                "{src}"
             );
         }
-        // Неразобранный аргумент сохраняет прежний разбор: точка маршрута,
+        assert_eq!(
+            kinds("Сообщить(\"Перечисление.ТипыОтветовНаВопрос.ОдинВариантИз\");"),
+            vec![usage(
+                "Enum.ТипыОтветовНаВопрос",
+                Some("ОдинВариантИз"),
+                "full_name_via_literal"
+            )]
+        );
+        // Неразобранный аргумент вызова — отдельное полное имя: точка маршрута,
         // лишний сегмент формы.
         assert_eq!(
             kinds("X = ПредопределенноеЗначение(\"БизнесПроцесс.Задание.ТочкаМаршрута.Старт\");"),
             vec![usage(
                 "BusinessProcess.Задание",
                 Some("ТочкаМаршрута"),
-                "query"
+                "full_name_via_literal"
             )]
         );
         assert_eq!(
             kinds("ОткрытьФорму(\"Документ.ЗаказКлиента.Форма.ФормаДокумента.Лишний\");"),
-            vec![usage("Document.ЗаказКлиента", Some("Форма"), "query")]
+            vec![usage(
+                "Document.ЗаказКлиента",
+                Some("Форма"),
+                "full_name_via_literal"
+            )]
         );
         assert!(kinds("ОткрытьФорму(\"Неизвестно.X.Форма.Y\");").is_empty());
+    }
+
+    // ── #129: полные имена вне текста запроса ─────────────────────────────
+
+    #[test]
+    fn open_form_with_argument_on_next_line_is_form() {
+        // Аргумент ОткрытьФорму перенесён на новую строку.
+        for (src, object, member) in [
+            (
+                "ОткрытьФорму(\n\t\"Отчет.ОтчетПример.ФормаОбъекта\",\n\tПараметры);",
+                "Report.ОтчетПример",
+                "ФормаОбъекта",
+            ),
+            (
+                "OpenForm(\n    \"Catalog.Goods.ChoiceForm\", Params);",
+                "Catalog.Goods",
+                "ChoiceForm",
+            ),
+            (
+                "ОткрытьФорму(\n\n\t\"Справочник.Товары.Форма.ФормаЭлемента\")",
+                "Catalog.Товары",
+                "Form.ФормаЭлемента",
+            ),
+        ] {
+            assert_eq!(
+                kinds(src),
+                vec![usage(object, Some(member), "form_via_literal")],
+                "{src}"
+            );
+        }
+        // Предопределённое значение с аргументом на новой строке.
+        assert_eq!(
+            kinds("X = PredefinedValue(\n\"Catalog.Currencies.EmptyRef\");"),
+            vec![usage(
+                "Catalog.Currencies",
+                Some("EmptyRef"),
+                "predefined_via_literal"
+            )]
+        );
+    }
+
+    #[test]
+    fn form_full_names_in_assignment_and_comparison_are_forms() {
+        for (src, member) in [
+            (
+                "ИмяФормы = \"Справочник.Товары.ФормаВыбора\";",
+                "ФормаВыбора",
+            ),
+            ("FormName = \"Catalog.Goods.ChoiceForm\";", "ChoiceForm"),
+            ("FormName = \"Catalog.Goods.ListForm\";", "ListForm"),
+            ("FormName = \"Catalog.Goods.ObjectForm\";", "ObjectForm"),
+            (
+                "Если Форма.ИмяФормы = \"Справочник.Товары.Форма.ФормаЭлемента\" Тогда",
+                "Form.ФормаЭлемента",
+            ),
+            (
+                "If ThisForm.FormName = \"Catalog.Goods.Form.ItemForm\" Then",
+                "Form.ItemForm",
+            ),
+        ] {
+            let got = kinds(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert_eq!(got[0].1.as_deref(), Some(member), "{src}");
+            assert_eq!(got[0].2, "form_via_literal", "{src}");
+        }
+    }
+
+    #[test]
+    fn data_lock_add_is_lock_array_add_is_not() {
+        let src = "Процедура Записать()\n\
+                   \tБлокировка = Новый БлокировкаДанных;\n\
+                   \tЭлемент = Блокировка.Добавить(\"РегистрСведений.Цены\");\n\
+                   \tМассив = Новый Массив;\n\
+                   \tМассив.Добавить(\"Документ.ЗаказКлиента\");\n\
+                   КонецПроцедуры";
+        assert_eq!(
+            kinds(src),
+            vec![
+                usage("InformationRegister.Цены", None, "data_lock_via_literal"),
+                usage("Document.ЗаказКлиента", None, "full_name_via_literal"),
+            ]
+        );
+        // Английский вариант, аргумент на новой строке.
+        let src = "Procedure Lock()\n\
+                   \tDataLock = New DataLock;\n\
+                   \tItem = DataLock.Add(\n\
+                   \t\t\"InformationRegister.Prices\");\n\
+                   EndProcedure";
+        assert_eq!(
+            kinds(src),
+            vec![usage(
+                "InformationRegister.Prices",
+                None,
+                "data_lock_via_literal"
+            )]
+        );
+    }
+
+    #[test]
+    fn data_lock_scope_ends_with_procedure_and_reassignment() {
+        // Переменная блокировки другой процедуры — не блокировка.
+        let src = "Процедура А()\n\
+                   \tБлокировка = Новый БлокировкаДанных;\n\
+                   КонецПроцедуры\n\
+                   Процедура Б()\n\
+                   \tБлокировка.Добавить(\"РегистрСведений.Цены\");\n\
+                   КонецПроцедуры";
+        assert_eq!(
+            kinds(src),
+            vec![usage(
+                "InformationRegister.Цены",
+                None,
+                "full_name_via_literal"
+            )]
+        );
+        // Переприсвоенная переменная — тоже.
+        let src = "Блокировка = Новый БлокировкаДанных;\n\
+                   Блокировка = Новый Массив;\n\
+                   Блокировка.Добавить(\"РегистрСведений.Цены\");";
+        assert_eq!(
+            kinds(src),
+            vec![usage(
+                "InformationRegister.Цены",
+                None,
+                "full_name_via_literal"
+            )]
+        );
+        // Метод с тем же именем на цепочке — не голая переменная.
+        let src = "Блокировка = Новый БлокировкаДанных;\n\
+                   Объект.Блокировка.Добавить(\"РегистрСведений.Цены\");";
+        assert_eq!(
+            kinds(src),
+            vec![usage(
+                "InformationRegister.Цены",
+                None,
+                "full_name_via_literal"
+            )]
+        );
+    }
+
+    #[test]
+    fn query_texts_keep_query_kind() {
+        // Однострочный запрос, многострочный запрос с отдельной строкой пути и
+        // путь, склеенный с текстом запроса.
+        for (src, object) in [
+            ("Т = \"SELECT * FROM Catalog.Goods\";", "Catalog.Goods"),
+            (
+                "Запрос.Текст = \"ВЫБРАТЬ\n\t|\tТ.Ссылка\n\t|ИЗ\n\t|\tСправочник.Товары\n\t|\tКАК Т\";",
+                "Catalog.Товары",
+            ),
+            (
+                "Запрос.Текст = \"ВЫБРАТЬ\n\t|Справочник.Товары\n\t|\";",
+                "Catalog.Товары",
+            ),
+            ("Т = \"SELECT * FROM \" + \"Catalog.Goods\";", "Catalog.Goods"),
+            ("Т = \"Справочник.Товары\" + Условие;", "Catalog.Товары"),
+            (
+                "Т = \"ВЫБРАТЬ * ИЗ \" +\n\t\"Справочник.Товары\";",
+                "Catalog.Товары",
+            ),
+        ] {
+            assert_eq!(
+                kinds(src),
+                vec![usage(object, None, "query")],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_standalone_names_get_general_literal_kind() {
+        assert_eq!(
+            kinds("МД = Метаданные.НайтиПоПолномуИмени(\"Справочник.Товары\");"),
+            vec![usage("Catalog.Товары", None, "full_name_via_literal")]
+        );
+        // Тип-ссылка сохраняет свой вид.
+        assert_eq!(
+            kinds("Т = Тип(\"СправочникСсылка.Товары\");"),
+            vec![usage("Catalog.Товары", None, "ref_type")]
+        );
+        // Неизвестный тип ничего не даёт.
+        assert!(kinds("Х = \"Неизвестно.Товары\";").is_empty());
     }
 }

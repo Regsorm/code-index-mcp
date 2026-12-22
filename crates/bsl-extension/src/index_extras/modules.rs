@@ -320,7 +320,7 @@ fn build_module_row_with(
 /// Остальные колонки заполняются так же, как у формата Конфигуратора.
 pub(crate) fn index_metadata_modules_edt(
     repo_root: &Path,
-    src_root: &Path,
+    src_roots: &[std::path::PathBuf],
     conn: &rusqlite::Connection,
 ) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
@@ -339,11 +339,14 @@ pub(crate) fn index_metadata_modules_edt(
     let mut total = 0usize;
 
     let filter = DirFilter::load(repo_root);
-    for entry in WalkDir::new(src_root)
-        .into_iter()
-        .filter_entry(|e| filter.allows(e))
-        .filter_map(|e| e.ok())
-    {
+    // Модули всех проектов EDT (#137), основа первой.
+    for entry in src_roots.iter().flat_map(|src_root| {
+        WalkDir::new(src_root)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| filter.allows(e))
+            .filter_map(|e| e.ok())
+    }) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -367,7 +370,11 @@ pub(crate) fn index_metadata_modules_edt(
     tracing::info!(
         "edt metadata_modules: {} модулей (src={})",
         total,
-        src_root.display()
+        src_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     Ok(())
 }
@@ -414,7 +421,7 @@ pub(crate) fn build_module_row_edt(
     let content = match mdo_cache.get(&mdo_path) {
         Some(c) => c,
         None => {
-            let c = std::fs::read_to_string(&mdo_path).ok()?;
+            let c = crate::xml::read_text(&mdo_path).ok()?;
             mdo_cache.entry(mdo_path.clone()).or_insert(c)
         }
     };
@@ -446,6 +453,21 @@ pub(crate) fn build_module_row_edt(
 
     let object_name: String =
         unicode_normalization::UnicodeNormalization::nfc(object_name.as_str()).collect();
+    // Проект расширения (#137): владелец модуля — расширение, иначе его строка
+    // перекрыла бы одноимённый модуль основы по ключу перечня. Имя — путь
+    // каталога `src` проекта от корня репозитория; у основы — пусто.
+    let src_root = obj_dir.parent()?.parent()?;
+    let extension_name = if crate::xml::edt_mdo::edt_src_is_extension(src_root)
+        || crate::xml::edt_mdo::edt_src_in_extension_dir(repo_root, src_root)
+    {
+        src_root
+            .strip_prefix(repo_root)
+            .unwrap_or(src_root)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        String::new()
+    };
     Some(ModuleRow {
         full_name: format!("{}.{}", object_name, effective_type),
         object_name,
@@ -455,7 +477,7 @@ pub(crate) fn build_module_row_edt(
         // Описи выгрузки в EDT нет — версия объекта неизвестна.
         config_version: None,
         code_path,
-        extension_name: String::new(),
+        extension_name,
     })
 }
 

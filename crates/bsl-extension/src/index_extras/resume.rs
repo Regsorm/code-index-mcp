@@ -33,7 +33,9 @@ use super::RepoScan;
 /// `form_via_literal`/`predefined_via_literal` (#121), рёбра `value_type` (#122).
 /// 6 — фазы перечня и синонимов пишут подписи по языкам в
 /// `metadata_objects.synonyms_json` (#123).
-pub(crate) const EXTRAS_PHASES_VERSION: u32 = 6;
+/// 7 — виды обращений `data_lock_via_literal`/`full_name_via_literal` и
+/// `form_via_literal` вне прямого однострочного вызова (#129).
+pub(crate) const EXTRAS_PHASES_VERSION: u32 = 7;
 
 // Номера фаз строго по порядку выполнения. `mark` пишет «собрано фаз N»,
 // а `is_done` пропускает все фазы с номером меньше N.

@@ -98,6 +98,7 @@ pub(crate) fn update_data_links_for_object(
 /// без него инкремент расходился бы с полным пересбором. Строка объекта должна
 /// уже существовать (создаётся `index_metadata_objects`).
 pub(crate) fn update_object_attributes_for_object(
+    repo_root: &Path,
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
     xml_path: &Path,
@@ -121,11 +122,19 @@ pub(crate) fn update_object_attributes_for_object(
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
-    let json_opt = merged_object_structure(roots, &folder, &stem).map(|s| s.to_json().to_string());
+    let (structure, issues) = merged_object_structure(roots, &folder, &stem);
+    let json_opt = structure.map(|s| s.to_json().to_string());
     conn.execute(
         "UPDATE metadata_objects SET attributes_json = ? WHERE repo = ? AND full_name = ?",
         params![json_opt, REPO_DEFAULT, &owner_full],
     )?;
+    // Признаки неполного разбора копий объекта (#138): исправленная копия
+    // признак теряет, сломанная — получает.
+    clear_parse_issues(conn, ISSUE_OBJECT, Some(&owner_full))?;
+    for (path, reason) in issues {
+        let source = rel_path(repo_root, &path);
+        set_parse_issue(conn, &source, ISSUE_OBJECT, &owner_full, Some(&reason))?;
+    }
     Ok(())
 }
 
@@ -200,7 +209,7 @@ pub(crate) fn upsert_metadata_object(
         if !cand.is_file() {
             continue;
         }
-        let content = match std::fs::read_to_string(&cand) {
+        let content = match crate::xml::read_text(&cand) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -636,8 +645,9 @@ pub fn run_incremental_extras(
     // папки типа, имена `Rights.xml` / `Form.xml` / `ConfigDumpInfo.xml`), и для
     // EDT не срабатывала НИ ОДНА ветка: слой метаданных не обновлялся вовсе,
     // до полной переиндексации (E-4).
-    if let Some(primary) = crate::xml::edt_mdo::detect_edt_src(repo_root) {
-        return run_edt_batch(repo_root, Some(&primary), storage, changed, deleted);
+    let edt_srcs = super::edt_srcs_known(repo_root, storage.conn());
+    if !edt_srcs.is_empty() {
+        return run_edt_incremental(repo_root, &edt_srcs, storage, changed, deleted);
     }
     if deleted
         .iter()
@@ -825,7 +835,7 @@ pub fn run_incremental_extras(
         update_data_links_for_object(conn, &roots, p)?;
         code_index_core::logging::stage_add("связи данных", t.elapsed());
         let t = std::time::Instant::now();
-        update_object_attributes_for_object(conn, &roots, p)?;
+        update_object_attributes_for_object(repo_root, conn, &roots, p)?;
         code_index_core::logging::stage_add("структура объектов", t.elapsed());
     }
     for p in &form_xmls {
@@ -1131,6 +1141,8 @@ pub(crate) fn delete_object_cascade(
             params![REPO_DEFAULT, &plural],
         )?;
     }
+    // Признаки неполного разбора файлов объекта (#138) уходят вместе с ним.
+    clear_parse_issues(conn, ISSUE_OBJECT, Some(full_name))?;
     // Сам объект + его под-элементы/модули (`X.*`) во ВСЕХ областях реестра.
     conn.execute(
         "DELETE FROM config_manifest WHERE repo = ? AND (full_name = ? OR full_name LIKE ? ESCAPE '\\')",
@@ -1182,7 +1194,7 @@ pub(crate) fn remerge_object(
         None => return Ok(()), // корневого XML нет (объект без структуры) — пере-сливать нечего
     };
     upsert_metadata_object(repo_root, conn, roots, &xml_path)?;
-    update_object_attributes_for_object(conn, roots, &xml_path)?;
+    update_object_attributes_for_object(repo_root, conn, roots, &xml_path)?;
     // data_links симметрично attributes_json: пересобрать по оставшимся копиям.
     // Первично для ухода заимствователя, когда delete объектного XML watcher-ом
     // не доставлен (надёжный сигнал — MODIFY описи → сюда). Идемпотентно при
@@ -1517,7 +1529,7 @@ fn upsert_edt_object(
 ) -> Result<()> {
     use crate::xml::edt_mdo;
 
-    let content = match std::fs::read_to_string(mdo_path) {
+    let content = match crate::xml::read_text(mdo_path) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("edt upsert read {}: {}", mdo_path.display(), e);
@@ -1688,6 +1700,7 @@ fn upsert_edt_object(
 /// Убрать объект EDT, чей `.mdo` исчез: строку перечня, его связи, модули и
 /// подписку. Формы обновляются отдельно по вкладам всех проектов.
 fn delete_edt_object(
+    repo_root: &Path,
     conn: &rusqlite::Connection,
     primary: Option<&Path>,
     mdo_path: &Path,
@@ -1725,10 +1738,21 @@ fn delete_edt_object(
     // Строки схем компоновки объекта уходят вместе с объектом.
     delete_dcs_for_owner(conn, &full_name)?;
     // Модули объекта: и собственные (`Catalogs.X.ObjectModule`), и модули его
-    // форм и команд (`Catalogs.X.Form.Y.FormModule`).
+    // форм и команд (`Catalogs.X.Form.Y.FormModule`). Только из каталога этого
+    // проекта: одноимённые модули другого проекта EDT (#137) остаются.
+    let obj_dir = mdo_path
+        .parent()
+        .map(|dir| rel_path(repo_root, dir))
+        .unwrap_or_default();
     conn.execute(
-        "DELETE FROM metadata_modules WHERE repo = ? AND (object_name = ? OR object_name LIKE ?)",
-        params![REPO_DEFAULT, &owner_key, format!("{}.%", owner_key)],
+        "DELETE FROM metadata_modules WHERE repo = ? \
+         AND (object_name = ? OR object_name LIKE ?) AND code_path LIKE ? ESCAPE '\\'",
+        params![
+            REPO_DEFAULT,
+            &owner_key,
+            format!("{}.%", owner_key),
+            format!("{}/%", like_escape(&obj_dir))
+        ],
     )?;
     if meta_type == "EventSubscription" {
         conn.execute(
@@ -1745,7 +1769,11 @@ fn delete_edt_object(
 
 /// Обновить права одной роли EDT по её `Rights.rights` (или убрать, если файл
 /// исчез). Точечно: пересборка всей таблицы прав тут не нужна.
-fn update_edt_role_rights(conn: &rusqlite::Connection, rights_path: &Path) -> Result<()> {
+fn update_edt_role_rights(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    rights_path: &Path,
+) -> Result<()> {
     let role_name = match edt_role_name(rights_path) {
         Some(v) => v,
         None => return Ok(()),
@@ -1753,12 +1781,17 @@ fn update_edt_role_rights(conn: &rusqlite::Connection, rights_path: &Path) -> Re
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     clear_role_rights(conn, Some(&role_name))?;
+    let source = rel_path(repo_root, rights_path);
     match crate::xml::metadata_refs::parse_role_access_file(rights_path) {
         Ok(Some(access)) => {
-            insert_role_access(conn, &role_name, access)?;
+            insert_role_access(conn, &role_name, access, &source)?;
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!("edt role_rights {}: {}", rights_path.display(), e),
+        Err(e) => {
+            tracing::warn!("edt role_rights {}: {}", rights_path.display(), e);
+            let message = format!("файл прав не прочитан: {}", e.root_cause());
+            set_parse_issue(conn, &source, ISSUE_RIGHTS, &role_name, Some(&message))?;
+        }
     }
     backfill_role_right_keys(conn)?;
     conn.execute("COMMIT", [])?;
@@ -1790,7 +1823,7 @@ fn update_edt_template_for_file(
         return Ok(());
     };
     let mdo = obj_dir.join(format!("{}.mdo", obj_name));
-    let content = match std::fs::read_to_string(&mdo) {
+    let content = match crate::xml::read_text(&mdo) {
         Ok(c) => c,
         // Объект удалён вместе с макетами — их паспорта снял delete_edt_object.
         Err(_) => return Ok(()),
@@ -1828,7 +1861,7 @@ fn edt_template_ident(path: &Path) -> Option<(String, String)> {
     let obj_dir = path.parent()?.parent()?.parent()?;
     let obj_name = obj_dir.file_name()?.to_str()?;
     let mdo = obj_dir.join(format!("{}.mdo", obj_name));
-    let content = std::fs::read_to_string(&mdo).ok()?;
+    let content = crate::xml::read_text(&mdo).ok()?;
     let (meta_type, _name, _syn) = crate::xml::edt_mdo::parse_mdo_header(&content)?;
     Some((format!("{}.{}", meta_type, obj_name), template_name))
 }
@@ -1862,8 +1895,58 @@ pub(crate) fn run_incremental_extras_edt(
     changed: &[std::path::PathBuf],
     deleted: &[std::path::PathBuf],
 ) -> Result<()> {
-    let src = crate::xml::edt_mdo::detect_edt_src(repo_root);
-    run_edt_batch(repo_root, src.as_deref(), storage, changed, deleted)
+    let edt_srcs = super::edt_srcs_known(repo_root, storage.conn());
+    if edt_srcs.is_empty() {
+        return run_edt_batch(repo_root, None, storage, changed, deleted);
+    }
+    run_edt_incremental(repo_root, &edt_srcs, storage, changed, deleted)
+}
+
+/// Инкремент выгрузки EDT. Точечное обновление рассчитано на один проект; при
+/// нескольких проектах (#137) пачка, затронувшая что-либо вне `.bsl`
+/// основного проекта, пересобирает слой целиком — тем же путём, что полный
+/// проход, поэтому итог совпадает с ним и по составу, и по приоритету
+/// основы над расширением.
+fn run_edt_incremental(
+    repo_root: &Path,
+    edt_srcs: &[std::path::PathBuf],
+    storage: &mut Storage,
+    changed: &[std::path::PathBuf],
+    deleted: &[std::path::PathBuf],
+) -> Result<()> {
+    let primary = &edt_srcs[0];
+    // Появился или исчез маркер проекта — меняется сам набор проектов.
+    let marker_touched = changed
+        .iter()
+        .chain(deleted)
+        .any(|p| super::edt_forms::marker_root(p).is_some());
+    if marker_touched && (edt_srcs.len() > 1 || changed.iter().any(|p| !p.starts_with(primary))) {
+        return super::run_index_extras(repo_root, storage);
+    }
+    if edt_srcs.len() > 1 {
+        // Точечный путь уже многопроектный для модулей и форм; объекты
+        // (`.mdo`), права и макеты он пишет только по основному проекту.
+        let in_primary = |p: &std::path::PathBuf| {
+            p.starts_with(primary) && !edt_srcs[1..].iter().any(|other| p.starts_with(other))
+        };
+        let pointwise = |p: &std::path::PathBuf| {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let metadata = ext.eq_ignore_ascii_case("mdo")
+                || name == "Rights.rights"
+                || p.file_stem().and_then(|s| s.to_str()) == Some("Template");
+            in_primary(p) || !metadata
+        };
+        if !changed.iter().chain(deleted).all(pointwise) {
+            tracing::info!(
+                "edt: несколько проектов ({}), пачка затронула метаданные или другой \
+                 проект — надстройка пересобирается целиком",
+                edt_srcs.len()
+            );
+            return super::run_index_extras(repo_root, storage);
+        }
+    }
+    run_edt_batch(repo_root, Some(primary), storage, changed, deleted)
 }
 
 fn run_edt_batch(
@@ -1951,7 +2034,7 @@ fn run_edt_batch(
         })
     };
     for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
-        if let Err(e) = delete_edt_object(conn, primary, path, folder, name) {
+        if let Err(e) = delete_edt_object(repo_root, conn, primary, path, folder, name) {
             tracing::warn!("edt delete {}: {}", path.display(), e);
         }
     }
@@ -1986,7 +2069,7 @@ fn run_edt_batch(
         false
     };
     for p in &roles {
-        if let Err(e) = update_edt_role_rights(conn, p) {
+        if let Err(e) = update_edt_role_rights(repo_root, conn, p) {
             tracing::warn!("edt rights {}: {}", p.display(), e);
         }
     }

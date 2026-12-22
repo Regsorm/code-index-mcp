@@ -630,6 +630,7 @@ fn parse_javascript(source: &str, _is_jsx: bool) -> Result<ParseResult> {
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
+        incomplete: None,
     })
 }
 

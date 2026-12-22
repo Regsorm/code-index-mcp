@@ -1369,10 +1369,25 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
             crate::daemon_core::language_detect::detect_language(&abs_path).map(|s| s.to_string());
     }
 
-    // A2: PID-lock на целевую БД — два `index --force` по одному пути
-    // не должны драться за SQLite. RAII, держится до конца команды.
+    // A2: PID-lock на целевую БД — два писателя по одному пути (вторая
+    // команда `index` или воркер демона) не должны драться за SQLite. Отказ
+    // случается до любых изменений базы. RAII, держится до конца команды.
     let _index_lock =
-        crate::daemon_core::lock::acquire_at(db_dir.join("index.lock"), "Индексация пути")?;
+        crate::daemon_core::lock::acquire_at(db_dir.join("index.lock"), "Индексация пути")
+            .map_err(|e| {
+                if e.downcast_ref::<crate::daemon_core::lock::LockBusy>()
+                    .is_some()
+                {
+                    anyhow::anyhow!(
+                        "{e}. Базу {} сейчас пишет другой процесс — демон code-index или \
+                         другая команда index; повторите, когда он освободит её \
+                         (для папки демона — после `daemon stop` или исключения её из daemon.toml)",
+                        db_path.display()
+                    )
+                } else {
+                    e
+                }
+            })?;
 
     // A1: при --force пересоздаём БД с нуля. full_reindex(force) поверх
     // большой существующей index.db патологически медленный (грузит всю
@@ -1710,8 +1725,11 @@ fn cmd_query(
 fn cmd_clean(path: String) -> anyhow::Result<()> {
     tracing::info!("Очистка индекса: path={}", path);
 
-    // 1. Открыть БД
+    // 1. Открыть БД. Очистка удаляет записи — один писатель на базу (#131):
+    //    та же блокировка, что у `index` и демона.
     let db_path = get_db_path(&path);
+    let _index_lock =
+        crate::daemon_core::lock::acquire_at(db_path.with_file_name("index.lock"), "Очистка пути")?;
     let storage = Storage::open_file(&db_path)?;
 
     // 2. Разрешить корневой путь проекта
@@ -1832,13 +1850,89 @@ fn detach_from_console_if_needed() -> anyhow::Result<bool> {
     }
 
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .arg("daemon")
         .arg("run")
         .env(ENV_FLAG, "1")
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()?;
+    // Родитель дожидается исхода запуска клона: раньше он сразу выходил с
+    // кодом 0, и отказ блокировки или занятый порт планировщик видел успехом.
+    let child_pid = child.id();
+    let outcome = wait_daemon_start(
+        || Ok(child.try_wait()?.map(|status| status.code())),
+        || {
+            crate::daemon_core::runner::read_runtime_info()
+                .is_some_and(|info| info.pid == child_pid)
+        },
+        DAEMON_START_WAIT,
+        std::time::Duration::from_millis(200),
+    )?;
+    report_daemon_start(outcome)?;
     Ok(true)
+}
+
+/// Сколько родитель ждёт подтверждения запуска отвязанного демона.
+#[cfg(windows)]
+const DAEMON_START_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Исход запуска отвязанного демона глазами родителя.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq)]
+enum DaemonStartOutcome {
+    /// Клон занял блокировку и адрес и записал сведения о себе.
+    Ready,
+    /// Клон завершился до готовности; код возврата, если он есть.
+    Exited(Option<i32>),
+    /// За отведённое время ни готовности, ни завершения.
+    Pending,
+}
+
+/// Ждать исхода запуска: завершения клона (`poll_exit` даёт `Some(код)`) или его
+/// готовности (`is_ready`). Вынесено с замыканиями ради проверки без процессов.
+#[cfg(any(windows, test))]
+fn wait_daemon_start(
+    mut poll_exit: impl FnMut() -> std::io::Result<Option<Option<i32>>>,
+    mut is_ready: impl FnMut() -> bool,
+    timeout: std::time::Duration,
+    step: std::time::Duration,
+) -> anyhow::Result<DaemonStartOutcome> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(code) = poll_exit()? {
+            return Ok(DaemonStartOutcome::Exited(code));
+        }
+        if is_ready() {
+            return Ok(DaemonStartOutcome::Ready);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(DaemonStartOutcome::Pending);
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// Перевести исход запуска в код возврата родителя.
+#[cfg(any(windows, test))]
+fn report_daemon_start(outcome: DaemonStartOutcome) -> anyhow::Result<()> {
+    let log_hint = crate::daemon_core::paths::log_file()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "журнал демона".to_string());
+    match outcome {
+        DaemonStartOutcome::Ready => Ok(()),
+        DaemonStartOutcome::Exited(code) => anyhow::bail!(
+            "фоновый демон завершился при запуске (код {}); причина — в {}",
+            code.map_or_else(|| "неизвестен".to_string(), |c| c.to_string()),
+            log_hint
+        ),
+        DaemonStartOutcome::Pending => {
+            eprintln!(
+                "фоновый демон запущен, но готовность не подтверждена за отведённое время; \
+                 проверьте `daemon status` и {log_hint}"
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1886,7 +1980,10 @@ async fn handle_daemon(
                      проверьте переменную окружения CODE_INDEX_HOME"
                 ),
             }
-            runner::run(processor_registry).await?;
+            if let Err(e) = runner::run(processor_registry).await {
+                tracing::error!("демон завершён с ошибкой: {e:#}");
+                return Err(e);
+            }
         }
         DaemonAction::Status { json } => match client::health().await {
             Ok(h) => {
@@ -2025,5 +2122,50 @@ mod allowed_hosts_tests {
             vec!["a".to_string(), "b:1".to_string()]
         );
         assert!(parse_allowed_hosts_list("   ").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod daemon_start_tests {
+    use super::{report_daemon_start, wait_daemon_start, DaemonStartOutcome};
+    use std::time::Duration;
+
+    #[test]
+    fn child_exit_before_ready_is_reported_with_code() {
+        let mut polls = 0;
+        let outcome = wait_daemon_start(
+            || {
+                polls += 1;
+                Ok(if polls >= 3 { Some(Some(1)) } else { None })
+            },
+            || false,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(outcome, DaemonStartOutcome::Exited(Some(1)));
+        let err = report_daemon_start(outcome).unwrap_err().to_string();
+        assert!(err.contains("код 1"), "{err}");
+    }
+
+    #[test]
+    fn ready_child_is_success_and_timeout_is_pending() {
+        let outcome = wait_daemon_start(
+            || Ok(None),
+            || true,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(outcome, DaemonStartOutcome::Ready);
+        assert!(report_daemon_start(outcome).is_ok());
+        let outcome = wait_daemon_start(
+            || Ok(None),
+            || false,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        assert_eq!(outcome, DaemonStartOutcome::Pending);
     }
 }

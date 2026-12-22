@@ -49,6 +49,7 @@ pub use get_role_rights::GetRoleRightsTool;
 pub use posting_map::PostingMapTool;
 pub use search_terms::SearchTermsTool;
 pub use structure::{GetLineContextTool, GetNodeStructureTool, QueryCallSitesTool};
+pub(crate) use subscription_sources::is_extension;
 
 use serde_json::{json, Value};
 

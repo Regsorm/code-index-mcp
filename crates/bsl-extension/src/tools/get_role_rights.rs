@@ -273,6 +273,23 @@ impl IndexTool for GetRoleRightsTool {
                 if truncated {
                     payload.insert("roles_truncated".into(), json!(true));
                 }
+                // Права этого объекта могли остаться в роли, файл прав которой
+                // разобран не до конца (#138): список ролей выше тогда неполон.
+                let broken = crate::index_extras::parse_issues(
+                    conn,
+                    crate::index_extras::ISSUE_RIGHTS,
+                    None,
+                );
+                if !broken.is_empty() {
+                    payload.insert("roles_parse_incomplete_count".into(), json!(broken.len()));
+                    payload.insert(
+                        "roles_parse_incomplete".into(),
+                        crate::index_extras::parse_issues_json(
+                            &broken[..broken.len().min(PARSE_ISSUES_SHOWN)],
+                            Some("role"),
+                        ),
+                    );
+                }
                 if !object_found {
                     // Подчинённое имя: сообщаем, есть ли владелец, и похожие
                     // имена подбираем по владельцу.
@@ -331,18 +348,32 @@ impl IndexTool for GetRoleRightsTool {
                         Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
                     }
                 }
+                // Файл прав роли разобран не до конца (#138): права ниже — только
+                // до места ошибки, а не все и не «прав нет».
+                let broken = crate::index_extras::parse_issues(
+                    conn,
+                    crate::index_extras::ISSUE_RIGHTS,
+                    Some(&role_name),
+                );
+                if !broken.is_empty() {
+                    payload.insert(
+                        "parse_incomplete".into(),
+                        crate::index_extras::parse_issues_json(&broken, None),
+                    );
+                }
                 // Роль известна, если она есть в перечне либо в правах.
-                let role_found =
-                    crate::tools::resolve_object_name(conn, &format!("Role.{role_name}")).is_some()
-                        || conn
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM role_rights \
+                let role_found = !broken.is_empty()
+                    || crate::tools::resolve_object_name(conn, &format!("Role.{role_name}"))
+                        .is_some()
+                    || conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM role_rights \
                                  WHERE repo = 'default' AND role_name = ?1)",
-                                [&role_name],
-                                |row| row.get::<_, bool>(0),
-                            )
-                            .unwrap_or(false)
-                        || !summary.denied.is_empty();
+                            [&role_name],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    || !summary.denied.is_empty();
                 payload.insert("role_found".into(), json!(role_found));
                 payload.insert("role".into(), json!(role_name));
                 payload.insert("objects_count".into(), json!(summary.objects.len()));
@@ -373,6 +404,15 @@ impl IndexTool for GetRoleRightsTool {
                         None => text,
                     };
                     payload.insert("hint".into(), json!(hint));
+                } else if !broken.is_empty() {
+                    payload.insert(
+                        "hint".into(),
+                        json!(
+                            "Файл прав роли разобран не до конца (см. parse_incomplete): \
+                             объекты ниже — только права до места ошибки. Исправьте файл; \
+                             после переиндексации признак снимется."
+                        ),
+                    );
                 } else if summary.objects.is_empty()
                     && page.is_none_or(|page| page.offset == 0)
                     && !payload.contains_key("set_for_new_objects")
@@ -420,6 +460,9 @@ impl IndexTool for GetRoleRightsTool {
 /// запрос по роли подхватывал имя роли ещё и как объект: отрабатывала лишняя
 /// ветка — напрасный запрос к базе и подсказка про ненайденный объект рядом с
 /// успешным ответом по роли.
+/// Сколько ролей с неполным разбором прав показывать в ответе по объекту.
+const PARSE_ISSUES_SHOWN: usize = 20;
+
 fn object_arg(args: &Value) -> Option<String> {
     OBJECT_KEYS
         .iter()

@@ -52,6 +52,9 @@ pub(crate) struct ObjectXmlEntry {
 /// Итог разбора корневых XML и описаний форм.
 pub(crate) struct XmlHarvest {
     pub objects: Vec<ObjectXmlEntry>,
+    /// Корневые XML, которые не прочитались (кодировка, оборванный UTF-16):
+    /// `(путь, причина)`. По ним ставится признак неполного разбора (#138).
+    pub unreadable: Vec<(PathBuf, String)>,
     /// `Forms/<Имя>.xml` (сосед папки формы) → UUID формы.
     pub form_descriptor_uuids: HashMap<PathBuf, String>,
 }
@@ -101,11 +104,14 @@ impl XmlHarvest {
         // приоритета синонимов и слияния структур.
         use rayon::prelude::*;
 
-        let objects: Vec<ObjectXmlEntry> = scan
+        let read: Vec<Result<ObjectXmlEntry, (PathBuf, String)>> = scan
             .root_xmls
             .par_iter()
-            .filter_map(|path| {
-                let content = std::fs::read_to_string(path).ok()?;
+            .map(|path| {
+                let content = match crate::xml::read_text(path) {
+                    Ok(content) => content,
+                    Err(e) => return Err((path.clone(), e.to_string())),
+                };
                 let folder = path
                     .parent()
                     .and_then(|p| p.file_name())
@@ -144,7 +150,7 @@ impl XmlHarvest {
                     (None, Vec::new())
                 };
 
-                Some(ObjectXmlEntry {
+                Ok(ObjectXmlEntry {
                     path: path.clone(),
                     folder,
                     stem,
@@ -159,12 +165,20 @@ impl XmlHarvest {
                 })
             })
             .collect();
+        let mut objects = Vec::with_capacity(read.len());
+        let mut unreadable = Vec::new();
+        for entry in read {
+            match entry {
+                Ok(entry) => objects.push(entry),
+                Err(failed) => unreadable.push(failed),
+            }
+        }
 
         let form_descriptor_uuids: HashMap<PathBuf, String> = scan
             .form_descriptors
             .par_iter()
             .filter_map(|path| {
-                let content = std::fs::read_to_string(path).ok()?;
+                let content = crate::xml::read_text(path).ok()?;
                 let uuid = extract_form_uuid_any_from_str(&content)?;
                 if uuid.is_empty() {
                     None
@@ -176,6 +190,7 @@ impl XmlHarvest {
 
         Self {
             objects,
+            unreadable,
             form_descriptor_uuids,
         }
     }

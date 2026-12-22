@@ -569,7 +569,8 @@ impl IndexTool for GetLineContextTool {
          признаки in_loop / in_exception. Нужен, когда строка известна (из ответа \
          другого инструмента или из текста ошибки), а понять её место в коде надо \
          без чтения модуля. Параметры: path — путь модуля, line — номер строки \
-         (от 1). Модуль разбирается на месте. For BSL/1C repositories only."
+         (от 1). line_found=false — такой строки в модуле нет (всего строк — \
+         lines_total). Модуль разбирается на месте. For BSL/1C repositories only."
     }
 
     fn input_schema(&self) -> Value {
@@ -627,16 +628,29 @@ impl IndexTool for GetLineContextTool {
                 })
                 .collect();
 
-            json!({
+            // Без признака ответ на строку за концом модуля не отличить от
+            // ответа на строку вне процедур.
+            let lines_total = source.lines().count();
+            let line_found = (1..=lines_total).contains(&line);
+            let mut result = json!({
                 "path": path,
                 "line": line,
+                "line_found": line_found,
+                "lines_total": lines_total,
                 "source": from,
                 "procedure": procedure,
                 "in_loop": in_loop,
                 "in_exception": in_exception,
                 "depth": depth,
                 "blocks": blocks,
-            })
+            });
+            if !line_found {
+                result["hint"] = json!(format!(
+                    "Строки {line} в модуле нет: строки нумеруются от 1, всего их {lines_total}. \
+                     Проверьте номер строки и путь модуля."
+                ));
+            }
+            result
         })
     }
 }
@@ -653,7 +667,7 @@ mod tests {
         storage
             .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
             .unwrap();
-        let content = "Процедура Тест()\n    Вызываемая();\nКонецПроцедуры";
+        let content = "Процедура Тест()\n    Вызываемая();\nКонецПроцедуры\n";
         let conn = storage.conn();
         conn.execute(
             "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'bsl')",
@@ -749,6 +763,40 @@ mod tests {
         );
         assert_eq!(procedure_range(&storage, path, "Тест"), Some((1, 3)));
         assert_eq!(procedure_range(&storage, path, "НетТакой"), None);
+    }
+
+    /// Строка за концом модуля и нулевая не выдаются за строку вне процедур.
+    #[tokio::test]
+    async fn line_context_reports_missing_line() {
+        let tmp = TempDir::new().unwrap();
+        let path = "base/Documents/X/Ext/ObjectModule.bsl";
+        let pool = code_index_core::storage::StoragePool::single(storage_with_file(&tmp, path));
+        let at = |line: usize| {
+            GetLineContextTool.execute(
+                json!({ "path": path, "line": line }),
+                ToolContext {
+                    repo: "default",
+                    root_path: None,
+                    language: Some("bsl"),
+                    storage: &pool,
+                },
+            )
+        };
+        for line in [0, 4, 500] {
+            let res = at(line).await;
+            assert_eq!(res["line_found"], false, "{res}");
+            assert_eq!(res["lines_total"], 3, "{res}");
+            assert!(
+                res["hint"].as_str().unwrap().contains("всего их 3"),
+                "{res}"
+            );
+        }
+        for line in [1, 3] {
+            let res = at(line).await;
+            assert_eq!(res["line_found"], true, "{res}");
+            assert_eq!(res["procedure"]["name"], "Тест", "{res}");
+            assert!(res.get("hint").is_none(), "{res}");
+        }
     }
 
     /// Содержимое берётся из базы — и именно оно разбирается инструментами.

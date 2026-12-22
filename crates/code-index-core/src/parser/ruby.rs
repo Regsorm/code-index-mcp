@@ -342,6 +342,7 @@ fn parse_ruby(source: &str) -> Result<ParseResult> {
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
+        incomplete: None,
     })
 }
 

@@ -703,6 +703,7 @@ fn parse_typescript(source: &str, is_tsx: bool) -> Result<ParseResult> {
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
+        incomplete: None,
     })
 }
 

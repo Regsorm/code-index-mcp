@@ -1282,6 +1282,11 @@ pub fn get_function_with(
         {
             record.extend(file_freshness(root, &file));
         }
+        // Файл разобран неполно (#138): соседние процедуры могли не попасть в
+        // индекс, а границы этой — сместиться.
+        if let Some((_, issue)) = storage.file_parse_issues(Some(&[path])).into_iter().next() {
+            value["parse_incomplete"] = parse_incomplete_json(&issue);
+        }
         value
     };
     match storage.get_function_by_name(&name) {
@@ -1337,6 +1342,17 @@ pub fn get_function_with(
                 let mut extra = serde_json::json!({ "hint": HINT_GET_EMPTY });
                 if !sugg.is_empty() {
                     extra["did_you_mean"] = serde_json::json!(sugg);
+                }
+                // Процедура объявлена в тексте файла, но разбор её потерял (#138):
+                // это не «такой процедуры нет».
+                let lost = lost_function_files(storage, &name, path_glob.as_deref());
+                if !lost.is_empty() {
+                    deps.extend(
+                        lost.iter()
+                            .filter_map(|v| v["path"].as_str().map(String::from)),
+                    );
+                    extra["hint"] = serde_json::json!(HINT_GET_LOST);
+                    extra["parse_incomplete"] = serde_json::Value::Array(lost);
                 }
                 return wrap_with_meta_extra(storage, &r, deps, Some(extra));
             }
@@ -1633,8 +1649,71 @@ fn empty_call_graph_extra(
     extra
 }
 
+/// Пути определений BSL с этим именем — те же, по которым `callee_path_glob`
+/// отбирает вызовы.
+fn bsl_definition_paths(
+    storage: &crate::storage::Storage,
+    name: &str,
+) -> anyhow::Result<Vec<String>> {
+    let conn = storage.conn();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT f.path FROM functions p JOIN files f ON f.id = p.file_id \
+         WHERE p.name = ?1 AND f.language = 'bsl' ORDER BY f.path",
+    )?;
+    let mut paths = std::collections::BTreeSet::new();
+    for spelling in crate::storage::bsl_spellings(conn, "function", name)? {
+        for path in stmt.query_map([&spelling], |row| row.get::<_, String>(0))? {
+            paths.insert(path?);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Дополнение к ПУСТОМУ ответу `get_callers` с `callee_path_glob`: имя
+/// определено, но glob не отобрал ни одного определения. Без признака такой
+/// ответ не отличить от «у метода нет вызовов».
+fn mark_callee_path(
+    storage: &crate::storage::Storage,
+    name: &str,
+    target: &globset::GlobSet,
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Ok(paths) = bsl_definition_paths(storage, name) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let found = paths.iter().any(|path| matches_with(target, path));
+    extra.insert("callee_path_found".into(), found.into());
+    if found {
+        return;
+    }
+    extra.insert("definitions_total".into(), paths.len().into());
+    extra.insert(
+        "definitions".into(),
+        paths
+            .iter()
+            .take(AMBIGUOUS_DEFS_SHOWN)
+            .map(|path| serde_json::json!({ "path": path }))
+            .collect(),
+    );
+    extra.insert(
+        "hint".into(),
+        format!(
+            "callee_path_glob не отобрал ни одного определения '{name}', поэтому пустой ответ не \
+             означает, что вызовов нет. Пути определений — в definitions, они считаются от корня индекса."
+        )
+        .into(),
+    );
+}
+
 pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> String {
     bail_if_not_ready!(entry);
+    get_callers_ready(entry, params).await
+}
+
+async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> String {
     let storage = acquire_storage!(entry);
     let super::FunctionNameParams {
         function_name,
@@ -1773,6 +1852,9 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
                         HINT_CALL_GRAPH_EMPTY
                     },
                 ));
+                if let Some(target) = &target {
+                    mark_callee_path(&storage, &function_name, target, &mut extra);
+                }
             }
             if total > 0 && language.as_deref().is_none_or(|lang| lang == "bsl") {
                 if let Some(hint) = entry
@@ -2759,6 +2841,45 @@ pub async fn get_imports(
     "{\"error\": \"Укажите file_id или module\"}".to_string()
 }
 
+/// Признак неполного разбора файла в ответе инструмента (#138).
+fn parse_incomplete_json(issue: &crate::parser::types::ParseIncomplete) -> serde_json::Value {
+    serde_json::json!({
+        "reason": issue.reason,
+        "line": issue.line,
+        "missing": issue.missing,
+    })
+}
+
+/// Подсказка `get_function`, когда имя есть только среди потерянных разбором.
+const HINT_GET_LOST: &str = "процедура объявлена в тексте файла, но разбор файла неполный \
+     (см. parse_incomplete) и её нет в индексе; текст — read_file по пути и строкам рядом с line";
+
+/// Файлы, в тексте которых `name` объявлена, но разбор её потерял.
+fn lost_function_files(
+    storage: &crate::storage::Storage,
+    name: &str,
+    path_glob: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let key = crate::parser::bsl::method_key(name);
+    let matcher = path_glob.and_then(|g| build_path_matcher(g).ok());
+    storage
+        .file_parse_issues(None)
+        .into_iter()
+        .filter(|(path, issue)| {
+            matcher.as_ref().is_none_or(|m| matches_with(m, path))
+                && issue
+                    .missing
+                    .iter()
+                    .any(|m| crate::parser::bsl::method_key(m) == key)
+        })
+        .map(|(path, issue)| {
+            let mut value = parse_incomplete_json(&issue);
+            value["path"] = serde_json::json!(path);
+            value
+        })
+        .collect()
+}
+
 pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
@@ -2835,7 +2956,7 @@ fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> Strin
                     }
                 })
                 .collect();
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "file": s.file,
                 "functions": functions,
                 "functions_total": s.functions.len(),
@@ -2849,6 +2970,14 @@ fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> Strin
                     "карта файла без тел функций/классов; тело — get_function(name) или read_file(line_start,line_end)"
                 },
             });
+            // Часть объявлений файла не попала в индекс (#138): карта неполна.
+            if let Some((_, issue)) = storage
+                .file_parse_issues(Some(&[indexed_path.as_str()]))
+                .into_iter()
+                .next()
+            {
+                payload["parse_incomplete"] = parse_incomplete_json(&issue);
+            }
             // Core-инструмент сам лимитируется по размеру (cap к core-wrap не
             // применяется). На гигантских модулях 1С (УправлениеДоступомСлужебный —
             // сотни процедур) даже компактная карта без тел превышает лимит одного
@@ -5816,6 +5945,112 @@ mod tests {
         }
     }
 
+    /// Процессор без единого подтверждённого вызова: ответ с `callee_path_glob`
+    /// всегда пуст, и различать его причины остаётся по признакам.
+    struct NoCallers;
+
+    impl crate::extension::LanguageProcessor for NoCallers {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn resolved_callers(
+            &self,
+            _storage: &Storage,
+            _name: &str,
+            _accept_path: &dyn Fn(&str) -> bool,
+        ) -> anyhow::Result<Vec<crate::storage::models::CallRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Пустой ответ `get_callers` отличает glob, не отобравший ни одного
+    /// определения, от метода без вызовов.
+    #[tokio::test]
+    async fn get_callers_reports_unmatched_callee_path_glob() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                    (1, 'CommonModules/Б/Ext/Module.bsl', '', 'bsl'),
+                    (2, 'CommonModules/А/Ext/Module.bsl', '', 'bsl'),
+                    (3, 'tools/run.py', '', 'python');
+                 INSERT INTO functions (file_id, name) VALUES
+                    (1, 'Выполнить'), (2, 'ВЫПОЛНИТЬ'), (3, 'Выполнить');",
+            )
+            .unwrap();
+        for id in 10..22 {
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES
+                        ({id}, 'CommonModules/М{id}/Ext/Module.bsl', '', 'bsl');
+                     INSERT INTO functions (file_id, name) VALUES ({id}, 'Частая');"
+                ))
+                .unwrap();
+        }
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(NoCallers)),
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        let run = |name: &str, glob: Option<&str>| {
+            let params: crate::mcp::CallerParams = serde_json::from_value(serde_json::json!({
+                "repo": "default", "function_name": name, "callee_path_glob": glob,
+            }))
+            .unwrap();
+            let entry = &entry;
+            async move {
+                let raw = get_callers_ready(entry, params).await;
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+            }
+        };
+        // Опечатка в пути: признак и пути определений 1С в любом регистре имени.
+        let typo = run("выполнить", Some("CommonModules/В/**")).await;
+        assert_eq!(typo["found"], true, "{typo}");
+        assert_eq!(typo["callee_path_found"], false, "{typo}");
+        assert_eq!(typo["definitions_total"], 2, "{typo}");
+        assert_eq!(
+            typo["definitions"],
+            serde_json::json!([
+                {"path": "CommonModules/А/Ext/Module.bsl"},
+                {"path": "CommonModules/Б/Ext/Module.bsl"},
+            ]),
+            "{typo}"
+        );
+        assert!(
+            typo["hint"].as_str().unwrap().contains("definitions"),
+            "{typo}"
+        );
+        // Перечень ограничен, полное число — в definitions_total.
+        let many = run("Частая", Some("CommonModules/В/**")).await;
+        assert_eq!(many["definitions_total"], 12, "{many}");
+        assert_eq!(
+            many["definitions"].as_array().unwrap().len(),
+            AMBIGUOUS_DEFS_SHOWN,
+            "{many}"
+        );
+        // Определение отобрано, вызовов нет: прежняя подсказка, без перечня.
+        let unused = run("выполнить", Some("CommonModules/А/**")).await;
+        assert_eq!(unused["callee_path_found"], true, "{unused}");
+        assert!(unused.get("definitions").is_none(), "{unused}");
+        assert!(
+            unused["hint"]
+                .as_str()
+                .unwrap()
+                .contains("подтверждённым адресом"),
+            "{unused}"
+        );
+        // Неизвестное имя: про glob сказать нечего, ответ прежний.
+        let unknown = run("НетТакой", Some("CommonModules/А/**")).await;
+        assert_eq!(unknown["found"], false, "{unknown}");
+        assert!(unknown.get("callee_path_found").is_none(), "{unknown}");
+        // Без фильтра полей нет.
+        let plain = run("НетТакой", None).await;
+        assert!(plain.get("callee_path_found").is_none(), "{plain}");
+    }
+
     #[tokio::test]
     async fn search_hints_distinguish_empty_index_from_empty_results() {
         let empty = variables_repo(&[]);
@@ -6134,6 +6369,100 @@ mod call_graph_and_override_tests {
         let mut list = list.as_array().unwrap().clone();
         list.sort_by_key(|r| r["path"].as_str().unwrap_or_default().to_string());
         list
+    }
+
+    /// #138: неполный разбор модуля виден в get_file_summary и get_function,
+    /// потерянная процедура не выдаётся за отсутствующую, исправление файла
+    /// снимает признак, база без таблицы признаков отвечает как прежде.
+    #[test]
+    fn incomplete_parse_is_reported_and_cleared() {
+        use crate::indexer::{CodeWriteParams, ContentInput, Indexer};
+        use crate::parser::LanguageParser;
+        let module = |handler: &str| {
+            format!(
+                "Процедура Первая()\n\tА();\nКонецПроцедуры\n\nПроцедура Вторая()\n\tПопытка\n\t\tБ();\n\
+                 {handler}\tКонецПопытки;\nКонецПроцедуры\n\nПроцедура Третья()\n\tВ();\nКонецПроцедуры\n\n\
+                 Функция Четвёртая() Экспорт\n\tВозврат 1;\nКонецФункции\n"
+            )
+        };
+        let path = "base/CommonModules/Пример/Ext/Module.bsl";
+        let mut storage = Storage::open_in_memory().unwrap();
+        let write = |storage: &mut Storage, source: &str, skip_delete: bool| {
+            let parsed = crate::parser::bsl::BslParser::new()
+                .parse(source, path)
+                .unwrap();
+            Indexer::new(storage)
+                .write_code_to_db(CodeWriteParams {
+                    rel_path: path,
+                    content_hash: &crate::parser::types::sha256_hex(source),
+                    language: "bsl",
+                    lines_total: parsed.lines_total,
+                    parse_result: &parsed,
+                    skip_delete,
+                    mtime: None,
+                    file_size: None,
+                    text_for_fts: None,
+                    content: ContentInput::None,
+                })
+                .unwrap();
+            parsed
+        };
+        let json = |reply: String| -> serde_json::Value { serde_json::from_str(&reply).unwrap() };
+        let function = |storage: &Storage, name: &str| {
+            json(get_function_with(
+                storage,
+                Path::new("."),
+                name.into(),
+                None,
+                true,
+                None,
+            ))
+        };
+
+        let broken = write(&mut storage, &module(""), true);
+        let lost = broken.incomplete.clone().expect("признак разбора");
+        let kept = broken.functions[0].name.clone();
+        let summary = json(get_file_summary_with(&storage, path));
+        let summary = summary.get("result").unwrap_or(&summary);
+        assert_eq!(
+            summary["parse_incomplete"]["missing"],
+            serde_json::json!(lost.missing)
+        );
+        let found = function(&storage, &kept);
+        let found = found.get("result").unwrap_or(&found);
+        assert_eq!(
+            found[0]["parse_incomplete"]["missing"],
+            serde_json::json!(lost.missing)
+        );
+        // Потерянная процедура: файл назван, а не «такой процедуры нет».
+        let missing = function(&storage, &lost.missing[0].to_lowercase());
+        assert_eq!(missing["hint"], HINT_GET_LOST, "{missing}");
+        assert_eq!(missing["parse_incomplete"][0]["path"], path);
+
+        // Исправленный файл снимает признак.
+        let fixed = write(&mut storage, &module("\tИсключение\n\t\tВ();\n"), false);
+        assert_eq!(fixed.functions.len(), 4);
+        let summary = json(get_file_summary_with(&storage, path));
+        let summary = summary.get("result").unwrap_or(&summary);
+        assert!(summary.get("parse_incomplete").is_none(), "{summary}");
+        let found = function(&storage, &lost.missing[0]);
+        let found = found.get("result").unwrap_or(&found);
+        assert!(found[0].get("parse_incomplete").is_none(), "{found}");
+
+        // База прежней версии без таблицы признаков: ответы без ключа и ошибок.
+        write(&mut storage, &module(""), false);
+        storage
+            .conn()
+            .execute_batch("DROP TABLE file_parse_issues;")
+            .unwrap();
+        let summary = json(get_file_summary_with(&storage, path));
+        let summary = summary.get("result").unwrap_or(&summary);
+        assert!(summary.get("parse_incomplete").is_none() && summary.get("error").is_none());
+        let found = function(&storage, &kept);
+        let found = found.get("result").unwrap_or(&found);
+        assert!(found[0].get("parse_incomplete").is_none(), "{found}");
+        let missing = function(&storage, &lost.missing[0]);
+        assert_eq!(missing["hint"], HINT_GET_EMPTY, "{missing}");
     }
 
     #[test]

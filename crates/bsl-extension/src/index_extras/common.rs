@@ -323,6 +323,7 @@ pub(crate) fn clear_role_rights(
     conn: &rusqlite::Connection,
     role: Option<&str>,
 ) -> rusqlite::Result<()> {
+    clear_parse_issues(conn, ISSUE_RIGHTS, role)?;
     for table in ["role_rights", "role_rights_flags", "role_rights_details"] {
         if let Some(role) = role {
             conn.execute(
@@ -339,12 +340,107 @@ pub(crate) fn clear_role_rights(
     Ok(())
 }
 
+/// Слой признака неполного разбора: права роли (`owner` — имя роли).
+pub(crate) const ISSUE_RIGHTS: &str = "rights";
+/// Слой признака неполного разбора: структура объекта (`owner` — полное имя).
+pub(crate) const ISSUE_OBJECT: &str = "object";
+
+/// Записать признак неполного разбора файла (#138) или снять его (`None`).
+pub(crate) fn set_parse_issue(
+    conn: &rusqlite::Connection,
+    path: &str,
+    layer: &str,
+    owner: &str,
+    message: Option<&str>,
+) -> rusqlite::Result<()> {
+    match message {
+        Some(message) => conn.execute(
+            "INSERT OR REPLACE INTO metadata_parse_issues (repo, path, layer, owner, message) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![REPO_DEFAULT, path, layer, owner, message],
+        ),
+        None => conn.execute(
+            "DELETE FROM metadata_parse_issues WHERE repo = ?1 AND path = ?2 AND layer = ?3",
+            params![REPO_DEFAULT, path, layer],
+        ),
+    }
+    .map(|_| ())
+}
+
+/// Снять признаки слоя: у одного владельца или (`None`) у всех.
+pub(crate) fn clear_parse_issues(
+    conn: &rusqlite::Connection,
+    layer: &str,
+    owner: Option<&str>,
+) -> rusqlite::Result<()> {
+    match owner {
+        Some(owner) => conn.execute(
+            "DELETE FROM metadata_parse_issues WHERE repo = ?1 AND layer = ?2 AND owner = ?3",
+            params![REPO_DEFAULT, layer, owner],
+        ),
+        None => conn.execute(
+            "DELETE FROM metadata_parse_issues WHERE repo = ?1 AND layer = ?2",
+            params![REPO_DEFAULT, layer],
+        ),
+    }
+    .map(|_| ())
+}
+
+/// Признаки неполного разбора слоя: `(владелец, путь, сообщение)`, у одного
+/// владельца или у всех. База прежней версии без таблицы даёт пустой список.
+pub(crate) fn parse_issues(
+    conn: &rusqlite::Connection,
+    layer: &str,
+    owner: Option<&str>,
+) -> Vec<(String, String, String)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT owner, path, message FROM metadata_parse_issues \
+         WHERE repo = ?1 AND layer = ?2 AND (?3 IS NULL OR owner = ?3) ORDER BY owner, path",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(params![REPO_DEFAULT, layer, owner], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .map(|rows| rows.filter_map(|row| row.ok()).collect())
+    .unwrap_or_default()
+}
+
+/// Признаки в ответе инструмента: `[{path, message}]` (и `owner`, если нужен).
+pub(crate) fn parse_issues_json(
+    issues: &[(String, String, String)],
+    with_owner: Option<&str>,
+) -> serde_json::Value {
+    serde_json::Value::Array(
+        issues
+            .iter()
+            .map(|(owner, path, message)| {
+                let mut item = serde_json::json!({"path": path, "message": message});
+                if let Some(key) = with_owner {
+                    item[key] = serde_json::json!(owner);
+                }
+                item
+            })
+            .collect(),
+    )
+}
+
 /// Записать явные разрешения в прежнюю таблицу, а флаги, RLS и запреты — отдельно.
+/// `source` — путь файла прав от корня репозитория: по нему ставится признак,
+/// если файл разобран не до конца (#138).
 pub(crate) fn insert_role_access(
     conn: &rusqlite::Connection,
     role: &str,
     access: crate::xml::metadata_refs::RoleAccess,
+    source: &str,
 ) -> rusqlite::Result<usize> {
+    set_parse_issue(
+        conn,
+        source,
+        ISSUE_RIGHTS,
+        role,
+        access.incomplete.as_deref(),
+    )?;
     conn.execute(
         "INSERT INTO role_rights_flags VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (repo, role_name) DO UPDATE SET
@@ -449,17 +545,47 @@ impl DirFilter {
     }
 }
 
-/// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml` на
-/// глубине ≤ 3 (base/ + extensions/<name>/). base-роуты идут ПЕРВЫМИ — их
-/// структура приоритетна при мердже одноимённых реквизитов (см.
-/// `ObjectStructure::merge_from`).
+/// Поставить области расширений (`extensions/`, `cfe/` в пути) после основных;
+/// порядок внутри групп сохраняется. Папки выше корня репозитория не в счёт:
+/// сам репозиторий может лежать в `cfe/`.
+pub(crate) fn sort_base_first(repo_root: &Path, roots: &mut [std::path::PathBuf]) {
+    roots.sort_by_key(|p| {
+        let relative = p.strip_prefix(repo_root).unwrap_or(p);
+        u8::from(relative.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("extensions") || s.eq_ignore_ascii_case("cfe")
+            })
+        }))
+    });
+}
+
+/// Папка с содержимым выгрузки (`Catalogs`, `Ext`) рядом с `Configuration.xml`
+/// или проекта EDT рядом с `Configuration/Configuration.mdo`.
+/// Других областей внутри неё нет, а файлов — почти вся выгрузка.
+fn is_dump_content_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_dir()
+        && entry.file_name().to_str().is_some_and(|name| {
+            name == "Ext" || ALL_OBJECT_FOLDERS.iter().any(|(folder, _)| *folder == name)
+        })
+        && entry.path().parent().is_some_and(|p| {
+            p.join("Configuration.xml").is_file()
+                || p.join("Configuration/Configuration.mdo").is_file()
+        })
+}
+
+/// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml`, на любой
+/// глубине, в том же порядке, что у полного прохода (`RepoScan::sub_roots`).
+/// Разойдись наборы, правка объекта при работающем демоне стирала бы из индекса
+/// данные расширения, которого инкремент не видит.
+/// base-роуты идут ПЕРВЫМИ — их структура приоритетна при мердже одноимённых
+/// реквизитов (см. `ObjectStructure::merge_from`).
 pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     let filter = DirFilter::load(repo_root);
     for entry in WalkDir::new(repo_root)
-        .max_depth(3)
         .into_iter()
-        .filter_entry(|e| filter.allows(e))
+        .filter_entry(|e| filter.allows(e) && !is_dump_content_dir(e))
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_file() && entry.file_name().to_str() == Some("Configuration.xml") {
@@ -468,9 +594,7 @@ pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
             }
         }
     }
-    // base-роуты первыми: путь без компонента "extensions". sort_by_key стабилен,
-    // поэтому относительный порядок внутри групп сохраняется.
-    roots.sort_by_key(|p| u8::from(p.components().any(|c| c.as_os_str() == "extensions")));
+    sort_base_first(repo_root, &mut roots);
     roots
 }
 
@@ -479,26 +603,40 @@ pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
 /// `sub_config_roots`) — тогда базовые типы реквизитов приоритетны, а
 /// расширения добавляют только свои новые поля/ТЧ. Возвращает `None`, если ни в
 /// одной sub-config нет непустой структуры этого объекта.
+/// Вторым элементом — копии объекта, разобранные не до конца или не
+/// прочитанные: `(путь, причина)` (#138).
 pub(crate) fn merged_object_structure(
     roots: &[std::path::PathBuf],
     folder: &str,
     stem: &str,
-) -> Option<ObjectStructure> {
+) -> (Option<ObjectStructure>, Vec<(std::path::PathBuf, String)>) {
     let mut acc: Option<ObjectStructure> = None;
+    let mut issues = Vec::new();
     for root in roots {
         let path = root.join(folder).join(format!("{}.xml", stem));
         let Some(path) = equivalent_path(&path) else {
             continue;
         };
         match parse_object_structure_file(&path) {
-            Ok(Some(s)) if !s.is_empty() => match acc.as_mut() {
-                Some(a) => a.merge_from(&s),
-                None => acc = Some(s),
-            },
-            _ => {}
+            Ok(Some(s)) => {
+                if let Some(reason) = &s.incomplete {
+                    issues.push((path.clone(), reason.clone()));
+                }
+                if !s.is_empty() {
+                    match acc.as_mut() {
+                        Some(a) => a.merge_from(&s),
+                        None => acc = Some(s),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => issues.push((
+                path.clone(),
+                format!("файл объекта не прочитан: {}", e.root_cause()),
+            )),
         }
     }
-    acc.filter(|s| !s.is_empty())
+    (acc.filter(|s| !s.is_empty()), issues)
 }
 
 /// Извлечь (`owner_full_name`, `form_name`) из пути к Form.xml.
@@ -619,7 +757,7 @@ pub(crate) fn object_sub_config(
         if !cand.is_file() {
             continue;
         }
-        let content = match std::fs::read_to_string(&cand) {
+        let content = match crate::xml::read_text(&cand) {
             Ok(c) => c,
             Err(_) => continue,
         };

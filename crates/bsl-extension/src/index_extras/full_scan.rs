@@ -207,7 +207,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
                     if ext.is_empty() {
                         String::new()
                     } else {
-                        match std::fs::read_to_string(path) {
+                        match crate::xml::read_text(path) {
                             Ok(c) if parse_object_belonging(&c).as_deref() == Some("Native") => ext,
                             _ => String::new(),
                         }
@@ -605,13 +605,18 @@ pub(crate) fn index_role_rights(scan: &RepoScan, conn: &rusqlite::Connection) ->
                 Some(n) => n,
                 None => continue,
             };
+            let source = rel_path(&scan.repo_root, path);
             match parse_role_access_file(path) {
                 Ok(Some(access)) => {
                     roles += 1;
-                    total += insert_role_access(conn, role_name, access)?;
+                    total += insert_role_access(conn, role_name, access, &source)?;
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("role_rights {}: {}", path.display(), e),
+                Err(e) => {
+                    tracing::warn!("role_rights {}: {}", path.display(), e);
+                    let message = format!("файл прав не прочитан: {}", e.root_cause());
+                    set_parse_issue(conn, &source, ISSUE_RIGHTS, role_name, Some(&message))?;
+                }
             }
         }
     }
@@ -783,7 +788,7 @@ pub(crate) fn collect_xml_usages(
     xml_paths
         .par_iter()
         .filter_map(|path| {
-            let content = std::fs::read_to_string(path).ok()?; // не UTF-8 — пропуск
+            let content = crate::xml::read_text(path).ok()?; // не UTF-8 — пропуск
             let usages = crate::code_usages::extract_xml_usages(&content);
             if usages.is_empty() {
                 None
@@ -851,6 +856,44 @@ pub(crate) fn index_metadata_xml_usages(
     Ok(())
 }
 
+/// Признаки неполного разбора объектных XML (#138) — пересобираются вместе со
+/// структурой: файл, разобранный не до конца, и файл, который не прочитался.
+/// Признак ставится на копию объекта (основа или расширение), его владелец —
+/// полное имя объекта.
+fn record_object_parse_issues(
+    scan: &RepoScan,
+    harvest: &XmlHarvest,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    clear_parse_issues(conn, ISSUE_OBJECT, None)?;
+    let full_name_of = |path: &Path| -> Option<String> {
+        let folder = path.parent()?.file_name()?.to_str()?;
+        let meta_type = OBJECT_FOLDERS.iter().find(|(f, _)| *f == folder)?.1;
+        let stem: String =
+            unicode_normalization::UnicodeNormalization::nfc(path.file_stem()?.to_str()?).collect();
+        (!stem.is_empty()).then(|| format!("{meta_type}.{stem}"))
+    };
+    let partial = harvest
+        .objects
+        .iter()
+        .filter(|o| o.structured)
+        .filter_map(|o| {
+            let reason = o.structure.as_ref()?.incomplete.clone()?;
+            Some((&o.path, reason))
+        });
+    let unreadable = harvest
+        .unreadable
+        .iter()
+        .map(|(path, reason)| (path, format!("файл объекта не прочитан: {reason}")));
+    for (path, reason) in partial.chain(unreadable) {
+        if let Some(full_name) = full_name_of(path) {
+            let source = rel_path(&scan.repo_root, path);
+            set_parse_issue(conn, &source, ISSUE_OBJECT, &full_name, Some(&reason))?;
+        }
+    }
+    Ok(())
+}
+
 /// Заполнить `metadata_objects.attributes_json` полной структурой объектов.
 ///
 /// Для КАЖДОГО объекта структура аккумулируется по ВСЕМ sub-config'ам (base +
@@ -904,6 +947,7 @@ pub(crate) fn index_object_attributes(
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
+    record_object_parse_issues(scan, harvest, conn)?;
     let mut stmt = conn.prepare(
         "UPDATE metadata_objects SET attributes_json = ? WHERE repo = ? AND full_name = ?",
     )?;
@@ -1002,7 +1046,7 @@ pub(crate) fn index_object_synonyms(
                 .iter()
                 .filter(|p| p.starts_with(&subsystems_dir))
             {
-                let content = match std::fs::read_to_string(p) {
+                let content = match crate::xml::read_text(p) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -1512,7 +1556,7 @@ fn template_content_path(descriptor: &Path) -> Option<std::path::PathBuf> {
 /// это не описание макета либо папка вида неизвестна.
 pub(crate) fn template_row_from_path(repo_root: &Path, path: &Path) -> Option<TemplateRow> {
     let owner_full_name = template_owner_from_path(path)?;
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = crate::xml::read_text(path).ok()?;
     let (meta_type, name, synonym) = parse_object_header_xml(&content)?;
     if meta_type != "Template" {
         return None;

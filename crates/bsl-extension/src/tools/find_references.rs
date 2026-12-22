@@ -58,7 +58,9 @@ const QUERY_TIMEOUT_SECS: u64 = 8;
 
 /// Ранг строки внутри одного код-сайта (`file_path`, `line`) для дедупликации
 /// выдачи (D1): обобщённые виды (`manager` — обращение к менеджеру коллекции;
-/// `picture` — обращение к библиотеке картинок) уступают специфичным
+/// `picture` — обращение к библиотеке картинок; `full_name_via_literal` —
+/// отдельное полное имя в строке без распознанного назначения, #129)
+/// уступают специфичным
 /// (`template_call*` — вызов макета, `common_picture`, `style_item`). Внутри
 /// одного ранга порядок добивается `usage_kind` и `member_path` — дедуп
 /// детерминирован.
@@ -66,7 +68,8 @@ const QUERY_TIMEOUT_SECS: u64 = 8;
 /// `picture` — вид снятого канала 1.10.0: на свежем индексе такие строки не
 /// создаются, значение оставлено для баз, собранных до унификации канала.
 const SITE_RANK_SQL: &str =
-    "CASE WHEN usage_kind IN ('manager','picture') THEN 1 ELSE 0 END, usage_kind, member_path";
+    "CASE WHEN usage_kind IN ('manager','picture','full_name_via_literal') THEN 1 ELSE 0 END, \
+     usage_kind, member_path";
 
 pub struct FindReferencesTool;
 
@@ -91,13 +94,16 @@ impl IndexTool for FindReferencesTool {
          ",
             super::data_link_scope!(),
             "code_usages — обращения В КОДЕ (менеджер коллекции, тип-ссылка, \
-         путь в запросе, обращения к общим картинкам CommonPicture.X и элементам \
+         путь в запросе, полное имя формы, предопределённого значения или пространства \
+         блокировки в строке (form_via_literal/predefined_via_literal/data_lock_via_literal), \
+         прочее отдельное полное имя в строке вне запроса (full_name_via_literal), \
+         обращения к общим картинкам CommonPicture.X и элементам \
          стиля StyleItem.X из кода и XML, строковый доступ к общему модулю \
          ОбщийМодуль(\"X\") → CommonModule.X, вызовы ПолучитьМакет через менеджер \
          объекта); role_rights — какие \
          роли выдают права на объект. Строки code_usages выдаются по одному \
          код-сайту (file_path, line): если на одном сайте есть и обобщённый вид \
-         (manager/picture), и специфичный (template_call*/common_picture/\
+         (manager/picture/full_name_via_literal), и специфичный (template_call*/common_picture/\
          style_item), в выдаче остаётся специфичный; total и by_usage_kind при \
          этом считают строки индекса. У каждой \
          секции total + разбивка по видам + примеры (sample, ограничены параметром \

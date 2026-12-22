@@ -64,7 +64,7 @@ fn merge_paths<'a>(
     let mut sources = Vec::new();
     let mut scope_single = false;
     for (form, src) in paths {
-        match std::fs::read_to_string(form) {
+        match crate::xml::read_text(form) {
             Ok(content) => {
                 scope_single |= src != primary;
                 sources.push((rel_path(repo, form), parse_mdo_form_handlers(&content)));

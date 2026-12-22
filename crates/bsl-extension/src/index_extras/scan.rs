@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use super::common::DirFilter;
+use super::common::{sort_base_first, DirFilter};
 
 /// Результат одного обхода: пути файлов, разложенные по категориям.
 pub(crate) struct RepoScan {
@@ -126,13 +126,7 @@ impl RepoScan {
             .iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
-        sub_roots.sort_by_key(|p| {
-            u8::from(p.components().any(|c| {
-                c.as_os_str().to_str().is_some_and(|s| {
-                    s.eq_ignore_ascii_case("extensions") || s.eq_ignore_ascii_case("cfe")
-                })
-            }))
-        });
+        sort_base_first(repo_root, &mut sub_roots);
         let sub_root_set = sub_roots.iter().cloned().collect();
 
         // 4. Классификация. Файл может попадать в НЕСКОЛЬКО категорий: корневой

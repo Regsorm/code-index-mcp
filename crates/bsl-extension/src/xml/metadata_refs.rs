@@ -40,7 +40,7 @@ fn read_to_string_opt(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
-    Ok(Some(std::fs::read_to_string(path)?))
+    Ok(Some(crate::xml::read_text(path)?))
 }
 
 // ── Подсистемы: <Content><xr:Item>Document.X</xr:Item> ─────────────────────
@@ -343,9 +343,14 @@ pub(crate) struct RoleAccess {
     pub set_for_attributes_by_default: bool,
     pub independent_rights_of_child_objects: bool,
     pub rights: Vec<IndexedRoleRight>,
+    /// Файл разобран не до конца (#138): в `rights` только права до места
+    /// ошибки. Пустая валидная роль признака не получает.
+    pub incomplete: Option<String>,
 }
 
 /// Прочитать настройки роли и явные права, сохраняя только признак RLS.
+/// Ошибка разметки и оборванный файл не отбрасывают уже прочитанные права:
+/// они возвращаются с признаком `incomplete`.
 fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
@@ -475,13 +480,21 @@ fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
                 restricted |= local_name(&String::from_utf8_lossy(e.name().as_ref()))
                     == "restrictionByCondition";
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    out.incomplete = Some(format!(
+                        "файл прав оборван: не закрыто элементов — {depth}, права после обрыва не прочитаны"
+                    ));
+                }
+                break;
+            }
             Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "role rights XML: ошибка парсинга на позиции {}: {}",
+                out.incomplete = Some(format!(
+                    "ошибка разметки на позиции {}: {}; права после ошибки не прочитаны",
                     reader.buffer_position(),
                     e
-                ))
+                ));
+                break;
             }
             _ => {}
         }
@@ -603,9 +616,14 @@ pub(crate) fn parse_role_access_file(path: &Path) -> Result<Option<RoleAccess>> 
     }
 }
 
-/// Явно выданные права без настроек и условий, совместимо с прежним API.
+/// Явно выданные права без настроек и условий, совместимо с прежним API:
+/// неполный разбор здесь, как и прежде, — ошибка.
 pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
-    Ok(parse_role_access_xml(content)?
+    let access = parse_role_access_xml(content)?;
+    if let Some(reason) = access.incomplete {
+        return Err(anyhow::anyhow!("role rights XML: {reason}"));
+    }
+    Ok(access
         .rights
         .into_iter()
         .filter(|right| right.granted)

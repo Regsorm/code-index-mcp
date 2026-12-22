@@ -613,6 +613,27 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     );",
     "CREATE INDEX IF NOT EXISTS idx_rrd_object ON role_rights_details(repo, object_name_key);",
 
+    // ── metadata_parse_issues ─────────────────────────────────────────────
+    // Признак неполного разбора XML выгрузки (#138): файл прочитан или разобран
+    // не до конца, и данные по нему частичные, а не пустые или полные.
+    //
+    //   * `path`    — путь файла от корня репозитория (forward slash).
+    //   * `layer`   — `rights` (права роли) | `object` (структура объекта).
+    //   * `owner`   — имя роли либо полное имя объекта (`Catalog.X`).
+    //   * `message` — что именно сломалось.
+    //
+    // Строку снимает успешный повторный разбор того же файла и полный пересбор
+    // слоя. База прежней версии без таблицы читается как «признаков нет».
+    "CREATE TABLE IF NOT EXISTS metadata_parse_issues (
+        repo TEXT NOT NULL,
+        path TEXT NOT NULL,
+        layer TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        message TEXT NOT NULL,
+        PRIMARY KEY (repo, path, layer)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_mpi_owner ON metadata_parse_issues(repo, layer, owner);",
+
     // ── metadata_code_usages ──────────────────────────────────────────────
     // Обратный индекс использований объектов метаданных В КОДЕ (.bsl). Одна
     // строка = одно обращение. КОД-производная (в отличие от data_links —
@@ -636,7 +657,11 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     object_ref = "CommonModule.X") | `form_via_literal` (полное имя формы
     //     прямым аргументом `ОткрытьФорму`/`ПолучитьФорму`, member_path =
     //     `Form.<Имя>` или имя стандартной формы) | `predefined_via_literal`
-    //     (аргумент `ПредопределенноеЗначение`, member_path — имя значения) (#121).
+    //     (аргумент `ПредопределенноеЗначение`, member_path — имя значения) (#121) |
+    //     `data_lock_via_literal` (аргумент `Добавить` у переменной
+    //     `Новый БлокировкаДанных`) | `full_name_via_literal` (прочая строка,
+    //     целиком равная полному имени, вне текста запроса); полное имя формы
+    //     отдельной строкой или с переносом аргумента — тоже `form_via_literal` (#129).
     //   * `file_path`      — путь модуля относительно корня репо (forward slash).
     //   * `line`           — номер строки (1-based).
     //

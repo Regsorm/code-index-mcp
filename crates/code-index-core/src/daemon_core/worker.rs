@@ -26,6 +26,7 @@ use crate::watcher::{create_watcher, event_path, poll_batch, FileEvent, WatcherC
 use super::cache_client::CacheClient;
 use super::config::{IndexerSection, PathEntry};
 use super::ipc::{PathStatus, Progress};
+use super::lock;
 use super::state::DaemonState;
 
 /// Название режима хранилища для журнала. Пользователю, приславшему журнал,
@@ -194,7 +195,14 @@ fn process_batch(
             ctx.path.display(),
             reason
         );
-        return process_batch_full_pass(ctx, storage, batch, batch_started, batch_started_local);
+        return process_batch_full_pass(
+            ctx,
+            storage,
+            batch,
+            busy_out,
+            batch_started,
+            batch_started_local,
+        );
     }
     // Каким двигателем обрабатывать пачку. Пофайловый путь идёт в один поток и
     // пишет при живых индексах — на файл он в разы дороже полного прохода,
@@ -204,7 +212,14 @@ fn process_batch(
     // 3 437 файлов пофайлово — 2 мин 50 с, полный проход по всем 57 072 —
     // 1 мин 51 с.
     if batch_len > ctx.index_config.bulk_batch_threshold {
-        return process_batch_full_pass(ctx, storage, batch, batch_started, batch_started_local);
+        return process_batch_full_pass(
+            ctx,
+            storage,
+            batch,
+            busy_out,
+            batch_started,
+            batch_started_local,
+        );
     }
 
     // Начало обработки отмечаем прямо: сколько файлов и каким путём идём.
@@ -496,6 +511,7 @@ fn process_batch_full_pass(
     ctx: &BatchContext<'_>,
     storage: &mut Storage,
     batch: &[FileEvent],
+    busy_out: &mut Vec<FileEvent>,
     batch_started: std::time::Instant,
     batch_started_local: String,
 ) -> BatchStep {
@@ -539,6 +555,7 @@ fn process_batch_full_pass(
                     result.files_not_indexable,
                     result.files_deleted
                 );
+                busy_out.extend(report_pass_errors(ctx.path, &result));
                 true
             }
             Err(e) => {
@@ -813,6 +830,54 @@ fn fail_worker(state: &DaemonState, path: &Path, reason: String) {
     });
 }
 
+/// Пауза между попытками занять базу, которую держит другой писатель.
+const INDEX_LOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Занять `index.lock` папки. Пока место держит другой владелец (разовая
+/// команда `index` или чужой демон), ждать с видимой причиной в состоянии
+/// папки; `None` — пришла остановка или блокировку взять нельзя вовсе.
+fn acquire_index_lock(
+    state: &DaemonState,
+    path: &Path,
+    db_dir: &Path,
+    shutdown_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    stop: &Arc<AtomicBool>,
+) -> Option<lock::DaemonPidLock> {
+    let mut reported = false;
+    loop {
+        match lock::acquire_at(db_dir.join("index.lock"), "Индексация пути") {
+            Ok(guard) => {
+                if reported {
+                    tracing::info!("[{}] база освободилась, воркер продолжает", path.display());
+                }
+                return Some(guard);
+            }
+            Err(e) if e.downcast_ref::<lock::LockBusy>().is_some() => {
+                if !reported {
+                    reported = true;
+                    let reason = format!("база занята другим писателем, ожидание: {e}");
+                    tracing::warn!("[{}] {}", path.display(), reason);
+                    let owned = path.to_path_buf();
+                    tokio_block_on(async {
+                        state.set_error(&owned, reason).await;
+                    });
+                }
+            }
+            Err(e) => {
+                fail_worker(state, path, format!("Блокировка базы: {e:#}"));
+                return None;
+            }
+        }
+        let deadline = std::time::Instant::now() + INDEX_LOCK_RETRY;
+        while std::time::Instant::now() < deadline {
+            if shutdown_received(shutdown_rx, stop) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
 fn mark_incomplete(storage: &Storage, path: &Path) {
     if let Err(e) = storage.set_bulk_in_progress(true) {
         tracing::warn!(
@@ -874,6 +939,16 @@ pub(crate) fn run_worker(
         return;
     }
     let db_path = db_dir.join("index.db");
+
+    // 1a. Один писатель на базу: та же блокировка `index.lock`, что берёт
+    // разовая команда `index`. Держится до выхода из воркера — на весь срок
+    // владения, включая сброс на диск, перезапуск после reload и выход по
+    // ошибке. Пока базу пишет другой процесс, воркер ждёт, ничего в ней не
+    // меняя, и показывает причину в состоянии папки.
+    let Some(_index_lock) = acquire_index_lock(&state, &path, &db_dir, &mut shutdown_rx, &stop)
+    else {
+        return;
+    };
 
     // 2. Загрузить конфигурацию проекта (для exclude_dirs, debounce и т.п.)
     let mut index_config = match IndexConfig::load(&path) {
@@ -1172,6 +1247,9 @@ pub(crate) fn run_worker(
         .as_ref()
         .and_then(|proc| proc.parse_collector());
     let incomplete_before_reindex = storage.bulk_in_progress();
+    // Пути, не прочитанные стартовым проходом: уходят в ту же очередь
+    // ограниченных повторов, что и занятые файлы цикла слежения.
+    let startup_retries: Vec<FileEvent>;
     let indexer_result = {
         let mut indexer = Indexer::with_config(&mut storage, index_config.clone());
         indexer.full_reindex_with_collector_and_stop(
@@ -1200,6 +1278,7 @@ pub(crate) fn run_worker(
                 result.files_not_indexable,
                 result.files_deleted
             );
+            startup_retries = report_pass_errors(&path, &result);
             result
         }
         Err(e) => {
@@ -1654,6 +1733,13 @@ pub(crate) fn run_worker(
     // заново.
     let mut retries: std::collections::HashMap<PathBuf, BusyRetry> =
         std::collections::HashMap::new();
+    note_busy_retries(
+        &mut retries,
+        &[],
+        startup_retries,
+        std::time::Instant::now(),
+        &path,
+    );
 
     loop {
         if shutdown_received(&mut shutdown_rx, &stop) {
@@ -1911,6 +1997,40 @@ fn with_due_retries(
     let added = due.len();
     batch.extend(due);
     (batch, added)
+}
+
+/// Сводка ошибок полного прохода в журнал и события на повтор по путям, которые
+/// прочитать не удалось. Раньше ошибки старта и пакетного прохода не попадали
+/// в журнал демона вовсе (issue #130).
+fn report_pass_errors(root: &Path, result: &crate::indexer::IndexResult) -> Vec<FileEvent> {
+    if !result.errors.is_empty() {
+        let names: Vec<String> = result
+            .errors
+            .iter()
+            .take(STUCK_NAMES_IN_SUMMARY)
+            .map(|(p, e)| format!("{} ({})", if p.is_empty() { "." } else { p }, e))
+            .collect();
+        tracing::warn!(
+            "[{}] проход завершён с ошибками чтения: {}; первые: {}. Записи этих путей \
+             сохранены, повтор — по расписанию для занятых файлов",
+            root.display(),
+            result.errors.len(),
+            names.join("; ")
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    result
+        .unreadable_paths
+        .iter()
+        .filter(|rel| seen.insert(rel.as_str()))
+        .map(|rel| {
+            if rel.is_empty() {
+                FileEvent::Modified(root.to_path_buf())
+            } else {
+                FileEvent::Modified(root.join(rel))
+            }
+        })
+        .collect()
 }
 
 /// Обновить очередь повторов по итогам пачки.
@@ -2320,6 +2440,7 @@ mod tests {
                 FileEvent::Modified(file.clone()),
                 FileEvent::Modified(text.clone()),
             ],
+            &mut Vec::new(),
             std::time::Instant::now(),
             String::new(),
         );
@@ -3276,4 +3397,106 @@ fn apply_dir_scan(storage: &mut Storage, dir: &Path, ctx: &ApplyContext<'_>) -> 
         }
     }
     worst
+}
+
+#[cfg(test)]
+mod index_lock_tests {
+    use super::*;
+
+    /// Воркер не трогает базу, пока `index.lock` держит другой писатель, и
+    /// продолжает, как только место освобождается.
+    #[test]
+    fn worker_waits_for_foreign_writer_then_proceeds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_dir = tmp.path().join(".code-index");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let foreign = lock::acquire_at(db_dir.join("index.lock"), "Индексация пути").unwrap();
+        let state = DaemonState::new();
+        let (tx, _) = tokio::sync::broadcast::channel::<()>(4);
+        let mut rx = tx.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let root = tmp.path().to_path_buf();
+        let dir = db_dir.clone();
+        let handle = std::thread::spawn(move || {
+            acquire_index_lock(&state, &root, &dir, &mut rx, &stop).is_some()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!handle.is_finished(), "воркер обязан ждать чужого писателя");
+        drop(foreign);
+        assert!(handle.join().unwrap());
+    }
+
+    /// Остановка во время ожидания завершает воркер без захвата.
+    #[test]
+    fn stop_while_waiting_returns_none() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_dir = tmp.path().join(".code-index");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let _foreign = lock::acquire_at(db_dir.join("index.lock"), "Индексация пути").unwrap();
+        let state = DaemonState::new();
+        let (tx, _) = tokio::sync::broadcast::channel::<()>(4);
+        let mut rx = tx.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let root = tmp.path().to_path_buf();
+        let dir = db_dir.clone();
+        let handle = std::thread::spawn(move || {
+            acquire_index_lock(&state, &root, &dir, &mut rx, &stop2).is_none()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stop.store(true, Ordering::Release);
+        assert!(handle.join().unwrap());
+    }
+
+    /// Issue #130: не прочитанные проходом пути становятся событиями повтора,
+    /// корень — событием по самому корню, дубли схлопываются.
+    #[test]
+    fn pass_errors_become_bounded_retries() {
+        let root = Path::new("C:/repo");
+        let mut result = crate::indexer::IndexResult {
+            files_scanned: 0,
+            files_indexed: 0,
+            files_skipped: 0,
+            files_not_indexable: 0,
+            files_deleted: 0,
+            errors: vec![("Sub".into(), "отказано в доступе".into())],
+            unreadable_paths: vec!["Sub".into(), "Sub".into(), "a.bsl".into()],
+            elapsed_ms: 0,
+            changed_paths: Vec::new(),
+            deleted_paths: Vec::new(),
+            paths_overflow: false,
+            full_rebuild: false,
+        };
+        let events = report_pass_errors(root, &result);
+        assert!(events.iter().all(|e| matches!(e, FileEvent::Modified(_))));
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| event_path(e).clone())
+                .collect::<Vec<_>>(),
+            vec![root.join("Sub"), root.join("a.bsl")]
+        );
+        let mut retries = std::collections::HashMap::new();
+        note_busy_retries(&mut retries, &[], events, std::time::Instant::now(), root);
+        assert_eq!(retries.len(), 2);
+        result.unreadable_paths = vec![String::new()];
+        let events = report_pass_errors(root, &result);
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| event_path(e).clone())
+                .collect::<Vec<_>>(),
+            vec![root.to_path_buf()]
+        );
+    }
+
+    /// Независимые корни не блокируют друг друга.
+    #[test]
+    fn independent_roots_do_not_block() {
+        let a = tempfile::TempDir::new().unwrap();
+        let b = tempfile::TempDir::new().unwrap();
+        let _la = lock::acquire_at(a.path().join("index.lock"), "Индексация пути").unwrap();
+        let lb = lock::acquire_at(b.path().join("index.lock"), "Индексация пути");
+        assert!(lb.is_ok());
+    }
 }

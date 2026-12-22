@@ -75,6 +75,21 @@ pub struct ParseResult {
     pub calls: Vec<ParsedCall>,
     pub variables: Vec<ParsedVariable>,
     pub lines_total: usize,
+    /// Разбор неполный: часть объявлений файла в результат не попала (#138).
+    /// `None` — результат полон либо парсер языка неполноту не определяет.
+    /// В `Box`: признак редок, а без него `ParseResult` раздувает каждый файл.
+    pub incomplete: Option<Box<ParseIncomplete>>,
+}
+
+/// Признак неполного разбора файла: что потеряно и где разбор сломался.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseIncomplete {
+    /// Причина простыми словами.
+    pub reason: String,
+    /// 1-based строка первой синтаксической ошибки, если её удалось найти.
+    pub line: Option<usize>,
+    /// Объявления, найденные в тексте файла, но не попавшие в результат.
+    pub missing: Vec<String>,
 }
 
 impl From<&ParseResult> for ParseResult {
@@ -130,5 +145,6 @@ pub fn empty_parse_result(source: &str) -> ParseResult {
         calls: Vec::new(),
         variables: Vec::new(),
         lines_total: source.lines().count(),
+        incomplete: None,
     }
 }

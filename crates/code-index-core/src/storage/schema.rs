@@ -210,6 +210,7 @@ pub fn apply_all_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()>
     migrate_v5(conn)?;
     migrate_v6(conn)?;
     migrate_v7(conn)?;
+    migrate_v8(conn)?;
     Ok(())
 }
 
@@ -247,6 +248,23 @@ fn migrate_v7(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS index_state (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+/// Миграция v8: таблица `file_parse_issues` — признак неполного разбора файла
+/// кода (#138): парсер нашёл в тексте объявления, которых нет в результате.
+/// Строка живёт, пока файл разбирается неполно: успешный повторный разбор её
+/// снимает, удаление файла уносит каскадом. Базы прежних версий без таблицы
+/// читаются как «признаков нет».
+fn migrate_v8(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS file_parse_issues (
+            file_id      INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+            reason       TEXT    NOT NULL,
+            line         INTEGER,
+            missing_json TEXT    NOT NULL DEFAULT '[]'
         );",
     )?;
     Ok(())
@@ -359,7 +377,18 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// таблицы в тексте запроса СКД (`Документ.Дата` при `КАК Документ`) больше не
 /// дают рёбер `dcs_query` (#127). Колонки добавляет миграция; база версии 17
 /// читается, новые сведения появятся после `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 18;
+/// 19 — полное имя в строке вне текста запроса больше не считается `query`
+/// (#129): формы через перенос аргумента и отдельной строкой —
+/// `form_via_literal`, аргумент `Добавить` у блокировки данных —
+/// `data_lock_via_literal`, прочее — `full_name_via_literal`. Проекты EDT
+/// учитываются все, а не первый найденный: объекты, права, модули и СКД второго
+/// проекта (#137). Неполный разбор файла больше не выглядит пустым или полным
+/// результатом (#138): кодировка UTF-16 с BOM в XML выгрузки распознаётся, а
+/// потерянные процедуры модуля, оборванный XML объекта и сломанные права роли
+/// получают признак (`file_parse_issues`, `metadata_parse_issues`; таблицы
+/// добавляет миграция). База версии 18 читается без признаков, новые сведения
+/// появятся после `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 19;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";

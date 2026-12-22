@@ -1305,9 +1305,83 @@ pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> 
 }
 
 /// Определить, является ли репо проектом 1C:EDT, и вернуть корень с папками
-/// типов (`src/`, где лежат `Catalogs/`, `Documents/` и т.д.).
+/// типов (`src/`, где лежат `Catalogs/`, `Documents/` и т.д.) основного
+/// проекта — первого из [`detect_edt_srcs`].
 /// Признак EDT: файл `<...>/Configuration/Configuration.mdo`.
 pub fn detect_edt_src(repo_root: &Path) -> Option<PathBuf> {
+    detect_edt_srcs(repo_root).into_iter().next()
+}
+
+/// Является ли проект EDT с корнем `src` расширением конфигурации: в его
+/// `Configuration/Configuration.mdo` есть назначение или префикс расширения.
+pub fn edt_src_is_extension(src: &Path) -> bool {
+    crate::xml::read_text(src.join("Configuration").join("Configuration.mdo")).is_ok_and(|text| {
+        text.contains("<configurationExtensionPurpose") || text.contains("<namePrefix")
+    })
+}
+
+/// Лежит ли проект в каталоге расширений (`extensions`/`cfe` в пути от корня
+/// репозитория) — тот же признак, что у корней формата Конфигуратора.
+pub fn edt_src_in_extension_dir(repo_root: &Path, src: &Path) -> bool {
+    src.strip_prefix(repo_root)
+        .unwrap_or(src)
+        .components()
+        .any(|c| {
+            c.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("extensions") || s.eq_ignore_ascii_case("cfe")
+            })
+        })
+}
+
+/// Корни всех проектов EDT репозитория (issue #137). Порядок задан и не
+/// зависит от порядка обхода каталогов: сначала основные конфигурации, затем
+/// расширения (владелец различается по `Configuration.mdo`, а без признаков в
+/// нём — по каталогу `extensions`/`cfe` в пути, как у корней формата
+/// Конфигуратора), внутри группы — менее глубокий путь, затем по имени. Первая
+/// запись выигрывает при совпадении полных имён объектов, поэтому объект основы
+/// не перекрывается заимствованным в расширении.
+pub fn detect_edt_srcs(repo_root: &Path) -> Vec<PathBuf> {
+    order_edt_srcs(repo_root, edt_src_candidates(repo_root))
+}
+
+/// Упорядочить найденные корни проектов EDT по правилу [`detect_edt_srcs`].
+/// Нужен отдельно: полный проход знает корни любой глубины по своему обходу
+/// дерева, а быстрый поиск маркера ограничен глубиной.
+pub fn order_edt_srcs(repo_root: &Path, mut found: Vec<PathBuf>) -> Vec<PathBuf> {
+    found.sort();
+    found.dedup();
+    let in_extension_dir = |src: &Path| edt_src_in_extension_dir(repo_root, src);
+    let mut keyed: Vec<(bool, usize, PathBuf)> = found
+        .into_iter()
+        .map(|src| {
+            (
+                edt_src_is_extension(&src) || in_extension_dir(&src),
+                src.components().count(),
+                src,
+            )
+        })
+        .collect();
+    keyed.sort();
+    let bases = keyed.iter().filter(|(ext, _, _)| !ext).count();
+    if bases > 1 {
+        tracing::warn!(
+            "edt: в {} несколько основных конфигураций ({}); при совпадении имён объектов \
+             приоритет у {}",
+            repo_root.display(),
+            keyed
+                .iter()
+                .filter(|(ext, _, _)| !ext)
+                .map(|(_, _, p)| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            keyed[0].2.display()
+        );
+    }
+    keyed.into_iter().map(|(_, _, src)| src).collect()
+}
+
+fn edt_src_candidates(repo_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     const MAX_MARKER_DEPTH: usize = 4;
     const CONFIG_DIR: &str = "Configuration";
     const MARKER: &str = "Configuration.mdo";
@@ -1344,13 +1418,13 @@ pub fn detect_edt_src(repo_root: &Path) -> Option<PathBuf> {
             if let Some(cfg_dir) = entry.path().parent() {
                 if cfg_dir.file_name().is_some_and(|name| name == CONFIG_DIR) {
                     if let Some(src) = cfg_dir.parent() {
-                        return Some(src.to_path_buf());
+                        out.push(src.to_path_buf());
                     }
                 }
             }
         }
     }
-    None
+    out
 }
 
 /// Конфигурационные рёбра из `.mdo`: состав подсистемы и плана обмена, цели

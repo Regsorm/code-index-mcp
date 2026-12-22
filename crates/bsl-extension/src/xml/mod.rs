@@ -47,6 +47,38 @@ impl BytesTextExt for BytesText<'_> {
     }
 }
 
+/// Прочитать текстовый файл выгрузки (XML, `.mdo`, `.rights`, `.dcs`) с
+/// распознаванием кодировки по метке порядка байтов (#138): UTF-8 с меткой и
+/// без, UTF-16LE и UTF-16BE с меткой. Метка в текст не попадает. Файл в
+/// неизвестной кодировке или с оборванной парой байтов UTF-16 — ошибка
+/// `InvalidData`, как у `std::fs::read_to_string`, а не пустой результат.
+/// Путь в текст ошибки не входит: он уходит в признак неполного разбора, где
+/// абсолютный путь машины не нужен; вызывающий добавляет путь сам.
+pub fn read_text(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    decode_text(std::fs::read(path)?)
+        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+}
+
+/// Декодировать содержимое текстового файла выгрузки, см. [`read_text`].
+pub fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
+    fn utf16(body: &[u8], unit: fn([u8; 2]) -> u16, name: &str) -> Result<String, String> {
+        let (pairs, rest) = body.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(format!("{name}: нечётное число байтов, файл оборван"));
+        }
+        let units: Vec<u16> = pairs.iter().copied().map(unit).collect();
+        String::from_utf16(&units).map_err(|e| format!("{name}: {e}"))
+    }
+    match bytes.as_slice() {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => {
+            String::from_utf8(rest.to_vec()).map_err(|e| format!("UTF-8: {e}"))
+        }
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes, "UTF-16LE"),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes, "UTF-16BE"),
+        _ => String::from_utf8(bytes).map_err(|e| format!("не UTF-8 и нет метки UTF-16: {e}")),
+    }
+}
+
 /// Имя свойства метаданных, значение которого — ссылка на другой объект:
 /// основная схема компоновки данных отчёта (`<MainDataCompositionSchema>` в
 /// формате Конфигуратора, `<mainDataCompositionSchema>` в EDT). Идёт в
@@ -57,6 +89,37 @@ pub(crate) const PROPERTY_REF_MAIN_DCS: &str = "MainDataCompositionSchema";
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn decode_text_recognises_bom() {
+        let text = "<?xml version=\"1.0\"?><a>Товары ё</a>";
+        let utf16 = |le: bool| {
+            let mut out = if le {
+                vec![0xFF, 0xFE]
+            } else {
+                vec![0xFE, 0xFF]
+            };
+            for unit in text.encode_utf16() {
+                out.extend(if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            out
+        };
+        assert_eq!(decode_text(text.as_bytes().to_vec()).unwrap(), text);
+        let mut bom8 = vec![0xEF, 0xBB, 0xBF];
+        bom8.extend(text.as_bytes());
+        assert_eq!(decode_text(bom8).unwrap(), text);
+        assert_eq!(decode_text(utf16(true)).unwrap(), text);
+        assert_eq!(decode_text(utf16(false)).unwrap(), text);
+        // Оборванная пара байтов и чужая кодировка — ошибка, а не пустой текст.
+        let mut cut = utf16(true);
+        cut.pop();
+        assert!(decode_text(cut).is_err());
+        assert!(decode_text(vec![0xC0, 0x80]).is_err());
+    }
 
     #[test]
     fn unescape_borrows_plain_text_and_preserves_decoding() {

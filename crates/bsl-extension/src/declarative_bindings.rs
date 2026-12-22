@@ -283,15 +283,43 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     out
 }
 
+/// Принадлежит ли модуль основной конфигурации. Имя области пусто только у корня
+/// и `base/`; у `src/cf` это путь. Из одноимённых модулей разных областей основа —
+/// тот, что в области с пустым именем, а без неё — единственный вне расширений.
+/// Если таких несколько, основа неизвестна. Модуль, который есть только в одной
+/// области, принадлежит ей самой, даже если это расширение.
+fn is_base_module(conn: &rusqlite::Connection, full_name: &str, path: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT COALESCE(extension_name, ''), COALESCE(code_path = ?3, 0)
+         FROM metadata_modules WHERE repo = ?1 AND full_name = ?2",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map(params![REPO_DEFAULT, full_name, path], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    }) else {
+        return false;
+    };
+    let mut areas: Vec<(String, bool)> = rows.flatten().collect();
+    if areas.len() > 1 {
+        let has_root = areas.iter().any(|(area, _)| area.is_empty());
+        areas.retain(|(area, _)| match has_root {
+            true => area.is_empty(),
+            false => !crate::tools::is_extension(area),
+        });
+    }
+    matches!(areas[..], [(_, true)])
+}
+
 /// Metadata identifies the same module in the base and extension exports.
 /// Matching the procedure name alone would also attach overrides to homonyms.
 pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Value> {
-    let sql = "SELECT f.name, f.override_type, fl.path, f.line_start \
+    let sql = "SELECT f.name, f.override_type, fl.path, f.line_start, base.full_name \
                FROM functions f JOIN files fl ON fl.id = f.file_id \
                JOIN metadata_modules ext ON ext.repo = ?1 AND ext.code_path = fl.path \
                    AND ext.extension_name > '' \
                JOIN metadata_modules base ON base.repo = ext.repo AND base.full_name = ext.full_name \
-                   AND (base.extension_name = '' OR base.extension_name IS NULL) \
+                   AND base.extension_name IS NOT ext.extension_name \
                    AND base.code_path = ?3 \
                WHERE f.override_target = ?2 AND f.override_type IS NOT NULL \
                ORDER BY fl.path, f.line_start LIMIT ?4";
@@ -302,35 +330,39 @@ pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Valu
         // Одна лишняя строка показывает вызывающему, что перехватов больше пяти.
         params![REPO_DEFAULT, name, path, MAX_PER_KIND as i64 + 1],
         |row| {
-            Ok(json!({
+            let item = json!({
                 "name": row.get::<_, String>(0)?,
                 "override_type": row.get::<_, String>(1)?,
                 "path": row.get::<_, String>(2)?,
                 "line_start": row.get::<_, i64>(3)?,
-            }))
+            });
+            Ok((row.get::<_, String>(4)?, item))
         },
     ) else {
         return Vec::new();
     };
-    rows.flatten().collect()
+    let (modules, overrides): (Vec<String>, Vec<Value>) = rows.flatten().unzip();
+    match modules.first() {
+        Some(module) if is_base_module(storage.conn(), module, path) => overrides,
+        _ => Vec::new(),
+    }
 }
 
 /// Регламентное задание хранит квалифицированный MethodName в паспорте объекта.
 pub fn scheduled_job_bindings(storage: &Storage, path: &str, name: &str) -> Vec<Value> {
     let conn = storage.conn();
-    let module: String = match conn.query_row(
-        "SELECT object_name FROM metadata_modules
+    let (object, full_name): (String, String) = match conn.query_row(
+        "SELECT object_name, full_name FROM metadata_modules
          WHERE repo = ?1 AND code_path = ?2 AND module_type = 'Module'
-           AND (extension_name IS NULL OR extension_name = '')
            AND (object_name LIKE 'CommonModules.%' OR object_name LIKE 'CommonModule.%')
          ORDER BY object_name LIMIT 1",
         params![REPO_DEFAULT, path],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     ) {
-        Ok(module) => module,
+        Ok(found) => found,
         Err(_) => return Vec::new(),
     };
-    let Some((_, module)) = module.split_once('.') else {
+    let Some((_, module)) = object.split_once('.') else {
         return Vec::new();
     };
     let Ok(mut statement) = conn.prepare_cached(
@@ -347,7 +379,8 @@ pub fn scheduled_job_bindings(storage: &Storage, path: &str, name: &str) -> Vec<
         return Vec::new();
     };
     let qualified = format!("{module}.{name}").to_lowercase();
-    jobs.flatten()
+    let bindings: Vec<Value> = jobs
+        .flatten()
         .filter_map(|(job, target)| {
             let target = target.to_lowercase();
             let target = ["commonmodule.", "commonmodules.", "общиймодуль."]
@@ -356,7 +389,11 @@ pub fn scheduled_job_bindings(storage: &Storage, path: &str, name: &str) -> Vec<
             (target == qualified)
                 .then(|| json!({"kind": "scheduled_job", "caller": job, "path": path}))
         })
-        .collect()
+        .collect();
+    if bindings.is_empty() || !is_base_module(conn, &full_name, path) {
+        return Vec::new();
+    }
+    bindings
 }
 
 /// Привязка сервиса существует, когда дескриптор того же модуля явно называет обработчик.
@@ -534,6 +571,135 @@ mod tests {
             function_overrides(&storage, "Target", "base/CommonModules/B/Ext/Module.bsl")
                 .is_empty()
         );
+        // Расширение в папке с произвольным именем не становится основой само себе.
+        assert!(function_overrides(
+            &storage,
+            "Target",
+            "extension/CommonModules/A/Ext/Module.bsl"
+        )
+        .is_empty());
+    }
+
+    /// Основа в подкаталоге (`src/cf`) имеет непустое имя области: перехваты и
+    /// регламентные задания обязаны находиться и у неё.
+    #[test]
+    fn base_in_a_subfolder_has_overrides_and_scheduled_jobs() {
+        for (base, extension) in [
+            ("src/cf", "src/cfe/Расш"),
+            ("cf", "cfe/Расш"),
+            ("", "extensions/Расш"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let storage = fresh_storage(&tmp);
+            let module = |area: &str| {
+                format!("{area}/CommonModules/М/Ext/Module.bsl")
+                    .trim_start_matches('/')
+                    .to_string()
+            };
+            let other = format!("{extension}2");
+            let (base_path, extension_path) = (module(base), module(extension));
+            let other_path = module(&other);
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES
+                         (1, '{base_path}', 'h1', 'bsl', 3),
+                         (2, '{extension_path}', 'h2', 'bsl', 3),
+                         (3, '{other_path}', 'h3', 'bsl', 3);
+                     INSERT INTO functions (file_id, name, line_start, override_type, override_target) VALUES
+                         (1, 'Цель', 1, NULL, NULL),
+                         (2, 'Расш_Цель', 2, 'Вместо', 'Цель'),
+                         (3, 'Другое_Цель', 2, 'После', 'Цель');
+                     INSERT INTO metadata_modules
+                         (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name) VALUES
+                         ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', 'u1', 'p1', '{base_path}', '{base}'),
+                         ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', 'u2', 'p1', '{extension_path}', '{extension}'),
+                         ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', 'u3', 'p1', '{other_path}', '{other}');
+                     INSERT INTO metadata_objects (repo, full_name, meta_type, name, attributes_json) VALUES
+                         ('default', 'ScheduledJob.Задание', 'ScheduledJob', 'Задание',
+                          '{{\"properties\":{{\"MethodName\":\"CommonModule.М.Цель\"}}}}');"
+                ))
+                .unwrap();
+            let overrides = function_overrides(&storage, "Цель", &base_path);
+            let names: Vec<_> = overrides.iter().map(|o| o["name"].as_str()).collect();
+            assert_eq!(names, [Some("Расш_Цель"), Some("Другое_Цель")], "{base}");
+            // Модуль расширения не основа ни себе, ни другому расширению.
+            assert!(
+                function_overrides(&storage, "Цель", &extension_path).is_empty(),
+                "{base}"
+            );
+            let jobs = scheduled_job_bindings(&storage, &base_path, "Цель");
+            assert_eq!(jobs.len(), 1, "{base}: {jobs:?}");
+            assert_eq!(jobs[0]["caller"], "ScheduledJob.Задание", "{base}");
+            assert!(
+                scheduled_job_bindings(&storage, &extension_path, "Цель").is_empty(),
+                "{base}: задание вызывает метод основы, а не заимствованной копии"
+            );
+        }
+    }
+
+    /// Одноимённый модуль в нескольких областях: чужие перехваты и задания не
+    /// приписываются, а собственный модуль расширения свои задания показывает.
+    #[test]
+    fn bindings_belong_to_the_right_area() {
+        // Области с модулем `М` → номера областей, где видны перехват и задание.
+        for (areas, overridden, scheduled) in [
+            (&["", "other", "extensions/Р"][..], &[0][..], &[0][..]),
+            (&["cf1", "cf2", "cfe/Р"], &[], &[]),
+            (&["cf", "cfe/А", "cfe/Р"], &[0], &[0]),
+            (&["cfe/А", "cfe/Р"], &[], &[]),
+            (&["cfe/Р"], &[], &[0]),
+            // Расширение узнаётся по целому сегменту пути без учёта регистра.
+            (&["Conf", "x/Extensions/Р"], &[0], &[0]),
+            (&["cfexport", "CFE/Р"], &[0], &[0]),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let storage = fresh_storage(&tmp);
+            let conn = storage.conn();
+            let paths: Vec<String> = areas
+                .iter()
+                .map(|area| format!("{area}/CommonModules/М/Ext/Module.bsl"))
+                .collect();
+            for (id, (area, path)) in areas.iter().zip(&paths).enumerate() {
+                conn.execute(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES (?1, ?2, '', 'bsl')",
+                    params![id as i64, path],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO metadata_modules (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name)
+                     VALUES ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', ?1, 'p', ?2, ?3)",
+                    params![id.to_string(), path, area],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO functions (file_id, name, line_start, override_type, override_target)
+                 VALUES (?1, 'Р_Цель', 1, 'Вместо', 'Цель')",
+                [areas.len() as i64 - 1],
+            )
+            .unwrap();
+            conn.execute_batch(
+                r#"INSERT INTO metadata_objects (repo, full_name, meta_type, name, attributes_json) VALUES
+                     ('default', 'ScheduledJob.З', 'ScheduledJob', 'З', '{"properties":{"MethodName":"CommonModule.М.Цель"}}');"#,
+            )
+            .unwrap();
+            let found = |bindings: &dyn Fn(&str) -> Vec<Value>| -> Vec<usize> {
+                (0..paths.len())
+                    .filter(|&i| !bindings(&paths[i]).is_empty())
+                    .collect()
+            };
+            assert_eq!(
+                found(&|path| function_overrides(&storage, "Цель", path)),
+                overridden,
+                "перехваты: {areas:?}"
+            );
+            assert_eq!(
+                found(&|path| scheduled_job_bindings(&storage, path, "Цель")),
+                scheduled,
+                "задания: {areas:?}"
+            );
+        }
     }
 
     #[test]

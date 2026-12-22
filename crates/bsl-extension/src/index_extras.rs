@@ -136,8 +136,9 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
     // резюмировать по нему нельзя — после правки формы или объекта термы/граф
     // остались бы от прошлого прохода. Для EDT слой всегда собирается целиком
     // (metadata-слой и так работает без возобновления).
-    let edt_src = crate::xml::edt_mdo::detect_edt_src(repo_root);
-    let layer_resume = if edt_src.is_some() {
+    // Все проекты EDT репозитория (#137): основа первой, затем расширения.
+    let edt_srcs = edt_srcs_for_full(repo_root, &scan, conn);
+    let layer_resume = if !edt_srcs.is_empty() {
         None
     } else {
         Some(&resume)
@@ -154,7 +155,7 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
 
     // XML-слой обогащения (перечень, структура, связи, права, формы, подписки,
     // модули) — обход XML выгрузки, дёшево.
-    run_index_extras_metadata_layer(repo_root, edt_src.as_deref(), &scan, conn, layer_resume)?;
+    run_index_extras_metadata_layer(repo_root, &edt_srcs, &scan, conn, layer_resume)?;
 
     // КОД-слой (тяжёлый: обратный индекс использований по всему .bsl, термы по
     // сотням тысяч процедур, полный граф вызовов). На инкрементальном пути НЕ
@@ -249,29 +250,30 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
 /// входа не строится, поэтому там возобновление выключено.
 fn run_index_extras_metadata_layer(
     repo_root: &Path,
-    edt_src: Option<&Path>,
+    edt_srcs: &[std::path::PathBuf],
     scan: &RepoScan,
     conn: &rusqlite::Connection,
     resume: Option<&ExtrasResume>,
 ) -> Result<()> {
     // Формат 1C:EDT (`.mdo`) — отдельный путь разбора. Заполняет ТЕ ЖЕ таблицы
     // (metadata_objects / data_links), поэтому downstream-инструменты не меняются.
-    let resume = if let Some(src_root) = edt_src {
+    // Проектов EDT может быть несколько (#137): каждая фаза обходит все.
+    let resume = if let Some(primary) = edt_srcs.first() {
         phase("объекты (EDT)", "edt metadata layer", || {
-            run_edt_metadata_layer(repo_root, src_root, conn)
+            run_edt_metadata_layer(repo_root, edt_srcs, conn)
         });
         phase("формы (EDT)", "edt metadata_forms", || {
-            edt_forms::index(scan, src_root, conn)
+            edt_forms::index(scan, primary, conn)
         });
         // Права ролей EDT лежат отдельными файлами и в общий проход по `.mdo`
         // не попадают — своя фаза, как у формата Конфигуратора (E-1).
         phase("права ролей (EDT)", "edt role_rights", || {
-            run_edt_role_rights(src_root, conn)
+            run_edt_role_rights(repo_root, edt_srcs, conn)
         });
         // Перечень модулей: своя раскладка путей и свои источники
         // идентификаторов, поэтому отдельная фаза (E-1).
         phase("модули (EDT)", "edt metadata_modules", || {
-            index_metadata_modules_edt(repo_root, src_root, conn)
+            index_metadata_modules_edt(repo_root, edt_srcs, conn)
         });
         None
     } else {
@@ -289,7 +291,7 @@ fn run_index_extras_metadata_layer(
         PH_DCS,
         "схемы компоновки",
         "dcs_schemas",
-        || index_dcs_schemas(repo_root, edt_src, conn),
+        || index_dcs_schemas(repo_root, edt_srcs, conn),
     );
     Ok(())
 }
@@ -444,7 +446,7 @@ fn run_metadata_layer_configurator(
 /// относительно корня репозитория.
 fn run_edt_metadata_layer(
     repo_root: &Path,
-    src_root: &Path,
+    src_roots: &[std::path::PathBuf],
     conn: &rusqlite::Connection,
 ) -> Result<()> {
     use crate::xml::edt_mdo;
@@ -490,16 +492,21 @@ fn run_edt_metadata_layer(
     // формата Конфигуратора. Так в metadata_objects попадают и объекты без
     // структуры реквизитов (CommonModule/Constant/Report/Role/CommonPicture/...) —
     // с синонимом. Структуру/связи парсим для всех; пустые — отбрасываем.
-    let type_dirs = match std::fs::read_dir(src_root) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("edt: read_dir({}): {}", src_root.display(), e);
-            conn.execute("COMMIT", [])?;
-            return Ok(());
+    // Проекты по порядку `detect_edt_srcs`: основа первой. `INSERT OR IGNORE`
+    // оставляет первую запись, поэтому заимствованный в расширении объект не
+    // перекрывает объект основы, а собственные объекты расширения добавляются.
+    let mut type_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for src_root in src_roots {
+        match std::fs::read_dir(src_root) {
+            Ok(r) => {
+                let mut dirs: Vec<_> = r.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                dirs.sort();
+                type_dirs.extend(dirs);
+            }
+            Err(e) => tracing::warn!("edt: read_dir({}): {}", src_root.display(), e),
         }
-    };
-    for td in type_dirs.filter_map(|e| e.ok()) {
-        let type_dir = td.path();
+    }
+    for type_dir in type_dirs {
         if !type_dir.is_dir() {
             continue;
         }
@@ -543,7 +550,7 @@ fn run_edt_metadata_layer(
             if !mdo.is_file() {
                 continue;
             }
-            let content = match std::fs::read_to_string(&mdo) {
+            let content = match crate::xml::read_text(&mdo) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("edt: read {}: {}", mdo.display(), e);
@@ -669,9 +676,87 @@ fn run_edt_metadata_layer(
         cfg_links,
         subs,
         templates,
-        src_root.display()
+        src_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     Ok(())
+}
+
+/// Ключ списка корней проектов EDT последнего полного прохода в `index_state`.
+const EDT_ROOTS_KEY: &str = "edt_src_roots";
+
+/// Корни проектов EDT для полного прохода (#137). Признак формата прежний —
+/// маркер `Configuration.mdo` на небольшой глубине; при нём учитываются все
+/// маркеры, найденные общим обходом дерева на любой глубине (проекты
+/// расширений лежат глубже основы). Список запоминается для инкремента.
+fn edt_srcs_for_full(
+    repo_root: &Path,
+    scan: &RepoScan,
+    conn: &rusqlite::Connection,
+) -> Vec<std::path::PathBuf> {
+    let shallow = crate::xml::edt_mdo::detect_edt_srcs(repo_root);
+    let roots = if shallow.is_empty() {
+        shallow
+    } else {
+        let mut all: Vec<std::path::PathBuf> = scan.edt_roots.iter().cloned().collect();
+        all.extend(shallow);
+        crate::xml::edt_mdo::order_edt_srcs(repo_root, all)
+    };
+    let stored = roots
+        .iter()
+        .map(|p| {
+            p.strip_prefix(repo_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Err(e) = conn.execute(
+        "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
+        params![EDT_ROOTS_KEY, stored],
+    ) {
+        tracing::debug!("edt: список проектов не сохранён: {}", e);
+    }
+    roots
+}
+
+/// Корни проектов EDT для инкремента: быстрый поиск маркера плюс проекты,
+/// найденные последним полным проходом и ещё существующие.
+pub(crate) fn edt_srcs_known(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+) -> Vec<std::path::PathBuf> {
+    let shallow = crate::xml::edt_mdo::detect_edt_srcs(repo_root);
+    if shallow.is_empty() {
+        return shallow;
+    }
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM index_state WHERE key = ?1",
+            [EDT_ROOTS_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    let mut all = shallow;
+    for rel in stored
+        .iter()
+        .flat_map(|s| s.lines())
+        .filter(|l| !l.is_empty())
+    {
+        let src = repo_root.join(rel);
+        if src
+            .join("Configuration")
+            .join("Configuration.mdo")
+            .is_file()
+        {
+            all.push(src);
+        }
+    }
+    crate::xml::edt_mdo::order_edt_srcs(repo_root, all)
 }
 
 /// Права ролей выгрузки 1C:EDT: `Roles/<Имя>/Rights.rights`.
@@ -683,28 +768,34 @@ fn run_edt_metadata_layer(
 ///
 /// Идемпотентно: DELETE всего репо + INSERT, как одноимённая фаза формата
 /// Конфигуратора. Хранятся только выданные права (`<value>true</value>`).
-fn run_edt_role_rights(src_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let roles_dir = src_root.join("Roles");
+fn run_edt_role_rights(
+    repo_root: &Path,
+    src_roots: &[std::path::PathBuf],
+    conn: &rusqlite::Connection,
+) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     clear_role_rights(conn, None)?;
 
     let mut total = 0usize;
     let mut roles = 0usize;
-    let entries = match std::fs::read_dir(&roles_dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            conn.execute("COMMIT", [])?;
-            return Ok(());
+    // Роли всех проектов EDT (#137), основа первой.
+    let mut role_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for src_root in src_roots {
+        let roles_dir = src_root.join("Roles");
+        match std::fs::read_dir(&roles_dir) {
+            Ok(r) => {
+                let mut dirs: Vec<_> = r.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                dirs.sort();
+                role_dirs.extend(dirs);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("edt role_rights read_dir({}): {}", roles_dir.display(), e)
+            }
         }
-        Err(e) => {
-            tracing::warn!("edt role_rights read_dir({}): {}", roles_dir.display(), e);
-            conn.execute("COMMIT", [])?;
-            return Ok(());
-        }
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let role_dir = entry.path();
+    }
+    for role_dir in role_dirs {
         if !role_dir.is_dir() {
             continue;
         }
@@ -716,13 +807,18 @@ fn run_edt_role_rights(src_root: &Path, conn: &rusqlite::Connection) -> Result<(
         if !rights_file.is_file() {
             continue;
         }
+        let source = rel_path(repo_root, &rights_file);
         match crate::xml::metadata_refs::parse_role_access_file(&rights_file) {
             Ok(Some(access)) => {
                 roles += 1;
-                total += insert_role_access(conn, &role_name, access)?;
+                total += insert_role_access(conn, &role_name, access, &source)?;
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!("edt role_rights {}: {}", rights_file.display(), e),
+            Err(e) => {
+                tracing::warn!("edt role_rights {}: {}", rights_file.display(), e);
+                let message = format!("файл прав не прочитан: {}", e.root_cause());
+                set_parse_issue(conn, &source, ISSUE_RIGHTS, &role_name, Some(&message))?;
+            }
         }
     }
     backfill_role_right_keys(conn)?;
@@ -732,7 +828,11 @@ fn run_edt_role_rights(src_root: &Path, conn: &rusqlite::Connection) -> Result<(
         "edt role_rights: {} прав из {} ролей (src={})",
         total,
         roles,
-        src_root.display()
+        src_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     Ok(())
 }

@@ -83,6 +83,7 @@ fn parse_html(source: &str) -> Result<ParseResult> {
         calls: Vec::new(), // у HTML нет «вызовов»
         variables: ctx.variables,
         lines_total,
+        incomplete: None,
     })
 }
 

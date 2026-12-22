@@ -74,7 +74,7 @@ pub fn extract_object_uuid_from_str(xml: &str) -> Option<String> {
 
 /// Прочитать XML с диска и извлечь UUID объекта.
 pub fn extract_object_uuid_from_file(path: &Path) -> Result<Option<String>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = crate::xml::read_text(path)?;
     Ok(extract_object_uuid_from_str(&content))
 }
 
@@ -147,7 +147,7 @@ pub fn extract_command_uuid_from_str(xml: &str, command_name: &str) -> Option<St
 
 /// Прочитать XML объекта с диска и извлечь uuid его команды по имени.
 pub fn extract_command_uuid_from_file(path: &Path, command_name: &str) -> Result<Option<String>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = crate::xml::read_text(path)?;
     Ok(extract_command_uuid_from_str(&content, command_name))
 }
 
@@ -251,7 +251,7 @@ pub fn extract_form_uuid_from_str(xml: &str) -> Option<String> {
 
 /// Прочитать `Form.xml` с диска и извлечь uuid формы.
 pub fn extract_form_uuid_from_file(path: &Path) -> Result<Option<String>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = crate::xml::read_text(path)?;
     Ok(extract_form_uuid_from_str(&content))
 }
 
@@ -268,7 +268,7 @@ pub fn extract_form_uuid_any_from_str(xml: &str) -> Option<String> {
 
 /// Прочитать XML-владельца формы с диска и извлечь uuid (оба варианта layout).
 pub fn extract_form_uuid_any_from_file(path: &Path) -> Result<Option<String>> {
-    let content = std::fs::read_to_string(path)?;
+    let content = crate::xml::read_text(path)?;
     Ok(extract_form_uuid_any_from_str(&content))
 }
 

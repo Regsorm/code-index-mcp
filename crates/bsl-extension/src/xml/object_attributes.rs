@@ -91,7 +91,7 @@ pub fn parse_object_attributes_file(
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(path)
+    let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     parse_object_attributes_xml(&content)
 }
@@ -584,6 +584,10 @@ pub struct ObjectStructure {
     /// только когда задан и отличается от имени. Из `<Command>` в
     /// `<ChildObjects>` («Создать на основании», печатные формы и т.п.).
     pub commands: Vec<(String, Option<String>)>,
+    /// Файл объекта разобран не до конца (#138): поля выше — только до места
+    /// ошибки. В `attributes_json` не пишется и при слиянии копий не
+    /// переносится: признак относится к файлу, его ведёт `metadata_parse_issues`.
+    pub incomplete: Option<String>,
 }
 
 impl ObjectStructure {
@@ -822,7 +826,7 @@ pub fn parse_object_structure_file(path: &Path) -> Result<Option<ObjectStructure
     if !path.is_file() {
         return Ok(None);
     }
-    let content = std::fs::read_to_string(path)
+    let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     Ok(Some(parse_object_structure_content(path, &content)?))
 }
@@ -841,7 +845,7 @@ pub fn parse_object_structure_content(path: &Path, content: &str) -> Result<Obje
     // → `<...>/Catalogs/Качество/Ext/Predefined.xml`.
     let predef = path.with_extension("").join("Ext").join("Predefined.xml");
     if predef.is_file() {
-        if let Ok(pc) = std::fs::read_to_string(&predef) {
+        if let Ok(pc) = crate::xml::read_text(&predef) {
             structure.predefined = parse_predefined_xml(&pc);
         }
     }
@@ -1707,13 +1711,23 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                 text_target = TextTarget::None;
                 acc.clear();
             }
-            Ok(Event::Eof) => break,
+            // Оборванный файл и ошибка разметки не отбрасывают уже прочитанное:
+            // структура до места обрыва возвращается с признаком (#138).
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    out.incomplete = Some(format!(
+                        "файл объекта оборван: не закрыто элементов — {depth}, поля после обрыва не прочитаны"
+                    ));
+                }
+                break;
+            }
             Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "object XML: ошибка парсинга на позиции {}: {}",
+                out.incomplete = Some(format!(
+                    "ошибка разметки на позиции {}: {}; поля после ошибки не прочитаны",
                     reader.buffer_position(),
                     e
                 ));
+                break;
             }
             _ => {}
         }

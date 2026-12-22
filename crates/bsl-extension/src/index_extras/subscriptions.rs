@@ -49,7 +49,7 @@ pub(crate) fn index_subscription_defined_types(scan: &RepoScan, conn: &Connectio
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let content = std::fs::read_to_string(path)?;
+        let content = crate::xml::read_text(path)?;
         let types = parse_source_types(&content, "Type")?;
         tx.execute("INSERT INTO subscription_defined_types(repo,owner,name,types_json) VALUES (?1,?2,?3,?4)",
             params![REPO_DEFAULT,subscription_owner(&scan.repo_root,path),name,serde_json::to_string(&types)?])?;

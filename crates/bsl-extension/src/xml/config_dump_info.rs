@@ -42,7 +42,7 @@ pub fn parse_config_dump_info(cfg_root: &Path) -> Result<HashMap<String, String>
     if !path.is_file() {
         return Ok(HashMap::new());
     }
-    let content = std::fs::read_to_string(&path)?;
+    let content = crate::xml::read_text(&path)?;
     parse_config_dump_info_str(&content)
 }
 
@@ -128,7 +128,7 @@ pub fn parse_config_dump_info_rows(cfg_root: &Path) -> Result<Vec<(String, Strin
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(&path)?;
+    let content = crate::xml::read_text(&path)?;
     parse_config_dump_info_rows_str(&content)
 }
 
@@ -203,7 +203,7 @@ pub fn parse_config_dump_info_id_map(cfg_root: &Path) -> Result<HashMap<String, 
     if !path.is_file() {
         return Ok(HashMap::new());
     }
-    let content = std::fs::read_to_string(&path)?;
+    let content = crate::xml::read_text(&path)?;
     parse_config_dump_info_id_map_str(&content)
 }
 

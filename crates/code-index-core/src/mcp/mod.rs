@@ -1729,7 +1729,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Кто вызывает функцию. path_glob отбирает файлы вызывающих. В BSL callee_path_glob отбирает файлы определений по графу (function_name без модуля), включая вызовы через переменную. С этим фильтром видны только прямые вызовы с подтверждённым адресом. Без него одноимённые определения дают общий список с ambiguous_name, после кода идут декларативные привязки (kind). limit по умолчанию 200, при усечении возвращаются truncated, total и limit."
+        description = "Кто вызывает функцию. path_glob отбирает файлы вызывающих. В BSL callee_path_glob отбирает файлы определений по графу (function_name без модуля), включая вызовы через переменную. С этим фильтром видны только прямые вызовы с подтверждённым адресом; в пустом ответе callee_path_found=false — glob не отобрал ни одного определения (их пути — в definitions). Без него одноимённые определения дают общий список с ambiguous_name, после кода идут декларативные привязки (kind). limit по умолчанию 200, при усечении возвращаются truncated, total и limit."
     )]
     async fn get_callers(&self, Parameters(p): Parameters<CallerParams>) -> String {
         let entry = match self.resolve_repo(&p.function.repo) {

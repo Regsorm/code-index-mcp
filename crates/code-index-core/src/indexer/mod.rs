@@ -52,7 +52,8 @@ pub const DEFAULT_MEMORY_ESTIMATE_FACTOR: f32 = 2.0;
 /// это пара секунд при индексации в несколько минут.
 pub fn estimate_source_bytes(root: &Path, config: &IndexConfig) -> u64 {
     let filter = config.clone();
-    WalkDir::new(root)
+    let mut unreadable = 0usize;
+    let total = WalkDir::new(root)
         .into_iter()
         .filter_entry(move |e| {
             if e.file_type().is_dir() {
@@ -62,11 +63,27 @@ pub fn estimate_source_bytes(root: &Path, config: &IndexConfig) -> u64 {
             }
             true
         })
-        .filter_map(|e| e.ok())
+        .filter_map(|e| match e {
+            Ok(entry) => Some(entry),
+            Err(_) => {
+                unreadable += 1;
+                None
+            }
+        })
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.metadata().ok())
         .map(|m| m.len())
-        .sum()
+        .sum();
+    // Оценка остаётся оценкой, но молчать о недочитанном нельзя: занижение
+    // объёма меняет выбор между работой в памяти и на диске.
+    if unreadable > 0 {
+        tracing::warn!(
+            "[{}] оценка объёма исходников неполна: не прочитано записей обхода — {}",
+            root.display(),
+            unreadable
+        );
+    }
+    total
 }
 use file_types::FileCategory;
 
@@ -89,6 +106,11 @@ pub struct IndexResult {
     pub files_deleted: usize,
     /// Список ошибок: (путь, сообщение)
     pub errors: Vec<(String, String)>,
+    /// Относительные пути (файлы и каталоги), которые не удалось прочитать при
+    /// обходе или чтении. Их записи в базе сохранены как есть — недоступное
+    /// поддерево не считается удалённым; демон повторяет эти пути с
+    /// ограниченным числом попыток. Пустая строка — сам корень.
+    pub unreadable_paths: Vec<String>,
     /// Время работы в миллисекундах
     pub elapsed_ms: u64,
     /// Относительные пути записанных файлов — сырьё для точечного пересбора
@@ -286,6 +308,7 @@ impl<'a> Indexer<'a> {
             files_not_indexable: 0,
             files_deleted: 0,
             errors: vec![],
+            unreadable_paths: Vec::new(),
             elapsed_ms: 0,
             changed_paths: Vec::new(),
             deleted_paths: Vec::new(),
@@ -363,6 +386,7 @@ impl<'a> Indexer<'a> {
             entries,
             seen_paths,
             oversized_paths,
+            unreadable_dirs,
             cancelled,
         } = self.collect_entries(root, &mut result, stop)?;
         if cancelled {
@@ -804,8 +828,14 @@ impl<'a> Indexer<'a> {
 
         // Удаляем записи пропавших файлов и текста, превысившего лимит.
         self.storage.begin_batch()?;
+        let mut kept_unreadable = 0usize;
         for (path, (id, _, _, _)) in &existing_files {
             if !seen_paths.contains(path) {
+                // Не дочитали каталог — не знаем, есть ли файл: запись остаётся.
+                if under_unreadable(path, &unreadable_dirs) {
+                    kept_unreadable += 1;
+                    continue;
+                }
                 self.storage.delete_file(*id)?;
                 result.files_deleted += 1;
                 if oversized_paths.contains(path) {
@@ -817,6 +847,15 @@ impl<'a> Indexer<'a> {
             }
         }
         self.storage.commit_batch()?;
+        if kept_unreadable > 0 {
+            tracing::warn!(
+                "[{}] сохранено записей недоступных при обходе мест: {} (каталогов не прочитано: {}) — \
+                 они не считаются удалёнными",
+                root.display(),
+                kept_unreadable,
+                unreadable_dirs.len()
+            );
+        }
         let cleanup_dur = cleanup_start.elapsed();
         let cleanup_ms = cleanup_dur.as_millis();
         if result.files_deleted > 0 {
@@ -1034,7 +1073,13 @@ impl<'a> Indexer<'a> {
 
         // Передаём строки парсера прямо в накопитель. Ссылочные параметры
         // оставлены для совместимости с вызывающим кодом, сохраняющим разбор.
-        let parse_result = parse_result.into();
+        let parse_result: ParseResult = parse_result.into();
+        // Признак неполного разбора (#138): ставится заново при каждом разборе,
+        // полный разбор снимает прежний. На пустой базе снимать нечего.
+        if parse_result.incomplete.is_some() || !skip_delete {
+            self.storage
+                .set_file_parse_issue(file_id, parse_result.incomplete.as_deref())?;
+        }
         for f in parse_result.functions {
             accum.push_function(
                 self.storage,
@@ -1253,16 +1298,31 @@ impl<'a> Indexer<'a> {
     ) -> Result<FileWalk> {
         let config_for_filter = self.config.clone();
         let file_matcher = self.config.build_file_exclude_matcher();
+        let rel_of = |path: &Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
 
-        let walker = WalkDir::new(root).into_iter().filter_entry(move |e| {
+        // Каталоги, сведения о которых фильтр обхода прочитать не смог. Раньше
+        // такие каталоги молча отсекались, и их содержимое на этапе удаления
+        // выглядело исчезнувшим.
+        let filter_failed: std::cell::RefCell<Vec<(String, String)>> =
+            std::cell::RefCell::new(Vec::new());
+        let mut walker = WalkDir::new(root).into_iter().filter_entry(|e| {
             if e.file_type().is_dir() {
-                if cfg!(windows)
-                    && e.depth() != 0
-                    && !e
-                        .metadata()
-                        .is_ok_and(|meta| !file_types::is_link_or_reparse(&meta))
-                {
-                    return false;
+                if cfg!(windows) && e.depth() != 0 {
+                    match e.metadata() {
+                        Ok(meta) if !file_types::is_link_or_reparse(&meta) => {}
+                        Ok(_) => return false,
+                        Err(err) => {
+                            filter_failed
+                                .borrow_mut()
+                                .push((rel_of(e.path()), err.to_string()));
+                            return false;
+                        }
+                    }
                 }
                 if let Some(name) = e.file_name().to_str() {
                     return !config_for_filter.is_excluded_dir(name);
@@ -1274,9 +1334,32 @@ impl<'a> Indexer<'a> {
         let mut entries: Vec<FileEntry> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut oversized_paths: HashSet<String> = HashSet::new();
+        let mut walk_issues: Vec<(String, String)> = Vec::new();
 
         let mut cancelled = false;
-        for entry in walker.filter_map(|e| e.ok()) {
+        // `while let`, а не `for`: тестовый шов ниже пропускает каталог через
+        // `walker.skip_current_dir()`, вне тестов тело обходчик не трогает.
+        #[allow(clippy::while_let_on_iterator)]
+        while let Some(item) = walker.next() {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(err) => {
+                    // Путь ошибки обхода: каталог, который не прочитался, или
+                    // запись, сведения о которой недоступны. Без пути — корень.
+                    let rel = err.path().map(rel_of).unwrap_or_default();
+                    walk_issues.push((rel, err.to_string()));
+                    continue;
+                }
+            };
+            #[cfg(test)]
+            {
+                let rel = rel_of(entry.path());
+                if entry.file_type().is_dir() && FAIL_WALK_FOR.with(|f| f.borrow().contains(&rel)) {
+                    walk_issues.push((rel, "тестовый отказ чтения каталога".to_string()));
+                    walker.skip_current_dir();
+                    continue;
+                }
+            }
             if stop_requested(stop) {
                 cancelled = true;
                 break;
@@ -1359,10 +1442,26 @@ impl<'a> Indexer<'a> {
             });
         }
 
+        drop(walker);
+        walk_issues.extend(filter_failed.into_inner());
+        let mut unreadable_dirs = Vec::with_capacity(walk_issues.len());
+        for (rel, message) in walk_issues {
+            tracing::warn!(
+                "[{}] не удалось прочитать при обходе «{}»: {} — прежние записи сохранены",
+                root.display(),
+                if rel.is_empty() { "." } else { rel.as_str() },
+                message
+            );
+            result.errors.push((rel.clone(), message));
+            result.unreadable_paths.push(rel.clone());
+            unreadable_dirs.push(rel);
+        }
+
         Ok(FileWalk {
             entries,
             seen_paths,
             oversized_paths,
+            unreadable_dirs,
             cancelled,
         })
     }
@@ -1465,6 +1564,9 @@ impl<'a> Indexer<'a> {
                     candidates.push((rel_path, content, hash, category, mtime, file_size));
                 }
                 Err((rel_path, error)) => {
+                    // Запись файла остаётся прежней (он есть в seen_paths), а
+                    // путь уходит на повтор: чаще всего файл занят выгрузкой.
+                    result.unreadable_paths.push(rel_path.clone());
                     result.errors.push((rel_path, error));
                 }
             }
@@ -1478,7 +1580,31 @@ struct FileWalk {
     entries: Vec<FileEntry>,
     seen_paths: HashSet<String>,
     oversized_paths: HashSet<String>,
+    /// Каталоги (и пути, тип которых определить не удалось), прочитать которые
+    /// при обходе не вышло. Записи под ними на этапе удаления не трогаются.
+    unreadable_dirs: Vec<String>,
     cancelled: bool,
+}
+
+/// Лежит ли путь под одним из недоступных при обходе мест: совпадает с ним
+/// или находится внутри. Пустая строка — недоступен сам корень.
+fn under_unreadable(path: &str, unreadable: &[String]) -> bool {
+    unreadable.iter().any(|dir| {
+        dir.is_empty()
+            || path == dir
+            || (path.len() > dir.len()
+                && path.starts_with(dir.as_str())
+                && path.as_bytes()[dir.len()] == b'/')
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Тестовый шов: относительные пути каталогов, обход которых считается
+    /// неудавшимся. Нужен, чтобы проверить разбор ошибки обхода без прав
+    /// доступа ОС, одинаково на Windows и Linux.
+    static FAIL_WALK_FOR: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Один файл, найденный обходом дерева: путь и сведения о нём. Содержимое ещё
@@ -2118,6 +2244,62 @@ class App:
         );
     }
 
+    /// Issue #130: каталог, который не прочитался при обходе, не считается
+    /// удалённым — его записи остаются, ошибка видна, путь уходит на повтор.
+    /// Настоящее удаление рядом (в том числе у соседа с тем же префиксом
+    /// имени) по-прежнему убирает записи, успешное чтение снимает отказ.
+    #[test]
+    fn unreadable_subtree_keeps_records_real_deletion_still_works() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("Sub/Deep")).unwrap();
+        fs::create_dir_all(tmp.path().join("Sub2")).unwrap();
+        fs::write(tmp.path().join("Sub/a.py"), "def a():\n    pass\n").unwrap();
+        fs::write(tmp.path().join("Sub/Deep/d.py"), "def d():\n    pass\n").unwrap();
+        fs::write(tmp.path().join("Sub2/s.py"), "def s():\n    pass\n").unwrap();
+        fs::write(tmp.path().join("b.py"), "def b():\n    pass\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert_eq!(storage.get_stats().unwrap().total_files, 4);
+
+        fs::remove_file(tmp.path().join("b.py")).unwrap();
+        fs::remove_file(tmp.path().join("Sub2/s.py")).unwrap();
+        FAIL_WALK_FOR.with(|f| *f.borrow_mut() = vec!["Sub".to_string()]);
+        let result = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        FAIL_WALK_FOR.with(|f| f.borrow_mut().clear());
+
+        assert!(storage.get_file_by_path("Sub/a.py").unwrap().is_some());
+        assert!(storage.get_file_by_path("Sub/Deep/d.py").unwrap().is_some());
+        assert!(storage.get_file_by_path("b.py").unwrap().is_none());
+        assert!(storage.get_file_by_path("Sub2/s.py").unwrap().is_none());
+        assert_eq!(result.files_deleted, 2);
+        assert_eq!(result.unreadable_paths, vec!["Sub".to_string()]);
+        assert!(result.errors.iter().any(|(p, _)| p == "Sub"));
+
+        // Каталог снова читается — ошибок нет, настоящее удаление внутри видно.
+        fs::remove_file(tmp.path().join("Sub/Deep/d.py")).unwrap();
+        let result = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.unreadable_paths.is_empty());
+        assert!(storage.get_file_by_path("Sub/a.py").unwrap().is_some());
+        assert!(storage.get_file_by_path("Sub/Deep/d.py").unwrap().is_none());
+    }
+
+    #[test]
+    fn under_unreadable_respects_path_boundaries() {
+        let dirs = vec!["Sub".to_string()];
+        assert!(under_unreadable("Sub", &dirs));
+        assert!(under_unreadable("Sub/a.py", &dirs));
+        assert!(!under_unreadable("Sub2/a.py", &dirs));
+        assert!(!under_unreadable("Su", &dirs));
+        assert!(under_unreadable("any/x.py", &[String::new()]));
+    }
+
     #[test]
     fn сигнал_останавливает_полный_проход_до_записи() {
         let tmp = TempDir::new().unwrap();
@@ -2362,6 +2544,7 @@ class App:
             files_not_indexable: 0,
             files_deleted: 0,
             errors: vec![],
+            unreadable_paths: Vec::new(),
             elapsed_ms: 0,
             changed_paths: Vec::new(),
             deleted_paths: Vec::new(),

@@ -265,6 +265,7 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
             calls: vec![],
             variables: vec![],
             lines_total: source.lines().count(),
+            incomplete: None,
         });
     }
 
@@ -478,6 +479,7 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
                 calls: vec![],
                 variables,
                 lines_total,
+                incomplete: None,
             });
         }
     }
@@ -490,6 +492,7 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
         calls: vec![],
         variables,
         lines_total,
+        incomplete: None,
     })
 }
 

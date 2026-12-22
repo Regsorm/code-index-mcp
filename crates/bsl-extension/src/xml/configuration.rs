@@ -191,7 +191,7 @@ pub fn parse_configuration_file(path: &Path) -> Result<Vec<ObjectRef>> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(path)
+    let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     parse_configuration_xml(&content)
 }

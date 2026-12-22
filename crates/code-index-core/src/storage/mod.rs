@@ -1097,6 +1097,81 @@ impl Storage {
         Ok(())
     }
 
+    // ── Признак неполного разбора (#138) ────────────────────────────────────
+
+    /// Записать или снять признак неполного разбора файла. `None` снимает
+    /// прежний признак: файл разобран полностью.
+    pub fn set_file_parse_issue(
+        &self,
+        file_id: i64,
+        issue: Option<&crate::parser::types::ParseIncomplete>,
+    ) -> Result<()> {
+        match issue {
+            Some(issue) => {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO file_parse_issues (file_id, reason, line, missing_json) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            file_id,
+                            issue.reason,
+                            issue.line.map(|l| l as i64),
+                            serde_json::to_string(&issue.missing)?
+                        ],
+                    )
+                    .context("set_file_parse_issue")?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "DELETE FROM file_parse_issues WHERE file_id = ?1",
+                        params![file_id],
+                    )
+                    .context("clear_file_parse_issue")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Признаки неполного разбора по путям файлов. База прежней версии без
+    /// таблицы и нечитаемая строка дают «признаков нет»: ответ инструмента от
+    /// этого не ломается.
+    pub fn file_parse_issues(
+        &self,
+        paths: Option<&[&str]>,
+    ) -> Vec<(String, crate::parser::types::ParseIncomplete)> {
+        let sql = "SELECT f.path, i.reason, i.line, i.missing_json \
+                   FROM file_parse_issues i JOIN files f ON f.id = i.file_id \
+                   ORDER BY f.path";
+        let Ok(mut stmt) = self.conn.prepare_cached(sql) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        });
+        let Ok(rows) = rows else {
+            return Vec::new();
+        };
+        rows.filter_map(|row| row.ok())
+            .filter(|(path, ..)| paths.is_none_or(|wanted| wanted.contains(&path.as_str())))
+            .map(|(path, reason, line, missing)| {
+                (
+                    path,
+                    crate::parser::types::ParseIncomplete {
+                        reason,
+                        line: line.and_then(|l| usize::try_from(l).ok()),
+                        missing: serde_json::from_str(&missing).unwrap_or_default(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     // ── Classes ──────────────────────────────────────────────────────────────
 
     /// Пакетная вставка классов

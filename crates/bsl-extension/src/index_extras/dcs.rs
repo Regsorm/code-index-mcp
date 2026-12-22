@@ -70,7 +70,7 @@ pub(crate) fn split_template_full_name(full: &str) -> (String, String) {
 /// Собрать все макеты-схемы компоновки репо: где лежит содержимое каждого.
 pub(crate) fn dcs_targets(
     repo_root: &Path,
-    edt_src: Option<&Path>,
+    edt_srcs: &[PathBuf],
     conn: &rusqlite::Connection,
 ) -> Vec<DcsTarget> {
     let mut out: Vec<DcsTarget> = Vec::new();
@@ -152,7 +152,7 @@ pub(crate) fn dcs_targets(
         let roots = sub_config_roots(repo_root);
         for (full_name, name) in common {
             let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Some(src) = edt_src {
+            for src in edt_srcs {
                 candidates.push(src.join("CommonTemplates").join(&name));
             }
             for root in &roots {
@@ -165,7 +165,7 @@ pub(crate) fn dcs_targets(
             else {
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(&abs) else {
+            let Ok(text) = crate::xml::read_text(&abs) else {
                 continue;
             };
             if !dcs::is_dcs_content(&text) {
@@ -216,7 +216,7 @@ pub(crate) fn rebuild_dcs_schema(
         );
         return Ok((0, 0));
     }
-    let content = match std::fs::read_to_string(&target.content_abs) {
+    let content = match crate::xml::read_text(&target.content_abs) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -244,7 +244,7 @@ pub(crate) fn rebuild_dcs_schema(
 pub(crate) fn update_dcs_content(conn: &rusqlite::Connection, target: &DcsTarget) -> Result<()> {
     let content = match std::fs::metadata(&target.content_abs) {
         Ok(metadata) if metadata.len() <= MAX_DCS_BYTES => {
-            std::fs::read_to_string(&target.content_abs)?
+            crate::xml::read_text(&target.content_abs)?
         }
         Ok(_) => String::new(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -289,8 +289,8 @@ pub(crate) fn repair_partial_dcs_schemas(
     if broken.is_empty() {
         return Ok(());
     }
-    let edt_src = crate::xml::edt_mdo::detect_edt_src(repo_root);
-    for target in dcs_targets(repo_root, edt_src.as_deref(), conn) {
+    let edt_srcs = super::edt_srcs_known(repo_root, conn);
+    for target in dcs_targets(repo_root, &edt_srcs, conn) {
         if broken.remove(&target.template_full_name) {
             update_dcs_content(conn, &target)?;
         }
@@ -587,7 +587,7 @@ pub(crate) fn delete_dcs_for_owner(
 /// `dcs_query` всего репо. Идемпотентно (DELETE repo + полный пересбор).
 pub(crate) fn index_dcs_schemas(
     repo_root: &Path,
-    edt_src: Option<&Path>,
+    edt_srcs: &[PathBuf],
     conn: &rusqlite::Connection,
 ) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
@@ -605,7 +605,7 @@ pub(crate) fn index_dcs_schemas(
         params![REPO_DEFAULT],
     )?;
 
-    let targets = dcs_targets(repo_root, edt_src, conn);
+    let targets = dcs_targets(repo_root, edt_srcs, conn);
     let mut sets = 0usize;
     let mut edges = 0usize;
     for t in &targets {
@@ -665,7 +665,7 @@ pub(crate) fn rebuild_dcs_for_config_descriptor(
     descriptor: &Path,
     template_full_name: &str,
 ) -> Result<()> {
-    let Ok(content) = std::fs::read_to_string(descriptor) else {
+    let Ok(content) = crate::xml::read_text(descriptor) else {
         return Ok(());
     };
     if config_template_type(&content).as_deref() != Some("DataCompositionSchema") {

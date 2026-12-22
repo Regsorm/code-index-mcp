@@ -396,7 +396,7 @@ pub fn parse_form_file(path: &Path) -> Result<Vec<FormHandler>> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(path)
+    let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     parse_form_xml(&content)
 }

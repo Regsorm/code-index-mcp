@@ -333,7 +333,7 @@ pub fn parse_event_subscription_file(path: &Path) -> Result<Option<EventSubscrip
     if !path.is_file() {
         return Ok(None);
     }
-    let content = std::fs::read_to_string(path)
+    let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     parse_event_subscription_xml(&content)
 }

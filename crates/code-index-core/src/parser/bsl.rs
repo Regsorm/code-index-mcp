@@ -3,8 +3,8 @@ use anyhow::{anyhow, Result};
 use super::callee::is_plain_qualifier;
 use super::types::MAX_VISIT_DEPTH;
 use super::types::{
-    empty_parse_result, looks_binary, sha256_hex, ParseResult, ParsedCall, ParsedFunction,
-    ParsedVariable, PARSE_TIMEOUT_MS,
+    empty_parse_result, looks_binary, sha256_hex, ParseIncomplete, ParseResult, ParsedCall,
+    ParsedFunction, ParsedVariable, PARSE_TIMEOUT_MS,
 };
 use super::LanguageParser;
 use unicode_normalization::UnicodeNormalization;
@@ -496,7 +496,13 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     let stripped = bsl_parse::strip_extension_directives(source);
     let tree = match bsl_parse::parse_with_normalization(&mut ts_parser, &stripped) {
         Some(t) => t,
-        None => return Ok(empty_parse_result(source)),
+        None => {
+            // Дедлайн разбора: методы в файле есть, а в результате их нет.
+            let mut result = empty_parse_result(source);
+            result.incomplete =
+                lost_declarations(&stripped, &[], None, "разбор прерван по времени");
+            return Ok(result);
+        }
     };
 
     let root = tree.root_node();
@@ -512,6 +518,21 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
         visit_node(child, &mut ctx, None, 0);
     }
 
+    // Синтаксическая ошибка может поглотить часть объявлений (например,
+    // `Попытка` без `Исключение` съедает процедуры ниже). Само наличие ошибки
+    // признаком не считается: у грамматики есть известные безвредные огрехи.
+    // Признак ставится, только если объявление из текста не попало в результат.
+    let incomplete = if root.has_error() {
+        lost_declarations(
+            &stripped,
+            &ctx.functions,
+            first_error_line(root),
+            "синтаксическая ошибка: часть процедур и функций не разобрана",
+        )
+    } else {
+        None
+    };
+
     Ok(ParseResult {
         functions: ctx.functions,
         classes: Vec::new(), // BSL не имеет классов
@@ -519,7 +540,94 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
+        incomplete,
     })
+}
+
+/// Ключ сравнения имён методов: регистр, «ё» и форма Unicode не важны.
+pub(crate) fn method_key(name: &str) -> String {
+    name.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('ё', "е")
+}
+
+/// Объявления процедур и функций по тексту модуля: имя как в тексте и
+/// 1-based строка. Строки и комментарии замаскированы (`Процедура` в литерале
+/// объявлением не считается); заголовок без скобки на той же строке пропускается.
+fn declared_methods(source: &str) -> Vec<(String, usize)> {
+    let masked = bsl_parse::mask_strings_and_comments(source);
+    let mut out = Vec::new();
+    for (index, line) in masked.lines().enumerate() {
+        let mut words = line.split_whitespace();
+        let mut word = words.next();
+        if word.is_some_and(|w| matches!(method_key(w).as_str(), "асинх" | "async")) {
+            word = words.next();
+        }
+        let Some(keyword) = word else { continue };
+        if !matches!(
+            method_key(keyword).as_str(),
+            "процедура" | "функция" | "procedure" | "function"
+        ) {
+            continue;
+        }
+        let rest = words.collect::<Vec<_>>().join(" ");
+        let Some((name, _)) = rest.split_once('(') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() && !name.contains(char::is_whitespace) {
+            out.push((name.to_string(), index + 1));
+        }
+    }
+    out
+}
+
+/// Объявления из текста, не попавшие в разобранный результат. Пусто — разбор
+/// полон, признака нет.
+fn lost_declarations(
+    source: &str,
+    parsed: &[ParsedFunction],
+    error_line: Option<usize>,
+    reason: &str,
+) -> Option<Box<ParseIncomplete>> {
+    let parsed: std::collections::HashSet<String> =
+        parsed.iter().map(|f| method_key(&f.name)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut first_lost_line = None;
+    let mut missing = Vec::new();
+    for (name, line) in declared_methods(source) {
+        let key = method_key(&name);
+        if !parsed.contains(&key) && seen.insert(key) {
+            first_lost_line.get_or_insert(line);
+            missing.push(name);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(Box::new(ParseIncomplete {
+        reason: reason.to_string(),
+        line: error_line.or(first_lost_line),
+        missing,
+    }))
+}
+
+/// 1-based строка первого узла `ERROR` или пропущенного токена (`MISSING`).
+fn first_error_line(root: tree_sitter::Node) -> Option<usize> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            return Some(node.start_position().row + 1);
+        }
+        if !node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    None
 }
 
 /// Вид структурного блока модуля.
@@ -1327,6 +1435,64 @@ EndProcedure";
             "директива не попала в docstring: {:?}",
             f.docstring
         );
+    }
+
+    /// #138: модуль из четырёх методов; во втором `Попытка` без `Исключение`.
+    fn four_methods(handler: &str) -> String {
+        format!(
+            "Процедура Первая()\n\tА();\nКонецПроцедуры\n\n\
+             Процедура Вторая()\n\tПопытка\n\t\tБ();\n{handler}\tКонецПопытки;\nКонецПроцедуры\n\n\
+             Процедура Третья()\n\tВ();\nКонецПроцедуры\n\n\
+             Функция Четвёртая() Экспорт\n\tВозврат 1;\nКонецФункции\n"
+        )
+    }
+
+    #[test]
+    fn try_without_except_marks_lost_methods() {
+        let result = BslParser::new()
+            .parse(&four_methods(""), "Module.bsl")
+            .unwrap();
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        let incomplete = result
+            .incomplete
+            .as_deref()
+            .unwrap_or_else(|| panic!("нет признака неполноты, разобрано {names:?}"));
+        assert!(names.len() < 4, "{names:?}");
+        // Потеряно ровно то, чего нет в результате, в порядке объявления.
+        let expected: Vec<String> = ["Первая", "Вторая", "Третья", "Четвёртая"]
+            .into_iter()
+            .filter(|n| !names.contains(n))
+            .map(String::from)
+            .collect();
+        assert_eq!(incomplete.missing, expected);
+        assert!(
+            incomplete.line.is_some_and(|line| (5..=8).contains(&line)),
+            "{incomplete:?}"
+        );
+    }
+
+    #[test]
+    fn repaired_module_has_no_incomplete_mark() {
+        let result = BslParser::new()
+            .parse(&four_methods("\tИсключение\n\t\tГ();\n"), "Module.bsl")
+            .unwrap();
+        assert_eq!(result.functions.len(), 4);
+        assert_eq!(result.incomplete, None);
+    }
+
+    #[test]
+    fn known_grammar_workarounds_are_not_incomplete() {
+        for src in [
+            "Процедура СчётаУчёта()\nКонецПроцедуры",
+            "Процедура П()\n Попытка\n  А();\n Исключение\n  Если Б Тогда\n   ВызватьИсключение;\n  КонецЕсли;\n КонецПопытки;\nКонецПроцедуры",
+            "Функция Ф(А)\n Возврат ?(А, 1, 2);\nКонецФункции",
+            // Слово «Процедура» в строке и комментарии объявлением не считается.
+            "Процедура П()\n С = \"Процедура Х()\";\n // Функция Y()\nКонецПроцедуры",
+            "",
+        ] {
+            let result = BslParser::new().parse(src, "Module.bsl").unwrap();
+            assert_eq!(result.incomplete, None, "{src}");
+        }
     }
 
     #[test]
