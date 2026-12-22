@@ -85,6 +85,7 @@ enum FieldKind {
     TabAttr,
     Dimension,
     Resource,
+    AddressingAttribute,
     EnumValue,
     Command,
 }
@@ -196,6 +197,9 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     }
                     "dimensions" => field = Some(FieldBuild::new(FieldKind::Dimension)),
                     "resources" => field = Some(FieldBuild::new(FieldKind::Resource)),
+                    "addressingAttributes" => {
+                        field = Some(FieldBuild::new(FieldKind::AddressingAttribute));
+                    }
                     "enumValues" => field = Some(FieldBuild::new(FieldKind::EnumValue)),
                     "commands" => field = Some(FieldBuild::new(FieldKind::Command)),
                     "name" => {
@@ -425,7 +429,12 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     continue;
                 }
                 match local {
-                    "attributes" | "dimensions" | "resources" | "enumValues" | "commands" => {
+                    "attributes"
+                    | "dimensions"
+                    | "resources"
+                    | "addressingAttributes"
+                    | "enumValues"
+                    | "commands" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
                                 match fb.kind {
@@ -453,6 +462,9 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                         match fb.kind {
                                             FieldKind::Dimension => out.dimensions.push(f),
                                             FieldKind::Resource => out.resources.push(f),
+                                            FieldKind::AddressingAttribute => {
+                                                out.addressing_attributes.push(f)
+                                            }
                                             FieldKind::TabAttr => match cur_tab {
                                                 Some(i) => {
                                                     out.tabular_sections[i].attributes.push(f)
@@ -831,6 +843,7 @@ pub fn parse_mdo_header_labels(
                             | "tabularSections"
                             | "dimensions"
                             | "resources"
+                            | "addressingAttributes"
                             | "enumValues"
                             | "commands"
                             | "forms"
@@ -1989,6 +2002,39 @@ mod tests {
         assert_eq!(
             s.enum_synonyms,
             vec![("Оптовая".to_string(), "Оптовая цена".to_string())]
+        );
+    }
+
+    #[test]
+    fn task_addressing_attributes() {
+        // #143: реквизит адресации — в своей секции; его теги `addressing…` и тип
+        // не попадают в свойства и тип значения самой задачи.
+        let mdo = r#"<mdclass:Task xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="t">
+  <name>ЗадачаИсполнителя</name>
+  <mainAddressingAttribute>Task.ЗадачаИсполнителя.AddressingAttribute.Исполнитель</mainAddressingAttribute>
+  <attributes uuid="a">
+    <name>Автор</name>
+    <type><types>CatalogRef.Пользователи</types></type>
+  </attributes>
+  <addressingAttributes uuid="b">
+    <name>Исполнитель</name>
+    <synonym><key>ru</key><value>Кому поручено</value></synonym>
+    <type><types>CatalogRef.Пользователи</types></type>
+    <addressingDimension>InformationRegister.ИсполнителиЗадач.Dimension.Исполнитель</addressingDimension>
+  </addressingAttributes>
+</mdclass:Task>"#;
+        let s = parse_mdo_structure_xml(mdo).unwrap();
+        assert_eq!(s.attributes.len(), 1);
+        assert_eq!(s.attributes[0].name, "Автор");
+        assert_eq!(s.properties.len(), 1, "{:?}", s.properties);
+        assert!(s.value_types.is_empty());
+        assert_eq!(
+            s.to_json()["addressing_attributes"],
+            serde_json::json!([{
+                "name": "Исполнитель",
+                "type": "СправочникСсылка.Пользователи",
+                "synonym": "Кому поручено"
+            }])
         );
     }
 

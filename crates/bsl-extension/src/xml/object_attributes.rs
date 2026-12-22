@@ -554,6 +554,9 @@ pub struct ObjectStructure {
     pub attributes: Vec<StructField>,
     pub dimensions: Vec<StructField>,
     pub resources: Vec<StructField>,
+    /// Реквизиты адресации (только у Task) — отдельно от обычных реквизитов:
+    /// на них указывает свойство `MainAddressingAttribute` (#143).
+    pub addressing_attributes: Vec<StructField>,
     pub tabular_sections: Vec<StructTabular>,
     /// Значения перечисления (только для meta_type = Enum), порядок из XML.
     pub enum_values: Vec<String>,
@@ -596,6 +599,7 @@ impl ObjectStructure {
         self.attributes.is_empty()
             && self.dimensions.is_empty()
             && self.resources.is_empty()
+            && self.addressing_attributes.is_empty()
             && self.tabular_sections.is_empty()
             && self.enum_values.is_empty()
             && self.predefined.is_empty()
@@ -654,6 +658,13 @@ impl ObjectStructure {
             "resources".into(),
             Value::Array(self.resources.iter().map(field).collect()),
         );
+        // Только у задач: у прочих объектов секции нет, как и enum_values.
+        if !self.addressing_attributes.is_empty() {
+            map.insert(
+                "addressing_attributes".into(),
+                Value::Array(self.addressing_attributes.iter().map(field).collect()),
+            );
+        }
         map.insert("tabular_sections".into(), Value::Array(ts));
         // B2: enum_values — только для перечислений (у прочих объектов пусто).
         if !self.enum_values.is_empty() {
@@ -764,6 +775,10 @@ impl ObjectStructure {
         merge_fields(&mut self.attributes, &other.attributes);
         merge_fields(&mut self.dimensions, &other.dimensions);
         merge_fields(&mut self.resources, &other.resources);
+        merge_fields(
+            &mut self.addressing_attributes,
+            &other.addressing_attributes,
+        );
         for ot in &other.tabular_sections {
             match self.tabular_sections.iter_mut().find(|t| t.name == ot.name) {
                 Some(existing) => merge_fields(&mut existing.attributes, &ot.attributes),
@@ -1288,7 +1303,13 @@ pub(crate) fn add_xml_details(
     let Some(attrs) = object.get_mut("attributes").and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    for key in ["attributes", "dimensions", "resources", "commands"] {
+    for key in [
+        "attributes",
+        "dimensions",
+        "resources",
+        "addressing_attributes",
+        "commands",
+    ] {
         if let Some(fields) = attrs.get_mut(key) {
             details.annotate(key, "", fields);
         }
@@ -1380,7 +1401,12 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     }
                     // W4: Command разбирается тем же накопителем — у него те же
                     // <Name> и <Synonym>; типы/FillChecking у команд не встречаются.
-                    "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
+                    "Attribute"
+                    | "AddressingAttribute"
+                    | "Dimension"
+                    | "Resource"
+                    | "EnumValue"
+                    | "Command" => {
                         labels.clear();
                         field = Some(FieldBuild {
                             kind: local.to_owned(),
@@ -1622,7 +1648,12 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                 let local = local_name(&raw);
                 depth = depth.saturating_sub(1);
                 match local {
-                    "Attribute" | "Dimension" | "Resource" | "EnumValue" | "Command" => {
+                    "Attribute"
+                    | "AddressingAttribute"
+                    | "Dimension"
+                    | "Resource"
+                    | "EnumValue"
+                    | "Command" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
                                 if let Some(raw) = details.as_deref_mut() {
@@ -1633,6 +1664,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                         let section = match fb.kind.as_str() {
                                             "Dimension" => "dimensions",
                                             "Resource" => "resources",
+                                            "AddressingAttribute" => "addressing_attributes",
                                             "Command" => "commands",
                                             _ => "attributes",
                                         };
@@ -1677,6 +1709,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                     match fb.kind.as_str() {
                                         "Dimension" => out.dimensions.push(f),
                                         "Resource" => out.resources.push(f),
+                                        "AddressingAttribute" => out.addressing_attributes.push(f),
                                         _ => match cur_tab {
                                             Some(i) => out.tabular_sections[i].attributes.push(f),
                                             None => out.attributes.push(f),
@@ -2850,6 +2883,50 @@ mod tests {
         );
         // Тип реквизита адресации не утекает в тип значения задачи.
         assert!(st.value_types.is_empty());
+        // #143: сам реквизит — в своей секции, не среди обычных.
+        assert!(st.attributes.is_empty());
+        let js = st.to_json();
+        assert_eq!(
+            js["addressing_attributes"],
+            json!([{"name": "Исполнитель", "type": "СправочникСсылка.Пользователи"}])
+        );
+        // include_xml: исходный тип реквизита адресации.
+        let mut object = json!({"full_name": "Task.ЗадачаИсполнителя", "attributes": js});
+        add_xml_details(xml, &mut object, None).unwrap();
+        assert_eq!(
+            object["attributes"]["addressing_attributes"][0]["type_xml"],
+            "cfg:CatalogRef.Пользователи"
+        );
+    }
+
+    #[test]
+    fn addressing_attributes_are_merged_and_absent_elsewhere() {
+        let field = |name: &str| StructField {
+            name: name.into(),
+            type_str: "Строка".into(),
+            synonym: None,
+            required: false,
+            indexing: None,
+        };
+        let mut base = ObjectStructure {
+            addressing_attributes: vec![field("Исполнитель")],
+            ..Default::default()
+        };
+        assert!(!base.is_empty());
+        let ext = ObjectStructure {
+            addressing_attributes: vec![field("Исполнитель"), field("Роль")],
+            ..Default::default()
+        };
+        base.merge_from(&ext);
+        let names: Vec<&str> = base
+            .addressing_attributes
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, ["Исполнитель", "Роль"]);
+        // У объекта без реквизитов адресации секции в ответе нет.
+        let js = ObjectStructure::default().to_json();
+        assert!(js.get("addressing_attributes").is_none());
     }
 
     #[test]

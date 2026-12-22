@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `get_object_structure` returns task addressing attributes in a separate `addressing_attributes` section: previously the `MainAddressingAttribute` property pointed to an attribute missing from the answer. Only tasks have the section, and `sections` accepts it; with `include_xml` its fields carry `type_xml` and `synonyms_xml`. Configurator and EDT dumps are both supported (#143).
+
 ## [1.23.0] - 2026-12-22
 
 ### Fixed
