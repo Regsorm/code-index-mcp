@@ -21,7 +21,7 @@ use super::common::{sort_base_first, DirFilter};
 /// Результат одного обхода: пути файлов, разложенные по категориям.
 pub(crate) struct RepoScan {
     pub(crate) repo_root: PathBuf,
-    /// `Configuration.xml` областей выгрузки, в порядке обхода.
+    /// `Configuration.xml` областей выгрузки, base-first (как `sub_roots`).
     pub(crate) config_paths: Vec<PathBuf>,
     /// Корни sub-config (родители `config_paths`), base-first.
     pub(crate) sub_roots: Vec<PathBuf>,
@@ -127,6 +127,10 @@ impl RepoScan {
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
         sort_base_first(repo_root, &mut sub_roots);
+        let config_paths = sub_roots
+            .iter()
+            .map(|root| root.join("Configuration.xml"))
+            .collect();
         let sub_root_set = sub_roots.iter().cloned().collect();
 
         // 4. Классификация. Файл может попадать в НЕСКОЛЬКО категорий: корневой

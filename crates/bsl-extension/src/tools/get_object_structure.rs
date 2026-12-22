@@ -137,6 +137,8 @@ impl IndexTool for GetObjectStructureTool {
                 let root = ctx.root_path.map(std::path::Path::to_owned);
                 let repo = ctx.repo.to_owned();
                 let sections = sections.clone();
+                // Области выгрузки ищутся один раз на вызов, а не на каждый объект.
+                let areas = std::sync::OnceLock::new();
                 move |storage: &code_index_core::storage::Storage, name: &str, offset, budget| {
                     let mut value = resolve_metadata(
                         storage.conn(),
@@ -160,33 +162,14 @@ impl IndexTool for GetObjectStructureTool {
                             .and_then(Value::as_array)
                             .is_some_and(|tables| !tables.is_empty());
                         if include_xml || has_tables {
-                            let xml = value
-                                .pointer("/descriptor_freshness/path")
-                                .and_then(Value::as_str)
-                                .filter(|path| path.ends_with(".xml"))
-                                .and_then(|path| crate::tools::indexed_xml(storage, path));
-                            let result = xml
-                                .as_deref()
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("no unique indexed Designer XML descriptor")
-                                })
-                                .and_then(|text| {
-                                    if has_tables {
-                                        crate::xml::object_attributes::add_table_labels(
-                                            text,
-                                            &mut value,
-                                            include_xml,
-                                        )?;
-                                    }
-                                    if include_xml {
-                                        crate::xml::object_attributes::add_xml_details(
-                                            text,
-                                            &mut value,
-                                            sections.as_deref(),
-                                        )?;
-                                    }
-                                    Ok(())
-                                });
+                            let result = add_descriptor_details(
+                                storage,
+                                &areas,
+                                &mut value,
+                                sections.as_deref(),
+                                has_tables,
+                                include_xml,
+                            );
                             if let (true, Err(error)) = (include_xml, result) {
                                 value["xml_warning"] = json!(error.to_string());
                             }
@@ -207,7 +190,7 @@ impl IndexTool for GetObjectStructureTool {
             // плоский предикат в список объектов и отдаёт их структуры за 1 ход
             // (общая конвенция объектно-ключевых инструментов). Массовый режим
             // (full_names) — следующий по приоритету; иначе одиночный full_name.
-            let result_value = if let Some(name_like) = args
+            let mut result_value = if let Some(name_like) = args
                 .get("name_like")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
@@ -375,13 +358,19 @@ impl IndexTool for GetObjectStructureTool {
                     "error": "missing parameter: передайте 'full_name' — полное имя вида '<MetaType>.<Name>' (строка)"
                 })
             };
+            // Файлы-источники уходят в `_meta` до ужатия: у объекта с десятком
+            // расширений их пути съедали бы бюджет страницы.
+            let mut paths = crate::tools::take_descriptor_paths(&mut result_value);
             // Структурный инструмент (cap::STRUCTURAL_TOOLS): вместо слепого
             // cap_response — посекционный omit (тяжёлую секцию ЦЕЛИКОМ, не обрезая
             // частично), затем wrap БЕЗ cap. Так enum_synonyms (сотни ключей)
             // выкидывается с count, а enum_values/имена остаются полными.
             if !code_index_core::mcp::cap::is_structural_tool("get_object_structure") {
-                let paths = crate::tools::descriptor_paths(&result_value);
-                return crate::tools::wrap_with_meta("get_object_structure", result_value, paths);
+                return crate::tools::wrap_with_meta(
+                    "get_object_structure",
+                    result_value,
+                    paths.concat(),
+                );
             }
             // Ответ-ПОИСК (name_like/full_names) ужимается иначе, чем структура
             // одного объекта: там самая тяжёлая секция — сам массив results, и
@@ -392,8 +381,10 @@ impl IndexTool for GetObjectStructureTool {
                     code_index_core::mcp::cap::shrink_search_results(result_value, budget.applied);
                 // Маркеры ставим свои: общий OMIT_HINT здесь не годится (советует
                 // grep_code/grep_body и не называет ни размера, ни ручки).
-                let paths = crate::tools::descriptor_paths(&result_value);
-                let mut out = crate::tools::wrap_with_meta_structural(result_value, paths, false);
+                // Источники только тех объектов, что остались в ответе.
+                paths.truncate(result_value["results"].as_array().map_or(0, Vec::len));
+                let mut out =
+                    crate::tools::wrap_with_meta_structural(result_value, paths.concat(), false);
                 if let Some(obj) = out.as_object_mut() {
                     if shrink.sections_omitted {
                         obj.insert("response_sections_omitted".to_string(), json!(true));
@@ -421,8 +412,8 @@ impl IndexTool for GetObjectStructureTool {
             // проставил omit выше. Нужны, чтобы подсказка называла КОНКРЕТНУЮ
             // секцию и готовый вызов, а не общий совет.
             let omitted_sections = omitted_section_names(&result_value);
-            let paths = crate::tools::descriptor_paths(&result_value);
-            let mut out = crate::tools::wrap_with_meta_structural(result_value, paths, omitted);
+            let mut out =
+                crate::tools::wrap_with_meta_structural(result_value, paths.concat(), omitted);
             if let Some(obj) = out.as_object_mut() {
                 // Готовый вызов собираем только для одиночного объекта: в массовом
                 // режиме страницы по секции выключены намеренно.
@@ -456,6 +447,66 @@ impl IndexTool for GetObjectStructureTool {
             out
         })
     }
+}
+
+/// Дополнить структуру подписями и типами из XML: из основного описания объекта
+/// и из его копий в расширениях — структура слита из всех копий (#141). Копии
+/// читаются, только пока в ответе есть неописанное: у большинства объектов
+/// хватает основного описания.
+fn add_descriptor_details(
+    storage: &code_index_core::storage::Storage,
+    areas: &std::sync::OnceLock<Vec<std::path::PathBuf>>,
+    value: &mut Value,
+    sections: Option<&[String]>,
+    has_tables: bool,
+    include_xml: bool,
+) -> anyhow::Result<()> {
+    use crate::xml::object_attributes::{
+        add_table_labels, add_xml_details, fields_without_xml, is_fully_described,
+    };
+    let add = |value: &mut Value, text: &str| -> anyhow::Result<()> {
+        if has_tables {
+            add_table_labels(text, value, include_xml)?;
+        }
+        if include_xml {
+            add_xml_details(text, value, sections)?;
+        }
+        Ok(())
+    };
+    let (primary, text) = value
+        .pointer("/descriptor_freshness/path")
+        .and_then(Value::as_str)
+        .filter(|path| path.ends_with(".xml"))
+        .and_then(|path| Some((path.to_owned(), crate::tools::indexed_xml(storage, path)?)))
+        .ok_or_else(|| anyhow::anyhow!("no unique indexed Designer XML descriptor"))?;
+    add(value, &text)?;
+    if is_fully_described(value, include_xml) {
+        return Ok(());
+    }
+    let mut used = Vec::new();
+    let areas = areas.get_or_init(|| crate::tools::dump_areas(storage));
+    for path in crate::tools::other_descriptors(storage, areas, &primary) {
+        if is_fully_described(value, include_xml) {
+            break;
+        }
+        let added =
+            crate::tools::indexed_xml(storage, &path).is_some_and(|text| add(value, &text).is_ok());
+        if added {
+            used.push(path);
+        }
+    }
+    if !used.is_empty() {
+        value["descriptor_freshness"]["other_paths"] = json!(used);
+    }
+    if include_xml {
+        let missing = fields_without_xml(value);
+        anyhow::ensure!(
+            missing.is_empty(),
+            "no XML details for fields: {}",
+            missing.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Имена секций, опущенных стражем размера: ключи-маркеры `<секция>_omitted`

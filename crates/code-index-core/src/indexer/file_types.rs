@@ -110,7 +110,8 @@ pub fn is_dual_indexed_language(language: &str) -> bool {
 /// самой конфигурацией (421 файл, до 2,4 МБ, 48 МБ всего), и её текст
 /// запросов — именно то, ради чего файл индексируют. В формате Конфигуратора
 /// `Template.xml` носят и печатные формы до 78 МБ, поэтому освобождения по
-/// имени там по-прежнему нет.
+/// имени там по-прежнему нет — схему отличает корень файла
+/// ([`is_configurator_dcs`]).
 const SIZE_EXEMPT_FILES: &[&str] = &[
     "Configuration.xml",
     "Rights.xml",
@@ -129,6 +130,27 @@ pub fn is_size_exempt(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Схема компоновки данных в выгрузке Конфигуратора: `Template.xml` с корнем
+/// `<DataCompositionSchema>` (#144). Имя файла общее со всеми макетами, имя
+/// самой схемы произвольное, поэтому решает содержимое.
+fn is_configurator_dcs(path: &Path) -> bool {
+    use std::io::Read;
+    if path.file_name().and_then(|n| n.to_str()) != Some("Template.xml") {
+        return false;
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(1024).read_to_end(&mut head))
+        .is_ok_and(|_| {
+            String::from_utf8_lossy(&head)
+                .split('<')
+                .skip(1)
+                .find(|tag| !tag.starts_with(['?', '!']))
+                .and_then(|tag| tag.split(|c: char| c.is_whitespace() || c == '>').next())
+                .is_some_and(|name| name.rsplit(':').next() == Some("DataCompositionSchema"))
+        })
+}
+
 /// Проходит ли файл по ограничению размера.
 ///
 /// Правило приёма одно на ОБА пути записи в индекс — обход дерева при старте и
@@ -139,11 +161,13 @@ pub fn is_size_exempt(path: &Path) -> bool {
 /// (разжатие сохранённого текста упирается в защиту от «архивной бомбы»).
 ///
 /// Код индексируется независимо от размера; для текста действует
-/// `max_file_size`, кроме файлов выгрузки 1С из [`SIZE_EXEMPT_FILES`].
+/// `max_file_size`, кроме файлов выгрузки 1С из [`SIZE_EXEMPT_FILES`] и схем
+/// компоновки данных. Начало файла читается только у `Template.xml` сверх лимита.
 pub fn size_allowed(path: &Path, category: &FileCategory, size: u64, max_file_size: usize) -> bool {
     matches!(category, FileCategory::Code(_))
         || is_size_exempt(path)
         || size as usize <= max_file_size
+        || is_configurator_dcs(path)
 }
 
 /// Директории, которые следует исключать при обходе.
@@ -317,6 +341,38 @@ mod tests {
             &FileCategory::Text,
             limit as u64 + 1,
             limit
+        ));
+    }
+
+    /// `Template.xml` носят и схемы компоновки, и макеты печатных форм: сверх
+    /// лимита проходит только файл с корнем схемы (#144).
+    #[test]
+    fn схема_компоновки_конфигуратора_не_ограничена_размером() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            size_allowed(&path, &FileCategory::Text, text.len() as u64, 10)
+        };
+        for schema in [
+            "<DataCompositionSchema xmlns=\"s\">x</DataCompositionSchema>",
+            "<?xml version=\"1.0\"?>\n<!-- c -->\n<s:DataCompositionSchema>x</s:DataCompositionSchema>",
+        ] {
+            assert!(allowed("Template.xml", schema), "{schema}");
+            assert!(!allowed("Other.xml", schema), "{schema}");
+        }
+        for other in [
+            "<document xmlns=\"spreadsheet\"><DataCompositionSchema/></document>",
+            "<DataCompositionSchemaExtra>x</DataCompositionSchemaExtra>",
+            "текст без разметки",
+        ] {
+            assert!(!allowed("Template.xml", other), "{other}");
+        }
+        assert!(!size_allowed(
+            &tmp.path().join("нет/Template.xml"),
+            &FileCategory::Text,
+            11,
+            10
         ));
     }
 

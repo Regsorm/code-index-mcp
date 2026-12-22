@@ -1145,8 +1145,9 @@ fn parse_header_at(
 
 /// Извлечь значение `<ObjectBelonging>` из шапки объекта расширения:
 /// `"Adopted"` — объект заимствован из базовой конфигурации, `"Native"` —
-/// собственный объект расширения. `None` — тега нет (объект базовой
-/// конфигурации; в расширении тег присутствует). Прерывается на
+/// собственный объект расширения. `None` — тега нет: объект базовой
+/// конфигурации либо собственный объект расширения (Конфигуратор пишет тег
+/// только у заимствованных, #140). Прерывается на
 /// `<ChildObjects>` — тег живёт в `<Properties>` шапки, состав читать незачем
 /// (иначе подхватился бы `ObjectBelonging` вложенного реквизита).
 pub fn parse_object_belonging(content: &str) -> Option<String> {
@@ -1219,7 +1220,12 @@ impl XmlDetails {
             };
             let key = (section.to_owned(), table.to_owned(), name.to_owned());
             if let Some(Value::Object(extra)) = self.fields.remove(&key) {
-                if let Some(target) = row.as_object_mut() {
+                // Поле уже описано копией, стоящей раньше: структура при слиянии
+                // берёт тип оттуда же.
+                if let Some(target) = row
+                    .as_object_mut()
+                    .filter(|row| !row.contains_key("synonyms_xml"))
+                {
                     target.extend(extra);
                 }
             }
@@ -1265,10 +1271,10 @@ pub(crate) fn add_table_labels(content: &str, object: &mut Value, include_xml: b
                     continue;
                 };
                 if let Some(table) = tables.iter_mut().find(|t| t["name"] == name) {
-                    if let Some(label) = synonym {
+                    if let (Some(label), None) = (synonym, table.get("synonym")) {
                         table["synonym"] = json!(label);
                     }
-                    if include_xml {
+                    if include_xml && table.get("synonyms_xml").is_none() {
                         table["synonyms_xml"] = Value::Object(labels);
                     }
                 }
@@ -1283,6 +1289,8 @@ pub(crate) fn add_table_labels(content: &str, object: &mut Value, include_xml: b
 }
 
 /// Enrich only the requested sections, before applying the page's byte budget.
+/// Called for every copy of the object, base first (#141): a later copy only
+/// fills in what the earlier ones did not describe.
 pub(crate) fn add_xml_details(
     content: &str,
     object: &mut Value,
@@ -1299,15 +1307,17 @@ pub(crate) fn add_xml_details(
     if object.get("attributes").is_some() {
         parse_structure(content, Some(&mut details))?;
     }
-    object["synonyms_xml"] = Value::Object(labels);
+    if object.get("synonyms_xml").is_none() {
+        object["synonyms_xml"] = Value::Object(labels);
+    }
     let Some(attrs) = object.get_mut("attributes").and_then(Value::as_object_mut) else {
         return Ok(());
     };
     for key in [
         "attributes",
+        "addressing_attributes",
         "dimensions",
         "resources",
-        "addressing_attributes",
         "commands",
     ] {
         if let Some(fields) = attrs.get_mut(key) {
@@ -1331,12 +1341,107 @@ pub(crate) fn add_xml_details(
                     .any(|key| key == "enum_synonyms" || key == "enum_values")
         })
     {
-        attrs.insert("enum_synonyms_xml".into(), Value::Object(details.enums));
+        if let Some(enums) = attrs
+            .entry("enum_synonyms_xml")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            for (name, translations) in details.enums {
+                enums.entry(name).or_insert(translations);
+            }
+        }
     }
     if attrs.contains_key("value_types") && !details.value_types.is_empty() {
-        attrs.insert("value_types_xml".into(), json!(details.value_types));
+        if let Some(types) = attrs
+            .entry("value_types_xml")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
+            for value_type in details.value_types {
+                let value_type = Value::String(value_type);
+                if !types.contains(&value_type) {
+                    types.push(value_type);
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether the copies read so far describe everything the answer contains:
+/// labels of tabular sections and, with `include_xml`, every field and type.
+pub(crate) fn is_fully_described(object: &Value, include_xml: bool) -> bool {
+    let len = |key: &str| {
+        object
+            .pointer(&format!("/attributes/{key}"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let label = if include_xml {
+        "synonyms_xml"
+    } else {
+        "synonym"
+    };
+    let tables_labelled = object
+        .pointer("/attributes/tabular_sections")
+        .and_then(Value::as_array)
+        .is_none_or(|tables| tables.iter().all(|table| table.get(label).is_some()));
+    tables_labelled
+        && (!include_xml
+            || (fields_without_xml(object).is_empty()
+                && len("value_types_xml") >= len("value_types")))
+}
+
+/// Fields, commands and enum values of the merged structure that no descriptor
+/// copy has described.
+pub(crate) fn fields_without_xml(object: &Value) -> Vec<String> {
+    let Some(attrs) = object.get("attributes") else {
+        return Vec::new();
+    };
+    let missing = |node: &Value, key: &str, prefix: &str| -> Vec<String> {
+        node.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|field| field.get("synonyms_xml").is_none())
+            .filter_map(|field| Some(format!("{prefix}{}", field.get("name")?.as_str()?)))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for key in [
+        "attributes",
+        "addressing_attributes",
+        "dimensions",
+        "resources",
+        "commands",
+    ] {
+        out.extend(missing(attrs, key, ""));
+    }
+    out.extend(
+        attrs
+            .get("enum_values")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| {
+                attrs
+                    .get("enum_synonyms_xml")
+                    .and_then(|labels| labels.get(name))
+                    .is_none()
+            })
+            .map(str::to_owned),
+    );
+    for table in attrs
+        .get("tabular_sections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let prefix = format!("{}.", table["name"].as_str().unwrap_or_default());
+        out.extend(missing(table, "attributes", &prefix));
+    }
+    out
 }
 
 fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Result<ObjectStructure> {
@@ -1379,8 +1484,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
     // Глубина вложенности. Корневой <Type> объекта лежит ровно на 4-м уровне:
     // MetaDataObject(1) > <Объект>(2) > Properties(3) > Type(4). Без этой
     // границы в тип значения утекают <Type> дочерних объектов, которые не
-    // заводятся как поля: признаки учёта плана счетов (семь xs:boolean) и
-    // реквизиты адресации задачи.
+    // заводятся как поля: признаки учёта плана счетов (семь xs:boolean).
     let mut depth: usize = 0;
     // Внутри <StandardAttributes> — стандартные атрибуты не разбираем.
     let mut in_std_attrs = false;
@@ -1511,7 +1615,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                 // характеристик ПВХ / константы / определяемого
                                 // типа / параметра сеанса. Строго 4-й уровень:
                                 // глубже лежат <Type> дочерних объектов
-                                // (признаки учёта, реквизиты адресации).
+                                // (признаки учёта).
                                 in_root_type = true;
                             }
                         } else if raw == "ExtDimensionTypes" && field.is_none() && depth == 4 {

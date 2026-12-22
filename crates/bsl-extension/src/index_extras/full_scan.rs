@@ -13,8 +13,8 @@ use crate::xml::metadata_refs::{
     parse_role_access_file, parse_subsystem_content_file,
 };
 use crate::xml::object_attributes::{
-    parse_object_belonging, parse_object_header_xml, parse_object_header_xml_labels,
-    parse_template_type, synonyms_json, ObjectStructure,
+    parse_object_header_xml, parse_object_header_xml_labels, parse_template_type, synonyms_json,
+    ObjectStructure,
 };
 use anyhow::Result;
 use rusqlite::params;
@@ -136,7 +136,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
             }
         };
         // Владелец объекта: '' для базовой области, путь расширения — для
-        // собственного (Native) объекта. Объекты базовой области не читаем
+        // собственного объекта. Объекты базовой области не читаем
         // повторно (владелец заведомо ''), поэтому лишние чтения XML — только
         // у расширений (десятки объектов, не тысячи).
         let cfg_ext_name = cfg_path
@@ -199,21 +199,21 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
                 None => continue,
             };
             // Верхнеуровневые уже вставлены из Configuration.xml — IGNORE вернёт 0.
-            // Владелец — как у прочих объектов: собственный (Native) узел
-            // расширения получает путь области, база/заимствованный — ''.
-            let sub_config = match scan.sub_root_of(path) {
-                Some(root) => {
-                    let ext = compute_extension_name(&scan.repo_root, root);
-                    if ext.is_empty() {
-                        String::new()
-                    } else {
-                        match crate::xml::read_text(path) {
-                            Ok(c) if parse_object_belonging(&c).as_deref() == Some("Native") => ext,
-                            _ => String::new(),
-                        }
-                    }
+            // Владелец — как у прочих объектов: собственный узел расширения
+            // получает путь области, база/заимствованный — ''. Копия основы
+            // вставлена раньше (области идут base-first).
+            let area = scan
+                .sub_root_of(path)
+                .map(|root| (root, compute_extension_name(&scan.repo_root, root)));
+            let sub_config = match area {
+                Some((root, ext))
+                    if !ext.is_empty()
+                        && crate::xml::read_text(path)
+                            .is_ok_and(|c| is_own_extension_object(&scan.repo_root, root, &c)) =>
+                {
+                    ext
                 }
-                None => String::new(),
+                _ => String::new(),
             };
             nested_subsystems += stmt.execute(params![
                 REPO_DEFAULT,

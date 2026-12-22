@@ -1410,7 +1410,8 @@ impl<'a> Indexer<'a> {
             // они перерастают мегабайт (в типовой торговой Configuration.xml — 1,2 МБ,
             // Rights.xml до 5 МБ) и молча выпадали из индекса целиком. Макеты печатных
             // форм (Template.xml, до 78 МБ) и служебная опись выгрузки под исключение НЕ
-            // подпадают: искать по ним нечего, а места занимают больше всего.
+            // подпадают: искать по ним нечего, а места занимают больше всего. Схема
+            // компоновки данных в том же Template.xml — подпадает (#144).
             //
             // Правило вынесено в `file_types::size_allowed` — то же самое применяет
             // путь слежения за файлами (`daemon_core::worker::apply_event`).
@@ -2899,6 +2900,16 @@ class App:
         fs::write(tmp.path().join("Form.xml"), &big).unwrap();
         // Не в исключении: макет печатной формы.
         fs::write(tmp.path().join("Template.xml"), &big).unwrap();
+        // Схема компоновки данных носит то же имя файла (#144).
+        let dcs = tmp.path().join("Reports/Продажи/Templates/Схема/Ext");
+        fs::create_dir_all(&dcs).unwrap();
+        fs::write(
+            dcs.join("Template.xml"),
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+             <DataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\
+             <query>ВЫБРАТЬ ПродажиПоДням</query></DataCompositionSchema>",
+        )
+        .unwrap();
         // Служебная опись выгрузки исключена ещё раньше — как двоичная
         // (categorize_file), поэтому в счётчик пропущенных по размеру не идёт.
         fs::write(tmp.path().join("ConfigDumpInfo.xml"), &big).unwrap();
@@ -2912,8 +2923,16 @@ class App:
         let r = indexer.full_reindex(tmp.path(), false).unwrap();
 
         assert_eq!(
-            r.files_indexed, 3,
-            "Configuration.xml, Rights.xml и Form.xml должны индексироваться вопреки лимиту"
+            r.files_indexed, 4,
+            "Configuration.xml, Rights.xml, Form.xml и схема компоновки должны индексироваться вопреки лимиту"
+        );
+        assert_eq!(
+            storage
+                .search_text("ПродажиПоДням", 10, None)
+                .unwrap()
+                .len(),
+            1,
+            "текст запроса схемы компоновки доступен поиску (#144)"
         );
         assert_eq!(
             r.files_not_indexable, 1,

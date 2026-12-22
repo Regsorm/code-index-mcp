@@ -15,6 +15,14 @@ Versioning — [SemVer](https://semver.org/).
 
 - `find_references` no longer reports the commented-out part of a query as a usage: a module line starting with `//` inside a multi-line literal, and the text after `//` in a line starting with `|`. A quote in a commented-out line no longer closes the literal, so the rest of the query and the code after it are read correctly. `//` inside a query constant is not a comment (#142).
 - Similar name suggestions (`did_you_mean`) match `_` literally. Previously `_` in a name matched any character, so unrelated names could take all eight places and push out the wanted one.
+- An extension's own object without the `ObjectBelonging` tag is attributed to the extension (`metadata_objects.sub_config`) rather than to the base configuration: Designer writes the tag only for adopted objects. `get_object_structure` with `include_xml` finds the descriptor of such an object. Objects of a second base configuration in the repository still belong to the base (#140).
+- `get_object_structure` with `include_xml` returns `type_xml` and `synonyms_xml` for attributes, tabular sections and commands added by extensions. A field whose descriptor was not found is named in `xml_warning`. The label of a tabular section added by an extension is returned without `include_xml` as well (#141).
+- A data composition schema from a Designer dump is indexed at any size, like `Template.dcs` in EDT. The schema is recognised by the `<DataCompositionSchema>` root of `Template.xml`, so the template name does not matter. Print form templates remain subject to `max_file_size` (#144).
+- The order of dump areas no longer depends on the file system: the base comes first, then other areas, then extensions, sorted by path within each group. It decides which attribute wins when two extensions add the same one (#145).
+
+### Index update
+
+#140 and #142–#145 need a full pass over 1C dumps. #141 and similar name suggestions work without reindexing.
 
 ## [1.23.0] - 2026-12-22
 

@@ -6,8 +6,7 @@ use crate::xml::config_dump_info::parse_config_dump_info_rows;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
 use crate::xml::forms::parse_form_file;
 use crate::xml::object_attributes::{
-    parse_object_attributes_file, parse_object_belonging, parse_object_header_xml_labels,
-    synonyms_json,
+    parse_object_attributes_file, parse_object_header_xml_labels, synonyms_json,
 };
 use anyhow::Result;
 use code_index_core::storage::Storage;
@@ -151,8 +150,8 @@ pub(crate) fn update_object_attributes_for_object(
 /// `attributes_json` НЕ трогаем: его отдельно ведёт
 /// `update_object_attributes_for_object`, `ON CONFLICT` его сохраняет.
 ///
-/// Владелец: копия в base ИЛИ `Adopted` ИЛИ без тега `ObjectBelonging` → база
-/// (`''`); только `Native` в расширении → путь расширения. Строку из воздуха не
+/// Владелец ([`is_own_extension_object`]): копия в base ИЛИ `Adopted` → база
+/// (`''`); собственный объект расширения → путь расширения. Строку из воздуха не
 /// создаём — если на диске нет ни одной копии (объект удалён), выходим (удаление
 /// ведёт отдельная ветка Фазы 2).
 pub(crate) fn upsert_metadata_object(
@@ -226,15 +225,15 @@ pub(crate) fn upsert_metadata_object(
         if owner_is_base {
             continue;
         }
-        let ext_name = compute_extension_name(repo_root, sub_root);
-        let belonging = parse_object_belonging(&content);
-        if ext_name.is_empty() || belonging.as_deref() != Some("Native") {
-            // base-root, либо Adopted, либо тега нет → владелец база.
+        if is_own_extension_object(repo_root, sub_root, &content) {
+            // Тёзка в нескольких расширениях — за первым: оттуда же при слиянии
+            // берутся типы реквизитов и синоним.
+            if owner.is_empty() {
+                owner = compute_extension_name(repo_root, sub_root);
+            }
+        } else {
             owner = String::new();
             owner_is_base = true;
-        } else {
-            // Native в расширении.
-            owner = ext_name;
         }
     }
 

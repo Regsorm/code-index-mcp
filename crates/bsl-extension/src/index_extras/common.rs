@@ -1,6 +1,7 @@
 //! Общие части слоя надстройки: состав разбираемых папок, разбор путей
 //! объектов, корни областей выгрузки, обслуживание статистики планировщика.
 
+use crate::xml::edt_mdo::edt_src_in_extension_dir;
 use crate::xml::object_attributes::{
     parse_object_belonging, parse_object_structure_file, ObjectStructure,
 };
@@ -545,18 +546,50 @@ impl DirFilter {
     }
 }
 
-/// Поставить области расширений (`extensions/`, `cfe/` в пути) после основных;
-/// порядок внутри групп сохраняется. Папки выше корня репозитория не в счёт:
-/// сам репозиторий может лежать в `cfe/`.
+/// Поставить области расширений (`extensions/`, `cfe/` в пути) после основных.
+/// Первой идёт сама основа (корень репозитория или `base/`), дальше внутри групп
+/// — по пути: порядок обхода каталога у файловых систем разный, а от порядка
+/// областей зависит, чей реквизит останется при слиянии (#145). Без отдельного
+/// места для основы её опережали бы области вроде `External/…`.
+/// Папки выше корня репозитория не в счёт: сам репозиторий может лежать в `cfe/`.
 pub(crate) fn sort_base_first(repo_root: &Path, roots: &mut [std::path::PathBuf]) {
-    roots.sort_by_key(|p| {
-        let relative = p.strip_prefix(repo_root).unwrap_or(p);
-        u8::from(relative.components().any(|c| {
-            c.as_os_str().to_str().is_some_and(|s| {
-                s.eq_ignore_ascii_case("extensions") || s.eq_ignore_ascii_case("cfe")
-            })
-        }))
+    roots.sort_by_cached_key(|p| {
+        (
+            edt_src_in_extension_dir(repo_root, p),
+            !compute_extension_name(repo_root, p).is_empty(),
+            p.clone(),
+        )
     });
+}
+
+/// Область `sub_root` — выгрузка расширения: лежит в `extensions`/`cfe` либо в
+/// шапке `Configuration.xml` есть назначение расширения. Вторая основная
+/// конфигурация репозитория (`cf_vendor`) расширением не считается.
+fn is_extension_area(repo_root: &Path, sub_root: &Path) -> bool {
+    use std::io::Read;
+    if edt_src_in_extension_dir(repo_root, sub_root) {
+        return true;
+    }
+    // Назначение стоит в начале `<Properties>`, до состава конфигурации:
+    // читать оглавление целиком (мегабайты) ради каждого объекта незачем.
+    let mut head = Vec::new();
+    std::fs::File::open(sub_root.join("Configuration.xml"))
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut head))
+        .is_ok_and(|_| String::from_utf8_lossy(&head).contains("<ConfigurationExtensionPurpose"))
+}
+
+/// Собственный ли это объект расширения, судя по его копии в области
+/// `sub_root`. Конфигуратор пишет `ObjectBelonging` только у заимствованных
+/// объектов, поэтому копия без тега в области расширения — собственная (#140);
+/// в прочих областях объект без тега принадлежит основе.
+pub(crate) fn is_own_extension_object(repo_root: &Path, sub_root: &Path, content: &str) -> bool {
+    if compute_extension_name(repo_root, sub_root).is_empty() {
+        return false;
+    }
+    match parse_object_belonging(content) {
+        Some(belonging) => belonging == "Native",
+        None => is_extension_area(repo_root, sub_root),
+    }
 }
 
 /// Папка с содержимым выгрузки (`Catalogs`, `Ext`) рядом с `Configuration.xml`
@@ -730,9 +763,9 @@ pub(crate) fn compute_extension_name(repo_root: &Path, sub_root: &Path) -> Strin
 
 /// Владелец объекта (`metadata_objects.sub_config`) по фактическим копиям
 /// объекта во ВСЕХ sub-config'ах (base-first). Тем же правилом, что пофайловый
-/// `upsert_metadata_object`: копия в базовой области, копия с
-/// `ObjectBelonging=Adopted` либо без тега → владелец база (`''`); собственный
-/// (`Native`) объект расширения → путь области-расширения. Нужен полному
+/// `upsert_metadata_object` ([`is_own_extension_object`]): копия в базовой
+/// области или заимствованная (`Adopted`) → владелец база (`''`); собственный
+/// объект расширения → путь области-расширения. Нужен полному
 /// проходу (`index_metadata_objects`), который иначе писал бы `sub_config=''`
 /// всем подряд (расхождение с инкрементом).
 ///
@@ -761,15 +794,15 @@ pub(crate) fn object_sub_config(
             Ok(c) => c,
             Err(_) => continue,
         };
-        let ext_name = compute_extension_name(repo_root, sub_root);
-        let belonging = parse_object_belonging(&content);
-        if ext_name.is_empty() || belonging.as_deref() != Some("Native") {
-            // base-root, либо Adopted, либо тега нет → владелец база.
+        if is_own_extension_object(repo_root, sub_root, &content) {
+            // Тёзка в нескольких расширениях — за первым: оттуда же при слиянии
+            // берутся типы реквизитов и синоним.
+            if owner.is_empty() {
+                owner = compute_extension_name(repo_root, sub_root);
+            }
+        } else {
             owner = String::new();
             owner_is_base = true;
-        } else {
-            // Native в расширении.
-            owner = ext_name;
         }
     }
     owner

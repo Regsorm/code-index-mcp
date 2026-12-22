@@ -168,6 +168,64 @@ fn indexed_xml(storage: &code_index_core::storage::Storage, path: &str) -> Optio
     }
 }
 
+/// Области выгрузки по путям индекса, в порядке слияния структуры.
+fn dump_areas(storage: &code_index_core::storage::Storage) -> Vec<std::path::PathBuf> {
+    let areas = storage
+        .conn()
+        .prepare_cached(
+            // LIKE с простым окончанием проходит индекс путей быстрее GLOB и substr;
+            // лишнее (`XConfiguration.xml`) отсеивается ниже.
+            "SELECT path FROM files WHERE path LIKE '%Configuration.xml'",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+    let mut areas: Vec<std::path::PathBuf> = match areas {
+        Ok(paths) => paths
+            .iter()
+            .map(std::path::Path::new)
+            .filter(|path| path.file_name() == Some("Configuration.xml".as_ref()))
+            .filter_map(|path| path.parent().map(Into::into))
+            .collect(),
+        Err(error) => {
+            tracing::warn!("области выгрузки: {}", error);
+            return Vec::new();
+        }
+    };
+    crate::index_extras::sort_base_first(std::path::Path::new(""), &mut areas);
+    areas
+}
+
+/// Описания того же объекта в остальных областях выгрузки (расширения, #141).
+/// `primary` — путь основного описания.
+fn other_descriptors(
+    storage: &code_index_core::storage::Storage,
+    areas: &[std::path::PathBuf],
+    primary: &str,
+) -> Vec<String> {
+    let primary = std::path::Path::new(primary);
+    // Путь внутри области: ближайшая к файлу область — его собственная.
+    let Some(relative) = areas
+        .iter()
+        .filter_map(|area| primary.strip_prefix(area).ok())
+        .min_by_key(|relative| relative.components().count())
+    else {
+        return Vec::new();
+    };
+    areas
+        .iter()
+        .map(|area| area.join(relative))
+        .filter(|path| path != primary)
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .filter(|path| {
+            storage
+                .get_file_id_by_path(path)
+                .is_ok_and(|id| id.is_some())
+        })
+        .collect()
+}
+
 /// Свежесть файла-описания объекта. Данные из форм, модулей и расширений
 /// могут собираться из других файлов, поэтому у всего объекта нет одного mtime.
 fn add_descriptor_freshness(
@@ -230,6 +288,32 @@ fn descriptor_paths(object: &Value) -> Vec<String> {
             item.pointer("/descriptor_freshness/path")?
                 .as_str()
                 .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Файлы-источники каждого объекта ответа: основное описание и прочитанные
+/// копии из расширений (`other_paths`). Сам список копий из ответа убирается.
+fn take_descriptor_paths(object: &mut Value) -> Vec<Vec<String>> {
+    let is_list = object.get("results").is_some_and(Value::is_array);
+    let objects = if is_list {
+        object["results"].as_array_mut().map(Vec::as_mut_slice)
+    } else {
+        Some(std::slice::from_mut(object))
+    };
+    objects
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let mut paths = descriptor_paths(item);
+            let others = item
+                .get_mut("descriptor_freshness")
+                .and_then(Value::as_object_mut)
+                .and_then(|freshness| freshness.remove("other_paths"));
+            if let Some(Value::Array(others)) = others {
+                paths.extend(others.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            paths
         })
         .collect()
 }

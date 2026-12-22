@@ -738,9 +738,9 @@ fn build_rights_entries(
 }
 
 /// Член `member` (`[Attribute, Y]`, `[TabularSection, T]`,
-/// `[TabularSection, T, Attribute, Y]`, а также `Dimension`, `Resource`,
-/// `Command`) есть у владельца `owner` по его `attributes_json`. Имена
-/// сравниваются без учёта регистра. Вид, которого в `attributes_json` нет
+/// `[TabularSection, T, Attribute, Y]`, а также `AddressingAttribute`,
+/// `Dimension`, `Resource`, `Command`) есть у владельца `owner` по его
+/// `attributes_json`. Имена сравниваются без учёта регистра. Вид, которого в `attributes_json` нет
 /// (`StandardAttribute` и др.), и владелец без структуры дают `false`:
 /// такое имя известно, только если по нему есть права.
 fn owner_member_exists(conn: &Connection, owner: &str, member: &[&str]) -> bool {
@@ -761,6 +761,7 @@ fn owner_member_exists(conn: &Connection, owner: &str, member: &[&str]) -> bool 
     let find = |node: &Value, kind: &str, name: &str| -> Option<Value> {
         let section = match kind {
             "Attribute" => "attributes",
+            "AddressingAttribute" => "addressing_attributes",
             "Dimension" => "dimensions",
             "Resource" => "resources",
             "TabularSection" => "tabular_sections",
@@ -921,6 +922,28 @@ mod tests {
         let unpaged = role_object_rights(&conn, "Clerk", true, None).unwrap();
         assert_eq!(unpaged.objects, [first.objects, last.objects].concat());
         assert_eq!(unpaged.denied, [first.denied, second.denied].concat());
+    }
+
+    #[test]
+    fn реквизит_адресации_известен_по_структуре_задачи() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE metadata_objects (repo TEXT, full_name TEXT, attributes_json TEXT);
+               INSERT INTO metadata_objects VALUES ('default', 'Task.З',
+                 '{"attributes":[{"name":"Автор"}],"addressing_attributes":[{"name":"Исполнитель"}]}');"#,
+        )
+        .unwrap();
+        for (kind, name, found) in [
+            ("AddressingAttribute", "исполнитель", true),
+            ("AddressingAttribute", "Автор", false),
+            ("Attribute", "Исполнитель", false),
+        ] {
+            assert_eq!(
+                owner_member_exists(&conn, "Task.З", &[kind, name]),
+                found,
+                "{kind}.{name}"
+            );
+        }
     }
 
     #[test]

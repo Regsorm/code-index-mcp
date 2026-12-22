@@ -35,7 +35,10 @@ use super::RepoScan;
 /// `metadata_objects.synonyms_json` (#123).
 /// 7 — виды обращений `data_lock_via_literal`/`full_name_via_literal` и
 /// `form_via_literal` вне прямого однострочного вызова (#129).
-pub(crate) const EXTRAS_PHASES_VERSION: u32 = 7;
+/// 8 — владелец собственных объектов расширения без `ObjectBelonging` (#140),
+/// закомментированные части запроса не дают обращений (#142), реквизиты
+/// адресации задачи (#143), порядок областей не зависит от обхода (#145).
+pub(crate) const EXTRAS_PHASES_VERSION: u32 = 8;
 
 // Номера фаз строго по порядку выполнения. `mark` пишет «собрано фаз N»,
 // а `is_done` пропускает все фазы с номером меньше N.

@@ -621,6 +621,146 @@ fn incremental_keeps_extension_data_in_nested_layouts() {
     }
 }
 
+/// Порядок областей не зависит от порядка обхода каталога, основа первая (#145).
+#[test]
+fn sort_base_first_does_not_depend_on_walk_order() {
+    let repo = Path::new("cfe").join("repo");
+    let expected: Vec<_> = [
+        "",
+        "base",
+        "ERP/Reports/cf",
+        "External/Обработка",
+        "cfe/Б",
+        "extensions/А",
+        "extensions/Б",
+    ]
+    .iter()
+    .map(|path| repo.join(path))
+    .collect();
+    let mut reversed: Vec<_> = expected.iter().rev().cloned().collect();
+    sort_base_first(&repo, &mut reversed);
+    assert_eq!(reversed, expected);
+    let mut rotated = expected.clone();
+    rotated.rotate_left(3);
+    sort_base_first(&repo, &mut rotated);
+    assert_eq!(rotated, expected);
+}
+
+/// #140: Конфигуратор не пишет `ObjectBelonging` собственным объектам
+/// расширения. Владелец — область расширения, одинаково для полного прохода и
+/// инкремента; объекты второй основной конфигурации остаются за основой.
+#[test]
+fn own_extension_objects_without_belonging_tag_have_owner() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let configuration = |purpose: &str, names: &[&str]| {
+        let names: String = names
+            .iter()
+            .map(|name| format!("<Catalog>{name}</Catalog>"))
+            .collect();
+        format!("<MetaDataObject><Configuration><Properties>{purpose}</Properties><ChildObjects>{names}</ChildObjects></Configuration></MetaDataObject>")
+    };
+    let object = |kind: &str, belonging: &str, name: &str| {
+        format!("<MetaDataObject><{kind}><Properties>{belonging}<Name>{name}</Name></Properties></{kind}></MetaDataObject>")
+    };
+    let purpose = "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>";
+    let adopted = "<ObjectBelonging>Adopted</ObjectBelonging>";
+    for (area, purpose, names) in [
+        ("base", "", vec!["Общий", "БезТега"]),
+        ("cf_vendor", "", vec!["Поставщик"]),
+        (
+            "extensions/Р",
+            "",
+            vec!["Общий", "БезТега", "Свой", "Тёзка"],
+        ),
+        ("extensions/Я", "", vec!["Тёзка"]),
+        // Расширение вне `extensions`/`cfe` узнаётся по Configuration.xml.
+        ("Доработка", purpose, vec!["Отдельный"]),
+    ] {
+        write(
+            &repo.join(area).join("Configuration.xml"),
+            &configuration(purpose, &names),
+        );
+        for name in names {
+            let belonging = if area == "extensions/Р" && name == "Общий" {
+                adopted
+            } else {
+                ""
+            };
+            write(
+                &repo.join(area).join(format!("Catalogs/{name}.xml")),
+                &object("Catalog", belonging, name),
+            );
+        }
+    }
+    let nested = "Subsystems/Раздел/Subsystems";
+    for (path, belonging, name) in [
+        ("base/Subsystems/Раздел.xml".to_string(), "", "Раздел"),
+        (format!("base/{nested}/Общая.xml"), "", "Общая"),
+        (
+            "extensions/Р/Subsystems/Раздел.xml".to_string(),
+            adopted,
+            "Раздел",
+        ),
+        (format!("extensions/Р/{nested}/Общая.xml"), "", "Общая"),
+        (format!("extensions/Р/{nested}/Своя.xml"), "", "Своя"),
+    ] {
+        write(&repo.join(path), &object("Subsystem", belonging, name));
+    }
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let conn = storage.conn();
+    let owners = || -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT full_name, sub_config FROM metadata_objects ORDER BY 1")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let full = owners();
+    let owner = |name: &str| {
+        let row = full.iter().find(|(full_name, _)| full_name == name);
+        row.unwrap_or_else(|| panic!("нет {name}: {full:?}"))
+            .1
+            .as_str()
+    };
+    assert_eq!(owner("Catalog.Свой"), "extensions/Р");
+    assert_eq!(owner("Catalog.Отдельный"), "Доработка");
+    assert_eq!(owner("Catalog.Тёзка"), "extensions/Р", "первое по пути");
+    assert_eq!(owner("Subsystem.Раздел.Subsystem.Своя"), "extensions/Р");
+    for base in [
+        "Catalog.Общий",
+        "Catalog.БезТега",
+        "Catalog.Поставщик",
+        "Subsystem.Раздел.Subsystem.Общая",
+    ] {
+        assert_eq!(owner(base), "", "{base}");
+    }
+
+    conn.execute("UPDATE metadata_objects SET sub_config = 'сброшен'", [])
+        .unwrap();
+    let roots = sub_config_roots(&repo);
+    for area in [
+        "base",
+        "cf_vendor",
+        "extensions/Р",
+        "extensions/Я",
+        "Доработка",
+    ] {
+        for entry in walkdir::WalkDir::new(repo.join(area)).into_iter().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_file() && entry.file_name() != "Configuration.xml" {
+                upsert_metadata_object(&repo, conn, &roots, path).unwrap();
+            }
+        }
+    }
+    let incremental: Vec<_> = owners()
+        .into_iter()
+        .filter(|(_, owner)| owner != "сброшен")
+        .collect();
+    assert_eq!(incremental, full, "инкремент и полный проход");
+}
+
 /// Поиск областей не заходит внутрь выгрузки: в папках объектов лежат почти все
 /// её файлы, а других областей там нет. Папка с таким же именем вне выгрузки
 /// обходится как обычная.
