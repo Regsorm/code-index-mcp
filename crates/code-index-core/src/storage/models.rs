@@ -102,6 +102,12 @@ pub struct CallTreeEdge {
     /// при выдаче — различает одноимённые функции из разных файлов.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Файлы определений концов ребра: по ним вложенное дерево различает
+    /// одноимённые узлы. `None` — файл неизвестен, узел опознаётся по имени.
+    #[serde(skip)]
+    pub caller_file: Option<String>,
+    #[serde(skip)]
+    pub callee_file: Option<String>,
 }
 
 /// Запись переменной

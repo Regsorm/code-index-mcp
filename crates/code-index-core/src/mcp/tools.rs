@@ -2214,6 +2214,11 @@ pub(crate) async fn get_call_tree(
     repo: &str,
 ) -> String {
     bail_if_not_ready!(entry);
+    get_call_tree_ready(entry, options, repo).await
+}
+
+/// Тело [`get_call_tree`] после проверки готовности репозитория.
+async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: &str) -> String {
     let CallTreeOptions {
         root,
         direction,
@@ -2234,9 +2239,7 @@ pub(crate) async fn get_call_tree(
         && matches!(language.as_deref(), None | Some("bsl"));
     let tree = if bsl_bound {
         // Привязки берём целиком на процедуру и файл — см. find_path.
-        let bound: std::cell::RefCell<
-            std::collections::HashMap<(i64, String), std::collections::HashMap<String, String>>,
-        > = Default::default();
+        let bound = std::cell::RefCell::new(std::collections::HashMap::new());
         storage.call_tree_walk(
             &root,
             down,
@@ -2258,9 +2261,6 @@ pub(crate) async fn get_call_tree(
                     .entry((file_id, caller.to_string()))
                     .or_insert_with(|| {
                         bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
-                            .into_iter()
-                            .map(|(written, (_, name))| (written, name))
-                            .collect()
                     });
                 map.get(callee).cloned()
             },
@@ -2278,8 +2278,14 @@ pub(crate) async fn get_call_tree(
             // Сколько уровней реально пришло: у горячей процедуры max_nodes
             // кончается на первом уровне, и совет «меньше уровней» там пуст.
             let levels = edges.iter().map(|e| e.depth).max().unwrap_or(1);
-            let (edges, tree) = fit_call_tree_to_budget(&root, down, edges, budget);
+            let (mut edges, tree) = fit_call_tree_to_budget(&root, down, edges, budget);
             let size_cut = edges.len() < edges_total;
+            // Два тёзки в одной строке — два узла дерева, но в списке рёбер их
+            // записи неотличимы.
+            edges.dedup_by(|b, a| {
+                (b.depth, b.line, &b.caller, &b.callee, &b.path)
+                    == (a.depth, a.line, &a.caller, &a.callee, &a.path)
+            });
             // Признак берём до того, как дерево переместится в result: опущенное
             // дерево отмечаем в ответе, даже если рёбер осталось столько же.
             let tree_omitted = tree.is_none();
@@ -2481,21 +2487,25 @@ fn build_call_tree_json(
     edges: &[crate::storage::models::CallTreeEdge],
 ) -> serde_json::Value {
     use std::collections::{BTreeSet, HashMap, HashSet};
-    type CallTreeLevels<'a> = HashMap<i64, HashMap<&'a str, BTreeSet<(&'a str, i64)>>>;
-    // by_depth: глубина → родитель → отсортированное множество (ребёнок, line).
+    type Kid<'a> = (&'a str, i64, Option<&'a str>, Option<&'a str>);
+    type CallTreeLevels<'a> = HashMap<i64, HashMap<&'a str, BTreeSet<Kid<'a>>>>;
+    // by_depth: глубина → родитель → отсортированное множество
+    // (ребёнок, line, файл ребёнка, файл родителя).
     let mut by_depth: CallTreeLevels<'_> = HashMap::new();
     for e in edges {
-        let (parent, child) = if down {
-            (e.caller.as_str(), e.callee.as_str())
+        let caller = (e.caller.as_str(), e.caller_file.as_deref());
+        let callee = (e.callee.as_str(), e.callee_file.as_deref());
+        let ((parent, parent_file), (child, child_file)) = if down {
+            (caller, callee)
         } else {
-            (e.callee.as_str(), e.caller.as_str())
+            (callee, caller)
         };
         by_depth
             .entry(e.depth)
             .or_default()
             .entry(parent)
             .or_default()
-            .insert((child, e.line));
+            .insert((child, e.line, child_file, parent_file));
     }
     let max_d = edges.iter().map(|e| e.depth).max().unwrap_or(0);
 
@@ -2503,19 +2513,26 @@ fn build_call_tree_json(
     // на разных путях) НЕ разворачивается заново → {name, repeated:true}. Иначе
     // при большой глубине дерево раздувается экспоненциально дублированием
     // поддеревьев (get_call_tree callers depth=5 на горячей функции = 178K токенов).
-    fn build(
-        node: &str,
+    fn build<'a>(
+        node: &'a str,
+        file: Option<&'a str>,
         depth: i64,
         max_d: i64,
-        by_depth: &CallTreeLevels<'_>,
-        expanded: &mut HashSet<String>,
+        by_depth: &CallTreeLevels<'a>,
+        expanded: &mut HashSet<(&'a str, Option<&'a str>)>,
     ) -> serde_json::Value {
-        let first_time = expanded.insert(node.to_string());
+        let first_time = !expanded.contains(&(node, None)) && expanded.insert((node, file));
         let mut children = Vec::new();
         if first_time && depth < max_d {
             if let Some(kids) = by_depth.get(&(depth + 1)).and_then(|m| m.get(node)) {
-                for (child, line) in kids {
-                    let mut sub = build(child, depth + 1, max_d, by_depth, expanded);
+                let mut kids: Vec<Kid<'a>> = kids
+                    .iter()
+                    .copied()
+                    .filter(|kid| kid.3.is_none() || file.is_none() || kid.3 == file)
+                    .collect();
+                kids.dedup_by_key(|kid| (kid.0, kid.1, kid.2));
+                for (child, line, child_file, _) in kids {
+                    let mut sub = build(child, child_file, depth + 1, max_d, by_depth, expanded);
                     if let Some(obj) = sub.as_object_mut() {
                         obj.insert("line".to_string(), serde_json::json!(line));
                     }
@@ -2531,7 +2548,7 @@ fn build_call_tree_json(
     }
 
     let mut expanded = HashSet::new();
-    build(root, 0, max_d, &by_depth, &mut expanded)
+    build(root, None, 0, max_d, &by_depth, &mut expanded)
 }
 
 pub async fn find_symbol(
@@ -5322,6 +5339,8 @@ mod tests {
             line: 1,
             depth,
             path: Some("base/CommonModules/ОбщийМодуль/Ext/Module.bsl".to_string()),
+            caller_file: None,
+            callee_file: None,
         }
     }
 
@@ -6049,6 +6068,198 @@ mod tests {
         // Без фильтра полей нет.
         let plain = run("НетТакой", None).await;
         assert!(plain.get("callee_path_found").is_none(), "{plain}");
+    }
+
+    /// Вызовы для [`get_call_tree_keeps_namesakes_apart`]: файл, вызывающая,
+    /// вызов как записан, файл определения (пусто — граф вызов не привязал).
+    const NAMESAKE_CALLS: [(&str, &str, &str, &str); 21] = [
+        ("Start", "Main", "Goods.Fill", "Goods"),
+        ("Goods", "Fill", "Prices.Load", "Prices"),
+        ("Goods", "Fill", "Fill", "Goods"),
+        ("Prices", "Load", "PricesEnd", "Prices"),
+        ("Prices", "Load", "Foreign.Fill", "Foreign"),
+        ("Prices", "PricesEnd", "Notify", ""),
+        ("Foreign", "Fill", "Step", "Foreign"),
+        ("Foreign", "Step", "Start.Main", "Start"),
+        ("Global", "Notify", "Done", "Global"),
+        ("Auto", "Dynamic", "Load", ""),
+        ("Namesake", "Fill", "Wrong", "Namesake"),
+        ("Namesake", "Load", "Wrong", "Namesake"),
+        ("OtherStart", "Run", "Namesake.Fill", "Namesake"),
+        ("OtherStart", "RunLoad", "Namesake.Load", "Namesake"),
+        ("Pair", "Both", "Goods.Check", "Goods"),
+        ("Pair", "Both", "Prices.Check", "Prices"),
+        ("Pair", "OnlyGoods", "Goods.Check", "Goods"),
+        ("Goods", "Check", "StepGoods", "Goods"),
+        ("Goods", "Check", "Shared.End", "Shared"),
+        ("Prices", "Check", "StepPrices", "Prices"),
+        ("Prices", "Check", "Shared.End", "Shared"),
+    ];
+
+    struct NamesakeGraph;
+
+    impl crate::extension::LanguageProcessor for NamesakeGraph {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn qualified_callers(&self, storage: &Storage, name: &str) -> Vec<CallRecord> {
+            NAMESAKE_CALLS
+                .iter()
+                .filter(|call| call.2.ends_with(&format!(".{name}")))
+                .flat_map(|call| storage.get_callers(call.2, None).unwrap())
+                .collect()
+        }
+
+        fn bound_callees(
+            &self,
+            _storage: &Storage,
+            caller_path: &str,
+            caller: &str,
+        ) -> std::collections::HashMap<String, (String, String)> {
+            NAMESAKE_CALLS
+                .iter()
+                .filter(|call| call.0 == caller_path && call.1 == caller && !call.3.is_empty())
+                .map(|call| {
+                    let name = call.2.rsplit('.').next().unwrap();
+                    (call.2.to_string(), (call.3.to_string(), name.to_string()))
+                })
+                .collect()
+        }
+    }
+
+    /// #151: одноимённые процедуры разных модулей — разные узлы дерева. Чужие
+    /// вызовы в него не попадают, законный вызов тёзки остаётся, непривязанный
+    /// вызов продолжается по имени, рекурсия не разворачивается.
+    #[tokio::test]
+    async fn get_call_tree_keeps_namesakes_apart() {
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, caller, callee, _) in &NAMESAKE_CALLS {
+            let conn = storage.conn();
+            conn.execute(
+                "INSERT OR IGNORE INTO files (path, content_hash, language) VALUES (?1, '', 'bsl')",
+                [path],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO calls (file_id, caller, callee, line)
+                 VALUES ((SELECT id FROM files WHERE path = ?1), ?2, ?3, 1)",
+                rusqlite::params![path, caller, callee],
+            )
+            .unwrap();
+        }
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(NamesakeGraph)),
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        let run = |root: &str, direction: &str, depth: i64| {
+            let options = CallTreeOptions {
+                root: root.to_string(),
+                direction: Some(direction.to_string()),
+                max_depth: Some(depth),
+                max_nodes: None,
+                language: None,
+                max_response_bytes: None,
+            };
+            let entry = &entry;
+            async move {
+                let raw = get_call_tree_ready(entry, options, "default").await;
+                let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let edges: Vec<String> = answer["result"]["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        let text = |key: &str| e[key].as_str().unwrap().to_string();
+                        let (path, caller, callee) = (text("path"), text("caller"), text("callee"));
+                        format!("{} {path}: {caller} -> {callee}", e["depth"])
+                    })
+                    .collect();
+                (edges, answer)
+            }
+        };
+
+        let (down, answer) = run("Main", "callees", 6).await;
+        assert_eq!(
+            down,
+            [
+                "1 Start: Main -> Fill",
+                "2 Goods: Fill -> Fill",
+                "2 Goods: Fill -> Load",
+                "3 Prices: Load -> Fill",
+                "3 Prices: Load -> PricesEnd",
+                "4 Foreign: Fill -> Step",
+                "4 Prices: PricesEnd -> Notify",
+                "5 Global: Notify -> Done",
+                "5 Foreign: Step -> Main",
+            ]
+        );
+        // Main → Fill (Goods) → Load → Fill (Foreign): вложенное дерево тоже
+        // не принимает второй Fill за повтор первого.
+        let namesake = &answer["result"]["tree"]["children"][0]["children"][1]["children"][0];
+        assert_eq!(namesake["name"], "Fill", "{answer}");
+        assert_eq!(namesake["children"][0]["name"], "Step", "{answer}");
+
+        let (up, _) = run("PricesEnd", "callers", 3).await;
+        assert_eq!(
+            up,
+            [
+                "1 Prices: Load -> PricesEnd",
+                "2 Auto: Dynamic -> Load",
+                "2 Goods: Fill -> Load",
+                "3 Goods: Fill -> Fill",
+                "3 Start: Main -> Fill",
+            ]
+        );
+
+        // Два тёзки одного уровня, оба вызова в одной строке: у каждого узла
+        // только свои дети, а строка ребра в ответе одна.
+        let branches = |answer: &serde_json::Value| -> Vec<(String, Vec<String>)> {
+            let name = |node: &serde_json::Value| node["name"].as_str().unwrap().to_string();
+            let children = |node: &serde_json::Value| node["children"].as_array().unwrap().clone();
+            children(&answer["result"]["tree"])
+                .iter()
+                .map(|node| (name(node), children(node).iter().map(name).collect()))
+                .collect()
+        };
+        let branch = |kids: [&str; 2]| ("Check".to_string(), kids.map(String::from).to_vec());
+
+        let (down, answer) = run("Both", "callees", 2).await;
+        assert_eq!(
+            down,
+            [
+                "1 Pair: Both -> Check",
+                "2 Goods: Check -> End",
+                "2 Prices: Check -> End",
+                "2 Goods: Check -> StepGoods",
+                "2 Prices: Check -> StepPrices",
+            ]
+        );
+        assert_eq!(
+            branches(&answer),
+            [branch(["End", "StepGoods"]), branch(["End", "StepPrices"])],
+            "{answer}"
+        );
+
+        let (up, answer) = run("End", "callers", 2).await;
+        assert_eq!(
+            up,
+            [
+                "1 Goods: Check -> End",
+                "1 Prices: Check -> End",
+                "2 Pair: Both -> Check",
+                "2 Pair: OnlyGoods -> Check",
+            ]
+        );
+        assert_eq!(
+            branches(&answer),
+            [
+                branch(["Both", "OnlyGoods"]),
+                ("Check".to_string(), vec!["Both".to_string()])
+            ],
+            "{answer}"
+        );
     }
 
     #[tokio::test]

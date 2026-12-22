@@ -625,6 +625,9 @@ fn normalize_grep_line_endings(text: String) -> String {
     text.replace("\r\n", "\n")
 }
 
+/// Файл определения и имя процедуры, к которой привязан вызов.
+pub type BoundCallee = (String, String);
+
 impl Storage {
     /// Resolve a user-supplied path without changing stored or on-disk names.
     /// Exact paths take precedence; ambiguous canonical equivalents are rejected.
@@ -3352,17 +3355,23 @@ impl Storage {
                 line,
                 depth,
                 path: self.get_path_by_file_id(file_id).ok().flatten(),
+                caller_file: None,
+                callee_file: None,
             })
             .collect();
         Ok((rows, truncated))
     }
 
     /// Дерево вызовов для языков, где вызов записан с приёмником (1С): обход по
-    /// уровням с памятью о посещённых именах. Вверх — к `calls.callee = узел`
+    /// уровням с памятью о посещённых узлах. Вверх — к `calls.callee = узел`
     /// добавляются вызовы из `extra_callers(узел)` (с квалификатором); вниз —
     /// вызов с точкой продолжается процедурой, к которой его привязал `bind`.
     /// Узлы дерева — имена процедур, поэтому `callee` ребра — имя узла, а не
     /// запись с приёмником: иначе дерево не связать по уровням.
+    ///
+    /// `bind` возвращает `(файл определения, имя)`. Узел с известным файлом вниз
+    /// даёт только вызовы из этого файла, вверх — без вызовов, привязанных к
+    /// другому. Узел без файла (корень, непривязанный вызов) ищется по имени.
     pub fn call_tree_walk(
         &self,
         root: &str,
@@ -3370,68 +3379,147 @@ impl Storage {
         max_depth: i64,
         max_nodes: i64,
         extra_callers: &dyn Fn(&str) -> Vec<CallRecord>,
-        bind: &dyn Fn(i64, &str, &str) -> Option<String>,
+        bind: &dyn Fn(i64, &str, &str) -> Option<BoundCallee>,
     ) -> Result<(Vec<CallTreeEdge>, bool)> {
-        use std::collections::HashSet;
+        use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+        /// Вызовы одного имени по файлу процедуры, которой они принадлежат:
+        /// вниз — откуда вызов, вверх — куда привязан (`None` — не привязан).
+        type Calls = BTreeMap<Option<i64>, Vec<(CallRecord, Option<String>)>>;
         let depth = max_depth.clamp(1, 10);
         let cap = max_nodes.clamp(1, 5000);
-        let mut frontier: Vec<String> = vec![root.to_string()];
-        let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(root.to_string());
+        let mut frontier: Vec<(String, Option<String>)> = vec![(root.to_string(), None)];
+        let mut visited: HashSet<(String, Option<String>)> = frontier.iter().cloned().collect();
+        // Одноимённых узлов бывают сотни: вызовы имени читаем и привязываем один
+        // раз на обход, узел забирает свою часть. Непривязанные достаются первому.
+        let mut by_name: HashMap<String, Calls> = HashMap::new();
+        let mut file_ids: HashMap<String, Option<i64>> = HashMap::new();
+        let mut file_id_of = |path: &str| -> Result<Option<i64>> {
+            if let Some(id) = file_ids.get(path) {
+                return Ok(*id);
+            }
+            let id = self.get_file_id_by_path(path)?;
+            file_ids.insert(path.to_string(), id);
+            Ok(id)
+        };
+        // Файл определения в ключе: в одной строке бывают вызовы двух тёзок.
+        let mut seen: HashSet<(String, String, i64, i64, Option<String>)> = HashSet::new();
         let mut edges: Vec<CallTreeEdge> = Vec::new();
         let mut truncated = false;
         'levels: for d in 1..=depth {
             if frontier.is_empty() {
                 break;
             }
-            // Рёбра уровня: (caller, callee, line, file_id) + имена следующего уровня.
-            let mut level: Vec<(String, String, i64, i64)> = Vec::new();
-            let mut next_names: Vec<String> = Vec::new();
-            for node in &frontier {
-                if down {
-                    for cr in self.get_callees(node, None)? {
-                        let next = if cr.callee.contains('.') {
-                            bind(cr.file_id, node, &cr.callee).unwrap_or_else(|| cr.callee.clone())
+            // Рёбра уровня: (caller, callee, line, file_id, файл определения callee)
+            // + узлы следующего уровня.
+            let mut level: Vec<(String, String, i64, i64, Option<String>)> = Vec::new();
+            let mut next_nodes: Vec<(String, Option<String>)> = Vec::new();
+            for (node, file) in &frontier {
+                let file_id = match file {
+                    Some(path) => file_id_of(path)?,
+                    None => None,
+                };
+                let calls = match by_name.entry(node.clone()) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let mut found = if down {
+                            self.get_callees(node, None)?
                         } else {
-                            cr.callee.clone()
+                            self.get_callers(node, None)?
                         };
-                        level.push((node.clone(), next.clone(), cr.line as i64, cr.file_id));
-                        next_names.push(next);
-                    }
-                } else {
-                    let mut callers = self.get_callers(node, None)?;
-                    let mut seen_ids: HashSet<i64> = callers.iter().filter_map(|c| c.id).collect();
-                    for c in extra_callers(node) {
-                        if c.id.is_none_or(|id| seen_ids.insert(id)) {
-                            callers.push(c);
+                        if !down {
+                            let mut seen_ids: HashSet<i64> =
+                                found.iter().filter_map(|c| c.id).collect();
+                            for c in extra_callers(node) {
+                                if c.id.is_none_or(|id| seen_ids.insert(id)) {
+                                    found.push(c);
+                                }
+                            }
                         }
+                        let mut calls = Calls::new();
+                        for cr in found {
+                            // Узел без файла берёт все вызовы имени: вверх
+                            // привязывать их незачем.
+                            let target = file
+                                .as_ref()
+                                .filter(|_| !down)
+                                .and_then(|_| bind(cr.file_id, &cr.caller, &cr.callee))
+                                .map(|(path, _)| path);
+                            let owner = match &target {
+                                _ if down => Some(cr.file_id),
+                                Some(path) => file_id_of(path)?,
+                                None => None,
+                            };
+                            calls.entry(owner).or_default().push((cr, target));
+                        }
+                        slot.insert(calls)
                     }
-                    for cr in callers {
-                        level.push((cr.caller.clone(), node.clone(), cr.line as i64, cr.file_id));
-                        next_names.push(cr.caller.clone());
+                };
+                let taken: Vec<(CallRecord, Option<String>)> = if file_id.is_none() {
+                    std::mem::take(calls).into_values().flatten().collect()
+                } else {
+                    [file_id, None]
+                        .iter()
+                        .filter_map(|owner| calls.remove(owner))
+                        .flatten()
+                        .collect()
+                };
+                for (cr, target) in taken {
+                    if down {
+                        let (next_file, name) = bind(cr.file_id, &cr.caller, &cr.callee).unzip();
+                        // Вызов без приёмника остаётся в ответе как записан.
+                        let next = name
+                            .filter(|_| cr.callee.contains('.'))
+                            .unwrap_or_else(|| cr.callee.clone());
+                        level.push((
+                            node.clone(),
+                            next.clone(),
+                            cr.line as i64,
+                            cr.file_id,
+                            next_file.clone(),
+                        ));
+                        next_nodes.push((next, next_file));
+                    } else {
+                        level.push((cr.caller, node.clone(), cr.line as i64, cr.file_id, target));
                     }
                 }
             }
             level.sort();
-            level.dedup();
-            for (caller, callee, line, file_id) in level {
+            for (caller, callee, line, file_id, callee_file) in level {
+                if !seen.insert((
+                    caller.clone(),
+                    callee.clone(),
+                    line,
+                    file_id,
+                    callee_file.clone(),
+                )) {
+                    continue;
+                }
                 // Рёбер больше, чем разрешено, — дальше обход не продолжаем.
                 if edges.len() as i64 == cap {
                     truncated = true;
                     break 'levels;
+                }
+                let path = self.get_path_by_file_id(file_id).ok().flatten();
+                if !down {
+                    next_nodes.push((caller.clone(), path.clone()));
                 }
                 edges.push(CallTreeEdge {
                     caller,
                     callee,
                     line,
                     depth: d,
-                    path: self.get_path_by_file_id(file_id).ok().flatten(),
+                    caller_file: path.clone(),
+                    callee_file,
+                    path,
                 });
             }
-            // Дальше идём только по ещё не посещённым именам (циклы не разворачиваем).
-            frontier = next_names
+            // Дальше идём только по ещё не посещённым узлам (циклы не разворачиваем).
+            // Узел без файла уже собрал вызовы всех одноимённых.
+            frontier = next_nodes
                 .into_iter()
-                .filter(|n| visited.insert(n.clone()))
+                .filter(|node| {
+                    !visited.contains(&(node.0.clone(), None)) && visited.insert(node.clone())
+                })
                 .collect();
         }
         Ok((edges, truncated))
@@ -7322,7 +7410,7 @@ mod tests {
         seed_calls(&storage, fa, &[("А", "Объект.Б")]);
         seed_calls(&storage, fb, &[("Б", "В")]);
         let bind = |_: i64, caller: &str, callee: &str| {
-            (caller == "А" && callee == "Объект.Б").then(|| "Б".to_string())
+            (caller == "А" && callee == "Объект.Б").then(|| ("/b.bsl".to_string(), "Б".to_string()))
         };
         let no_extra = |_: &str| -> Vec<CallRecord> { Vec::new() };
 

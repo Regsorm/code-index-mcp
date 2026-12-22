@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_call_tree` in 1C tells apart procedures with the same name in different modules: from the second level on, the tree no longer picks up calls bound to a procedure of another module. Unbound calls are still followed by name. No reindexing is needed (#151).
+
 ## [1.24.0] - 2026-12-23
 
 ### Added
