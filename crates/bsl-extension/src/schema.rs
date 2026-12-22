@@ -55,7 +55,7 @@ pub const METADATA_MODULES_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_mm_module_type ON metadata_modules(repo, module_type);",
     "CREATE INDEX IF NOT EXISTS idx_mm_object_id ON metadata_modules(object_id);",
     "CREATE INDEX IF NOT EXISTS idx_mm_extension ON metadata_modules(repo, extension_name);",
-    // Под пофайловое удаление строки модуля при исчезновении .bsl (E-5).
+    // Модуль по пути: перехваты расширениями и пофайловое удаление строки (E-5).
     "CREATE INDEX IF NOT EXISTS idx_mm_code_path ON metadata_modules(repo, code_path);",
 ];
 
@@ -291,6 +291,7 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     METADATA_MODULES_INDEXES[2],
     METADATA_MODULES_INDEXES[3],
     METADATA_MODULES_INDEXES[4],
+    METADATA_MODULES_INDEXES[5],
 
     // ── exported_procs ────────────────────────────────────────────────────
     // Справочник экспортных процедур конфигурации: где какое имя объявлено

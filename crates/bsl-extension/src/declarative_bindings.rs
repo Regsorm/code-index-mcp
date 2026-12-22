@@ -313,15 +313,18 @@ fn is_base_module(conn: &rusqlite::Connection, full_name: &str, path: &str) -> b
 
 /// Metadata identifies the same module in the base and extension exports.
 /// Matching the procedure name alone would also attach overrides to homonyms.
+/// Порядок соединения задан: от модуля `path`. От имени процедуры запрос перебирал
+/// все модули расширений, у частых имён это десятки миллисекунд.
 pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Value> {
     let sql = "SELECT f.name, f.override_type, fl.path, f.line_start, base.full_name \
-               FROM functions f JOIN files fl ON fl.id = f.file_id \
-               JOIN metadata_modules ext ON ext.repo = ?1 AND ext.code_path = fl.path \
-                   AND ext.extension_name > '' \
-               JOIN metadata_modules base ON base.repo = ext.repo AND base.full_name = ext.full_name \
-                   AND base.extension_name IS NOT ext.extension_name \
-                   AND base.code_path = ?3 \
-               WHERE f.override_target = ?2 AND f.override_type IS NOT NULL \
+               FROM metadata_modules base \
+               CROSS JOIN metadata_modules ext ON ext.repo = base.repo \
+                   AND ext.full_name = base.full_name AND ext.extension_name > '' \
+                   AND ext.extension_name IS NOT base.extension_name \
+               CROSS JOIN files fl ON fl.path = ext.code_path \
+               CROSS JOIN functions f ON f.override_target = ?2 \
+                   AND f.override_type IS NOT NULL AND +f.file_id = fl.id \
+               WHERE base.repo = ?1 AND base.code_path = ?3 \
                ORDER BY fl.path, f.line_start LIMIT ?4";
     let Ok(mut stmt) = storage.conn().prepare_cached(sql) else {
         return Vec::new();
@@ -571,6 +574,13 @@ mod tests {
             function_overrides(&storage, "Target", "base/CommonModules/B/Ext/Module.bsl")
                 .is_empty()
         );
+        // Запрос идёт от модуля по его пути: без индекса это просмотр таблицы.
+        let indexed = storage.conn().query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_mm_code_path'",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        assert_eq!(indexed.unwrap(), 1);
         // Расширение в папке с произвольным именем не становится основой само себе.
         assert!(function_overrides(
             &storage,
