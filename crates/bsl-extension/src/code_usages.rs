@@ -2116,7 +2116,7 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
             // Отдельный литерал целиком из полного имени — не текст запроса
             // (#129). Куски многострочного литерала и склейки через `+` —
             // части собираемого текста, их разбирает прежний путь.
-            let complete = !(k == 0 && started_in_string) && !(k == last && carry);
+            let complete = !(k == 0 && started_in_string || k == last && carry);
             let glued_from_above = k == 0
                 && prev_ends_plus
                 && code.trim_start_matches(is_gap).starts_with(STRING_MARKER);
