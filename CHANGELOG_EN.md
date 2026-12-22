@@ -7,6 +7,22 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.24.1] - 2026-12-23
+
+### Fixed
+
+- `get_callers` and the call graph find a method called through a variable holding a common module (`Module = ОбщегоНазначения.ОбщийМодуль("Name")`) or a manager module when an extension also has code in that module. Previously any extension procedure in such a module left calls to all of its methods without an address. The address is resolved when exactly one of the same-named modules exports the method (#150).
+- `get_call_tree` for 1C tells same-named procedures of different modules apart: below the root the tree follows calls of the particular procedure rather than its name. Upwards this also covers form handlers, subscriptions and overrides. An edge has a new `callee_path` field, the file of the definition when it differs from the file of the call. A call without a confirmed address stays in the tree but is not expanded. If several procedures share the root name, the answer contains `ambiguous_name` (#151).
+
+### Performance
+
+- Extension overrides of a procedure are looked up from its module instead of all extension modules. The missing index on the module path is created when the daemon starts, without reindexing.
+- The `ambiguous_name` note in `get_callers` and `get_callees` no longer reads the bodies of all same-named procedures.
+
+### Index update
+
+Data version is now 21. Older indexes remain readable but are marked stale until a full pass (`data_version.stale` in `get_stats`), including indexes without 1C code. A full pass is needed for #150; #151 works without reindexing. Release the path from the daemon before running `index --force` manually.
+
 ## [1.24.0] - 2026-12-23
 
 ### Added
