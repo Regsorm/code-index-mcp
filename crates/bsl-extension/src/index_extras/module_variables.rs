@@ -1022,10 +1022,11 @@ pub(crate) fn rebuild_module_variable_index(conn: &rusqlite::Connection) -> Resu
 /// строки `module_variable_users` пересобираются здесь же.
 ///
 /// - Общий модуль `Имя` в пакете: его экспортные процедуры и единственность
-///   модуля с этим именем. Зависят процедуры с литералом `"Имя"` у фабрики.
+///   метода среди модулей с этим именем. Зависят процедуры с литералом
+///   `"Имя"` у фабрики.
 /// - Модуль менеджера `Вид.Имя` в пакете: его экспортные процедуры и
-///   единственность модуля менеджера объекта. Зависят процедуры с литералом
-///   `"Вид.Имя"` на любом из двух языков.
+///   единственность метода среди модулей менеджера объекта. Зависят
+///   процедуры с литералом `"Вид.Имя"` на любом из двух языков.
 /// - Появилась или исчезла фабрика: зависят все процедуры, которые зовут её.
 ///   Изменение только признака менеджера затрагивает вызовы с составным именем.
 /// - Изменились экспортные глобальные переменные (правка модуля приложения или
@@ -1319,38 +1320,44 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     }
 
     // Экспортные процедуры названных модулей: (модуль, метод) по ключу имени →
-    // адрес. Модуль берётся, только если он с этим ключом один: общий модуль с
-    // этим именем или модуль менеджера этого объекта.
+    // адрес, `None` — метод экспортируют несколько модулей с этим ключом. Модуль
+    // может быть не один: у заимствованного в расширение есть своя часть кода.
+    // Единственным должен быть метод, как и у прямого вызова (правило (в)).
     let literals: HashSet<String> = caller_vars
         .iter()
         .flat_map(|(_, v)| v.values())
         .map(|m| name_key(m))
         .collect();
-    let mut methods: HashMap<(String, String), String> = HashMap::new();
+    let mut methods: HashMap<(String, String), Option<String>> = HashMap::new();
     {
         // По пути: `owner` справочника — первый сегмент за `CommonModules/`
         // (общий модуль) или имя объекта (модуль менеджера).
         let mut by_path =
             conn.prepare("SELECT name FROM exported_procs WHERE repo = ?1 AND path = ?2")?;
         for literal in literals {
-            let Some([path]) = module_paths.get(&literal).map(Vec::as_slice) else {
+            let Some(paths) = module_paths.get(&literal) else {
                 continue;
             };
             // `CommonModules` в пути дважды: справочник и правило (в) считают
             // модулем другой сегмент, адрес был бы спорным.
-            let nested = path
-                .split('/')
-                .filter(|s| s.eq_ignore_ascii_case("CommonModules"));
-            if nested.count() > 1 {
+            let nested = |path: &String| {
+                path.split('/')
+                    .filter(|s| s.eq_ignore_ascii_case("CommonModules"))
+                    .count()
+                    > 1
+            };
+            if paths.iter().any(nested) {
                 continue;
             }
-            let mut rows = by_path.query(params![REPO_DEFAULT, path])?;
-            while let Some(r) = rows.next()? {
-                let name: String = r.get(0)?;
-                methods.insert(
-                    (literal.clone(), name_key(&name)),
-                    format!("{path}::{name}"),
-                );
+            for path in paths {
+                let mut rows = by_path.query(params![REPO_DEFAULT, path])?;
+                while let Some(r) = rows.next()? {
+                    let name: String = r.get(0)?;
+                    methods
+                        .entry((literal.clone(), name_key(&name)))
+                        .and_modify(|key| *key = None)
+                        .or_insert_with(|| Some(format!("{path}::{name}")));
+                }
             }
         }
     }
@@ -1366,8 +1373,9 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             } else {
                 vars.get(&name_key(receiver))
             };
-            let target =
-                module.and_then(|module| methods.get(&(name_key(module), name_key(method))));
+            let target = module
+                .and_then(|module| methods.get(&(name_key(module), name_key(method))))
+                .and_then(Option::as_ref);
             if let Some(key) = target {
                 pairs.push((caller, callee, key));
             }

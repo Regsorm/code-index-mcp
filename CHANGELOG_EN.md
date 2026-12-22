@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `get_callers` and the call graph find calls through a variable assigned from `ОбщийМодуль("Имя")` when an extension has its own code in that module. Previously such calls of the module got no address: in Enterprise Accounting, `УправлениеДоступом` has 1267 of them without an extension and none with one. The same applies to manager modules. Requires a full indexing pass (#150).
+
 ## [1.24.0] - 2026-12-23
 
 ### Added

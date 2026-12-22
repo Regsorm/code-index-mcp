@@ -7642,7 +7642,7 @@ fn mv_client_factory(conn: &rusqlite::Connection, path: &str) {
 }
 
 /// Общие модули фикстуры правила (е): путь и экспортные процедуры.
-const MV_MODULES: [(&str, &[&str]); 10] = [
+const MV_MODULES: [(&str, &[&str]); 14] = [
     (MV_FILES, &["Открыть", "Закрыть"]),
     ("CommonModules/Печать/Ext/Module.bsl", &["Открыть"]),
     ("CommonModules/Отчёты/Ext/Module.bsl", &["Открыть"]),
@@ -7651,6 +7651,11 @@ const MV_MODULES: [(&str, &[&str]); 10] = [
     ("cfgB/CommonModules/Двойной/Ext/Module.bsl", &["Открыть"]),
     ("cfgA/CommonModules/Утилиты/Ext/Module.bsl", &["Открыть"]),
     ("cfgB/CommonModules/утилиты/Ext/Module.bsl", &["Закрыть"]),
+    // Модули, у которых в расширении есть своя часть кода.
+    ("CommonModules/Цены/Ext/Module.bsl", &["Открыть"]),
+    ("ext/CommonModules/Цены/Ext/Module.bsl", &["д_Своя"]),
+    ("Catalogs/Склады/Ext/ManagerModule.bsl", &["Открыть"]),
+    ("ext/Catalogs/Склады/Ext/ManagerModule.bsl", &["д_Своя"]),
     (
         "CommonModules/Внешний/CommonModules/Глубокий/Ext/Module.bsl",
         &["Открыть"],
@@ -8036,6 +8041,35 @@ fn local_module_factory_and_parameter_edges() {
 #[test]
 fn module_variable_calls_get_address() {
     let cases = [
+        MvCase {
+            expect: Some("cfgA/CommonModules/Утилиты/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "одноимённый модуль без метода",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            expect: Some("CommonModules/Цены/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "в расширении свой код общего модуля",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Цены\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            callee: "М.д_Своя",
+            expect: Some("ext/CommonModules/Цены/Ext/Module.bsl::д_Своя"),
+            ..yes(
+                "метод есть только в расширении",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Цены\");\nМ.д_Своя();",
+            )
+        },
+        MvCase {
+            expect: Some("Catalogs/Склады/Ext/ManagerModule.bsl::Открыть"),
+            ..yes(
+                "в расширении свой код модуля менеджера",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Склады\");\nМ.Открыть();",
+            )
+        },
         yes(
             "сначала Неопределено",
             "М = Неопределено;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
@@ -8261,10 +8295,6 @@ fn module_variable_calls_stay_without_address() {
         no(
             "неоднозначный модуль",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Двойной\");\nМ.Открыть();",
-        ),
-        no(
-            "одноимённый модуль без метода",
-            "М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\nМ.Открыть();",
         ),
         no(
             "Выполнить в другой строке",
@@ -9687,8 +9717,8 @@ fn manager_variable_calls_get_address() {
             "М = ОбщегоНазначения.ОбщийМодуль(\"Документы.Заказ\");\nМ.Открыть();",
             "src/Documents/Заказ/ManagerModule.bsl::Открыть",
         ),
-        // Модуль менеджера объекта не один (две конфигурации или расширение):
-        // какой из них вызывается, не понять, — как с общим модулем.
+        // Метод экспортируют два модуля менеджера объекта (две конфигурации или
+        // расширение): какой вызывается, не понять, — как с общим модулем.
         no(
             "два модуля объекта",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Справочники.Двойной\");\nМ.Открыть();",
@@ -10374,6 +10404,7 @@ fn manager_variable_callee_side_edit_matches_full_rebuild() {
     let not_exported: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "Открыть", "()");
     let exported: CalleeSideFile =
         |c, path| set_func(c, ensure_file(c, path), "Открыть", "() Экспорт");
+    let own: CalleeSideFile = |c, path| set_func(c, ensure_file(c, path), "д_Своя", "() Экспорт");
     let server: CalleeSideFile = mv_server_factory;
     let client: CalleeSideFile = mv_client_factory;
     let seed = |conn: &rusqlite::Connection,
@@ -10434,7 +10465,7 @@ fn manager_variable_callee_side_edit_matches_full_rebuild() {
     ];
     for (paths, is_edt) in [(cfg, false), (edt, true)] {
         let (common, manager, ext) = (paths[0], paths[2], paths[3]);
-        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 8] = [
+        let cases: [(&str, &str, Option<CalleeSideFile>, Option<CalleeSideFile>); 9] = [
             // Правка фабрики: ветка модуля менеджера пропала или появилась.
             (
                 "фабрика без ветки менеджера",
@@ -10457,10 +10488,16 @@ fn manager_variable_callee_side_edit_matches_full_rebuild() {
             ("Экспорт снят", manager, Some(exported), Some(not_exported)),
             ("модуль удалён", manager, Some(exported), None),
             ("модуль появился", manager, None, Some(exported)),
-            // Второй модуль менеджера объекта (расширение): адреса больше нет,
-            // и он возвращается, когда второй модуль удалён.
+            // Тот же метод у второго модуля менеджера объекта (расширение): адреса
+            // больше нет, и он возвращается, когда второй модуль удалён.
             ("второй модуль добавлен", ext, None, Some(exported)),
-            ("второй модуль удалён", ext, Some(not_exported), None),
+            ("второй модуль удалён", ext, Some(exported), None),
+            (
+                "у второго модуля свой метод",
+                ext,
+                Some(exported),
+                Some(own),
+            ),
         ];
         for (name, changed, before, after) in cases {
             let full = |state| {
