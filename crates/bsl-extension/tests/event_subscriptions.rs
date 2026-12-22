@@ -735,7 +735,8 @@ async fn missing_handler_module_is_reported() {
         assert_eq!(res["handler_module_found"], true, "{module}: {res}");
     }
     // Модуль есть, подписок у него нет.
-    for module in ["Закупки", "ОбщийМодуль.закупки"] {
+    for module in ["Закупки", "ОбщийМодуль.закупки", "commonmodule.Закупки"]
+    {
         let res = by(module).await;
         assert_eq!(res["total"], 0, "{module}: {res}");
         assert_eq!(res["handler_module_found"], true, "{module}: {res}");
@@ -789,6 +790,83 @@ async fn missing_handler_module_is_reported() {
     }
     let all = query(&pool, json!({"repo":"default"})).await;
     assert!(all.get("handler_module_found").is_none(), "{all}");
+}
+
+/// Имя модуля сравнивается буквально: `_` и `%` в нём не подстановки. Иначе
+/// опечатка находит чужую подписку, а несуществующий модуль считается найденным.
+#[tokio::test]
+async fn handler_module_name_is_matched_literally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(
+        &root.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><CommonModule>Продажи</CommonModule>\
+         </ChildObjects></Configuration></MetaDataObject>",
+    );
+    let pool = index_repo(&tmp, &root);
+    // Модуль с настоящим подчёркиванием, его двойник с буквой на том же месте
+    // и заимствованная подписка без основы: обработчик у неё пуст.
+    pool.get()
+        .await
+        .unwrap()
+        .conn()
+        .execute_batch(
+            "INSERT INTO files (path, content_hash, language) VALUES ('Configuration.xml', '', 'xml');
+             INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, adopted) VALUES
+                ('default', 'Продажи', 'ПриЗаписи', 'CommonModule.Продажи', 'П', 0),
+                ('default', 'Подчёркивание', 'ПриЗаписи', 'CommonModule.Обмен_Сервер', 'П', 0),
+                ('default', 'Двойник', 'ПриЗаписи', 'CommonModule.ОбменХСервер', 'П', 0),
+                ('default', 'БезОсновы', '', '', '', 1);",
+        )
+        .unwrap();
+    for event in [None, Some("OnWrite"), Some("BeforeWrite")] {
+        let by = |module: &'static str| {
+            let mut args = json!({"repo":"default","handler_module":module});
+            if let Some(event) = event {
+                args["event"] = json!(event);
+            }
+            let pool = &pool;
+            async move { query(pool, args).await }
+        };
+        for module in [
+            "Продаж_",
+            "продаж_",
+            "CommonModule.Продаж_",
+            "ОбщийМодуль.Продаж_",
+            "Прод%",
+            "CommonModule_Продажи",
+            "дажи",
+            "",
+        ] {
+            let res = by(module).await;
+            assert_eq!(res["total"], 0, "{module} {event:?}: {res}");
+            assert_eq!(
+                res["handler_module_found"], false,
+                "{module} {event:?}: {res}"
+            );
+        }
+        let expected = i32::from(event != Some("BeforeWrite"));
+        for module in [
+            "Обмен_Сервер",
+            "обмен_сервер",
+            "CommonModule.Обмен_Сервер",
+            "commonmodule.ОБМЕН_СЕРВЕР",
+            "ОбщийМодуль.Обмен_Сервер",
+        ] {
+            let res = by(module).await;
+            assert_eq!(res["total"], expected, "{module} {event:?}: {res}");
+            assert_eq!(
+                res["handler_module_found"], true,
+                "{module} {event:?}: {res}"
+            );
+            if expected == 1 {
+                assert_eq!(
+                    res["subscriptions"][0]["name"], "Подчёркивание",
+                    "{module} {event:?}: {res}"
+                );
+            }
+        }
+    }
 }
 
 /// Основная конфигурация в репозитории есть, но одноимённой подписки в ней

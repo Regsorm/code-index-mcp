@@ -9,7 +9,7 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
-- The answer to a wrong address differs from an empty result: `get_line_context` returns `line_found` and `lines_total`, `get_callers` with `callee_path_glob` returns `callee_path_found` and the definition paths, `get_event_subscriptions` with `handler_module` returns `handler_module_found` and similar names. The `handler_module` filter accepts `ОбщийМодуль.X` and `CommonModules.X`: on the 1C «Управление нашей фирмой» configuration `ОбщийМодуль.РаботаСФайлами` gives 15 subscriptions instead of 0. No reindex is needed.
+- The answer to a wrong address differs from an empty result: `get_line_context` returns `line_found` and `lines_total`, `get_callers` with `callee_path_glob` returns `callee_path_found` and the definition paths, `get_event_subscriptions` with `handler_module` returns `handler_module_found` and similar names. The `handler_module` filter accepts `ОбщийМодуль.X` and `CommonModules.X`: on the 1C «Управление нашей фирмой» configuration `ОбщийМодуль.РаботаСФайлами` gives 15 subscriptions instead of 0. The module name is compared literally: `_` in it no longer matches any character. No reindex is needed.
 
 ## [1.22.0] - 2026-12-21
 

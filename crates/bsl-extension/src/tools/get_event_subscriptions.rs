@@ -73,6 +73,11 @@ fn module_ref(name: &str) -> String {
     }
 }
 
+/// Условие «подписка принадлежит модулю»: `?2` — ключ имени с точкой впереди,
+/// поэтому подходит и полное имя, и короткое. Конец строки сравнивается
+/// буквально: в LIKE знак `_` из имени модуля — подстановка любого символа.
+const MODULE_MATCH: &str = "substr('.' || lower(unicode_nfc(handler_module)), -length(?2)) = ?2";
+
 pub struct GetEventSubscriptionsTool;
 
 impl IndexTool for GetEventSubscriptionsTool {
@@ -191,9 +196,8 @@ impl IndexTool for GetEventSubscriptionsTool {
                 .and_then(|v| v.as_str())
                 .map(module_ref);
             let module_key = handler_module.as_deref().map(crate::tools::name_key);
-            // D1: фильтр матчит и полное имя (`CommonModule.X`), и короткое
-            // (`X`) — через суффиксный LIKE `%.X`. Строка владеющая, для ToSql.
-            let like_module = module_key.as_ref().map(|m| format!("%.{}", m));
+            // Второй параметр `MODULE_MATCH`. Строка владеющая, для ToSql.
+            let module_suffix = module_key.as_ref().map(|m| format!(".{m}"));
             // Фильтр по событию — двусторонний: в БД событие хранится в русском
             // виде (`ПриЗаписи`), поэтому вход нормализуем тем же маппингом
             // (англ. `OnWrite` → рус., рус./неизвестное — без изменений), чтобы
@@ -264,9 +268,7 @@ impl IndexTool for GetEventSubscriptionsTool {
             // Динамический WHERE для опциональных фильтров.
             let mut filter_parts: Vec<&str> = Vec::new();
             if module_key.is_some() {
-                filter_parts.push(
-                    "(lower(unicode_nfc(handler_module)) = ? OR lower(unicode_nfc(handler_module)) LIKE ?)",
-                );
+                filter_parts.push(MODULE_MATCH);
             }
             if event_key.is_some() {
                 filter_parts.push("lower(unicode_nfc(event)) = ?");
@@ -291,11 +293,8 @@ impl IndexTool for GetEventSubscriptionsTool {
             // владеющие строки, которые живут до конца блока.
             let base_params = || -> Vec<&dyn rusqlite::ToSql> {
                 let mut v: Vec<&dyn rusqlite::ToSql> = vec![&"default" as &dyn rusqlite::ToSql];
-                if let Some(ref m) = module_key {
+                if let Some(ref m) = module_suffix {
                     v.push(m as &dyn rusqlite::ToSql);
-                }
-                if let Some(ref lm) = like_module {
-                    v.push(lm as &dyn rusqlite::ToSql);
                 }
                 if let Some(ref e) = event_key {
                     v.push(e as &dyn rusqlite::ToSql);
@@ -595,10 +594,11 @@ impl IndexTool for GetEventSubscriptionsTool {
                 // Подписка модуля могла не пройти остальные фильтры.
                 let subscribed = || {
                     conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM event_subscriptions \
-                         WHERE lower(unicode_nfc(handler_module)) = ?1 \
-                            OR lower(unicode_nfc(handler_module)) LIKE ?2)",
-                        rusqlite::params![&module_key, &like_module],
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM event_subscriptions \
+                             WHERE repo = ?1 AND handler_module <> '' AND {MODULE_MATCH})"
+                        ),
+                        rusqlite::params!["default", &module_suffix],
                         |row| row.get::<_, bool>(0),
                     )
                     .unwrap_or(false)
