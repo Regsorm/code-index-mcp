@@ -10,6 +10,7 @@ Versioning — [SemVer](https://semver.org/).
 ### Fixed
 
 - `find_references` no longer reports the commented-out part of a query as a usage: a module line starting with `//` inside a multi-line literal, and the text after `//` in a line starting with `|`. A quote in a commented-out line no longer closes the literal, so the rest of the query and the code after it are read correctly. `//` inside a query constant is not a comment (#142).
+- Similar name suggestions (`did_you_mean`) match `_` literally. Previously `_` in a name matched any character, so unrelated names could take all eight places and push out the wanted one.
 
 ## [1.23.0] - 2026-12-22
 
