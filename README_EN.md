@@ -123,6 +123,16 @@ Template engines (Jinja/Django/EJS): `{{ … }}` and `{% … %}` are tolerated a
 
 ## Quick Start
 
+### Upgrading to 1.23.0
+
+Data version is 19. Check `data_version.stale` in `get_stats` after upgrading. A full pass is required to classify references, include additional EDT projects and report partial parses. Before a manual rebuild, stop the daemon or remove the path from its configuration and wait for the database to be released. After `bsl-indexer index <path> --force`, restore the path and check for `ready`. Write commands and the daemon share an OS lock.
+
+If `get_line_context` returns `line_found=false`, check the number against `lines_total`. For an empty `get_callers` result with `callee_path_glob`, inspect `callee_path_found` and `definitions`. In `get_event_subscriptions`, `ОбщийМодуль.Обмен_Сервер` matches literally. The `handler_module_found` field distinguishes a typo from a module with no subscriptions.
+
+In `find_references`, string literals naming forms, data lock spaces and other full names use `form_via_literal`, `data_lock_via_literal` and `full_name_via_literal`. Check the source file when `get_function`, `get_file_summary`, `get_role_rights` or `get_object_structure` reports `parse_incomplete`. For rights by object, also check `roles_parse_incomplete`. Wait for the fixed file to be parsed again.
+
+The Windows installer obtains SHA-256 from GitHub release metadata. npm uses a checksum pinned in the package. A missing or mismatched checksum stops installation before extraction.
+
 ### Install via npm (easiest)
 
 ```bash
@@ -688,7 +698,7 @@ Starting with v0.5, `code-index` uses a **one-writer / many-readers** architectu
 1. Loads the list of watched folders from `daemon.toml`.
 2. For each folder: opens `.code-index/index.db`, runs full reindex with mtime fast-path (v0.4.0), then switches to a `notify` watcher that re-indexes on change (1.5s debounce, 2s batch). A file held by another process at read time (a configuration export still writing it) is not lost: the event is deferred and retried with a growing pause of 2 → 5 → 15 → 30 → 60 s, six attempts counting the first. Once they run out, the daemon names the file in the log.
 3. Exposes a local health / management HTTP endpoint on loopback (port written to `daemon.json` in the state directory).
-4. Holds a global PID-lock (`daemon.pid`) to prevent two daemons per machine.
+4. Holds an OS lock on `daemon.pid.lck` in the state directory. The `daemon.pid` file records the process ID.
 
 Per-folder lifecycle: `not_started → initial_indexing → ready ⇄ reindexing_batch → (reindexing_extras →) ready / error`. `reindexing_extras` (1.7.0) means the batch core is committed and the 1C extras layer is still being computed. Each status transition is visible via `daemon status`.
 
@@ -963,7 +973,7 @@ Key optimizations:
 - **Rayon parallel parsing** — files are parsed across all CPU cores simultaneously
 - **Bulk mode** — for large batches: drop indexes, bulk insert, rebuild indexes; significantly faster than incremental inserts
 - **mtime/size fast-path** — on restart, each file is checked via `stat()` (mtime + file_size); if both match the stored values, the file is not read at all — zero I/O, zero SHA-256. Only changed files are read and re-hashed
-- **PID-lock** — prevents multiple daemon instances from competing for the same `index.db`
+- **Single writer** — the `index.lock.lck` lock coordinates the daemon with write commands.
 
 ### Flush to disk policy
 
