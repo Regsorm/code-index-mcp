@@ -112,6 +112,8 @@ struct WriteRow {
     file: String,
     line: i64,
     hits: i64,
+    /// Обход графа вызовов дошёл до самой процедуры, а не только до её файла.
+    reached: bool,
 }
 
 /// Строка упоминания регистра в коде: регистр → процедура → файл.
@@ -166,7 +168,8 @@ impl IndexTool for PostingMapTool {
          обработчика проведения в модулях объекта и менеджера нет, возвращает \
          heuristic=true и строит карту без ограничения по графу (записи видны и без \
           него). Если writes.has_more=true, передайте writes.next_offset как writes_offset \
-          с теми же object и depth. В этом режиме возвращается только страница writes. \
+          с теми же object и depth. reached=false у строки writes: файл достижим, но до самой \
+          процедуры обход на глубину depth не дошёл — при проведении она может не вызываться. В этом режиме возвращается только страница writes. \
           writes_offset=0 запрашивает её с начала, max_response_bytes задаёт бюджет страницы. \
           registers_without_code учитывает обращения за пределами видимых строк. \
           registers_without_code_complete=false означает неполное покрытие исходных данных. \
@@ -188,7 +191,7 @@ impl IndexTool for PostingMapTool {
                 },
                 "include_manager_module": {
                     "type": "boolean",
-                    "description": "Включать модуль менеджера в слой УПОМИНАНИЙ (по умолчанию false: он даёт запросы остатков). На слой writes не влияет — фактические записи в модуле менеджера видны всегда"
+                    "description": "Включать модуль менеджера в слой УПОМИНАНИЙ (по умолчанию false: он даёт запросы остатков). На слой writes не влияет: записи в модуле менеджера видны, если проведение до этого модуля доходит"
                 },
                 "limit": {
                     "type": "integer",
@@ -288,7 +291,7 @@ impl IndexTool for PostingMapTool {
                 }
             };
 
-            let (reach_files, reach_procs) = match &entry {
+            let (reach_files, reach_procs, reach_keys) = match &entry {
                 Some(key) => match reachable(conn, key, depth) {
                     Ok(v) => v,
                     Err(e) => {
@@ -297,7 +300,7 @@ impl IndexTool for PostingMapTool {
                         }))
                     }
                 },
-                None => (Vec::new(), Vec::new()),
+                None => (Vec::new(), Vec::new(), HashSet::new()),
             };
 
             let heuristic = entry.is_none();
@@ -323,7 +326,7 @@ impl IndexTool for PostingMapTool {
                 warnings.push(FTS_PENDING_WARNING.to_string());
             }
 
-            let writes = match collect_writes(conn, &declared, scope) {
+            let mut writes = match collect_writes(conn, &declared, scope) {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(json!({
@@ -335,6 +338,9 @@ impl IndexTool for PostingMapTool {
                 warnings.push(format!(
                     "поиск записей ограничен {CAP_CALL_ROWS} вызовами; набор writes может быть неполон"
                 ));
+            }
+            if !heuristic {
+                mark_unreached(&mut writes.rows, &reach_keys);
             }
             let writes_complete = !declared_truncated && !fts_pending && !writes.scan_limited;
             if let Some(offset) = writes_offset {
@@ -450,7 +456,7 @@ fn write_json(row: WriteRow) -> Value {
         "collection"
     };
     let whole_set = row.register.is_none() && is_whole_set_write(&row.member);
-    json!({
+    let mut value = json!({
         "register": row.register,
         "level": level,
         "whole_set": whole_set,
@@ -459,7 +465,20 @@ fn write_json(row: WriteRow) -> Value {
         "file": row.file,
         "line": row.line,
         "hits": row.hits,
-    })
+    });
+    if !row.reached {
+        value["reached"] = json!(false);
+    }
+    value
+}
+
+/// Отметить записи из процедур, до которых обход графа не дошёл. Строки остаются в
+/// ответе: ребро могло не разрешиться или оказаться глубже `depth`.
+fn mark_unreached(rows: &mut [WriteRow], reached: &HashSet<(String, String)>) {
+    for row in rows {
+        let key = (row.file.clone(), row.procedure.to_lowercase());
+        row.reached = reached.contains(&key);
+    }
 }
 
 fn set_write_cursor(payload: &mut Value, offset: usize, total: usize) {
@@ -655,13 +674,13 @@ fn find_proc_like(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<O
     .optional()
 }
 
+/// Достижимые из точки входа файлы, имена процедур и их пары.
+type Reach = (Vec<String>, Vec<String>, HashSet<(String, String)>);
+
 /// Достижимые из точки входа файлы и имена процедур (обход в ширину средствами
-/// recursive CTE). Возвращает (файлы, процедуры) — оба отсортированы и без дублей.
-fn reachable(
-    conn: &rusqlite::Connection,
-    entry: &str,
-    depth: i64,
-) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+/// recursive CTE). Возвращает (файлы, процедуры) — оба отсортированы и без дублей — и
+/// пары (файл, имя процедуры в нижнем регистре).
+fn reachable(conn: &rusqlite::Connection, entry: &str, depth: i64) -> rusqlite::Result<Reach> {
     let mut stmt = conn.prepare(
         "WITH RECURSIVE chain(key, depth) AS ( \
              SELECT ?1, 0 \
@@ -675,10 +694,12 @@ fn reachable(
     let rows = stmt.query_map(params![entry, depth], |r| r.get::<_, String>(0))?;
     let mut files: Vec<String> = Vec::new();
     let mut procs: Vec<String> = Vec::new();
+    let mut keys = HashSet::new();
     let mut seen = HashSet::new();
     for row in rows {
         let key = row?;
         let (path, name) = split_proc_key(&key);
+        keys.insert((path.clone(), name.to_lowercase()));
         if !path.is_empty() && seen.insert(path.clone()) {
             files.push(path);
         }
@@ -689,7 +710,7 @@ fn reachable(
     files.sort();
     procs.sort();
     procs.dedup();
-    Ok((files, procs))
+    Ok((files, procs, keys))
 }
 
 /// `<путь>::<Имя>` → (путь, имя). Ключ без разделителя остаётся путём.
@@ -1076,6 +1097,7 @@ fn collect_writes(
                 file,
                 line,
                 hits,
+                reached: true,
             },
         )
         .collect();
@@ -1754,6 +1776,50 @@ mod tests {
         );
     }
 
+    /// Обход доходит до файла через одну процедуру, а запись лежит в соседней,
+    /// которую никто не вызывает: строка остаётся, но отмечена (#169).
+    #[test]
+    fn write_in_unreached_procedure_of_reached_file_is_marked() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        conn.execute(
+            "INSERT INTO functions (file_id, name, line_start, line_end) \
+             SELECT id, 'НиктоНеВызывает', 50, 60 FROM files WHERE path = ?1",
+            params![MGR_MODULE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) \
+             SELECT id, 'НиктоНеВызывает', 'Движения.РегБезКода.Добавить', 55 \
+               FROM files WHERE path = ?1",
+            params![MGR_MODULE],
+        )
+        .unwrap();
+        // Регистр букв в ключе графа и в `functions` может различаться.
+        conn.execute(
+            "UPDATE functions SET name = 'СФОРМИРОВАТЬПРОВОДКИ' WHERE name = 'СформироватьПроводки'",
+            [],
+        )
+        .unwrap();
+
+        let entry = resolve_entry_point(conn, DOC, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let (files, _, keys) = reachable(conn, &entry, DEFAULT_DEPTH).unwrap();
+        let files: HashSet<String> = files.into_iter().collect();
+        let mut writes = collect_writes(conn, &declared(conn), WriteScope::Files(&files)).unwrap();
+        mark_unreached(&mut writes.rows, &keys);
+
+        let rows: Vec<Value> = writes.rows.into_iter().map(write_json).collect();
+        let marked: Vec<&Value> = rows.iter().filter(|r| r["reached"] == false).collect();
+        assert_eq!(marked.len(), 1, "{rows:?}");
+        assert_eq!(marked[0]["procedure"], "НиктоНеВызывает");
+        assert_eq!(marked[0]["register"], REG_ACC_SILENT);
+        assert!(rows
+            .iter()
+            .any(|r| r["procedure"] == "СФОРМИРОВАТЬПРОВОДКИ" && r.get("reached").is_none()));
+    }
+
     #[test]
     fn form_module_writes_are_outside_call_graph_scope() {
         let (_tmp, storage) = fixture();
@@ -1776,6 +1842,7 @@ mod tests {
                     file: OBJ_MODULE.to_string(),
                     line: line as i64,
                     hits: 1,
+                    reached: true,
                 })
                 .collect()
         };
