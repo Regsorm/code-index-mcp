@@ -487,9 +487,9 @@ Priority: per-path → `[indexer]` section → 5 MB default. Files exceeding the
 
 ### Trigram prefilter for grep_code
 
-Add `"grep_code_trigram": true` to the repository's `.code-index/config.json` and restart the daemon. The option defaults to off. The daemon builds the additional index from stored code without `index --force` and updates it when files change. Searches use the ordinary scan while it builds.
+Add `"grep_code_trigram": true` to the repository's `.code-index/config.json` and run `daemon reload`. The option defaults to off. The daemon builds the additional index from stored code without `index --force` and updates it when files change. Searches use the ordinary scan while it builds.
 
-The prefilter speeds up rare searches across a repository. The ordinary scan handles path or language filters, bounded scan budgets, queries without mandatory trigrams, and large candidate sets. The regular expression still checks matches in path order. A response with `search_usage.prefilter = "trigram"` counts files visited and bytes read from candidates. Oversize and unreadable files remain visible in the diagnostics. Disabling the option and restarting the daemon removes the additional index.
+The prefilter speeds up rare searches across a repository. The ordinary scan handles path or language filters, bounded scan budgets, queries without mandatory trigrams, and large candidate sets. The regular expression still checks matches in path order. A response with `search_usage.prefilter = "trigram"` counts files visited and bytes read from candidates. Oversize and unreadable files remain visible in the diagnostics. Disabling the option and running `daemon reload` removes the additional index.
 
 ### Connection pool (v0.24.0)
 
@@ -809,7 +809,7 @@ custom `exclude_dirs` extends the built-in set instead of replacing it. `bin` is
 deliberately NOT excluded: in Rust (`src/bin`), Python and Node (`bin/cli.js`) it
 is a directory with real code; a .NET repository, where `bin` is purely an output
 directory, is better off adding it to its own config. The effective list is
-returned by `get_stats` (the `exclude_dirs` field) and printed by `init`. `get_stats` also returns `exclude_dirs_note`: the list is read from disk now, while the daemon worker applies the configuration it read at its own start — editing `config.json` needs a daemon restart.
+returned by `get_stats` (the `exclude_dirs` field) and printed by `init`. `get_stats` also returns `exclude_dirs_note`: the list is read from disk now, while the daemon worker applies the configuration it read at its own start — after editing `config.json` run `daemon reload`, a daemon restart is not needed.
 
 Key fields:
 
@@ -881,7 +881,7 @@ Zero, negative or non-numeric values are treated as a typo — the default is us
 
 Defaults are 1500 ms / 2000 ms — good for typical IDE save + formatter + linter bursts and for git operations that touch many files at once. For a lively single-user IDE session you can lower the debounce and trade throughput for responsiveness.
 
-**Single-edit window (`quick_window_ms`, 1.7.0).** Editing one file no longer waits for `debounce_ms`: after the first event the daemon waits a short window (50 ms by default). If no event for another file arrives, the one-file batch is processed immediately and the edit shows up in the index in about 50–80 ms instead of ~0.55 s with `debounce_ms = 500`. Repeated events for the same file (one save produces 2–3 events) do not switch modes. An event for another file switches to the regular collection — `debounce_ms` of silence capped by `batch_ms` — so bulk changes (git pull, a 1C configuration dump) are handled as before; at most the first file goes as a separate batch. Set it per folder in `[[paths]]` of `daemon.toml` or in the project's `.code-index/config.json`; `0` restores the old behaviour. A new value for an already watched folder takes effect after a daemon restart.
+**Single-edit window (`quick_window_ms`, 1.7.0).** Editing one file no longer waits for `debounce_ms`: after the first event the daemon waits a short window (50 ms by default). If no event for another file arrives, the one-file batch is processed immediately and the edit shows up in the index in about 50–80 ms instead of ~0.55 s with `debounce_ms = 500`. Repeated events for the same file (one save produces 2–3 events) do not switch modes. An event for another file switches to the regular collection — `debounce_ms` of silence capped by `batch_ms` — so bulk changes (git pull, a 1C configuration dump) are handled as before; at most the first file goes as a separate batch. Set it per folder in `[[paths]]` of `daemon.toml` or in the project's `.code-index/config.json`; `0` restores the old behaviour. A new value for an already watched folder takes effect after `daemon reload` when set in `config.json`, and after a daemon restart when set in `daemon.toml`.
 
 The daemon resolves these values in this order (first match wins):
 
