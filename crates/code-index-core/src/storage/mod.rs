@@ -3217,9 +3217,9 @@ impl Storage {
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for (callee, line, file_id) in rows {
-                // Вызов с приёмником не равен имени процедуры: продолжаем обход
-                // тем, к чему привязал его граф.
-                let next = if callee.contains('.') {
+                // Вызов с приёмником и `ПродолжитьВызов` не равны имени процедуры:
+                // продолжаем обход тем, к чему привязал их граф.
+                let next = if callee.contains('.') || crate::parser::bsl::is_proceed_call(&callee) {
                     bind(file_id, &node, &callee).unwrap_or_else(|| callee.clone())
                 } else {
                     callee.clone()

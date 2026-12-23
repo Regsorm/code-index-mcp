@@ -2248,6 +2248,160 @@ fn call_graph_includes_extension_override() {
     assert_eq!(cnt2, 1, "rebuild не должен дублировать ребро");
 }
 
+/// Файл модуля на диске и в таблицах ядра, как его записал бы индексатор.
+fn put_parsed_module(repo: &Path, conn: &rusqlite::Connection, path: &str, text: &str) {
+    use code_index_core::parser::{bsl::BslParser, LanguageParser};
+
+    write(&repo.join(path), text);
+    let parsed = BslParser::new().parse(text, path).unwrap();
+    let id = ensure_file(conn, path);
+    for table in ["functions", "calls"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE file_id = ?1"), [id])
+            .unwrap();
+    }
+    for f in &parsed.functions {
+        conn.execute(
+            "INSERT INTO functions (file_id, name, args, body, line_start, override_type, override_target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, f.name, f.args, f.body, f.line_start as i64, f.override_type, f.override_target],
+        )
+        .unwrap();
+    }
+    for c in &parsed.calls {
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) VALUES (?1, ?2, ?3, ?4)",
+            params![id, c.caller, c.callee, c.line as i64],
+        )
+        .unwrap();
+    }
+}
+
+/// Конфигурация `base` и два расширения: общий модуль `Цены` и справочник
+/// `Товары` с формой.
+fn proceed_call_repo(repo: &Path) {
+    for area in ["base", "extensions/А", "extensions/Б"] {
+        let root = repo.join(area);
+        let object = |path: &str, tag: &str, name: &str| {
+            let belonging = if area == "base" { "Native" } else { "Adopted" };
+            write(
+                &root.join(path),
+                &format!(
+                    "<MetaDataObject><{tag} uuid=\"{area}-{name}\"><Properties>\
+                     <ObjectBelonging>{belonging}</ObjectBelonging><Name>{name}</Name>\
+                     </Properties></{tag}></MetaDataObject>"
+                ),
+            );
+        };
+        object("CommonModules/Цены.xml", "CommonModule", "Цены");
+        object("Catalogs/Товары.xml", "Catalog", "Товары");
+        object("Catalogs/Товары/Forms/Форма.xml", "Form", "Форма");
+        write(
+            &root.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><ChildObjects><CommonModule>Цены</CommonModule>\
+             <Catalog>Товары</Catalog></ChildObjects></Configuration></MetaDataObject>",
+        );
+    }
+}
+
+/// #152: `ПродолжитьВызов` в перехватчике `&Вместо` ведёт в исходный метод.
+#[test]
+fn proceed_call_is_bound_to_the_original_method() {
+    const COMMON: &str = "CommonModules/Цены/Ext/Module.bsl";
+    const ORIGINAL: &str = "Функция Цель() Экспорт\nКонецФункции\n";
+    let modules = [
+        COMMON,
+        "Catalogs/Товары/Ext/ObjectModule.bsl",
+        "Catalogs/Товары/Ext/ManagerModule.bsl",
+        "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl",
+    ];
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    proceed_call_repo(&repo);
+    let mut st = fresh_storage(&tmp);
+    let put = |st: &Storage, area: &str, module: &str, text: &str| {
+        put_parsed_module(&repo, st.conn(), &format!("{area}/{module}"), text);
+    };
+    // `Цель` есть в каждом модуле: одного имени для адреса мало.
+    for module in modules {
+        put(&st, "base", module, ORIGINAL);
+        put(
+            &st,
+            "extensions/А",
+            module,
+            r#"&Вместо("Цель")
+Функция А_Цель()
+    Возврат ПродолжитьВызов();
+КонецФункции
+
+&Вместо("НетТакого")
+Функция А_Нет()
+    Возврат ПродолжитьВызов();
+КонецФункции
+
+&После("Цель")
+Процедура А_После()
+    ПродолжитьВызов();
+КонецПроцедуры
+
+Процедура Обычная()
+    ПродолжитьВызов();
+КонецПроцедуры
+"#,
+        );
+        put(
+            &st,
+            "extensions/Б",
+            module,
+            "&Around(\"цЕЛЬ\")\nFunction Б_Цель()\n    Return PROCEEDwithCall();\nEndFunction\n",
+        );
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+
+    let bound = |st: &Storage, area: &str, module: &str, caller: &str| -> Vec<(String, String)> {
+        let path = format!("extensions/{area}/{module}");
+        crate::qualified_callers::bound_callees(st, &path, caller)
+            .into_values()
+            .collect()
+    };
+    for module in modules {
+        let target = vec![(format!("base/{module}"), "Цель".to_string())];
+        assert_eq!(bound(&st, "А", module, "А_Цель"), target, "{module}");
+        assert_eq!(bound(&st, "Б", module, "Б_Цель"), target, "{module}");
+        for caller in ["А_Нет", "А_После", "Обычная"] {
+            let edges = bound(&st, "А", module, caller);
+            assert!(edges.is_empty(), "{module}, {caller}: {edges:?}");
+        }
+    }
+    // Тот же адрес видит `get_callers` с `callee_path_glob`.
+    let base = format!("base/{COMMON}");
+    let callers = crate::qualified_callers::resolved_callers(&st, "Цель", &|p| p == base).unwrap();
+    let mut names: Vec<_> = callers.iter().map(|c| c.caller.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["А_Цель", "Б_Цель"]);
+
+    // Правка только модуля конфигурации: метода нет, метод вернулся, метод
+    // определён дважды. Граф после пачки равен полному пересбору.
+    let twice = format!("#Если Сервер Тогда\n{ORIGINAL}#Иначе\n{ORIGINAL}#КонецЕсли\n");
+    for (text, expected) in [
+        ("Функция Другая() Экспорт\nКонецФункции\n", 0),
+        (ORIGINAL, 1),
+        (twice.as_str(), 0),
+    ] {
+        put(&st, "base", COMMON, text);
+        run_incremental_extras(&repo, &mut st, &[repo.join(&base)], &[]).unwrap();
+        for (area, caller) in [("А", "А_Цель"), ("Б", "Б_Цель")] {
+            assert_eq!(
+                bound(&st, area, COMMON, caller).len(),
+                expected,
+                "{area}: {text}"
+            );
+        }
+        let incremental = snapshot_direct_keys(st.conn());
+        build_call_graph(st.conn()).unwrap();
+        assert_eq!(snapshot_direct_keys(st.conn()), incremental, "{text}");
+    }
+}
+
 #[test]
 fn call_graph_combines_subscriptions_and_form_events() {
     let tmp = TempDir::new().unwrap();

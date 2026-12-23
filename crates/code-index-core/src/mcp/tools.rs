@@ -1907,6 +1907,17 @@ pub async fn get_callees(
     path_glob: Option<String>,
 ) -> String {
     bail_if_not_ready!(entry);
+    get_callees_ready(entry, function_name, language, limit, path_glob).await
+}
+
+/// Тело [`get_callees`] после проверки готовности репозитория.
+async fn get_callees_ready(
+    entry: &RepoEntry,
+    function_name: String,
+    language: Option<String>,
+    limit: Option<usize>,
+    path_glob: Option<String>,
+) -> String {
     let storage = acquire_storage!(entry);
     match storage.get_callees_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
         Ok(mut r) => {
@@ -2011,6 +2022,10 @@ pub async fn get_callees(
                         obj.insert("callee_path".into(), serde_json::json!(def_path));
                         if let Some(def_line) = def_line {
                             obj.insert("callee_line".into(), serde_json::json!(def_line));
+                        }
+                        // `ПродолжитьВызов` не называет метод, который вызывает.
+                        if crate::parser::bsl::is_proceed_call(&cr.callee) {
+                            obj.insert("override_target".into(), serde_json::json!(def_name));
                         }
                     }
                     // Строка определения читается из другого файла: без него в
@@ -6135,6 +6150,95 @@ mod tests {
         // Без фильтра полей нет.
         let plain = run("НетТакой", None).await;
         assert!(plain.get("callee_path_found").is_none(), "{plain}");
+    }
+
+    /// Граф привязал `ПродолжитьВызов` и обычный вызов через переменную.
+    struct ProceedBound;
+
+    impl crate::extension::LanguageProcessor for ProceedBound {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn bound_callees(
+            &self,
+            _storage: &Storage,
+            _caller_path: &str,
+            caller: &str,
+        ) -> std::collections::HashMap<String, (String, String)> {
+            let target = ("base/М.bsl".to_string(), "Цель".to_string());
+            match caller {
+                "Расш_Цель" | "Вторая" => ["продолжитьвызов", "Перем.Цель"]
+                    .map(|callee| (callee.to_string(), target.clone()))
+                    .into(),
+                _ => Default::default(),
+            }
+        }
+    }
+
+    /// #152: строка `ПродолжитьВызов` с адресом называет исходный метод, а его
+    /// файл входит в зависимости ответа. Без адреса строка прежняя.
+    #[tokio::test]
+    async fn get_callees_names_the_proceed_call_target() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                    (1, 'base/М.bsl', '', 'bsl'), (2, 'ext/М.bsl', '', 'bsl');
+                 INSERT INTO functions (file_id, name, line_start) VALUES
+                    (1, 'Цель', 7), (2, 'Расш_Цель', 2), (2, 'Обычная', 9),
+                    (2, 'Вторая', 12);
+                 INSERT INTO calls (file_id, caller, callee, line) VALUES
+                    (2, 'Расш_Цель', 'продолжитьвызов', 3),
+                    (2, 'Расш_Цель', 'Перем.Цель', 4),
+                    (2, 'Обычная', 'продолжитьвызов', 10),
+                    (2, 'Вторая', 'продолжитьвызов', 13);",
+            )
+            .unwrap();
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(ProceedBound)),
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        let run = |name: &str| {
+            let (entry, name) = (&entry, name.to_string());
+            async move {
+                let raw = get_callees_ready(entry, name, None, None, None).await;
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+            }
+        };
+        let answer = run("Расш_Цель").await;
+        let rows = answer["result"].as_array().unwrap();
+        let row = |callee: &str| rows.iter().find(|r| r["callee"] == callee).unwrap();
+        let proceed = row("продолжитьвызов");
+        assert_eq!(proceed["override_target"], "Цель", "{answer}");
+        assert_eq!(proceed["callee_path"], "base/М.bsl", "{answer}");
+        assert_eq!(proceed["callee_line"], 7, "{answer}");
+        let plain = row("Перем.Цель");
+        assert_eq!(plain["callee_path"], "base/М.bsl", "{answer}");
+        assert!(plain.get("override_target").is_none(), "{answer}");
+        assert!(
+            answer["_meta"]["dependent_files"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("base/М.bsl")),
+            "{answer}"
+        );
+
+        let outside = run("Обычная").await;
+        let row = &outside["result"][0];
+        assert_eq!(row["callee"], "продолжитьвызов", "{outside}");
+        for field in ["callee_path", "callee_line", "override_target"] {
+            assert!(row.get(field).is_none(), "{field}: {outside}");
+        }
+
+        // `find_path` проходит через тот же адрес.
+        for (from, found) in [("Вторая", true), ("Обычная", false)] {
+            let raw = find_path_ready(&entry, from.into(), "Цель".into(), None, None).await;
+            let path: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(path["result"]["found"], found, "{from}: {path}");
+        }
     }
 
     #[tokio::test]

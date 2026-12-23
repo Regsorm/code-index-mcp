@@ -412,6 +412,44 @@ pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Valu
     }
 }
 
+/// Исходный метод `target` для перехватчика из модуля `path`: `(путь, имя)`.
+/// Ищется в том же модуле основной конфигурации. `None`: модуль или метод не
+/// определяется однозначно.
+pub(crate) fn override_origin(
+    conn: &Connection,
+    path: &str,
+    target: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let mut copies_of = conn.prepare_cached(
+        "SELECT base.code_path, base.full_name FROM metadata_modules ext
+         JOIN metadata_modules base ON base.repo = ext.repo AND base.full_name = ext.full_name
+             AND base.code_path <> ext.code_path
+         WHERE ext.repo = ?1 AND ext.code_path = ?2 AND ext.extension_name > ''",
+    )?;
+    let copies = copies_of
+        .query_map(params![REPO_DEFAULT, path], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let Some((origin, _)) = copies
+        .into_iter()
+        .find(|(code_path, full_name)| is_base_module(conn, full_name, code_path))
+    else {
+        return Ok(None);
+    };
+    let mut methods_of = conn.prepare_cached(
+        "SELECT p.name FROM files f JOIN functions p ON p.file_id = f.id
+         WHERE f.path = ?1 AND p.override_type IS NULL",
+    )?;
+    let key = crate::tools::name_key(target);
+    let mut names = methods_of
+        .query_map([&origin], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    names.retain(|name| crate::tools::name_key(name) == key);
+    Ok(match names.pop() {
+        Some(name) if names.is_empty() => Some((origin, name)),
+        _ => None,
+    })
+}
+
 /// Регламентное задание хранит квалифицированный MethodName в паспорте объекта.
 pub fn scheduled_job_bindings(storage: &Storage, path: &str, name: &str) -> Vec<Value> {
     let conn = storage.conn();
