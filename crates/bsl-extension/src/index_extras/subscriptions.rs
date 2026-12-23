@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 
 use super::{rel_path, RepoScan, REPO_DEFAULT};
-use crate::xml::event_subscriptions::{parse_source_types, EventSubscription};
+use crate::xml::event_subscriptions::{parse_source_types, EventSubscription, SourceTypes};
 
 pub(crate) fn subscription_owner(repo_root: &Path, path: &Path) -> String {
     path.parent()
@@ -49,8 +49,22 @@ pub(crate) fn index_subscription_defined_types(scan: &RepoScan, conn: &Connectio
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let content = crate::xml::read_text(path)?;
-        let types = parse_source_types(&content, "Type")?;
+        // Один повреждённый файл не должен лишать индекс всех подписок (#161).
+        // Тип остаётся без состава, а причина доходит до ответа инструмента.
+        let types = crate::xml::read_text(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|content| parse_source_types(&content, "Type"))
+            .unwrap_or_else(|e| {
+                tracing::warn!("определяемый тип {}: {:#}", path.display(), e);
+                SourceTypes {
+                    warnings: vec![format!(
+                        "определяемый тип {name} не прочитан ({}): {}",
+                        rel_path(&scan.repo_root, path),
+                        e.root_cause()
+                    )],
+                    ..SourceTypes::default()
+                }
+            });
         tx.execute("INSERT INTO subscription_defined_types(repo,owner,name,types_json) VALUES (?1,?2,?3,?4)",
             params![REPO_DEFAULT,subscription_owner(&scan.repo_root,path),name,serde_json::to_string(&types)?])?;
     }
