@@ -6,6 +6,7 @@
 //! `platform-index`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// Голый вызов `Имя(...)` — не метод объекта.
 pub struct CallFact {
@@ -186,7 +187,108 @@ fn normalize<'a>(source: &'a str, insertions: &mut Vec<usize>) -> std::borrow::C
     std::borrow::Cow::Owned(String::from_utf8(out).expect("побайтные замены сохраняют UTF-8"))
 }
 
+/// Предел времени на разбор одного модуля — страховка от патологического ввода.
+///
+/// Считается процессорное время потока, а не время по часам: на загруженной
+/// машине исправный модуль в несколько мегабайт ждёт ядра дольше, чем
+/// разбирается, и предел по часам отбрасывал его целиком. Где процессорное время
+/// потока узнать нечем, предел считается по часам, см. [`limit_is_cpu_time`].
+pub const PARSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Считается ли [`PARSE_LIMIT`] по процессорному времени. `false` — по часам, и
+/// тогда превышение зависит от загрузки машины: разбор имеет смысл повторить.
+pub fn limit_is_cpu_time() -> bool {
+    thread_cpu_time().is_some()
+}
+
+/// Процессорное время текущего потока.
+#[cfg(target_os = "linux")]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: указатель ведёт на место под структуру, при коде 0 она заполнена.
+    let ts = unsafe {
+        if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) != 0 {
+            return None;
+        }
+        ts.assume_init()
+    };
+    Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+/// Процессорное время текущего потока.
+#[cfg(windows)]
+fn thread_cpu_time() -> Option<Duration> {
+    /// `FILETIME`: младшая и старшая половины счётчика по 100 нс.
+    type FileTime = [u32; 2];
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
+    // SAFETY: псевдодескриптор текущего потока закрывать не нужно, все четыре
+    // указателя ведут на живые переменные размером с `FILETIME`.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    let ticks = |t: FileTime| (u64::from(t[1]) << 32) | u64::from(t[0]);
+    (ok != 0).then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+/// Процессорное время текущего потока.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Разобрать `source`, потратив не больше `limit` процессорного времени.
+///
+/// `slice` — через сколько времени по часам сверяться с процессорным. Разбор,
+/// прерванный по часам, tree-sitter продолжает с того же места, поэтому сверка
+/// почти ничего не стоит, а модуль, уложившийся в `slice`, её не замечает.
+fn parse_within(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+    slice: Duration,
+    limit: Duration,
+) -> Option<tree_sitter::Tree> {
+    let started = thread_cpu_time();
+    let mut slice = slice.min(limit);
+    loop {
+        #[allow(deprecated)]
+        parser.set_timeout_micros(slice.as_micros() as u64);
+        if let Some(tree) = parser.parse(source, None) {
+            return Some(tree);
+        }
+        let spent = started
+            .zip(thread_cpu_time())
+            .map(|(from, to)| to.saturating_sub(from));
+        match spent.and_then(|spent| limit.checked_sub(spent)) {
+            // Остаток может быть меньше зерна часов, поэтому шаг не мельчим.
+            Some(left) if !left.is_zero() => {
+                slice = slice.min(left.max(Duration::from_millis(20)));
+            }
+            _ => {
+                parser.reset();
+                return None;
+            }
+        }
+    }
+}
+
 /// Разобрать исходник с нормализацией, сохраняя исходные координаты дерева.
+/// `None` — превышен [`PARSE_LIMIT`].
 /// Перед голым LF для оператора требуется дополнительный байт. После разбора
 /// убираем только добавленные байты из координат дерева, сохраняя узлы.
 pub fn parse_with_normalization(
@@ -196,7 +298,7 @@ pub fn parse_with_normalization(
     let mut insertions = Vec::new();
     let normalized = normalize(source, &mut insertions);
     if insertions.is_empty() {
-        return parser.parse(normalized.as_ref(), None);
+        return parse_within(parser, normalized.as_ref(), PARSE_LIMIT, PARSE_LIMIT);
     }
 
     let mut expanded = String::with_capacity(normalized.len() + insertions.len());
@@ -227,7 +329,7 @@ pub fn parse_with_normalization(
         cursor = offset;
     }
     expanded.push_str(&normalized[cursor..]);
-    let mut tree = parser.parse(&expanded, None)?;
+    let mut tree = parse_within(parser, &expanded, PARSE_LIMIT, PARSE_LIMIT)?;
     for edit in edits.iter().rev() {
         tree.edit(edit);
     }
@@ -600,9 +702,6 @@ pub fn collect_facts(source: &str) -> AstFacts {
         // Не смогли выставить язык — молча возвращаем пустые факты.
         return AstFacts::default();
     }
-    // Страховка от патологического ввода: 10-секундный дедлайн парсинга.
-    #[allow(deprecated)]
-    parser.set_timeout_micros(10_000 * 1000);
 
     // Разбираем нормализованный текст, читаем — оригинальный: смещения совпадают.
     let Some(tree) = parse_with_normalization(&mut parser, source) else {
@@ -1051,8 +1150,6 @@ pub fn collect_methods(source: &str) -> MethodScan {
     {
         return MethodScan::not_parsed();
     }
-    #[allow(deprecated)]
-    parser.set_timeout_micros(10_000 * 1000);
 
     // Предобработка та же, что у сбора объявлений модуля: удаляемые блоки
     // расширения затираются пробелами (их код может обрывать строковый литерал
@@ -1559,6 +1656,47 @@ mod tests {
         let methods = collect_methods("&Вместо(\"Ф\")\nПроцедура Р()\nКонецПроцедуры").methods;
         assert_eq!(methods.len(), 1);
         assert_eq!(methods[0].directive.as_deref(), Some("Вместо"));
+    }
+
+    fn big_module(methods: usize) -> String {
+        (0..methods)
+            .map(|i| format!("Процедура П{i}(А)\n\tЕсли А.Поле > {i} Тогда\n\t\tБ = А.Метод({i});\n\tКонецЕсли;\nКонецПроцедуры\n"))
+            .collect()
+    }
+
+    fn bsl_parser() -> tree_sitter::Parser {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bsl::LANGUAGE.into())
+            .unwrap();
+        parser
+    }
+
+    /// Разбор, который много раз прерывался по часам, даёт то же дерево (#156).
+    #[test]
+    fn interrupted_parse_gives_the_same_tree() {
+        if !limit_is_cpu_time() {
+            return;
+        }
+        let source = big_module(3000);
+        let whole = bsl_parser().parse(&source, None).unwrap();
+        let long = Duration::from_secs(600);
+        let sliced =
+            parse_within(&mut bsl_parser(), &source, Duration::from_micros(200), long).unwrap();
+        assert!(!sliced.root_node().has_error());
+        assert_eq!(sliced.root_node().to_sexp(), whole.root_node().to_sexp());
+    }
+
+    /// Предел обрывает разбор, а парсер после этого пригоден для другого текста.
+    #[test]
+    fn parse_limit_stops_and_resets_the_parser() {
+        let mut parser = bsl_parser();
+        let tiny = Duration::from_micros(1);
+        assert!(parse_within(&mut parser, &big_module(3000), tiny, tiny).is_none());
+        let long = Duration::from_secs(600);
+        let tree = parse_within(&mut parser, "Процедура А()\nКонецПроцедуры", long, long).unwrap();
+        assert_eq!(tree.root_node().named_child_count(), 1);
+        assert!(!tree.root_node().has_error());
     }
 
     #[test]

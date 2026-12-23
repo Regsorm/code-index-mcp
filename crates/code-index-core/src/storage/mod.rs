@@ -4619,8 +4619,16 @@ impl Storage {
         if file_ids.is_empty() {
             return Ok(());
         }
-        // Только таблицы с дропаемым в bulk вторичным индексом по file_id.
-        const TABLES: [&str; 5] = ["functions", "classes", "imports", "calls", "variables"];
+        // Таблицы с дропаемым в bulk вторичным индексом по file_id и признаки
+        // неполного разбора: запись полного результата в bulk их не снимает.
+        const TABLES: [&str; 6] = [
+            "functions",
+            "classes",
+            "imports",
+            "calls",
+            "variables",
+            "file_parse_issues",
+        ];
         // Чанк ≤ 900 id — с запасом под лимит переменных SQLite (999) и длину SQL.
         const CHUNK: usize = 900;
 

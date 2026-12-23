@@ -4,7 +4,7 @@ use super::callee::is_plain_qualifier;
 use super::types::MAX_VISIT_DEPTH;
 use super::types::{
     empty_parse_result, looks_binary, sha256_hex, ParseIncomplete, ParseResult, ParsedCall,
-    ParsedFunction, ParsedVariable, PARSE_TIMEOUT_MS,
+    ParsedFunction, ParsedVariable, PARSE_STOPPED_BY_CLOCK, PARSE_STOPPED_BY_CPU,
 };
 use super::LanguageParser;
 use unicode_normalization::UnicodeNormalization;
@@ -484,12 +484,6 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
         .set_language(&tree_sitter_bsl::LANGUAGE.into())
         .map_err(|e| anyhow!("Ошибка установки языка tree-sitter-bsl: {}", e))?;
 
-    // Защита 2: дедлайн на парсинг — страховка от любой будущей патологии.
-    // При превышении parse() возвращает None; трактуем как пустой результат,
-    // чтобы один файл не ронял ошибкой и не вешал всю индексацию.
-    #[allow(deprecated)]
-    ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
-
     // Нормализация обходит 6 дефектов грамматики tree-sitter-bsl 0.1.7 (буква ё,
     // тернарный оператор `? (`, `ВызватьИсключение;` без аргумента вне первого
     // оператора Исключения, неразрывный пробел, `# Если`, отрицательное значение
@@ -504,10 +498,16 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     let tree = match bsl_parse::parse_with_normalization(&mut ts_parser, &stripped) {
         Some(t) => t,
         None => {
-            // Дедлайн разбора: методы в файле есть, а в результате их нет.
+            // Защита 2: предел времени разбора (`bsl_parse::PARSE_LIMIT`). Методы
+            // в файле есть, а в результате их нет: один файл не роняет ошибкой и
+            // не вешает всю индексацию.
             let mut result = empty_parse_result(source);
-            result.incomplete =
-                lost_declarations(&stripped, &[], None, "разбор прерван по времени");
+            let reason = if bsl_parse::limit_is_cpu_time() {
+                PARSE_STOPPED_BY_CPU
+            } else {
+                PARSE_STOPPED_BY_CLOCK
+            };
+            result.incomplete = lost_declarations(&stripped, &[], None, reason);
             return Ok(result);
         }
     };
@@ -738,8 +738,6 @@ pub fn parse_structure(source: &str) -> BslStructure {
     {
         return BslStructure::default();
     }
-    #[allow(deprecated)]
-    ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
     let stripped = bsl_parse::strip_extension_directives(source);
     let Some(tree) = bsl_parse::parse_with_normalization(&mut ts_parser, &stripped) else {
         return BslStructure::default();

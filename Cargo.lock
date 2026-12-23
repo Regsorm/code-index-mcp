@@ -223,6 +223,7 @@ dependencies = [
 name = "bsl-parse"
 version = "0.8.0"
 dependencies = [
+ "libc",
  "tree-sitter",
  "tree-sitter-bsl",
 ]

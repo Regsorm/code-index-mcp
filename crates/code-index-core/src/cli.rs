@@ -1587,6 +1587,19 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
     println!("  Не индексируется:      {}", result.files_not_indexable);
     println!("  Удалено из индекса:    {}", result.files_deleted);
 
+    let mut stopped = storage.file_parse_issues(None);
+    stopped.retain(|(_, issue)| issue.stopped_by_limit());
+    if !stopped.is_empty() {
+        println!("  Разбор прерван:        {}", stopped.len());
+        for (file, issue) in &stopped {
+            println!(
+                "    [WARN] {}: {}, процедур не попало в индекс: {}",
+                file,
+                issue.reason,
+                issue.missing.len()
+            );
+        }
+    }
     if !result.errors.is_empty() {
         println!("  Ошибок:                {}", result.errors.len());
         for (file, err) in &result.errors {

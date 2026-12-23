@@ -8,3 +8,7 @@ description = "Единый слой разбора BSL: нормализаци�
 [dependencies]
 tree-sitter = { workspace = true }
 tree-sitter-bsl = { workspace = true }
+
+# Процессорное время потока для предела разбора.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -318,7 +318,7 @@ impl<'a> Indexer<'a> {
 
         // ── Этап 0: загрузка состояния БД ─────────────────────────────────────
         // Тип: path → (id, content_hash, mtime, file_size)
-        let existing_files: ExistingFiles = self
+        let mut existing_files: ExistingFiles = self
             .storage
             .get_all_files()?
             .into_iter()
@@ -331,6 +331,17 @@ impl<'a> Indexer<'a> {
                 })
             })
             .collect();
+
+        // Разбор, прерванный по часам, повторяется и без правки файла (#156):
+        // пустые время, размер и хеш не совпадут с тем, что на диске.
+        for (path, issue) in self.storage.file_parse_issues(None) {
+            if issue.reason == crate::parser::types::PARSE_STOPPED_BY_CLOCK {
+                if let Some((_, hash, mtime, size)) = existing_files.get_mut(&path) {
+                    hash.clear();
+                    (*mtime, *size) = (None, None);
+                }
+            }
+        }
 
         // Определяем: это первичная индексация (пустая БД) или обновление
         let is_fresh_db = existing_files.is_empty();
@@ -1076,6 +1087,16 @@ impl<'a> Indexer<'a> {
         let parse_result: ParseResult = parse_result.into();
         // Признак неполного разбора (#138): ставится заново при каждом разборе,
         // полный разбор снимает прежний. На пустой базе снимать нечего.
+        if let Some(issue) = &parse_result.incomplete {
+            if issue.stopped_by_limit() {
+                tracing::warn!(
+                    "{}: {}, процедур не попало в индекс: {}",
+                    rel_path,
+                    issue.reason,
+                    issue.missing.len()
+                );
+            }
+        }
         if parse_result.incomplete.is_some() || !skip_delete {
             self.storage
                 .set_file_parse_issue(file_id, parse_result.incomplete.as_deref())?;
@@ -2602,6 +2623,49 @@ class App:
                 r2.files_skipped, 1,
                 "файл должен быть пропущен как неизменённый"
             );
+        }
+    }
+
+    /// Модуль, разбор которого прервали часы, читается заново без правки файла,
+    /// и отметка снимается, в том числе массовым проходом. Предел процессорного
+    /// времени повтора не требует (#156).
+    #[test]
+    fn clock_stopped_module_is_parsed_again() {
+        use crate::parser::types::{ParseIncomplete, PARSE_STOPPED_BY_CLOCK, PARSE_STOPPED_BY_CPU};
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("Module.bsl"),
+            "Процедура Первая()\nКонецПроцедуры\n",
+        )
+        .unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let pass = |storage: &mut Storage, bulk_threshold: usize| {
+            let config = IndexConfig {
+                bulk_threshold,
+                ..IndexConfig::default()
+            };
+            let result = Indexer::with_config(storage, config).full_reindex(tmp.path(), false);
+            result.unwrap().files_indexed
+        };
+        assert_eq!(pass(&mut storage, 10), 1);
+        let id = storage.get_file_id_by_path("Module.bsl").unwrap().unwrap();
+        for (reason, bulk_threshold, indexed) in [
+            (PARSE_STOPPED_BY_CLOCK, 10, 1),
+            (PARSE_STOPPED_BY_CLOCK, 0, 1),
+            (PARSE_STOPPED_BY_CPU, 10, 0),
+        ] {
+            let issue = ParseIncomplete {
+                reason: reason.to_string(),
+                line: Some(1),
+                missing: vec!["Первая".to_string()],
+            };
+            assert!(issue.stopped_by_limit());
+            storage.delete_functions_by_file(id).unwrap();
+            storage.set_file_parse_issue(id, Some(&issue)).unwrap();
+            assert_eq!(pass(&mut storage, bulk_threshold), indexed, "{reason}");
+            let found = storage.get_function_by_name("Первая").unwrap().len();
+            assert_eq!(found, indexed, "{reason}");
+            assert_eq!(storage.file_parse_issues(None).len(), 1 - indexed);
         }
     }
 
