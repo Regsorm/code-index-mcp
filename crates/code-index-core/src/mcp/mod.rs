@@ -1390,9 +1390,10 @@ pub(crate) fn unknown_repo_message(alias: &str, aliases: &[String]) -> String {
     format!("Неизвестный repo '{alias}'. Доступные: {aliases:?}. {REPO_ALIASES_NOTE}")
 }
 
-pub(crate) const REPO_ALIASES_NOTE: &str = "В нефедеративном режиме измените параметры запуска (--path alias=dir) или [[paths]] в конфигурации, переданной через --config, и перезапустите serve. \
-    В федеративном HTTP-режиме для нового локального алиаса добавьте [[paths]] и в daemon.toml (путь), и в serve.toml (алиас и IP). \
-    Если изменения ещё не видны, вызовите POST /reload на HTTP-порту serve. POST /reload на порту демона перечитывает его конфигурацию и не обновляет список алиасов serve.";
+pub(crate) const REPO_ALIASES_NOTE: &str = "Список алиасов зависит от того, как запущен serve. \
+    Без serve.toml: измените --path alias=dir или [[paths]] в файле из --config и перезапустите serve, адреса /reload у него в этом режиме нет. \
+    С serve.toml (федеративный HTTP-режим): для нового локального алиаса добавьте [[paths]] и в daemon.toml (путь), и в serve.toml (алиас и IP), serve перечитает их сам; если изменения не видны, вызовите POST /reload на HTTP-порту serve. \
+    POST /reload на порту демона перечитывает его конфигурацию и не обновляет список алиасов serve.";
 
 // ── Conditional registration helpers ──────────────────────────────────────
 //

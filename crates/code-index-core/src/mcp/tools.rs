@@ -357,22 +357,20 @@ pub async fn check_path_status_for(entry: &RepoEntry, stage: ReadyStage) -> Opti
             PathStatus::Ready => None,
             PathStatus::ReindexingExtras => Some(format_unavailable(ToolUnavailable::Indexing {
                 progress: resp.progress.unwrap_or_default(),
-                message: "Досчитываются граф вызовов и метаданные после правки — повторите запрос".into(),
+                message: "Досчитываются граф вызовов и метаданные после правки — повторите запрос"
+                    .into(),
             })),
-            PathStatus::InitialIndexing | PathStatus::ReindexingBatch => Some(format_unavailable(
-                ToolUnavailable::Indexing {
+            PathStatus::InitialIndexing | PathStatus::ReindexingBatch => {
+                Some(format_unavailable(ToolUnavailable::Indexing {
                     progress: resp.progress.unwrap_or_default(),
                     message: match resp.status {
                         PathStatus::InitialIndexing => "Первичная индексация в процессе".into(),
                         _ => "Применяется батч изменений".into(),
                     },
-                },
-            )),
+                }))
+            }
             PathStatus::NotStarted => Some(format_unavailable(ToolUnavailable::NotStarted {
-                message: format!(
-                    "Путь {} не отслеживается демоном. Добавьте его в daemon.toml и вызовите 'code-index daemon reload'.",
-                    root.display()
-                ),
+                message: not_started_message(root, resp.error.is_none()),
             })),
             PathStatus::Error => Some(format_unavailable(ToolUnavailable::Error {
                 message: resp
@@ -381,6 +379,25 @@ pub async fn check_path_status_for(entry: &RepoEntry, stage: ReadyStage) -> Opti
             })),
         },
         Err(e) => Some(format_unavailable(client::path_status_unavailable(&e))),
+    }
+}
+
+/// Отказ `not_started`. Папка из `daemon.toml`, до которой обход ещё не дошёл, и
+/// папка, которой там нет, — разные случаи: в первом надо подождать, во втором
+/// править конфигурацию. Причину демон присылает только для второго.
+fn not_started_message(root: &std::path::Path, tracked: bool) -> String {
+    if tracked {
+        format!(
+            "Путь {} есть в конфигурации демона и ждёт очереди на обход: после запуска демон \
+             проверяет папки по нескольку за раз. Менять daemon.toml не нужно, повторите запрос \
+             позже. Ход обхода показывает health.",
+            root.display()
+        )
+    } else {
+        format!(
+            "Путь {} не отслеживается демоном. Добавьте его в daemon.toml и вызовите 'code-index daemon reload'.",
+            root.display()
+        )
     }
 }
 
@@ -2950,7 +2967,7 @@ fn lost_function_files(
 pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_file_summary_with(&storage, &path)
+    explain_missing_file(entry, &path, get_file_summary_with(&storage, &path))
 }
 
 fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> String {
@@ -3422,7 +3439,7 @@ pub async fn one_stats(
             );
             // Список собран с диска СЕЙЧАС, а воркер демона применяет
             // конфигурацию, прочитанную при его старте: после правки
-            // config.json расхождение возможно до перезапуска демона.
+            // config.json расхождение возможно до `daemon reload`.
             // Пометка обязательна — иначе ответ выдаёт желаемое за
             // действующее (issue #23, комментарий про config.json).
             obj.insert(
@@ -3430,7 +3447,7 @@ pub async fn one_stats(
                 serde_json::json!(
                     "Список собран из встроенного набора и .code-index/config.json на диске сейчас; \
                      работающий воркер демона применил конфигурацию, прочитанную при его старте, \
-                     поэтому после правки config.json нужен перезапуск демона (daemon reload его не перечитывает)."
+                     поэтому после правки config.json вызовите 'code-index daemon reload'."
                 ),
             );
         }
@@ -3691,7 +3708,69 @@ fn grep_body_no_matches_hint(
 pub async fn stat_file(entry: &RepoEntry, path: String) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    stat_file_with(&storage, &path)
+    let answer = stat_file_with(&storage, &path);
+    match not_indexed_by_name(entry, &path) {
+        Some(reason) => {
+            let mut value: serde_json::Value = match serde_json::from_str(&answer) {
+                Ok(value) => value,
+                Err(_) => return answer,
+            };
+            if value["exists"] == false {
+                value["hint"] = serde_json::json!(reason);
+            }
+            value.to_string()
+        }
+        None => answer,
+    }
+}
+
+/// Почему файл с таким именем в индекс не попадает; `None` — по имени попадает.
+/// Диск не проверяется: ответ зависит только от имени и настроек репозитория.
+fn not_indexed_by_name(entry: &RepoEntry, path: &str) -> Option<String> {
+    use crate::indexer::file_types::{categorize_file_in_repo, FileCategory};
+    let name = std::path::Path::new(path);
+    let extension = name.extension()?.to_str()?;
+    let extra = entry
+        .is_local
+        .then(|| crate::indexer::config::IndexConfig::load(entry.local_root()).ok())
+        .flatten()
+        .map(|config| config.extra_text_extensions)
+        .unwrap_or_default();
+    if categorize_file_in_repo(name, entry.language.as_deref(), &extra) != FileCategory::Binary {
+        return None;
+    }
+    // Опись выгрузки 1С пропускается по имени, а не по расширению.
+    if categorize_file_in_repo(
+        std::path::Path::new(&format!("x.{extension}")),
+        entry.language.as_deref(),
+        &extra,
+    ) != FileCategory::Binary
+    {
+        return Some(format!(
+            "Файл '{path}' в индекс не входит: он служебный. Переиндексация этого не изменит."
+        ));
+    }
+    Some(format!(
+        "Расширение '.{extension}' не индексируется, поэтому файла '{path}' нет в индексе. \
+         Переиндексация этого не изменит. Чтобы искать в таких файлах как в тексте, добавьте \
+         расширение в extra_text_extensions файла .code-index/config.json и вызовите \
+         'code-index daemon reload'."
+    ))
+}
+
+/// Заменить «не найден» на настоящую причину, если дело в имени файла.
+fn explain_missing_file(entry: &RepoEntry, path: &str, answer: String) -> String {
+    if !answer.starts_with("{\"error\"") {
+        return answer;
+    }
+    match not_indexed_by_name(entry, path) {
+        Some(reason) => serde_json::json!({
+            "error": reason,
+            "reason": "not_indexed_by_name",
+        })
+        .to_string(),
+        None => answer,
+    }
 }
 
 fn stat_file_with(storage: &crate::storage::Storage, path: &str) -> String {
@@ -3875,9 +3954,11 @@ pub async fn read_file(
             }
             wrap_with_meta(&storage, &r, vec![path])
         }
-        Ok(None) => {
-            serde_json::json!({"error": format!("Файл '{path}' не найден в индексе")}).to_string()
-        }
+        Ok(None) => explain_missing_file(
+            entry,
+            &path,
+            serde_json::json!({"error": format!("Файл '{path}' не найден в индексе")}).to_string(),
+        ),
         Err(e) => serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
     }
 }
@@ -5638,6 +5719,63 @@ mod tests {
         let без_result = serde_json::json!({ "items": [] });
         let out = attach_stale_note(без_result, note);
         assert!(out.get("stale_index").is_none(), "иная форма — без правок");
+    }
+
+    /// #170, п. 3: папка из daemon.toml, до которой не дошла очередь, и папка,
+    /// которой там нет, получают разные советы.
+    #[test]
+    fn not_started_names_the_actual_reason() {
+        let root = std::path::Path::new("repo");
+        let waiting = not_started_message(root, true);
+        assert!(waiting.contains("ждёт очереди") && !waiting.contains("Добавьте"));
+        assert!(not_started_message(root, false).contains("Добавьте его в daemon.toml"));
+    }
+
+    /// #170, п. 1: файл, который не индексируется по имени, не выдаётся за
+    /// потерянный, а настройка `extra_text_extensions` эту причину снимает.
+    #[test]
+    fn missing_file_names_unsupported_extension() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let entry = crate::mcp::RepoEntry {
+            root_path: Some(tmp.path().to_path_buf()),
+            storage: None,
+            ip: "127.0.0.1".to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: Some("bsl".into()),
+            processor: None,
+            git_config: Default::default(),
+        };
+        let missing = || "{\"error\":\"Файл не найден\"}".to_string();
+        for path in ["A/App.csproj", "App.sln", "Window.axaml"] {
+            let value: serde_json::Value =
+                serde_json::from_str(&explain_missing_file(&entry, path, missing())).unwrap();
+            assert_eq!(value["reason"], "not_indexed_by_name", "{path}");
+            assert!(value["error"]
+                .as_str()
+                .unwrap()
+                .contains("не индексируется"));
+        }
+        let dump = not_indexed_by_name(&entry, "base/ConfigDumpInfo.xml").unwrap();
+        assert!(dump.contains("служебный"), "{dump}");
+        for path in ["Program.cs", "probe.json", "LICENSE"] {
+            assert_eq!(explain_missing_file(&entry, path, missing()), missing());
+        }
+        // Содержательный ответ не трогаем.
+        let found = "{\"result\":1}".to_string();
+        assert_eq!(
+            explain_missing_file(&entry, "App.sln", found.clone()),
+            found
+        );
+
+        std::fs::create_dir_all(tmp.path().join(".code-index")).unwrap();
+        std::fs::write(
+            tmp.path().join(".code-index/config.json"),
+            "{\"extra_text_extensions\": [\"csproj\"]}",
+        )
+        .unwrap();
+        assert!(not_indexed_by_name(&entry, "A/App.csproj").is_none());
+        assert!(not_indexed_by_name(&entry, "App.sln").is_some());
     }
 
     /// `get_stats` по локальному репо показывает расхождение версий данных: база
