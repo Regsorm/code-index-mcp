@@ -7,6 +7,32 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.25.1] - 2026-12-23
+
+### Fixed
+
+A 1C index updated by the running daemon now matches one built from scratch. Previously it could diverge from the files while the folder stayed `ready`:
+
+- an object descriptor was removed and restored: its forms, modules and references to it disappeared (#158);
+- the process was killed between writing files and updating 1C data: the call graph or procedures stayed wrong even after a restart (#159);
+- a folder was created, renamed or replaced as a whole: its forms, handlers and calls did not reach the 1C data; cached answers for the files of such a folder are now dropped too (#160);
+- a single damaged `DefinedTypes/*.xml` stopped answers for the whole folder, and a full pass dropped all event subscriptions (#161);
+- editing an object's XML erased exchange plan content and the tables from data composition schema queries (#162);
+- calls did not follow edits of another module: bare names, different letter case, calls from a form to its object module, subscription and form handlers (#163);
+- a removed nested subsystem, a common template schema, module identifiers and procedure terms after a descriptor edit, and rows of a file that changed its kind were not updated (#164);
+- an object missing from `Configuration.xml` entered the index after an edit of its XML, and an object removed from the configuration stayed there;
+- an edit of `ConfigDumpInfo.xml` did not reach the manifest and module versions;
+- a damaged data composition schema kept its previous rows; removing a descriptor in a 1C:EDT dump left the old synonym in procedure terms.
+
+### Changed
+
+- `Configuration.xml` defines the list of objects. An object missing only from `ConfigDumpInfo.xml` stays in the index.
+- Editing `Form.xml` and renaming a form folder update only the affected forms: 0.2 s instead of 7.7 s and 1.6 s instead of 8 s on a Trade Management configuration.
+
+### Index update
+
+Data version is now 23. Older indexes remain readable but are marked stale until a full pass (`data_version.stale` in `get_stats`): earlier incremental updates could diverge from the files, and the index itself does not show it. Release the path from the daemon before running `index --force` manually.
+
 ## [1.25.0] - 2026-12-23
 
 ### Added

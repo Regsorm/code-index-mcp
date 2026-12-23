@@ -123,9 +123,9 @@ Template engines (Jinja/Django/EJS): `{{ … }}` and `{% … %}` are tolerated a
 
 ## Quick Start
 
-### Upgrading to 1.25.0
+### Upgrading to 1.25.1
 
-Data version is 22. Older indexes remain readable but are marked stale until a full pass, including indexes without 1C code: check `data_version.stale` in `get_stats` after upgrading. In 1C dumps a full pass attributes an extension's own objects to the extension, drops usages from commented-out parts of queries, adds task addressing attributes, large data composition schemas and `ОбщегоНазначения.ОбщийМодуль("Name")` calls, and makes the order of dump areas independent of the file system. Calls through a variable holding a common module get an address even when an extension has code in that module. So do calls from an extension module to the same module of the main configuration and `ПродолжитьВызов` (`ProceedWithCall`), and task addressing attributes yield data links. Field descriptors from extensions in `include_xml` and similar name suggestions work without reindexing. A full pass also fills in the information of earlier data versions, so indexes at version 21 or below need no separate steps.
+Data version is 23. A full pass is required for 1C dumps: earlier incremental updates could diverge from the files, and the index itself does not show it. Older indexes remain readable but are marked stale until a full pass, including indexes without 1C code: check `data_version.stale` in `get_stats` after upgrading. In 1C dumps a full pass attributes an extension's own objects to the extension, drops usages from commented-out parts of queries, adds task addressing attributes, large data composition schemas and `ОбщегоНазначения.ОбщийМодуль("Name")` calls, and makes the order of dump areas independent of the file system. Calls through a variable holding a common module get an address even when an extension has code in that module. So do calls from an extension module to the same module of the main configuration and `ПродолжитьВызов` (`ProceedWithCall`), and task addressing attributes yield data links. Field descriptors from extensions in `include_xml` and similar name suggestions work without reindexing. A full pass also fills in the information of earlier data versions, so indexes at version 22 or below need no separate steps.
 
 Full reindex:
 
