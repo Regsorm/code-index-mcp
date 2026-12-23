@@ -211,7 +211,8 @@ fn process_batch(
     // обновлении — второй. Замер на типовой торговой конфигурации: пачка в
     // 3 437 файлов пофайлово — 2 мин 50 с, полный проход по всем 57 072 —
     // 1 мин 51 с.
-    if batch_len > ctx.index_config.bulk_batch_threshold {
+    let (inside, replaced) = expand_folders(ctx, storage, batch);
+    if batch_len + inside.len() + replaced.len() > ctx.index_config.bulk_batch_threshold {
         return process_batch_full_pass(
             ctx,
             storage,
@@ -276,39 +277,15 @@ fn process_batch(
         extra_text_extensions: ctx.extra_text_extensions,
         exclude_dirs: &ctx.index_config.exclude_dirs,
     };
-    // A directory rename may be the only event. Capture its indexed
-    // children before the cascade for extension tables and cache invalidation.
-    let mut removed_children = Vec::new();
+    for event in &replaced {
+        if apply_event(storage, event, &apply_ctx) != ApplyOutcome::Applied {
+            failed += 1;
+            remember_stuck(&mut stuck_names, ctx.path, event, "не применён");
+        }
+    }
     for event in batch {
         if ctx.stop.load(Ordering::Acquire) {
             break;
-        }
-        if let FileEvent::Deleted(path) = event {
-            if let Ok(rel) = path.strip_prefix(ctx.path) {
-                let key = rel.to_string_lossy().replace('\\', "/");
-                if !key.is_empty()
-                    && storage
-                        .get_file_id_by_path(&key)
-                        .is_ok_and(|id| id.is_none())
-                {
-                    // Binary range: slash is immediately followed by zero.
-                    if let Ok(mut stmt) = storage
-                        .conn()
-                        .prepare_cached("SELECT path FROM files WHERE path>=?1 AND path<?2")
-                    {
-                        if let Ok(paths) = stmt.query_map(
-                            rusqlite::params![format!("{key}/"), format!("{key}0")],
-                            |row| row.get::<_, String>(0),
-                        ) {
-                            removed_children.extend(
-                                paths
-                                    .flatten()
-                                    .map(|p| FileEvent::Deleted(ctx.path.join(p))),
-                            );
-                        }
-                    }
-                }
-            }
         }
         match apply_event(storage, event, &apply_ctx) {
             ApplyOutcome::Applied => {}
@@ -345,15 +322,16 @@ fn process_batch(
     }
 
     let mut expanded;
-    let processed_batch = if removed_children.is_empty() {
+    let processed_batch = if inside.is_empty() && replaced.is_empty() {
         &batch[..done]
     } else {
         expanded = batch[..done].to_vec();
         let mut paths: std::collections::HashSet<_> =
             expanded.iter().map(|ev| event_path(ev).clone()).collect();
         expanded.extend(
-            removed_children
+            inside
                 .into_iter()
+                .chain(replaced)
                 .filter(|ev| paths.insert(event_path(ev).clone())),
         );
         &expanded[..]
@@ -493,6 +471,106 @@ fn process_batch(
             started_local: batch_started_local,
         },
     )
+}
+
+/// Раскрыть события на папки до событий на файлы внутри.
+///
+/// Папку, которую создали, переименовали или удалили, ОС отдаёт одним событием.
+/// Ядро раскрывает её само, а надстройке и сбросу кэша нужны сами файлы: по
+/// пути папки они ничего не находят. Второй список - файлы индекса, которых
+/// нет в папке, подменившей прежнюю с тем же именем: их удаление ещё надо
+/// применить, своих событий они не пришлют.
+fn expand_folders(
+    ctx: &BatchContext<'_>,
+    storage: &Storage,
+    batch: &[FileEvent],
+) -> (Vec<FileEvent>, Vec<FileEvent>) {
+    let mut inside = Vec::new();
+    let mut replaced = Vec::new();
+    for event in batch {
+        match event {
+            FileEvent::Deleted(path) => inside.extend(
+                indexed_children(storage, ctx.path, path)
+                    .into_iter()
+                    .map(FileEvent::Deleted),
+            ),
+            FileEvent::Created(path) | FileEvent::Modified(path)
+                if crate::watcher::entry_kind_in_root(ctx.path, path)
+                    == crate::watcher::EntryKind::Dir =>
+            {
+                replaced.extend(
+                    indexed_children(storage, ctx.path, path)
+                        .into_iter()
+                        .filter(|child| {
+                            crate::watcher::entry_kind_in_root(ctx.path, child)
+                                == crate::watcher::EntryKind::Missing
+                        })
+                        .map(FileEvent::Deleted),
+                );
+                inside.extend(
+                    files_in_dir(ctx.path, path, &ctx.index_config.exclude_dirs)
+                        .into_iter()
+                        .map(FileEvent::Created),
+                );
+            }
+            _ => {}
+        }
+    }
+    (inside, replaced)
+}
+
+/// Файлы, которые индекс знает внутри папки `dir`. Для пути, который сам лежит
+/// в индексе файлом, - пусто.
+fn indexed_children(storage: &Storage, root: &Path, dir: &Path) -> Vec<PathBuf> {
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return Vec::new();
+    };
+    let key = rel.to_string_lossy().replace('\\', "/");
+    if key.is_empty()
+        || !storage
+            .get_file_id_by_path(&key)
+            .is_ok_and(|id| id.is_none())
+    {
+        return Vec::new();
+    }
+    // Двоичный диапазон: за косой чертой сразу идёт ноль.
+    let Ok(mut stmt) = storage
+        .conn()
+        .prepare_cached("SELECT path FROM files WHERE path>=?1 AND path<?2")
+    else {
+        return Vec::new();
+    };
+    stmt.query_map(
+        rusqlite::params![format!("{key}/"), format!("{key}0")],
+        |row| row.get::<_, String>(0),
+    )
+    .map(|paths| paths.flatten().map(|p| root.join(p)).collect())
+    .unwrap_or_default()
+}
+
+/// Файлы папки `dir` на диске, рекурсивно - по тем же правилам, по которым её
+/// раскрывает [`apply_dir_scan`]: без исключённых каталогов и без ссылок.
+fn files_in_dir(root: &Path, dir: &Path, exclude_dirs: &[String]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if dir_path_excluded(root, dir, exclude_dirs) {
+        return files;
+    }
+    let mut queue = vec![dir.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match crate::watcher::entry_kind(&path) {
+                crate::watcher::EntryKind::Dir => {
+                    if !dir_name_excluded(&entry.file_name().to_string_lossy(), exclude_dirs) {
+                        queue.push(path);
+                    }
+                }
+                crate::watcher::EntryKind::File => files.push(path),
+                _ => {}
+            }
+        }
+    }
+    files
 }
 
 /// Обработать большую пачку изменений полным проходом.
@@ -2467,6 +2545,108 @@ mod tests {
             storage.search_text("прежний", 10, None).unwrap().is_empty(),
             "прежний текст из полнотекста снят (leftover={leftover})"
         );
+    }
+
+    /// Регресс: созданную, переименованную или подменённую папку ОС отдаёт одним
+    /// событием. Ядро раскрывало её само, а надстройка получала путь папки и
+    /// файлы внутри не видела: у модулей из новой папки не было ни вызовов, ни
+    /// прочих данных 1С до полной переиндексации.
+    #[test]
+    fn надстройка_получает_файлы_папки_пришедшей_одним_событием() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<(Vec<PathBuf>, Vec<PathBuf>)>>);
+        impl LanguageProcessor for Recorder {
+            fn name(&self) -> &str {
+                "bsl"
+            }
+            fn index_extras_for_files(
+                &self,
+                _repo_root: &Path,
+                _storage: &mut Storage,
+                changed: &[PathBuf],
+                deleted: &[PathBuf],
+            ) -> anyhow::Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((changed.to_vec(), deleted.to_vec()));
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("a/Ext")).unwrap();
+        std::fs::write(root.join("a/Ext/x.bsl"), "").unwrap();
+        std::fs::write(root.join("a/Ext/y.bsl"), "").unwrap();
+
+        let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+        let entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            root.display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        let state = DaemonState::new();
+        let registry = ParserRegistry::new_all();
+        let index_config = IndexConfig::default();
+        let wal_warned_at = std::cell::Cell::new(None);
+        let stop = AtomicBool::new(false);
+        let recorder = Arc::new(Recorder::default());
+        let processor: Arc<dyn LanguageProcessor> = recorder.clone();
+        let ctx = BatchContext {
+            path: &root,
+            entry: &entry,
+            state: &state,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            repo_language: Some("bsl"),
+            extra_text_extensions: &[],
+            resolved_processor: Some(&processor),
+            cache_client: None,
+            index_config: &index_config,
+            wal_warned_at: &wal_warned_at,
+            stop: &stop,
+        };
+        let mut seen = |batch: &[FileEvent]| {
+            process_batch(&ctx, &mut storage, batch, &mut Vec::new());
+            recorder.0.lock().unwrap().pop().unwrap()
+        };
+        let (x, y) = (root.join("a/Ext/x.bsl"), root.join("a/Ext/y.bsl"));
+
+        let (changed, deleted) = seen(&[FileEvent::Created(root.join("a"))]);
+        assert!(
+            changed.contains(&x) && changed.contains(&y),
+            "созданная папка: {changed:?}"
+        );
+        assert!(deleted.is_empty(), "созданная папка: {deleted:?}");
+
+        // Папку подменили другой с тем же именем: файла `y` в ней нет.
+        std::fs::remove_file(&y).unwrap();
+        let (changed, deleted) = seen(&[FileEvent::Created(root.join("a"))]);
+        assert!(changed.contains(&x), "подменённая папка: {changed:?}");
+        assert_eq!(deleted, [y], "подменённая папка");
+
+        std::fs::rename(root.join("a"), root.join("b")).unwrap();
+        let (changed, deleted) = seen(&[
+            FileEvent::Deleted(root.join("a")),
+            FileEvent::Created(root.join("b")),
+        ]);
+        assert!(
+            changed.contains(&root.join("b/Ext/x.bsl")),
+            "переименованная папка: {changed:?}"
+        );
+        assert!(deleted.contains(&x), "переименованная папка: {deleted:?}");
+        let files: Vec<String> = storage
+            .conn()
+            .prepare("SELECT path FROM files")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(files, ["b/Ext/x.bsl"]);
     }
 
     /// Регресс: раскрытие созданной/переименованной папки пропускало только
