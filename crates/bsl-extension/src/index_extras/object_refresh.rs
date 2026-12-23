@@ -302,13 +302,20 @@ pub(crate) fn refresh_module_rows(
         // сотня миллисекунд. Идентификатор прежний — опись не нужна: её собственную
         // правку ведёт `sync_module_versions`.
         let file = repo_root.join(path);
-        let probe = build_module_row_prefilled(repo_root, &file, &no_versions, None);
+        // Описание владельца переживает удаление модуля, поэтому сам файл проверяется
+        // отдельно: событие о его удалении могло потеряться.
+        let on_disk = file.is_file();
+        let probe = on_disk
+            .then(|| build_module_row_prefilled(repo_root, &file, &no_versions, None))
+            .flatten();
         if let Some(row) = &probe {
             if module_row_kept(conn, path, row)? {
                 continue;
             }
         }
-        let row = build_module_row(repo_root, &file, versions, None);
+        let row = on_disk
+            .then(|| build_module_row(repo_root, &file, versions, None))
+            .flatten();
         if replace_module_row(conn, path, row.as_ref())? {
             changed.push(path.clone());
         }
@@ -398,7 +405,7 @@ pub(crate) fn sync_module_versions(
 /// Удаления файлов приходят своими событиями, но опись — сигнал надёжнее: её
 /// правку наблюдатель не теряет. Поэтому сверяются и формы, макеты и модули.
 /// Связи других объектов с этим остаются, пока на него ссылаются их файлы.
-/// Возвращает `true`, если объект остался в перечне; в `touched_forms` кладёт формы,
+/// Возвращает `true`, если объект остался в перечне; в `stats` кладёт формы и модули,
 /// чьи рёбра в графе надо пересобрать.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resync_object(
@@ -410,7 +417,7 @@ pub(crate) fn resync_object(
     meta_type: &str,
     name: &str,
     versions: &mut VersionCache,
-    touched_forms: &mut BTreeSet<(String, String)>,
+    stats: &mut ReconcileStats,
 ) -> Result<bool> {
     let (Some(folder), Some(first)) = (plural_folder(meta_type), roots.first()) else {
         return Ok(true);
@@ -431,7 +438,10 @@ pub(crate) fn resync_object(
     let synonym_changed = refresh_object_row(repo_root, conn, roots, listed, &xml_path, true)?;
     update_object_attributes_for_object(repo_root, conn, roots, &xml_path)?;
     update_data_links_for_object(conn, roots, &xml_path)?;
-    update_metadata_modules_for_object(repo_root, conn, roots, &xml_path, versions)?;
+    let modules = object_module_paths(repo_root, conn, roots, &xml_path)?;
+    stats.module_names.extend(module_names(conn, &modules)?);
+    let rows_changed = refresh_module_rows(repo_root, conn, &modules, versions)?;
+    stats.touched_modules.extend(rows_changed);
     if synonym_changed {
         for module in all_modules(repo_root, conn, roots, &xml_path)? {
             update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
@@ -452,7 +462,9 @@ pub(crate) fn resync_object(
             object_dir.join("Forms").join(&form)
         };
         update_metadata_forms_for_file(repo_root, conn, roots, &dir.join("Ext/Form.xml"))?;
-        touched_forms.insert((format!("{folder}.{name}"), form));
+        stats
+            .touched_forms
+            .insert((format!("{folder}.{name}"), form));
     }
     let prefix = format!("{full_name}.Template.");
     let templates: Vec<String> = conn

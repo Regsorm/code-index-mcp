@@ -162,7 +162,7 @@ pub(crate) fn index_metadata_modules(
 /// Данные одной строки `metadata_modules`, собранные из `.bsl`-модуля. Отделены
 /// от вставки, чтобы одну логику (classify/owner/uuid/config_version) использовать
 /// и пофайлово (`update_metadata_module_for_file`), и по-объектно
-/// (`update_metadata_modules_for_object`) в рамках одной транзакции.
+/// (`refresh_module_rows`) в рамках одной транзакции.
 pub(crate) struct ModuleRow {
     full_name: String,
     object_name: String,
@@ -603,23 +603,19 @@ pub(crate) fn update_metadata_module_for_file(
     Ok(())
 }
 
-/// Per-object пересборка `metadata_modules` объекта: DELETE всех его модулей (по
-/// всем sub-config'ам, ключ `object_name`) + обход каталогов объекта во ВСЕХ
-/// `roots` с повторной вставкой по существующим `.bsl`. Симметрично
-/// `update_data_links_for_object`: при уходе заимствователя опись расширения
-/// обнуляется, но `.bsl`-модули форм физически на месте — пофайловый путь их не
-/// трогает, и `config_version` устаревал бы (расхождение с полным reindex,
-/// пойман федеративным smoke на типовой торговой конфигурации). Здесь модули приводятся к свежей описи.
-pub(crate) fn update_metadata_modules_for_object(
+/// Модули объекта, чьи строки `metadata_modules` сверяются с диском: записанные за
+/// ним в перечне (по всем sub-config'ам, ключ `object_name`) и лежащие в его
+/// каталогах во ВСЕХ `roots`. Симметрично `update_data_links_for_object`: при уходе
+/// заимствователя опись расширения обнуляется, но `.bsl`-модули форм физически на
+/// месте — пофайловый путь их не трогает, и `config_version` устаревал бы
+/// (расхождение с полным reindex, пойман федеративным smoke на типовой торговой
+/// конфигурации).
+pub(crate) fn object_module_paths(
     repo_root: &Path,
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
     xml_path: &Path,
-    cfgver_cache: &mut std::collections::HashMap<
-        std::path::PathBuf,
-        std::collections::HashMap<String, String>,
-    >,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Папка (plural) и имя объекта — из пути корневого XML; `object_name` в
     // metadata_modules хранится как '<PluralFolder>.<Name>'.
     let folder = match xml_path
@@ -628,28 +624,36 @@ pub(crate) fn update_metadata_modules_for_object(
         .and_then(|s| s.to_str())
     {
         Some(s) => s.to_string(),
-        None => return Ok(()),
+        None => return Ok(Vec::new()),
     };
     let stem = match xml_path.file_stem().and_then(|s| s.to_str()) {
         Some(s) => s.to_string(),
-        None => return Ok(()),
+        None => return Ok(Vec::new()),
     };
     let object_name = format!(
         "{}.{}",
         folder,
         unicode_normalization::UnicodeNormalization::nfc(stem.as_str()).collect::<String>()
     );
-    let like = format!("{}.%", object_name);
-
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
     // Модули самого объекта (ObjectModule/ManagerModule: object_name точно) и его
-    // форм/команд (object_name '<obj>.Form.X' / '<obj>.Command.Y': по LIKE).
-    conn.execute(
-        "DELETE FROM metadata_modules \
-         WHERE repo = ? AND (object_name = ? OR object_name LIKE ?)",
-        params![REPO_DEFAULT, &object_name, &like],
-    )?;
+    // форм/команд (object_name '<obj>.Form.X' / '<obj>.Command.Y': по LIKE). `_` в
+    // имени для LIKE — любой символ: без экранирования к `Склад_А` попали бы и
+    // модули форм объекта `Склад1А`.
+    let mut modules: std::collections::BTreeSet<String> = conn
+        .prepare(
+            "SELECT code_path FROM metadata_modules \
+             WHERE repo = ?1 AND (object_name = ?2 OR object_name LIKE ?3 ESCAPE '\\') \
+               AND code_path IS NOT NULL",
+        )?
+        .query_map(
+            params![
+                REPO_DEFAULT,
+                &object_name,
+                format!("{}.%", like_escape(&object_name))
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
     let filter = DirFilter::load(repo_root);
     for root in roots {
         let Some(obj_dir) = equivalent_path(&root.join(&folder).join(&stem)) else {
@@ -663,16 +667,16 @@ pub(crate) fn update_metadata_modules_for_object(
             .filter_entry(|e| filter.allows(e))
             .filter_map(|e| e.ok())
         {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if let Some(row) = build_module_row(repo_root, entry.path(), cfgver_cache, None) {
-                insert_module_row(conn, &row)?;
+            let is_module = entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bsl"));
+            if is_module && entry.file_type().is_file() {
+                modules.insert(rel_path(repo_root, entry.path()));
             }
         }
     }
-    conn.execute("COMMIT", [])?;
-    Ok(())
+    Ok(modules.into_iter().collect())
 }
 
 /// Что искать как XML-владелец .bsl-файла модуля.
