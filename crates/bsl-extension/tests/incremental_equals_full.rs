@@ -823,6 +823,71 @@ fn dump_info_edits_are_seen() {
     assert_eq!(changed(&p), [path]);
 }
 
+/// Папка с описаниями EDT, но без `Configuration.mdo` - не проект: правка в ней не заводит
+/// строку в перечне модулей и не трогает одноимённые права и макеты проекта.
+#[test]
+fn edt_module_outside_projects() {
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let conf = mdo("Configuration", "Конф", "");
+    let role = mdo("Role", "Кладовщик", "");
+    let report = mdo(
+        "Report",
+        "Продажи",
+        "<templates uuid=\"t\"><name>Схема</name>\
+         <templateType>DataCompositionSchema</templateType></templates>",
+    );
+    let rights = |right: &str| {
+        format!(
+            "<Rights xmlns=\"http://v8.1c.ru/8.2/roles\"><object><name>Report.Продажи</name>\
+             <right><name>{right}</name><value>true</value></right></object></Rights>"
+        )
+    };
+    let (own, other) = (schema("Справочник.Товары"), schema("Документ.Заказ"));
+    let mut p = Project::new(&[
+        ("src/Configuration/Configuration.mdo", Some(&conf)),
+        ("src/Roles/Кладовщик/Кладовщик.mdo", Some(&role)),
+        ("src/Roles/Кладовщик/Rights.rights", Some(&rights("Use"))),
+        ("src/Reports/Продажи/Продажи.mdo", Some(&report)),
+        (
+            "src/Reports/Продажи/Templates/Схема/Template.dcs",
+            Some(&own),
+        ),
+        (
+            "old/src/CommonModules/Прежний/Прежний.mdo",
+            Some(&mdo("CommonModule", "Прежний", "")),
+        ),
+        ("old/src/Reports/Продажи/Продажи.mdo", Some(&report)),
+    ]);
+    let granted = "SELECT COUNT(*) FROM role_rights WHERE right_name = 'Use'";
+    assert_eq!(p.count(granted), 1);
+    const OLD_RIGHTS: &str = "old/src/Roles/Кладовщик/Rights.rights";
+    const OLD_SCHEMA: &str = "old/src/Reports/Продажи/Templates/Схема/Template.dcs";
+    p.edit(
+        "права и схема вне проекта",
+        &[
+            (OLD_RIGHTS, Some(&rights("View"))),
+            (OLD_SCHEMA, Some(&other)),
+        ],
+    );
+    p.edit(
+        "права и схема вне проекта удалены",
+        &[(OLD_RIGHTS, None), (OLD_SCHEMA, None)],
+    );
+    assert_eq!(p.count(granted), 1);
+    p.edit(
+        "модуль вне проекта",
+        &[(
+            "old/src/CommonModules/Прежний/Module.bsl",
+            Some("Процедура Проверить() Экспорт\nКонецПроцедуры\n"),
+        )],
+    );
+}
+
 /// Объект убран из состава, а его модули остались: слова процедур теряют его
 /// синоним. Повреждённая схема компоновки не держит прежних строк.
 #[test]
