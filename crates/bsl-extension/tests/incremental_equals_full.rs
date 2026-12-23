@@ -67,8 +67,8 @@ impl Project {
         Self { dir, storage }
     }
 
-    /// Внести правки точечно и сравнить с построением с нуля.
-    fn edit(&mut self, step: &str, edits: &[Edit]) {
+    /// Внести правки точечно.
+    fn update(&mut self, edits: &[Edit]) {
         let root = self.dir.path();
         let (changed, deleted) = apply(root, edits);
         Indexer::new(&mut self.storage)
@@ -77,7 +77,12 @@ impl Project {
         BslLanguageProcessor::new()
             .index_extras_for_files(root, &mut self.storage, &changed, &deleted)
             .unwrap();
-        let (updated, full) = (dump(&self.storage), dump(&build(root)));
+    }
+
+    /// То же и сравнить с построением с нуля.
+    fn edit(&mut self, step: &str, edits: &[Edit]) {
+        self.update(edits);
+        let (updated, full) = (dump(&self.storage), dump(&build(self.dir.path())));
         let mut report = String::new();
         for (row, count) in &updated {
             if full.get(row) != Some(count) {
@@ -344,6 +349,109 @@ fn call_graph_follows_other_modules() {
     let other = "Процедура Другая()\nКонецПроцедуры\n";
     p.edit("обработчика формы нет", &[(FORM_MODULE, Some(other))]);
     p.edit("обработчик формы есть", &[(FORM_MODULE, Some(FORM_BODY))]);
+}
+
+/// `_` в имени — не подстановочный знак: удаление `Склад_А` не трогает модуль формы
+/// объекта `Склад1А`.
+#[test]
+fn removed_object_keeps_modules_of_similar_name() {
+    const MODULE: &str = "Catalogs/Склад1А/Forms/Форма/Ext/Form/Module.bsl";
+    let conf = "Configuration.xml";
+    let info = "ConfigDumpInfo.xml";
+    let both = "<Catalog>Склад_А</Catalog><Catalog>Склад1А</Catalog>";
+    let mut p = Project::new(&[
+        (conf, Some(&configuration(both))),
+        (
+            info,
+            Some(&dump_info(&["Catalog.Склад_А", "Catalog.Склад1А"], "a1")),
+        ),
+        (
+            "Catalogs/Склад_А.xml",
+            Some(&object("Catalog", "Склад_А", "1", "", "")),
+        ),
+        (
+            "Catalogs/Склад1А.xml",
+            Some(&object("Catalog", "Склад1А", "2", "", "<Form>Форма</Form>")),
+        ),
+        (
+            "Catalogs/Склад1А/Forms/Форма.xml",
+            Some(&object(
+                "Form",
+                "Форма",
+                "3",
+                "<FormType>Managed</FormType>",
+                "",
+            )),
+        ),
+        (MODULE, Some(FORM_BODY)),
+    ]);
+    p.edit(
+        "сосед удалён",
+        &[
+            ("Catalogs/Склад_А.xml", None),
+            (conf, Some(&configuration("<Catalog>Склад1А</Catalog>"))),
+            (info, Some(&dump_info(&["Catalog.Склад1А"], "a1"))),
+        ],
+    );
+    let kept = format!("SELECT count(*) FROM metadata_modules WHERE code_path = '{MODULE}'");
+    assert_eq!(p.count(&kept), 1);
+}
+
+/// Событие об удалении модуля потерялось: сверка с описью снимает его строку, хотя
+/// описание объекта осталось.
+#[test]
+fn dump_info_edit_drops_missing_module() {
+    let info = "ConfigDumpInfo.xml";
+    let mut p = Project::new(&[
+        (
+            "Configuration.xml",
+            Some(&configuration("<Catalog>Товары</Catalog>")),
+        ),
+        (info, Some(&dump_info(&["Catalog.Товары"], "a1"))),
+        (CATALOG, Some(&catalog("1", "Номенклатура"))),
+        (
+            CATALOG_MODULE,
+            Some("Процедура Заполнить() Экспорт\nКонецПроцедуры\n"),
+        ),
+    ]);
+    let rows = "SELECT count(*) FROM metadata_modules";
+    assert_eq!(p.count(rows), 1);
+    std::fs::remove_file(p.dir.path().join(CATALOG_MODULE)).unwrap();
+    // Слова процедур ведёт событие модуля, поэтому весь индекс здесь не сравнивается.
+    p.update(&[(info, Some(&dump_info(&[], "a1")))]);
+    assert_eq!(p.count(rows), 0);
+}
+
+/// Описание копии в расширении удалено вместе со строкой описи: её модуль уходит из
+/// перечня, и вызовы из него пересчитываются, хотя сам модуль не менялся.
+#[test]
+fn dump_info_edit_recomputes_calls_of_object_modules() {
+    let conf = configuration("<Catalog>Товары</Catalog>");
+    let info = "extensions/Доработка/ConfigDumpInfo.xml";
+    let copy = "extensions/Доработка/Catalogs/Товары.xml";
+    let mut p = Project::new(&[
+        ("base/Configuration.xml", Some(&conf)),
+        ("base/Catalogs/Товары.xml", Some(&object("Catalog", "Товары", "1", "", ""))),
+        (
+            "base/Catalogs/Товары/Ext/ObjectModule.bsl",
+            Some("Процедура Рассчитать()\nКонецПроцедуры\n"),
+        ),
+        ("extensions/Доработка/Configuration.xml", Some(&conf)),
+        (copy, Some(&object("Catalog", "Товары", "2", "", ""))),
+        (
+            "extensions/Доработка/Catalogs/Товары/Ext/ObjectModule.bsl",
+            Some("&Вместо(\"Рассчитать\")\nПроцедура Расш_Рассчитать()\n\tПродолжитьВызов();\nКонецПроцедуры\n"),
+        ),
+        (info, Some(&dump_info(&["Catalog.Товары"], "a1"))),
+    ]);
+    let resolved = "SELECT count(*) FROM proc_call_graph \
+         WHERE callee_proc_name = 'ПродолжитьВызов' AND callee_proc_key IS NOT NULL";
+    assert_eq!(p.count(resolved), 1);
+    p.edit(
+        "копии в расширении нет",
+        &[(copy, None), (info, Some(&dump_info(&[], "a1")))],
+    );
+    assert_eq!(p.count(resolved), 0);
 }
 
 /// #164: вложенная подсистема, общий макет, идентификатор и синоним объекта,

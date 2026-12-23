@@ -725,6 +725,8 @@ pub fn run_incremental_extras(
                     s.remerged_objects,
                 );
                 touched_forms.extend(s.touched_forms);
+                rows_changed.extend(s.touched_modules);
+                before.names.extend(s.module_names);
             }
             Err(e) => tracing::warn!("reconcile_area {}: {}", area_root.display(), e),
         }
@@ -1022,6 +1024,10 @@ pub(crate) struct ReconcileStats {
     pub(crate) remerged_objects: usize,
     /// Формы `(владелец, имя)`, чьи рёбра в графе надо пересобрать.
     pub(crate) touched_forms: std::collections::BTreeSet<(String, String)>,
+    /// Модули, у которых сменилась строка перечня: от неё зависят адреса вызовов.
+    pub(crate) touched_modules: std::collections::BTreeSet<String>,
+    /// Имена модулей сверенных объектов до сверки.
+    pub(crate) module_names: std::collections::BTreeSet<String>,
 }
 
 /// Метаданные объекта по его singular full_name (`Catalog.X`) из
@@ -1114,7 +1120,7 @@ pub(crate) fn reconcile_area(
                 &meta_type,
                 &name,
                 &mut versions,
-                &mut stats.touched_forms,
+                &mut stats,
             )?;
             if kept {
                 stats.remerged_objects += 1;
