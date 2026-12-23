@@ -1763,7 +1763,11 @@ fn run_edt_incremental(
         .iter()
         .chain(deleted)
         .any(|p| super::edt_forms::marker_root(p).is_some());
-    if marker_touched && (edt_srcs.len() > 1 || changed.iter().any(|p| !p.starts_with(primary))) {
+    if marker_touched
+        && (edt_srcs.len() > 1
+            || changed.iter().any(|p| !p.starts_with(primary))
+            || super::edt_roots_changed(repo_root, storage.conn(), edt_srcs))
+    {
         return super::run_index_extras(repo_root, storage);
     }
     if edt_srcs.len() > 1 {
