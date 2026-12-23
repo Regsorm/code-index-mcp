@@ -33,6 +33,9 @@
 //!     text_files/file_contents + проверка свежести (mtime файла на диске >
 //!     mtime в индексе → индекс отстал, воздержаться, пустить нативный Read);
 //!   - нет index.db → эвристика по диску (расширение/размер/mtime/exclude).
+//!
+//! Базу никто не обслуживает (демон остановлен) → каталог не сторожится: инструменты
+//! индекса ответили бы отказом, и прочитать файл стало бы нечем.
 
 mod journal;
 
@@ -331,7 +334,7 @@ fn decide_read(ti: &Value) -> Option<Decision> {
     if fp.is_empty() {
         return None;
     }
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     let (alias, rel, root) = match_indexed(fp, &paths)?;
 
     // Ритуальный Read РОВНО одной первой строки для снятия гейта Edit — пропускаем.
@@ -361,6 +364,34 @@ fn decide_read(ti: &Value) -> Option<Decision> {
          Карту файла: {get_file_summary}(repo=\"{alias}\", path=\"{rel}\"). \
          Для гейта Edit допустим Read(file_path=\"{fp}\", offset=1, limit=1)."
     )))
+}
+
+/// Индексированные пути, которые сейчас есть кому обслужить. Когда демон остановлен,
+/// инструменты code-index отвечают отказом, и запрет закрыл бы последний способ
+/// прочитать файл (issue #170).
+fn guarded_paths() -> Vec<(String, String)> {
+    let mut paths = indexed_paths();
+    paths.retain(|(root, _)| is_served(root));
+    paths
+}
+
+/// Держит ли базу каталога работающий писатель. Демон берёт блокировку ОС на
+/// `index.lock.lck` на всё время работы и удаляет `index.lock` при остановке.
+/// Проверить нечем (база на другом узле, прежняя версия демона) → считаем, что да.
+fn is_served(root: &str) -> bool {
+    let dir = std::path::Path::new(root).join(".code-index");
+    let guard = dir.join("index.lock.lck");
+    if !dir.join("index.db").exists() || !guard.exists() {
+        return true;
+    }
+    if !dir.join("index.lock").exists() {
+        return false;
+    }
+    // Файл остаётся и после аварии: живого владельца выдаёт только блокировка.
+    match std::fs::File::open(&guard) {
+        Ok(file) => !matches!(file.try_lock_shared(), Ok(())),
+        Err(_) => true,
+    }
 }
 
 /// true → файл доказуемо отдаётся через MCP (можно блокировать нативный Read).
@@ -485,7 +516,7 @@ fn serveability(db: &str, rel: &str) -> Option<(Serve, Option<i64>)> {
 // ---------------------------------------------------------------------------
 
 fn decide_grep(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     let path = ti.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let glob = ti.get("glob").and_then(|v| v.as_str()).unwrap_or("");
     let m = if !path.is_empty() {
@@ -521,7 +552,7 @@ fn decide_glob(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
     if BINARY_EXT.iter().any(|e| pl.ends_with(e)) {
         return None;
     }
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     // ⚠️ cwd — кандидат ВСЕГДА, когда явного пути нет. Прежде он добавлялся лишь если пусты ОБА
     // поля, и самый частый вызов агента — `Glob(pattern="services/**/*.py")` из корня репо —
     // проходил мимо: относительный образец путём не является, а cwd не смотрели.
@@ -801,7 +832,7 @@ fn redirect_for_link(link: &str, original: &str, base: &str, tool_label: &str) -
     if BINARY_EXT.iter().any(|e| link_lc.contains(e)) {
         return None;
     }
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     let mut sorted = paths.clone();
     sorted.sort_by_key(|запись| std::cmp::Reverse(запись.0.len()));
 
@@ -991,7 +1022,7 @@ fn deny_bash_file_read(
         format!("{}/{}", cwd?.replace('\\', "/").trim_end_matches('/'), file)
     };
 
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     let (alias, rel, root) = match_indexed(&abs, &paths)?;
     if !read_is_blockable(&root, &rel) {
         return None; // не индексирован / oversize / индекс отстал → воздержаться
@@ -1308,7 +1339,7 @@ fn decide_ps_file_read(cmd: &str, lower: &str, cwd: Option<&str>) -> Option<Deci
         format!("{}/{}", cwd?.replace('\\', "/").trim_end_matches('/'), file)
     };
 
-    let paths = indexed_paths();
+    let paths = guarded_paths();
     let (alias, rel, root) = match_indexed(&abs, &paths)?;
     if !read_is_blockable(&root, &rel) {
         return None; // не индексирован / oversize / индекс отстал → воздержаться
@@ -2053,6 +2084,34 @@ mod dir_change_tests {
             dir_change("cd Src", "/srv/Repo", None).as_deref(),
             Some("/srv/Repo/Src")
         );
+    }
+}
+
+#[cfg(test)]
+mod served_tests {
+    use super::is_served;
+
+    /// #170: демон остановлен — запрещать чтение нельзя, индекс ответить не может.
+    #[test]
+    fn stopped_daemon_releases_the_guard() {
+        let root = std::env::temp_dir().join(format!("guard-served-{}", std::process::id()));
+        let dir = root.join(".code-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        let served = || is_served(root.to_str().unwrap());
+        assert!(served(), "базы здесь нет: судить не по чему");
+        std::fs::write(dir.join("index.db"), "").unwrap();
+        assert!(served(), "блокировки ещё не было: прежняя версия демона");
+
+        let lock = std::fs::File::create(dir.join("index.lock.lck")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(dir.join("index.lock"), "1").unwrap();
+        assert!(served(), "демон работает");
+        lock.unlock().unwrap();
+        assert!(!served(), "демон снят аварийно, файл остался");
+        std::fs::remove_file(dir.join("index.lock")).unwrap();
+        assert!(!served(), "демон остановлен");
+        drop(lock);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
