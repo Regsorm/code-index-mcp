@@ -30,6 +30,7 @@ use super::server::{build_router, AppState};
 use super::state::{utc_rfc3339, DaemonState, PathPulse};
 use super::worker;
 use crate::extension::ProcessorRegistry;
+use crate::indexer::config::IndexConfig;
 use crate::watcher::is_config_change;
 
 struct WorkerTask {
@@ -40,6 +41,27 @@ struct WorkerTask {
 struct WorkerSettings {
     entry: PathEntry,
     indexer: IndexerSection,
+    /// `.code-index/config.json`, каким он был при запуске worker'а.
+    project_config: Option<Vec<u8>>,
+    /// Worker остановлен ради новых настроек: сторож запускает его снова, и
+    /// аварией это не считается.
+    restart: bool,
+}
+
+impl WorkerSettings {
+    fn new(entry: PathEntry, indexer: IndexerSection) -> Self {
+        let project_config = read_project_config(&entry.path);
+        Self {
+            entry,
+            indexer,
+            project_config,
+            restart: false,
+        }
+    }
+}
+
+fn read_project_config(root: &Path) -> Option<Vec<u8>> {
+    std::fs::read(root.join(".code-index").join("config.json")).ok()
 }
 
 type WorkerMap = HashMap<PathBuf, WorkerTask>;
@@ -168,10 +190,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
             .unwrap_or_else(|_| entry.path.clone());
         worker_entries.insert(
             canonical.clone(),
-            WorkerSettings {
-                entry: entry.clone(),
-                indexer: indexer_section.clone(),
-            },
+            WorkerSettings::new(entry.clone(), indexer_section.clone()),
         );
         let handle = spawn_worker(
             entry,
@@ -230,7 +249,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
                     &daemon_state,
                     &mut workers,
                     &mut stopping_workers,
-                    &worker_entries,
+                    &mut worker_entries,
                     &mut respawn_tracker,
                     &shutdown_tx,
                     &initial_limiter,
@@ -469,7 +488,7 @@ async fn supervise_workers(
     state: &DaemonState,
     workers: &mut WorkerMap,
     stopping_workers: &mut StoppingWorkerMap,
-    worker_entries: &HashMap<PathBuf, WorkerSettings>,
+    worker_entries: &mut HashMap<PathBuf, WorkerSettings>,
     respawn_tracker: &mut HashMap<PathBuf, (u32, std::time::Instant)>,
     shutdown_tx: &broadcast::Sender<()>,
     initial_limiter: &Option<Arc<Semaphore>>,
@@ -489,8 +508,15 @@ async fn supervise_workers(
         .collect();
 
     for path in finished {
+        let planned = worker_entries
+            .get_mut(&path)
+            .is_some_and(|settings| std::mem::take(&mut settings.restart));
         if let Some(task) = workers.remove(&path) {
             match task.handle.await {
+                Ok(()) if planned => tracing::info!(
+                    "worker {} перезапускается с новым .code-index/config.json",
+                    path.display()
+                ),
                 Ok(()) => tracing::warn!(
                     "worker {} завершился сам (не по команде остановки) — перезапуск",
                     path.display()
@@ -501,7 +527,7 @@ async fn supervise_workers(
             }
         }
 
-        let settings = match worker_entries.get(&path) {
+        let settings = match worker_entries.get_mut(&path) {
             Some(settings) => settings,
             None => {
                 tracing::error!(
@@ -518,13 +544,15 @@ async fn supervise_workers(
             }
         };
 
-        if !allow_respawn(
-            respawn_tracker,
-            &path,
-            std::time::Instant::now(),
-            RESPAWN_WINDOW,
-            MAX_RESPAWNS,
-        ) {
+        if !planned
+            && !allow_respawn(
+                respawn_tracker,
+                &path,
+                std::time::Instant::now(),
+                RESPAWN_WINDOW,
+                MAX_RESPAWNS,
+            )
+        {
             tracing::error!(
                 "worker {} аварийно завершался > {} раз за {} с — перезапуски прекращены, статус «ошибка»",
                 path.display(),
@@ -541,9 +569,14 @@ async fn supervise_workers(
         }
 
         // Честный промежуточный статус до готовности свежего worker'а.
-        state
-            .set_error(&path, "worker перезапускается после аварийного завершения")
-            .await;
+        if planned {
+            state.set_status(&path, PathStatus::NotStarted).await;
+        } else {
+            state
+                .set_error(&path, "worker перезапускается после аварийного завершения")
+                .await;
+        }
+        settings.project_config = read_project_config(&settings.entry.path);
 
         let handle = spawn_worker(
             settings.entry.clone(),
@@ -637,6 +670,7 @@ async fn handle_reload(
                 added: vec![],
                 removed: vec![],
                 unchanged: vec![],
+                restarted: vec![],
                 restart_required: vec![],
                 error: Some(format!("Не удалось перечитать конфиг: {}", e)),
             };
@@ -684,6 +718,7 @@ async fn handle_reload(
     let mut launch_errors = Vec::new();
     let mut failed_additions = Vec::new();
     let mut restart_required = Vec::new();
+    let mut restarted = Vec::new();
     for entry in cfg.paths.into_iter() {
         let canonical = entry
             .path
@@ -699,10 +734,7 @@ async fn handle_reload(
             }
             worker_entries.insert(
                 canonical.clone(),
-                WorkerSettings {
-                    entry: entry.clone(),
-                    indexer: indexer_section.clone(),
-                },
+                WorkerSettings::new(entry.clone(), indexer_section.clone()),
             );
             let handle = spawn_worker(
                 entry,
@@ -714,7 +746,7 @@ async fn handle_reload(
                 reload_cache_client.clone(),
             );
             workers.insert(canonical, handle);
-        } else if let Some(settings) = worker_entries.get(&canonical) {
+        } else if let Some(settings) = worker_entries.get_mut(&canonical) {
             let active = &settings.entry;
             let fields: Vec<_> = [
                 ("language", entry.language != active.language),
@@ -743,6 +775,27 @@ async fn handle_reload(
                     canonical.display(),
                     fields.join(", "),
                 ));
+            }
+            // Настройки самого проекта worker читает при запуске, поэтому для
+            // них достаточно запустить его заново. Повреждённый файл не
+            // применяем: с ним worker не поднялся бы вовсе.
+            let project_config = read_project_config(&canonical);
+            if project_config != settings.project_config {
+                match IndexConfig::load(&canonical) {
+                    Err(e) => launch_errors.push(format!(
+                        "{}: .code-index/config.json не применён, действуют прежние настройки: {e:#}",
+                        canonical.display()
+                    )),
+                    Ok(_) => {
+                        if let Some(task) = workers.get(&canonical) {
+                            settings.project_config = project_config;
+                            settings.restart = true;
+                            task.stop.store(true, Ordering::Release);
+                            state.set_status(&canonical, PathStatus::NotStarted).await;
+                            restarted.push(canonical);
+                        }
+                    }
+                }
             }
         }
     }
@@ -777,6 +830,7 @@ async fn handle_reload(
         added,
         removed,
         unchanged,
+        restarted,
         restart_required,
         error: if launch_errors.is_empty() {
             None
@@ -1002,10 +1056,7 @@ mod migrate_tests {
     fn test_settings(path: &Path) -> WorkerSettings {
         let mut cfg =
             config::parse_str(&format!("[[paths]]\npath = '{}'\n", path.display())).unwrap();
-        WorkerSettings {
-            entry: cfg.paths.remove(0),
-            indexer: cfg.indexer,
-        }
+        WorkerSettings::new(cfg.paths.remove(0), cfg.indexer)
     }
 
     #[tokio::test]
@@ -1070,7 +1121,7 @@ mod migrate_tests {
             &state,
             &mut workers,
             &mut stopping,
-            &entries,
+            &mut entries,
             &mut respawn_tracker,
             &shutdown_tx,
             &None,
@@ -1190,6 +1241,100 @@ mod migrate_tests {
         assert!(response.error.is_some());
         assert!(entries.contains_key(&path));
         assert_eq!(state.pulse_snapshot().await[0].path, path);
+    }
+
+    /// #170, п. 7: правка `.code-index/config.json` применяется по reload, без
+    /// перезапуска демона; повреждённый файл действующих настроек не отменяет.
+    #[tokio::test]
+    async fn reload_applies_changed_project_config() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("daemon.toml");
+        let path = tmp.path().join("tracked");
+        let project = path.join(".code-index/config.json");
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&project, "{}").unwrap();
+        let path = path.canonicalize().unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("[[paths]]\npath = '{}'\nlanguage = 'bsl'\n", path.display()),
+        )
+        .unwrap();
+        let state = DaemonState::new();
+        state.apply_config(std::slice::from_ref(&path)).await;
+        state.set_status(&path, PathStatus::Ready).await;
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let mut entries = HashMap::from([(path.clone(), test_settings(&path))]);
+        entries.get_mut(&path).unwrap().entry.language = Some("bsl".into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed = stop.clone();
+        let mut workers = WorkerMap::from([(
+            path.clone(),
+            WorkerTask {
+                handle: tokio::spawn(async move {
+                    while !observed.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                }),
+                stop: stop.clone(),
+            },
+        )]);
+        let mut stopping = StoppingWorkerMap::new();
+
+        for (contents, restarted, failed) in [
+            ("{}", false, false),
+            ("{\"exclude_dirs\": ", false, true),
+            ("{\"exclude_dirs\": [\"vendored\"]}", true, false),
+            ("{\"exclude_dirs\": [\"vendored\"]}", false, false),
+        ] {
+            std::fs::write(&project, contents).unwrap();
+            let response = handle_reload(
+                &state,
+                &mut workers,
+                &mut stopping,
+                &mut entries,
+                &shutdown_tx,
+                &cfg_path,
+                None,
+            )
+            .await;
+            assert_eq!(
+                response.restarted.len(),
+                usize::from(restarted),
+                "{contents}"
+            );
+            assert_eq!(response.error.is_some(), failed, "{contents}");
+            assert_eq!(response.unchanged, vec![path.clone()]);
+            assert!(response.restart_required.is_empty());
+        }
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(
+            state.pulse_snapshot().await[0].status,
+            PathStatus::NotStarted
+        );
+
+        // Сторож поднимает worker снова и аварией это не считает.
+        while !workers[&path].handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut respawn_tracker = HashMap::new();
+        supervise_workers(
+            &state,
+            &mut workers,
+            &mut stopping,
+            &mut entries,
+            &mut respawn_tracker,
+            &shutdown_tx,
+            &None,
+            &None,
+            &None,
+        )
+        .await;
+        assert!(respawn_tracker.is_empty());
+        assert!(!entries[&path].restart);
+        let worker = workers.remove(&path).expect("worker запущен заново");
+        worker.stop.store(true, Ordering::Release);
+        let _ = shutdown_tx.send(());
+        worker.handle.await.unwrap();
     }
 
     #[tokio::test]

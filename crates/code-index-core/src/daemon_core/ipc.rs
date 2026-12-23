@@ -142,6 +142,10 @@ pub struct ReloadResponse {
     pub removed: Vec<PathBuf>,
     /// Пути, которые отслеживались и остались в конфигурации.
     pub unchanged: Vec<PathBuf>,
+    /// Из них те, чей `.code-index/config.json` изменился: обход запускается
+    /// заново с новыми настройками.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restarted: Vec<PathBuf>,
     /// Что нужно сделать снаружи, чтобы правка заработала. Пусто — ничего.
     ///
     /// Для применения настроек работающих worker'ов нужен перезапуск демона.
