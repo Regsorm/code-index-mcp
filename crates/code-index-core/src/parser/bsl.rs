@@ -13,6 +13,13 @@ use unicode_normalization::UnicodeNormalization;
 /// адресовать по одному имени метода.
 pub const RESULT_CALL_PREFIX: &str = "().";
 
+/// Вызов исходного метода из перехватчика `&Вместо`: `ПродолжитьВызов` или
+/// `ProceedWithCall` в любом регистре.
+pub fn is_proceed_call(callee: &str) -> bool {
+    let key = callee.nfc().collect::<String>().to_lowercase();
+    matches!(key.as_str(), "продолжитьвызов" | "proceedwithcall")
+}
+
 /// Парсер BSL-файлов (1С:Предприятие / OneScript) на основе tree-sitter-bsl
 pub struct BslParser;
 

@@ -278,6 +278,7 @@ pub(crate) fn rebuild_call_graph_extension_override(conn: &rusqlite::Connection)
     )?;
     conn.execute(EXTENSION_OVERRIDE_INSERT_SQL, params![REPO_DEFAULT])?;
     resolve_extension_override_keys(conn)?;
+    resolve_proceed_call_keys(conn)?;
     conn.execute("COMMIT", [])?;
     Ok(())
 }
@@ -394,6 +395,78 @@ fn resolve_extension_override_keys(conn: &rusqlite::Connection) -> Result<()> {
         DROP TABLE IF EXISTS tmp_nd_ovr;
         "#,
     )?;
+    Ok(())
+}
+
+/// Адрес `ПродолжитьВызов` в перехватчике `&Вместо`: исходный метод
+/// ([`override_origin`](crate::declarative_bindings::override_origin)).
+///
+/// Проверяются все перехватчики, а не только из пачки: адрес зависит и от модуля
+/// основной конфигурации, который правят отдельно от расширения. Прежний адрес
+/// снимается, если метод больше не определяется. Транзакцией не управляет.
+pub(crate) fn resolve_proceed_call_keys(conn: &rusqlite::Connection) -> Result<()> {
+    use code_index_core::parser::bsl::is_proceed_call;
+
+    let interceptors = conn
+        .prepare(
+            "SELECT DISTINCT fl.path, f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
+             WHERE f.override_type IS NOT NULL AND f.override_type = 'Вместо'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let mut edges_of = conn.prepare(
+        "SELECT callee_proc_name, callee_proc_key FROM proc_call_graph \
+         WHERE repo = ?1 AND caller_proc_key = ?2 AND call_type = 'direct'",
+    )?;
+    let mut definitions = conn.prepare(
+        "SELECT f.override_type, f.override_target FROM files fl \
+         CROSS JOIN functions f ON f.file_id = fl.id WHERE fl.path = ?1 AND +f.name = ?2",
+    )?;
+    let mut update = conn.prepare(
+        "UPDATE proc_call_graph SET callee_proc_key = ?4 \
+         WHERE repo = ?1 AND caller_proc_key = ?2 AND callee_proc_name = ?3 \
+           AND call_type = 'direct'",
+    )?;
+    for (path, name) in interceptors {
+        let caller = format!("{path}::{name}");
+        let mut edges = edges_of
+            .query_map(params![REPO_DEFAULT, caller], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+        edges.retain(|(callee, _)| is_proceed_call(callee));
+        if edges.is_empty() {
+            continue;
+        }
+        // У процедур с одним ключом (ветки `#Если`) цель должна совпадать.
+        let targets = definitions
+            .query_map(params![path, name], |r| {
+                let around = r.get::<_, Option<String>>(0)?.as_deref() == Some("Вместо");
+                let target: Option<String> = r.get(1)?;
+                Ok(target
+                    .filter(|_| around)
+                    .map(|t| crate::tools::name_key(&t)))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        let mut targets = targets.into_iter();
+        let origin = match (targets.next(), targets.next()) {
+            (Some(Some(target)), None) => {
+                crate::declarative_bindings::override_origin(conn, &path, &target)?
+            }
+            _ => None,
+        };
+        let key = origin.map(|(path, name)| format!("{path}::{name}"));
+        for (callee, current) in edges {
+            // Адрес процедуры с именем самого вызова поставили другие правила.
+            let foreign = current
+                .as_deref()
+                .and_then(|k| k.rsplit_once("::"))
+                .is_some_and(|(_, name)| is_proceed_call(name));
+            if current != key && !(key.is_none() && foreign) {
+                update.execute(params![REPO_DEFAULT, caller, callee, key])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -619,6 +692,7 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
         [],
     )?;
     conn.execute_batch("DROP TABLE IF EXISTS tmp_pcg_direct;")?;
+    resolve_proceed_call_keys(conn)?;
     tracing::debug!(
         "перенос выживших рёбер в граф: {} строк за {} мс",
         direct_count,
