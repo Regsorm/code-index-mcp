@@ -7576,6 +7576,89 @@ fn resume_пропускает_собранные_фазы_и_повторяет
     assert_eq!(rights, 2, "изменившийся вход — фаза собрана заново");
 }
 
+/// Точечное обновление по новой правке, затем файл вернулся к прежнему виду, а
+/// точечного обновления по нему не было (процесс остановили, правка пришла без
+/// демона): полный проход обязан пересобрать слой, а не поверить старым отметкам.
+#[test]
+fn возврат_файла_после_точечного_обновления_пересобирает_слой() {
+    let rights = |values: &[&str]| {
+        let items: String = values
+            .iter()
+            .map(|name| format!("<right><name>{name}</name><value>true</value></right>"))
+            .collect();
+        format!(
+            r#"<?xml version="1.0"?>
+<Rights xmlns="r"><object><name>Document.РеализацияТоваровУслуг</name>{items}</object></Rights>"#
+        )
+    };
+    let count = |st: &Storage| -> i64 {
+        st.conn()
+            .query_row("SELECT COUNT(*) FROM role_rights", [], |r| r.get(0))
+            .unwrap()
+    };
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    write_config_level_fixture(&repo);
+    let file = repo.join("Roles/Роль1/Ext/Rights.xml");
+    // Отпечаток берёт хеш из таблицы файлов; здесь её нет, и вместо него идут
+    // размер и время файла. Одинаковое время повторяет возврат содержимого.
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let put = |values: &[&str]| {
+        write(&file, &rights(values));
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+
+    let mut storage = fresh_storage(&tmp);
+    put(&["Read"]);
+    run_index_extras(&repo, &mut storage).unwrap();
+    assert_eq!(count(&storage), 1, "исходный вид");
+
+    put(&["Read", "Posting"]);
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&file), &[]).unwrap();
+    assert_eq!(count(&storage), 2, "точечное обновление");
+
+    put(&["Read"]);
+    run_index_extras(&repo, &mut storage).unwrap();
+    assert_eq!(count(&storage), 1, "файл вернулся — вернулись и права");
+}
+
+/// Файл, которого слой не читает, отметок не касается: иначе каждая правка
+/// README оборачивалась бы полным пересбором на следующем запуске.
+#[test]
+fn посторонний_файл_не_сбрасывает_отметки_фаз() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    write_config_level_fixture(&repo);
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+
+    let marks = |st: &Storage| -> i64 {
+        st.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM index_state WHERE key LIKE 'extras_resume_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let note = repo.join("README.md");
+    write(&note, "Заметка");
+    run_incremental_extras(&repo, &mut storage, &[note], &[]).unwrap();
+    assert_eq!(marks(&storage), 2);
+
+    let module = repo.join("CommonModules/Общий/Ext/Module.bsl");
+    write(&module, "Процедура Проц() Экспорт\nКонецПроцедуры\n");
+    run_incremental_extras(&repo, &mut storage, &[module], &[]).unwrap();
+    assert_eq!(marks(&storage), 0);
+}
+
 #[test]
 fn сбой_фазы_не_перепрыгивается_успехом_следующей() {
     let tmp = TempDir::new().unwrap();

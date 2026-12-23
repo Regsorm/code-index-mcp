@@ -561,6 +561,9 @@ pub fn run_incremental_extras(
     {
         return super::run_index_extras(repo_root, storage);
     }
+    if changed.iter().chain(deleted).any(|p| is_layer_input(p)) {
+        ExtrasResume::forget(storage.conn())?;
+    }
     let mut bsl_paths: Vec<&std::path::PathBuf> = Vec::new();
     let mut dump_info_areas: Vec<std::path::PathBuf> = Vec::new();
     let mut object_xmls: Vec<&std::path::PathBuf> = Vec::new();

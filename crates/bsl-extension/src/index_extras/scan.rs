@@ -66,6 +66,27 @@ pub(crate) struct RepoScan {
     pub(crate) dump_info_files: Vec<PathBuf>,
 }
 
+/// Содержимое макета или предопределённые внутри `Ext`.
+fn is_content_file(path: &Path) -> bool {
+    let in_ext = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case("Ext"));
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    in_ext && (name == "predefined.xml" || name == "template" || name.starts_with("template."))
+}
+
+/// Читает ли слой этот файл выгрузки Конфигуратора: такие файлы входят в отпечаток.
+pub(crate) fn is_layer_input(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("bsl") || is_content_file(path)
+}
+
 impl RepoScan {
     /// Обойти репозиторий один раз и разложить найденные файлы по категориям.
     pub(crate) fn build(repo_root: &Path) -> Self {
@@ -104,20 +125,8 @@ impl RepoScan {
                 Some(ext) if ext.eq_ignore_ascii_case("bsl") => bsl_files.push(path.to_path_buf()),
                 _ => {}
             }
-            let parent_is_ext = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .is_some_and(|p| p.eq_ignore_ascii_case("Ext"));
-            if parent_is_ext {
-                let name = entry
-                    .file_name()
-                    .to_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if name == "predefined.xml" || name == "template" || name.starts_with("template.") {
-                    content_files.push(path.to_path_buf());
-                }
+            if is_content_file(path) {
+                content_files.push(path.to_path_buf());
             }
         }
 
