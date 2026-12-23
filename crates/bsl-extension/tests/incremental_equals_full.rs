@@ -405,6 +405,40 @@ fn dump_info(objects: &[&str], version: &str) -> String {
     format!("<ConfigDumpInfo><ConfigVersions>{rows}</ConfigVersions></ConfigDumpInfo>")
 }
 
+/// Обработчик формы EDT записан в модуле дважды: адрес у него прежний, одинаковый
+/// после правки и при построении с нуля.
+#[test]
+fn edt_form_handler_defined_twice() {
+    const MODULE: &str = "src/CommonForms/Общая/Module.bsl";
+    let mdo = |kind: &str, name: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name></mdclass:{kind}>"
+        )
+    };
+    let form = "<form:Form xmlns:form=\"http://g5.1c.ru/v8/dt/form\"><handlers>\
+                <event>OnOpen</event><name>ПриОткрытии</name></handlers></form:Form>";
+    let once = "Процедура ПриОткрытии()\nКонецПроцедуры\n";
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф")),
+        ),
+        (
+            "src/CommonForms/Общая/Общая.mdo",
+            Some(&mdo("CommonForm", "Общая")),
+        ),
+        ("src/CommonForms/Общая/Form.form", Some(form)),
+        (MODULE, Some(once)),
+    ]);
+    let resolved = "SELECT count(*) FROM proc_call_graph \
+         WHERE call_type = 'form_event' AND callee_proc_key IS NOT NULL";
+    assert_eq!(p.count(resolved), 1);
+    p.edit("второй такой же", &[(MODULE, Some(&once.repeat(2)))]);
+    assert_eq!(p.count(resolved), 1);
+    p.edit("снова один", &[(MODULE, Some(once))]);
+}
+
 /// Опись выгрузки в индекс файлов не входит, поэтому её правку при остановленном
 /// демоне находит отдельная проверка, а не проход по файлам.
 #[test]

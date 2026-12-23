@@ -290,8 +290,10 @@ fn insert_form_event_edges(
              (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
              VALUES (?, ?, ?, ?, 'form_event')",
         )?;
+        // Повтор процедуры с тем же именем адреса не меняет, как и в слое без
+        // `source=`: иначе он пропадал бы, а набор имён модуля остался прежним.
         let mut target = conn.prepare_cached(
-            "SELECT f.path || '::' || fn.name
+            "SELECT DISTINCT f.path || '::' || fn.name
              FROM files f JOIN functions fn ON f.id = fn.file_id
              WHERE f.path = ?1 AND lower(unicode_nfc(fn.name)) = ?2
              LIMIT 2",
