@@ -296,6 +296,100 @@ fn object_descriptor_removed_and_returned() {
     }
 }
 
+/// Проект EDT с подпиской; `src` — папка проекта с косой чертой на конце или пусто.
+fn edt_project(src: &str) -> Vec<(String, String)> {
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let subscription = "<source><types>CatalogObject.Товары</types></source><event>OnWrite</event>\
+         <handler>CommonModule.Склад.ПриЗаписи</handler>";
+    [
+        (
+            "Configuration/Configuration.mdo",
+            mdo("Configuration", "Конф", ""),
+        ),
+        ("Catalogs/Товары/Товары.mdo", mdo("Catalog", "Товары", "")),
+        (
+            "CommonModules/Склад/Склад.mdo",
+            mdo("CommonModule", "Склад", ""),
+        ),
+        (
+            "CommonModules/Склад/Module.bsl",
+            "Процедура ПриЗаписи(Источник, Отказ) Экспорт\nКонецПроцедуры\n".to_string(),
+        ),
+        (
+            "EventSubscriptions/Запись/Запись.mdo",
+            mdo("EventSubscription", "Запись", subscription),
+        ),
+    ]
+    .map(|(path, body)| (format!("{src}{path}"), body))
+    .into()
+}
+
+fn as_edits(files: &[(String, String)]) -> Vec<Edit<'_>> {
+    files
+        .iter()
+        .map(|(path, body)| (path.as_str(), Some(body.as_str())))
+        .collect()
+}
+
+/// Описание проекта EDT исчезло и вернулось: данные собираются по новому набору
+/// проектов, а не только по файлам пачки. Проект лежит в папке или в самом корне.
+#[test]
+fn edt_project_descriptor_removed_and_returned() {
+    for src in ["src/", ""] {
+        let files = edt_project(src);
+        let edits = as_edits(&files);
+        let mut p = Project::new(&edits);
+        // Без единого описания прежние строки пока остаются, поэтому здесь не сравниваем.
+        p.update(&[(edits[0].0, None)]);
+        p.edit("описание возвращено", &edits[..1]);
+        assert_eq!(p.count("SELECT COUNT(*) FROM event_subscriptions"), 1);
+    }
+}
+
+/// Описание проекта EDT записано позже остальных файлов.
+#[test]
+fn edt_project_descriptor_written_after_other_files() {
+    let files = edt_project("src/");
+    let edits = as_edits(&files);
+    let mut p = Project::new(&edits[1..]);
+    p.edit("описание появилось", &edits[..1]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM event_subscriptions"), 1);
+}
+
+/// Описание убрано у проекта расширения: его объектов в ответах не остаётся.
+#[test]
+fn edt_extension_descriptor_removed() {
+    const MARKER: &str = "extensions/Доработка/src/Configuration/Configuration.mdo";
+    let mut files = edt_project("src/");
+    files.extend(
+        [
+            ("Configuration", "Доработка", MARKER),
+            (
+                "Catalog",
+                "Цены",
+                "extensions/Доработка/src/Catalogs/Цены/Цены.mdo",
+            ),
+        ]
+        .map(|(kind, name, path)| {
+            let body = format!(
+                "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+                 <name>{name}</name></mdclass:{kind}>"
+            );
+            (path.to_string(), body)
+        }),
+    );
+    let mut p = Project::new(&as_edits(&files));
+    let prices = "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'Catalog.Цены'";
+    assert_eq!(p.count(prices), 1);
+    p.edit("описание расширения удалено", &[(MARKER, None)]);
+    assert_eq!(p.count(prices), 0);
+}
+
 /// #158: объект убран из состава вместе со всеми файлами — не остаётся ничего.
 #[test]
 fn object_removed_with_its_files() {

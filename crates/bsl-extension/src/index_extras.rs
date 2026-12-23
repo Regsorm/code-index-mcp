@@ -709,23 +709,44 @@ fn edt_srcs_for_full(
         all.extend(shallow);
         crate::xml::edt_mdo::order_edt_srcs(repo_root, all)
     };
-    let stored = roots
-        .iter()
-        .map(|p| {
-            p.strip_prefix(repo_root)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     if let Err(e) = conn.execute(
         "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
-        params![EDT_ROOTS_KEY, stored],
+        params![EDT_ROOTS_KEY, edt_roots_text(repo_root, &roots)],
     ) {
         tracing::debug!("edt: список проектов не сохранён: {}", e);
     }
     roots
+}
+
+/// Проект, лежащий в самом корне репозитория, записывается точкой: пустая строка
+/// значит, что проектов нет.
+fn edt_roots_text(repo_root: &Path, roots: &[std::path::PathBuf]) -> String {
+    roots
+        .iter()
+        .map(|p| match rel_path(repo_root, p) {
+            rel if rel.is_empty() => ".".to_string(),
+            rel => rel,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn stored_edt_roots(conn: &rusqlite::Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM index_state WHERE key = ?1",
+        [EDT_ROOTS_KEY],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Набор проектов EDT не тот, по которому собран последний полный проход.
+pub(crate) fn edt_roots_changed(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
+) -> bool {
+    stored_edt_roots(conn).is_none_or(|stored| stored != edt_roots_text(repo_root, roots))
 }
 
 /// Корни проектов EDT для инкремента: быстрый поиск маркера плюс проекты,
@@ -738,13 +759,7 @@ pub(crate) fn edt_srcs_known(
     if shallow.is_empty() {
         return shallow;
     }
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT value FROM index_state WHERE key = ?1",
-            [EDT_ROOTS_KEY],
-            |r| r.get(0),
-        )
-        .ok();
+    let stored = stored_edt_roots(conn);
     let mut all = shallow;
     for rel in stored
         .iter()
