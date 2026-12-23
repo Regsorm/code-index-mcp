@@ -1792,7 +1792,21 @@ fn run_edt_incremental(
             let metadata = ext.eq_ignore_ascii_case("mdo")
                 || name == "Rights.rights"
                 || p.file_stem().and_then(|s| s.to_str()) == Some("Template");
-            in_primary(p) || !metadata
+            // Объект, который есть и в другом проекте, полный проход собирает
+            // из обоих описаний. Правка файла макета второй проект не затрагивает,
+            // а при удалении смотрим, нет ли там такого же макета.
+            let shared = || {
+                let mut parts = p.strip_prefix(primary).ok()?.components();
+                let mut object = Path::new(parts.next()?.as_os_str()).join(parts.next()?);
+                if parts.next()?.as_os_str() == "Templates" {
+                    if p.is_file() {
+                        return None;
+                    }
+                    object = object.join("Templates").join(parts.next()?);
+                }
+                Some(edt_srcs[1..].iter().any(|src| src.join(&object).is_dir()))
+            };
+            !metadata || (in_primary(p) && !shared().unwrap_or(false))
         };
         if !changed.iter().chain(deleted).all(pointwise) {
             tracing::info!(

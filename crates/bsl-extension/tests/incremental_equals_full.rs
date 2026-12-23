@@ -413,6 +413,87 @@ fn object_removed_with_its_files() {
     );
 }
 
+/// Объект есть и в основе, и в проекте расширения EDT: правка описания в основе не
+/// стирает связи реквизитов расширения, а удаление оставляет объект расширения.
+#[test]
+fn edt_object_of_two_projects() {
+    const CATALOG: &str = "src/Catalogs/Товары/Товары.mdo";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let conf = mdo("Configuration", "Конф", "");
+    let catalog = |label: &str, attribute: &str| {
+        let body = format!(
+            "<synonym><key>ru</key><value>{label}</value></synonym>\
+             <attributes uuid=\"{attribute}\"><name>{attribute}</name>\
+             <type><types>CatalogRef.{attribute}</types></type></attributes>"
+        );
+        mdo("Catalog", "Товары", &body)
+    };
+    let mut p = Project::new(&[
+        ("src/Configuration/Configuration.mdo", Some(&conf)),
+        (CATALOG, Some(&catalog("Товары", "Склад"))),
+        (
+            "extensions/Доработка/src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Доработка", "")),
+        ),
+        (
+            "extensions/Доработка/src/Catalogs/Товары/Товары.mdo",
+            Some(&catalog("Заимствованный", "Расш_Цена")),
+        ),
+    ]);
+    let links = "SELECT COUNT(*) FROM data_links WHERE from_object = 'Catalog.Товары'";
+    p.edit(
+        "правка в основе",
+        &[(CATALOG, Some(&catalog("Запчасти", "Поставщик")))],
+    );
+    assert_eq!(p.count(links), 2);
+    p.edit("удаление в основе", &[(CATALOG, None)]);
+    assert_eq!(p.count(links), 1);
+
+    // Макет есть в обоих проектах: файл в основе изменён, затем удалён.
+    const SCHEMA: &str = "Reports/Продажи/Templates/Схема/Template.dcs";
+    let (base, extension) = (
+        format!("src/{SCHEMA}"),
+        format!("extensions/Доработка/src/{SCHEMA}"),
+    );
+    let report = mdo(
+        "Report",
+        "Продажи",
+        "<templates uuid=\"t\"><name>Схема</name>\
+         <templateType>DataCompositionSchema</templateType></templates>",
+    );
+    p.edit(
+        "отчёт в двух проектах",
+        &[
+            ("src/Reports/Продажи/Продажи.mdo", Some(&report)),
+            (
+                "extensions/Доработка/src/Reports/Продажи/Продажи.mdo",
+                Some(&report),
+            ),
+            (&base, Some(&schema("Справочник.Товары"))),
+            (&extension, Some(&schema("Документ.Заказ"))),
+        ],
+    );
+    p.edit(
+        "схема в основе изменена",
+        &[(&base, Some(&schema("Справочник.Склады")))],
+    );
+    // Описание в основе макет больше не называет: паспорт и схема взяты из расширения,
+    // и удаление файла в основе не должно их снять.
+    p.edit(
+        "макет убран из описания в основе",
+        &[(
+            "src/Reports/Продажи/Продажи.mdo",
+            Some(&mdo("Report", "Продажи", "")),
+        )],
+    );
+    p.edit("схема в основе удалена", &[(&base, None)]);
+}
+
 /// #161: повреждённый определяемый тип не убирает подписки.
 #[test]
 fn broken_defined_type_keeps_subscriptions() {
