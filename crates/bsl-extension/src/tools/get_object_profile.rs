@@ -25,6 +25,8 @@ use code_index_core::extension::{IndexTool, ToolContext};
 use rusqlite::params;
 use serde_json::{json, Value};
 
+use crate::index_extras::like_escape;
+
 /// Таймаут набора запросов (как в bsl_sql): sqlite3_interrupt против runaway
 /// COUNT/SELECT на больших data_links (центральные регистры/объекты).
 const QUERY_TIMEOUT_SECS: u64 = 8;
@@ -613,13 +615,15 @@ fn query_usage_channels(
     let mut code_total: i64 = 0;
     {
         // Макеты объекта записаны вложенной ссылкой (`<объект>.Template.<имя>`),
-        // поэтому одного равенства мало.
+        // поэтому одного равенства мало. Имя экранируется: `_` для LIKE — любой
+        // символ, и `Склад_А` получил бы обращения к макетам `Склад1А`.
+        let templates = format!("{}.Template.%", like_escape(object));
         let mut stmt = conn.prepare(
             "SELECT usage_kind, COUNT(*) FROM metadata_code_usages \
-             WHERE repo = ?1 AND (object_ref = ?2 OR object_ref LIKE ?2 || '.Template.%') \
+             WHERE repo = ?1 AND (object_ref = ?2 OR object_ref LIKE ?3 ESCAPE '\\') \
              GROUP BY usage_kind ORDER BY 2 DESC, 1",
         )?;
-        let rows = stmt.query_map(params![REPO, object], |r| {
+        let rows = stmt.query_map(params![REPO, object, templates], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
         for (kind, n) in rows.flatten() {
@@ -633,6 +637,7 @@ fn query_usage_channels(
         // Модули объекта в `metadata_modules` записаны именем папки выгрузки
         // (множественная форма), формы — тем же именем с `.Form.<форма>`.
         let owner = format!("{fld}.{name}");
+        let forms = format!("{}.Form.%", like_escape(&owner));
         if let Ok(mut stmt) = conn.prepare(
             "SELECT c.call_type, COUNT(*) FROM proc_call_graph c \
              WHERE c.call_type <> 'direct' AND c.callee_proc_key IN ( \
@@ -640,10 +645,10 @@ fn query_usage_channels(
                  JOIN files fl ON fl.path = mm.code_path \
                  JOIN functions fn ON fn.file_id = fl.id \
                  WHERE mm.repo = ?1 \
-                   AND (mm.object_name = ?2 OR mm.object_name LIKE ?2 || '.Form.%')) \
+                   AND (mm.object_name = ?2 OR mm.object_name LIKE ?3 ESCAPE '\\')) \
              GROUP BY c.call_type ORDER BY 2 DESC, 1",
         ) {
-            if let Ok(rows) = stmt.query_map(params![REPO, &owner], |r| {
+            if let Ok(rows) = stmt.query_map(params![REPO, &owner, &forms], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             }) {
                 for (kind, n) in rows.flatten() {
@@ -811,6 +816,40 @@ mod tests {
             Some("SomeNewKinds")
         );
         assert_eq!(meta_type_to_folder("").as_deref(), None);
+    }
+
+    /// `_` в имени — не подстановочный знак: каналы использования `Склад_А` не
+    /// включают макеты и формы объекта `Склад1А`.
+    #[test]
+    fn usage_channels_do_not_mix_similar_names() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let conn = storage.conn();
+        conn.execute_batch(
+            "INSERT INTO files (id, path, content_hash, language, lines_total, indexed_at) \
+             VALUES (1, 'form.bsl', 'h', 'bsl', 1, '0'); \
+             INSERT INTO functions (file_id, name, line_start, line_end, body, node_hash) \
+             VALUES (1, 'ПриОткрытии', 1, 1, '', 'n'); \
+             INSERT INTO metadata_modules (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name) \
+             VALUES ('default', 'Catalogs.Склад1А.Form.Ф.FormModule', 'Catalogs.Склад1А.Form.Ф', 'FormModule', 'o', 'p', 'form.bsl', ''); \
+             INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
+             VALUES ('default', 'form::Ф', 'ПриОткрытии', 'form.bsl::ПриОткрытии', 'form_event'); \
+             INSERT INTO metadata_code_usages (repo, object_ref, object_ref_key, member_path, usage_kind, file_path, line) \
+             VALUES ('default', 'Catalog.Склад1А.Template.Ценник', 'k', '', 'template', 'form.bsl', 1);",
+        )
+        .unwrap();
+        let usage = |name: &str| {
+            let object = format!("Catalog.{name}");
+            query_usage_channels(conn, &object, Some("Catalogs"), name).unwrap()
+        };
+        let own = usage("Склад1А");
+        assert_eq!(own["code_total"], json!(1));
+        assert_eq!(own["platform_entry_points"]["form_event"], json!(1));
+        let other = usage("Склад_А");
+        assert_eq!(other["code_total"], json!(0));
+        assert_eq!(other["platform_entry_points"], json!({}));
     }
 
     #[test]
