@@ -407,7 +407,7 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
         SET callee_proc_key = (
             SELECT k.callee_key FROM tmp_nd_form k
             WHERE k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
-        WHERE call_type = 'form_event' AND callee_proc_key IS NULL
+        WHERE call_type = 'form_event' AND call_type <> 'direct' AND callee_proc_key IS NULL
           AND instr(caller_proc_key, '::source=') = 0;
         DROP TABLE IF EXISTS tmp_nd_form;
         "#,
@@ -450,7 +450,7 @@ fn resolve_subscription_keys(conn: &rusqlite::Connection) -> Result<()> {
             SELECT k.callee_key FROM tmp_nd_sub k
             WHERE k.caller_key = proc_call_graph.caller_proc_key
               AND k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
-        WHERE call_type = 'subscription' AND callee_proc_key IS NULL;
+        WHERE call_type = 'subscription' AND call_type <> 'direct' AND callee_proc_key IS NULL;
         DROP TABLE IF EXISTS tmp_nd_sub;
         "#,
     )?;
