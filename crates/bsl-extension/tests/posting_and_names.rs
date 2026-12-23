@@ -1,10 +1,10 @@
-//! Ответы инструментов на выгрузке, построенной с диска: карта проведения (#169) и
-//! имя объекта без типа (#170).
+//! Ответы инструментов на выгрузке, построенной с диска: карта проведения (#169),
+//! имя объекта без типа и права роли на один объект (#170).
 
 use bsl_extension::{
     index_extras::run_index_extras,
     schema::SCHEMA_EXTENSIONS,
-    tools::{GetRegisterWritersTool, PostingMapTool},
+    tools::{GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool},
 };
 use code_index_core::extension::{IndexTool, ToolContext};
 use code_index_core::indexer::Indexer;
@@ -284,4 +284,71 @@ async fn object_name_without_type() {
     )
     .await;
     assert_eq!(wrong["did_you_mean"][0], "AccumulationRegister.Sales");
+}
+
+/// #170, п. 5: роль и объект заданы вместе — в `objects` только этот объект и его
+/// подчинённые, постранично и без страниц.
+#[tokio::test]
+async fn role_rights_are_filtered_by_object() {
+    let right = |name: &str, value: bool| {
+        format!("<object><name>{name}</name><right><name>Read</name><value>{value}</value></right></object>")
+    };
+    let rights = format!(
+        "<Rights>{}{}{}{}</Rights>",
+        right("Catalog.Stock", true),
+        right("Catalog.Stock.Attribute.Price", false),
+        right("Catalog.StockA", true),
+        right("AccumulationRegister.Bonus", true)
+    );
+    let (_tmp, storage) = index(&[
+        (
+            "Configuration.xml",
+            "<MetaDataObject><Configuration><ChildObjects><Role>Clerk</Role><Catalog>Stock</Catalog>\
+             <Catalog>StockA</Catalog></ChildObjects></Configuration></MetaDataObject>"
+                .to_string(),
+        ),
+        ("Roles/Clerk.xml", object("Role", "Clerk", "")),
+        ("Roles/Clerk/Ext/Rights.xml", rights),
+    ]);
+    let names = |answer: &Value| -> Vec<String> {
+        answer["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["object"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = ask(&GetRoleRightsTool, &storage, json!({"role": "Clerk"})).await;
+    assert_eq!(all["objects_count"], 3, "{all}");
+
+    let one = ask(
+        &GetRoleRightsTool,
+        &storage,
+        json!({"role": "Clerk", "object": "Справочник.Stock"}),
+    )
+    .await;
+    assert_eq!(names(&one), ["Catalog.Stock"], "{one}");
+    assert_eq!(one["role_explicit_denials"].as_array().unwrap().len(), 1);
+
+    let page = ask(
+        &GetRoleRightsTool,
+        &storage,
+        json!({"role": "Clerk", "object": "Catalog.Stock", "limit": 10}),
+    )
+    .await;
+    assert_eq!(
+        names(&page),
+        ["Catalog.Stock", "Catalog.Stock.Attribute.Price"]
+    );
+    assert_eq!(page["objects_has_more"], false);
+
+    let missing = ask(
+        &GetRoleRightsTool,
+        &storage,
+        json!({"role": "Clerk", "object": "Catalog.Missing", "limit": 1}),
+    )
+    .await;
+    assert_eq!(missing["object_found"], false);
+    assert_eq!(missing["objects"], json!([]));
+    assert_eq!(missing["role_found"], true);
 }

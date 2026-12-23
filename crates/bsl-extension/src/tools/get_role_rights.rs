@@ -89,6 +89,8 @@ impl IndexTool for GetRoleRightsTool {
          какие именно» — задай object ('Catalog.Организации'): вернутся роли со \
          списком прав каждой. Вопрос «что разрешено роли» — задай role \
          ('ПолныеПрава' либо 'Role.ПолныеПрава'): вернутся объекты с правами. \
+         Заданы оба — в objects остаются права роли на этот объект и его \
+         подчинённые (реквизиты, команды). \
          Для большой роли задай limit и передавай objects_next_offset как offset. \
          Данные берутся из индекса (таблица role_rights) — листать каталог Roles \
          и читать файлы Rights.xml по кускам НЕ нужно, это тот же ответ ценой \
@@ -180,6 +182,9 @@ impl IndexTool for GetRoleRightsTool {
                 .unwrap_or(false)
                 && !storage.data_version_status().stale;
 
+            // Ключ объекта, если вместе с ролью задан и он: права роли тогда
+            // отбираются по нему (#170).
+            let mut only_object = String::new();
             let mut payload = serde_json::Map::new();
             payload.insert("rights_details_indexed".into(), json!(detail_index));
 
@@ -189,6 +194,7 @@ impl IndexTool for GetRoleRightsTool {
                 let resolved = crate::tools::resolve_object_name(conn, &obj);
                 let obj = resolved.clone().unwrap_or(obj);
                 let object_key = obj.to_lowercase();
+                only_object.clone_from(&object_key);
                 let rows = match select_pairs(
                     conn,
                     "SELECT role_name, right_name FROM role_rights \
@@ -244,8 +250,14 @@ impl IndexTool for GetRoleRightsTool {
                             .unwrap_or(false));
                 payload.insert("object_found".into(), json!(object_found));
                 let grouped = group(rows, CAP as usize);
-                let roles =
-                    build_rights_entries("role", grouped, detail_index, conn, &object_key, None);
+                let roles = build_rights_entries(
+                    "role",
+                    grouped,
+                    detail_index,
+                    conn,
+                    &object_key,
+                    ("", None),
+                );
                 let roles = match roles {
                     Ok((rows, denied, defaults, details_truncated)) => {
                         if detail_index {
@@ -329,14 +341,15 @@ impl IndexTool for GetRoleRightsTool {
 
             if let Some(role_name) = role {
                 let role_name = canonical_role_name(conn, &role_name);
-                let summary = match role_object_rights(conn, &role_name, detail_index, page) {
-                    Ok(summary) => summary,
-                    Err(e) => {
-                        return crate::tools::wrap_error(json!({
-                            "error": format!("database error (role): {}", e)
-                        }))
-                    }
-                };
+                let summary =
+                    match role_object_rights(conn, &role_name, &only_object, detail_index, page) {
+                        Ok(summary) => summary,
+                        Err(e) => {
+                            return crate::tools::wrap_error(json!({
+                                "error": format!("database error (role): {}", e)
+                            }))
+                        }
+                    };
                 if detail_index {
                     payload.insert("role_explicit_denials".into(), json!(summary.denied));
                     if summary.details_truncated {
@@ -415,6 +428,7 @@ impl IndexTool for GetRoleRightsTool {
                     );
                 } else if summary.objects.is_empty()
                     && page.is_none_or(|page| page.offset == 0)
+                    && only_object.is_empty()
                     && !payload.contains_key("set_for_new_objects")
                 {
                     // Пустой ответ без объяснения агент читает как «прав нет»,
@@ -556,29 +570,49 @@ struct RoleSummary {
     has_more: bool,
 }
 
+/// Отбор строк роли по объекту вместе с его подчинёнными (`Catalog.X`,
+/// `Catalog.X.Attribute.Y`). Без объекта отбора нет, но параметр остаётся в
+/// запросе: число параметров у запроса одно и то же.
+fn object_filter(param: u8, object_key: &str) -> String {
+    if object_key.is_empty() {
+        return format!(" AND ?{param} = ''");
+    }
+    format!(
+        " AND (object_name_key = ?{param} \
+          OR substr(object_name_key, 1, length(?{param}) + 1) = ?{param} || '.')"
+    )
+}
+
 fn role_object_rights(
     conn: &Connection,
     role: &str,
+    object_key: &str,
     with_details: bool,
     page: Option<RolePage>,
 ) -> rusqlite::Result<RoleSummary> {
     // Page distinct object names, including those with only explicit denials.
     // Fetch rights and details for the same ordered window.
     let (page_names, has_more) = if let Some(page) = page {
+        let filter = object_filter(4, object_key);
         let query = if with_details {
-            "SELECT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1
-             UNION
-             SELECT object_name FROM role_rights_details WHERE repo = 'default' AND role_name = ?1
-             ORDER BY object_name LIMIT ?2 OFFSET ?3"
+            format!(
+                "SELECT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1{filter}
+                 UNION
+                 SELECT object_name FROM role_rights_details WHERE repo = 'default' AND role_name = ?1{filter}
+                 ORDER BY object_name LIMIT ?2 OFFSET ?3"
+            )
         } else {
-            "SELECT DISTINCT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1
-             ORDER BY object_name LIMIT ?2 OFFSET ?3"
+            format!(
+                "SELECT DISTINCT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1{filter}
+                 ORDER BY object_name LIMIT ?2 OFFSET ?3"
+            )
         };
-        let mut stmt = conn.prepare(query)?;
+        let mut stmt = conn.prepare(&query)?;
         let mut names = stmt
-            .query_map(params![role, page.limit + 1, page.offset], |row| {
-                row.get::<_, String>(0)
-            })?
+            .query_map(
+                params![role, page.limit + 1, page.offset, object_key],
+                |row| row.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if names.is_empty() {
             return Ok(RoleSummary::default());
@@ -596,18 +630,24 @@ fn role_object_rights(
     let rows = if let Some((first, last)) = bounds {
         select_pairs(
             conn,
-            "SELECT object_name, right_name FROM role_rights
-             WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?2 AND ?3
-             ORDER BY object_name, right_name LIMIT ?4",
-            params![role, first, last, CAP + 1],
+            &format!(
+                "SELECT object_name, right_name FROM role_rights
+                 WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?2 AND ?3{}
+                 ORDER BY object_name, right_name LIMIT ?4",
+                object_filter(5, object_key)
+            ),
+            params![role, first, last, CAP + 1, object_key],
         )?
     } else {
         select_pairs(
             conn,
-            "SELECT object_name, right_name FROM role_rights
-             WHERE repo = 'default' AND role_name = ?1
-             ORDER BY object_name, right_name LIMIT ?2",
-            params![role, CAP + 1],
+            &format!(
+                "SELECT object_name, right_name FROM role_rights
+                 WHERE repo = 'default' AND role_name = ?1{}
+                 ORDER BY object_name, right_name LIMIT ?2",
+                object_filter(3, object_key)
+            ),
+            params![role, CAP + 1, object_key],
         )?
     };
     let truncated = rows.len() as i64 > CAP;
@@ -619,8 +659,14 @@ fn role_object_rights(
             .map(|name| (name.clone(), rights.remove(name).unwrap_or_default()))
             .collect();
     }
-    let (objects, denied, _, details_truncated) =
-        build_rights_entries("object", granted, with_details, conn, role, bounds)?;
+    let (objects, denied, _, details_truncated) = build_rights_entries(
+        "object",
+        granted,
+        with_details,
+        conn,
+        role,
+        (object_key, bounds),
+    )?;
     Ok(RoleSummary {
         objects,
         denied,
@@ -671,7 +717,7 @@ fn build_rights_entries(
     with_details: bool,
     conn: &Connection,
     lookup: &str,
-    bounds: Option<(&str, &str)>,
+    (object_key, bounds): (&str, Option<(&str, &str)>),
 ) -> rusqlite::Result<SummaryRows> {
     let by_object = key == "role";
     let mut restricted = BTreeMap::<String, Vec<String>>::new();
@@ -680,19 +726,30 @@ fn build_rights_entries(
     let mut truncated = false;
     if with_details {
         let query = match (by_object, bounds) {
-            (true, _) => "SELECT DISTINCT role_name, right_name, granted FROM role_rights_details
-                          WHERE repo = 'default' AND object_name_key = ?1 ORDER BY 1, 2, 3 LIMIT ?2",
-            (false, None) => "SELECT object_name, right_name, granted FROM role_rights_details
-                             WHERE repo = 'default' AND role_name = ?1 ORDER BY 1, 2, 3 LIMIT ?2",
-            (false, Some(_)) => "SELECT object_name, right_name, granted FROM role_rights_details
-                                WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?3 AND ?4
-                                ORDER BY 1, 2, 3 LIMIT ?2",
+            (true, _) => {
+                "SELECT DISTINCT role_name, right_name, granted FROM role_rights_details
+                          WHERE repo = 'default' AND object_name_key = ?1 ORDER BY 1, 2, 3 LIMIT ?2"
+                    .to_string()
+            }
+            (false, None) => format!(
+                "SELECT object_name, right_name, granted FROM role_rights_details
+                 WHERE repo = 'default' AND role_name = ?1{} ORDER BY 1, 2, 3 LIMIT ?2",
+                object_filter(3, object_key)
+            ),
+            (false, Some(_)) => format!(
+                "SELECT object_name, right_name, granted FROM role_rights_details
+                 WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?3 AND ?4{}
+                 ORDER BY 1, 2, 3 LIMIT ?2",
+                object_filter(5, object_key)
+            ),
         };
-        let mut stmt = conn.prepare(query)?;
-        let mut rows = if let Some((first, last)) = bounds {
-            stmt.query(params![lookup, CAP + 1, first, last])?
-        } else {
-            stmt.query(params![lookup, CAP + 1])?
+        let mut stmt = conn.prepare(&query)?;
+        let mut rows = match (by_object, bounds) {
+            (true, _) => stmt.query(params![lookup, CAP + 1])?,
+            (false, None) => stmt.query(params![lookup, CAP + 1, object_key])?,
+            (false, Some((first, last))) => {
+                stmt.query(params![lookup, CAP + 1, first, last, object_key])?
+            }
         };
         let mut count = 0;
         while let Some(row) = rows.next()? {
@@ -875,7 +932,14 @@ mod tests {
         )
         .unwrap();
         let page = |offset| {
-            role_object_rights(&conn, "Clerk", true, Some(RolePage { limit: 1, offset })).unwrap()
+            role_object_rights(
+                &conn,
+                "Clerk",
+                "",
+                true,
+                Some(RolePage { limit: 1, offset }),
+            )
+            .unwrap()
         };
         let first = page(0);
         assert!(first.has_more);
@@ -910,6 +974,7 @@ mod tests {
         let old_index = role_object_rights(
             &conn,
             "Clerk",
+            "",
             false,
             Some(RolePage {
                 limit: 1,
@@ -919,7 +984,7 @@ mod tests {
         .unwrap();
         assert_eq!(old_index.objects, last.objects);
         assert!(old_index.denied.is_empty() && !old_index.has_more);
-        let unpaged = role_object_rights(&conn, "Clerk", true, None).unwrap();
+        let unpaged = role_object_rights(&conn, "Clerk", "", true, None).unwrap();
         assert_eq!(unpaged.objects, [first.objects, last.objects].concat());
         assert_eq!(unpaged.denied, [first.denied, second.denied].concat());
     }
