@@ -1,9 +1,10 @@
-//! Карта проведения на выгрузке, построенной с диска (#169).
+//! Ответы инструментов на выгрузке, построенной с диска: карта проведения (#169) и
+//! имя объекта без типа (#170).
 
 use bsl_extension::{
     index_extras::run_index_extras,
     schema::SCHEMA_EXTENSIONS,
-    tools::PostingMapTool,
+    tools::{GetRegisterWritersTool, PostingMapTool},
 };
 use code_index_core::extension::{IndexTool, ToolContext};
 use code_index_core::indexer::Indexer;
@@ -239,4 +240,48 @@ async fn reassigned_variable_follows_the_last_record_set() {
     assert_eq!(writes_of(&map, "Costs"), [row(2, "Load")]);
     assert_eq!(writes_of(&map, "Stock"), [row(4, "write")]);
     assert_eq!(map["writes"]["complete"], true);
+}
+
+/// #170, п. 2: имя без типа находит объект, если он один, иначе объекты с этим
+/// именем стоят в подсказке первыми.
+#[tokio::test]
+async fn object_name_without_type() {
+    let mut files = posting("");
+    files[0].1 = files[0].1.replace(
+        "<Document>Order</Document>",
+        "<Document>Order</Document><Catalog>Stock</Catalog><Catalog>StockA</Catalog>",
+    );
+    let (_tmp, storage) = index(&files);
+    let one = ask(
+        &GetRegisterWritersTool,
+        &storage,
+        json!({"object": "sales"}),
+    )
+    .await;
+    assert_eq!(one["found"], true, "{one}");
+    assert_eq!(one["object"], "AccumulationRegister.Sales");
+    assert_eq!(one["writers"], json!(["Document.Order"]));
+
+    let many = ask(
+        &GetRegisterWritersTool,
+        &storage,
+        json!({"object": "Stock"}),
+    )
+    .await;
+    assert_eq!(many["found"], false);
+    assert_eq!(
+        many["did_you_mean"].as_array().unwrap()[..2],
+        [json!("AccumulationRegister.Stock"), json!("Catalog.Stock")]
+    );
+    let hint = many["hint"].as_str().unwrap();
+    assert!(hint.contains("без типа"), "{hint}");
+
+    // Тип указан неверно: то же имя с настоящим типом — первая подсказка.
+    let wrong = ask(
+        &GetRegisterWritersTool,
+        &storage,
+        json!({"object": "InformationRegister.Sales"}),
+    )
+    .await;
+    assert_eq!(wrong["did_you_mean"][0], "AccumulationRegister.Sales");
 }

@@ -702,6 +702,40 @@ pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> O
     .optional()
     .ok()
     .flatten()
+    .or_else(|| {
+        // Имя без типа: объект определён, если такое имя в конфигурации одно (#170).
+        // Для имени с типом перечень не просматриваем: это лишний полный проход.
+        if input.contains('.') {
+            return None;
+        }
+        match objects_named(conn, &input).as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    })
+}
+
+/// Объекты любого типа с точно таким именем, без учёта регистра. Макеты объектов
+/// не в счёт: их имена (`ПФ_MXL_…`, `ОсновнаяСхема…`) повторяются у многих.
+fn objects_named(conn: &rusqlite::Connection, short_name: &str) -> Vec<String> {
+    if short_name.is_empty() {
+        return Vec::new();
+    }
+    let like = format!(
+        "%.{}",
+        crate::index_extras::like_escape(&name_key(short_name))
+    );
+    conn.prepare(
+        "SELECT full_name FROM metadata_objects \
+         WHERE repo = 'default' AND full_name_key LIKE ?1 ESCAPE '\\' \
+           AND meta_type <> 'Template' \
+         ORDER BY full_name LIMIT 8",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map([like], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    })
+    .unwrap_or_default()
 }
 
 /// Ключ имени 1С, эквивалентный `lower(unicode_nfc(...))` в запросах к индексу.
@@ -727,8 +761,8 @@ pub(crate) fn canonical_object_name(conn: &rusqlite::Connection, input: &str) ->
     resolve_object(conn, input).0
 }
 
-/// Похожие имена из перечня для объекта, которого в нём нет: сначала тот же
-/// тип и начало имени, затем подстрока имени без оглядки на тип. Не больше
+/// Похожие имена из перечня для объекта, которого в нём нет: сначала то же имя
+/// с другим типом, затем тот же тип и начало имени, затем подстрока имени без оглядки на тип. Не больше
 /// восьми. Ловит опечатки в середине слова, напр.
 /// 'Document.РеализацияТоваровИУслуг' → 'РеализацияТоваровУслуг'
 /// (префикс 'Реализ' совпадает). Слабое место #5 прогона УТ-11.
@@ -745,7 +779,7 @@ pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str)
     // Имя сравнивается буквально: `_` в LIKE — «любой символ», и чужие имена
     // занимали бы места среди восьми подсказок.
     let like_prefix = format!("%.{}%", crate::index_extras::like_escape(&prefix));
-    let mut suggestions: Vec<String> = Vec::new();
+    let mut suggestions: Vec<String> = objects_named(conn, &short);
     // 1) тот же meta_type + префикс имени
     if let Some(ref t) = mtype {
         if let Ok(mut s) = conn.prepare(
@@ -756,7 +790,11 @@ pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str)
             if let Ok(rows) =
                 s.query_map(rusqlite::params![t, like_prefix], |r| r.get::<_, String>(0))
             {
-                suggestions.extend(rows.flatten());
+                for name in rows.flatten() {
+                    if !suggestions.contains(&name) {
+                        suggestions.push(name);
+                    }
+                }
             }
         }
     }
@@ -809,6 +847,14 @@ pub(crate) fn mark_object_found(
         "Похожие имена — в did_you_mean."
     };
     result["did_you_mean"] = json!(similar);
+    if !object.contains('.') {
+        if let Some(first) = objects_named(conn, object).first() {
+            return Some(format!(
+                "Имя '{object}' указано без типа, а таких объектов несколько: они первые в \
+                 did_you_mean. Повторите запрос с типом, например '{first}'."
+            ));
+        }
+    }
     Some(format!(
         "Объекта '{object}' нет в перечне метаданных индекса, поэтому пустой ответ \
          не означает, что связей нет: проверьте тип и имя. Формат — '<Тип>.<Имя>', \
