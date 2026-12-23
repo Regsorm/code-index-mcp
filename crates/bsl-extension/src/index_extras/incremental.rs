@@ -21,6 +21,10 @@ use super::*;
 /// рёбра (`from_object = X`) и переразобрать только его XML. Покрывает и
 /// recorder-рёбра (движения документа), т.к. они тоже имеют `from_object`
 /// = документ. Если файл удалён — рёбра просто исчезают.
+///
+/// Состав плана обмена (`Ext/Content.xml`) и запросы схем компоновки
+/// (`Templates/…`) описаны не здесь, а в своих файлах. Их рёбра не трогаем:
+/// вернуть их отсюда нечем, а при правке этих файлов их обновляют свои ветки.
 pub(crate) fn update_data_links_for_object(
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
@@ -48,7 +52,10 @@ pub(crate) fn update_data_links_for_object(
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     conn.execute(
-        "DELETE FROM data_links WHERE repo = ? AND from_object = ?",
+        "DELETE FROM data_links WHERE repo = ? AND from_object = ? \
+         AND link_kind NOT IN ('subsystem_content', 'exchange_plan_content', \
+          'defined_type_content', 'functional_option_location', \
+          'functional_option_content', 'dcs_query')",
         params![REPO_DEFAULT, &owner_full],
     )?;
     {

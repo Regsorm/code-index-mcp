@@ -12553,3 +12553,128 @@ async fn partial_xml_is_reported_and_cleared() {
         "{role}"
     );
 }
+
+/// Состав плана обмена (`Ext/Content.xml`) и запросы схем компоновки
+/// (`Templates/…`) описаны в своих файлах: правка XML самого объекта их связей
+/// не стирает.
+#[test]
+fn object_xml_edit_keeps_links_described_in_other_files() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(
+        &repo.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><ExchangePlan>Обмен</ExchangePlan>\
+         <Report>Отчет</Report></ChildObjects></Configuration></MetaDataObject>",
+    );
+    write(
+        &repo.join("ExchangePlans/Обмен/Ext/Content.xml"),
+        "<ExchangePlanContent><Item><Metadata>Catalog.Товары</Metadata>\
+         <AutoRecord>Deny</AutoRecord></Item></ExchangePlanContent>",
+    );
+    write(
+        &repo.join("Reports/Отчет/Templates/Схема.xml"),
+        "<MetaDataObject><Template><Properties><Name>Схема</Name>\
+         <TemplateType>DataCompositionSchema</TemplateType></Properties></Template></MetaDataObject>",
+    );
+    write(
+        &repo.join("Reports/Отчет/Templates/Схема/Ext/Template.xml"),
+        DCS_WITH_QUERY,
+    );
+    let objects = [
+        (
+            repo.join("ExchangePlans/Обмен.xml"),
+            "ExchangePlan",
+            "Обмен",
+        ),
+        (repo.join("Reports/Отчет.xml"), "Report", "Отчет"),
+    ];
+    let edit = |comment: &str| {
+        for (path, kind, name) in &objects {
+            write(
+                path,
+                &format!(
+                    "<MetaDataObject><{kind}><Properties><Name>{name}</Name>\
+                     <Comment>{comment}</Comment></Properties></{kind}></MetaDataObject>"
+                ),
+            );
+        }
+    };
+    edit("");
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    edit("правка");
+    run_incremental_extras(&repo, &mut storage, &objects.map(|(path, ..)| path), &[]).unwrap();
+    let updated = snapshot_dl(storage.conn());
+
+    run_index_extras(&repo, &mut storage).unwrap();
+    let full = snapshot_dl(storage.conn());
+    for kind in ["exchange_plan_content", "dcs_query"] {
+        assert!(full.iter().any(|link| link.3 == kind), "{kind}: {full:?}");
+    }
+    assert_eq!(updated, full);
+}
+
+/// Пересборка объекта по описи выгрузки не стирает состав подсистем, определяемых
+/// типов и функциональных опций: его пишет другой проход.
+#[test]
+fn dump_info_reconcile_keeps_configuration_links() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    write(
+        &repo.join("Configuration.xml"),
+        "<MetaDataObject><Configuration><ChildObjects><Subsystem>Склад</Subsystem>\
+         <DefinedType>Владелец</DefinedType><FunctionalOption>Учет</FunctionalOption>\
+         </ChildObjects></Configuration></MetaDataObject>",
+    );
+    write(
+        &repo.join("Subsystems/Склад.xml"),
+        "<MetaDataObject xmlns:xr=\"x\"><Subsystem><Properties><Name>Склад</Name><Content>\
+         <xr:Item>Catalog.Товары</xr:Item></Content></Properties></Subsystem></MetaDataObject>",
+    );
+    write(
+        &repo.join("DefinedTypes/Владелец.xml"),
+        "<MetaDataObject xmlns:v8=\"v\"><DefinedType><Properties><Name>Владелец</Name>\
+         <Type><v8:Type>cfg:CatalogRef.Товары</v8:Type></Type></Properties></DefinedType></MetaDataObject>",
+    );
+    write(
+        &repo.join("FunctionalOptions/Учет.xml"),
+        "<MetaDataObject xmlns:xr=\"x\"><FunctionalOption><Properties><Name>Учет</Name>\
+         <Location>Constant.Учет</Location><Content><xr:Object>Catalog.Товары</xr:Object></Content>\
+         </Properties></FunctionalOption></MetaDataObject>",
+    );
+    let dump = repo.join("ConfigDumpInfo.xml");
+    let rows = [
+        "Subsystem.Склад",
+        "DefinedType.Владелец",
+        "FunctionalOption.Учет",
+    ]
+    .map(|name| format!("<Metadata name=\"{name}\" id=\"{name}\" configVersion=\"1\"/>"))
+    .concat();
+    write(
+        &dump,
+        &format!("<ConfigDumpInfo><ConfigVersions>{rows}</ConfigVersions></ConfigDumpInfo>"),
+    );
+    let mut storage = fresh_storage(&tmp);
+    run_index_extras(&repo, &mut storage).unwrap();
+    let full = snapshot_dl(storage.conn());
+    // Объекты числятся за другой областью: из описи этой они уходят, сами остаются.
+    storage
+        .conn()
+        .execute("UPDATE metadata_objects SET sub_config = 'основа'", [])
+        .unwrap();
+
+    write(
+        &dump,
+        "<ConfigDumpInfo><ConfigVersions></ConfigVersions></ConfigDumpInfo>",
+    );
+    run_incremental_extras(&repo, &mut storage, &[dump], &[]).unwrap();
+    for kind in [
+        "subsystem_content",
+        "defined_type_content",
+        "functional_option_location",
+        "functional_option_content",
+    ] {
+        assert!(full.iter().any(|link| link.3 == kind), "{kind}: {full:?}");
+    }
+    assert_eq!(snapshot_dl(storage.conn()), full);
+}
