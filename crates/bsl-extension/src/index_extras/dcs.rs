@@ -80,17 +80,30 @@ pub(crate) fn update_dcs_for_common_template(
     roots: &[PathBuf],
     name: &str,
 ) -> Result<()> {
+    let dirs: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.join("CommonTemplates").join(name).join("Ext"))
+        .collect();
+    update_dcs_for_common_template_in(repo_root, conn, &dirs, name)
+}
+
+/// То же для готового списка каталогов содержимого: у выгрузки EDT файл лежит прямо
+/// в папке макета, без `Ext`.
+pub(crate) fn update_dcs_for_common_template_in(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    dirs: &[PathBuf],
+    name: &str,
+) -> Result<()> {
     let full_name: String =
         unicode_normalization::UnicodeNormalization::nfc(format!("CommonTemplate.{name}").as_str())
             .collect();
     let known: bool = conn
         .prepare("SELECT 1 FROM metadata_objects WHERE repo = ?1 AND full_name = ?2")?
         .exists(params![REPO_DEFAULT, &full_name])?;
-    let content = roots
+    let content = dirs
         .iter()
-        .find_map(|root| {
-            template_content_in_dir(&root.join("CommonTemplates").join(name).join("Ext"))
-        })
+        .find_map(|dir| template_content_in_dir(dir))
         .filter(|_| known);
     let Some(abs) = content else {
         return with_dcs_savepoint(conn, || delete_dcs_for_template(conn, &full_name));

@@ -1807,6 +1807,8 @@ fn run_edt_batch(
     let mut roles: Vec<&std::path::PathBuf> = Vec::new();
     // Файлы содержимого макетов (`<Тип>/<Объект>/Templates/<Имя>/Template.<ext>`).
     let mut templates: Vec<&std::path::PathBuf> = Vec::new();
+    // Содержимое общих макетов (`CommonTemplates/<Имя>/Template.<ext>`).
+    let mut common_templates: Vec<&std::path::PathBuf> = Vec::new();
 
     let classify = |p: &std::path::PathBuf| -> (&'static str, Option<(String, String)>) {
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1816,14 +1818,16 @@ fn run_edt_batch(
         // от вида макета (`.dcs` у схемы компоновки, `.mxlx` у табличного
         // документа, `.txt` у текстового, своё у двоичных данных), так что
         // опознаём по стему, а не по расширению.
-        let in_templates = p
+        let folder = p
             .parent()
             .and_then(|d| d.parent())
             .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            == Some("Templates");
-        if in_templates && p.file_stem().and_then(|s| s.to_str()) == Some("Template") {
+            .and_then(|s| s.to_str());
+        let is_content = p.file_stem().and_then(|s| s.to_str()) == Some("Template");
+        if is_content && folder == Some("Templates") {
             ("template", None)
+        } else if is_content && folder == Some("CommonTemplates") {
+            ("common_template", None)
         } else if ext.eq_ignore_ascii_case("bsl") {
             ("bsl", None)
         } else if fname == "Form.form" {
@@ -1846,6 +1850,7 @@ fn run_edt_batch(
             ("form", _) => forms.push(p),
             ("rights", _) => roles.push(p),
             ("template", _) => templates.push(p),
+            ("common_template", _) => common_templates.push(p),
             ("object", Some((folder, name))) => objects.push((p, folder, name)),
             _ => {}
         }
@@ -1856,6 +1861,7 @@ fn run_edt_batch(
             ("form", _) => forms.push(p),
             ("rights", _) => roles.push(p),
             ("template", _) => templates.push(p),
+            ("common_template", _) => common_templates.push(p),
             ("object", Some((folder, name))) => removed_objects.push((p, folder, name)),
             _ => {}
         }
@@ -1968,6 +1974,27 @@ fn run_edt_batch(
         // пересобираются её строки `dcs_*` и рёбра `dcs_query`.
         if let Err(e) = update_dcs_for_edt_template(repo_root, conn, p) {
             tracing::warn!("edt dcs {}: {}", p.display(), e);
+        }
+    }
+
+    // Общий макет — сам себе объект: его схему меняет и содержимое, и описание.
+    if let Some(src) = primary {
+        let descriptors = objects.iter().chain(&removed_objects);
+        let names: BTreeSet<&str> = common_templates
+            .iter()
+            .filter(|p| in_primary(p))
+            .filter_map(|p| p.parent()?.file_name()?.to_str())
+            .chain(
+                descriptors
+                    .filter(|(p, folder, _)| folder == "CommonTemplates" && in_primary(p))
+                    .map(|(_, _, name)| name.as_str()),
+            )
+            .collect();
+        for name in names {
+            let dirs = [src.join("CommonTemplates").join(name)];
+            if let Err(e) = update_dcs_for_common_template_in(repo_root, conn, &dirs, name) {
+                tracing::warn!("edt dcs {}: {}", name, e);
+            }
         }
     }
 
