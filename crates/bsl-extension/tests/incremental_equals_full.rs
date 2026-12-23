@@ -455,3 +455,53 @@ fn unlisted_object_and_broken_schema() {
     p.edit("схема повреждена", &[(file, Some(&broken))]);
     p.edit("схема исправлена", &[(file, Some(&whole))]);
 }
+
+/// Файл содержимого макета EDT сменился файлом другого вида: новый файл и удаление
+/// прежнего приходят одной пачкой, и удаление не стирает уже записанную схему.
+#[test]
+fn edt_template_content_replaced_by_another_kind() {
+    const TEXT: &str = "src/Reports/Продажи/Templates/Схема/Template.txt";
+    const SCHEMA: &str = "src/Reports/Продажи/Templates/Схема/Template.dcs";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let conf = mdo("Configuration", "Конф", "");
+    let report = mdo(
+        "Report",
+        "Продажи",
+        "<templates uuid=\"t\"><name>Схема</name>\
+         <templateType>DataCompositionSchema</templateType></templates>",
+    );
+    let (whole, edited) = (schema("Справочник.Товары"), schema("Документ.Заказ"));
+    let mut p = Project::new(&[
+        ("src/Configuration/Configuration.mdo", Some(&conf)),
+        ("src/Reports/Продажи/Продажи.mdo", Some(&report)),
+        (TEXT, Some("Текст")),
+    ]);
+    let queries = "SELECT COUNT(*) FROM data_links WHERE link_kind = 'dcs_query'";
+    p.edit(
+        "схема вместо текста",
+        &[(TEXT, None), (SCHEMA, Some(&whole))],
+    );
+    assert_eq!(p.count(queries), 1);
+    p.edit(
+        "текст вместо схемы",
+        &[(SCHEMA, None), (TEXT, Some("Текст"))],
+    );
+    assert_eq!(p.count(queries), 0);
+    p.edit(
+        "макета нет в описании",
+        &[
+            (
+                "src/Reports/Продажи/Продажи.mdo",
+                Some(&mdo("Report", "Продажи", "")),
+            ),
+            (TEXT, None),
+            (SCHEMA, Some(&whole)),
+        ],
+    );
+    p.edit("правка вне описания", &[(SCHEMA, Some(&edited))]);
+}

@@ -1642,7 +1642,7 @@ fn update_edt_role_rights(
 }
 
 /// Обновить паспорт одного макета EDT по файлу его содержимого (или убрать
-/// паспорт, если файл исчез).
+/// паспорт, если файл исчез), а у схемы компоновки — и её строки `dcs_*`.
 ///
 /// Описание макета живёт в `.mdo` объекта-владельца, поэтому читаем его и
 /// берём имя/вид оттуда. Объект удалён — паспорта уже снял `delete_edt_object`,
@@ -1681,24 +1681,34 @@ fn update_edt_template_for_file(
     )?;
     // У удалённого файла содержимого паспорт получит причину «нет файла
     // содержимого», у нового — размер и путь.
-    if let Some(t) = crate::xml::edt_mdo::parse_mdo_templates(&content)
-        .into_iter()
+    let row = crate::xml::edt_mdo::parse_mdo_templates(&content)
+        .iter()
         .find(|t| t.name == template_name)
-    {
-        let row = template_row_from_edt(repo_root, &full_name, obj_dir, &t);
-        insert_template_row(conn, &row)?;
+        .map(|t| template_row_from_edt(repo_root, &full_name, obj_dir, t));
+    if let Some(row) = &row {
+        insert_template_row(conn, row)?;
     }
     crate::schema::backfill_metadata_object_keys(conn)?;
     conn.execute("COMMIT", [])?;
-    Ok(())
+    // Схему ищем там же, где полный проход, — по паспорту. Событие могло прийти
+    // от прежнего файла, рядом с которым уже лежит новый.
+    match row.as_ref().and_then(|row| row.schema_content()) {
+        Some(rel) => update_dcs_content(
+            conn,
+            &DcsTarget {
+                template_full_name: template_full,
+                owner_full_name: full_name,
+                content_rel: rel.to_string(),
+                content_abs: repo_root.join(rel),
+            },
+        ),
+        None => delete_dcs_for_template(conn, &template_full),
+    }
 }
 
 /// Полное имя владельца макета EDT и имя макета по пути файла его содержимого
 /// (`<Папка типа>/<Объект>/Templates/<Имя>/Template.<ext>`). `None`, если
 /// раскладка не та или описание объекта (`.mdo`) уже исчезло.
-///
-/// Вывод вынесен отдельно: одним и тем же разбором пути пользуются и обновление
-/// паспорта макета, и пересборка строк схемы компоновки.
 fn edt_template_ident(path: &Path) -> Option<(String, String)> {
     let template_name = path.parent()?.file_name()?.to_str()?.to_string();
     let obj_dir = path.parent()?.parent()?.parent()?;
@@ -1707,27 +1717,6 @@ fn edt_template_ident(path: &Path) -> Option<(String, String)> {
     let content = crate::xml::read_text(&mdo).ok()?;
     let (meta_type, _name, _syn) = crate::xml::edt_mdo::parse_mdo_header(&content)?;
     Some((format!("{}.{}", meta_type, obj_name), template_name))
-}
-
-/// Пересобрать `dcs_*` макета EDT по файлу его содержимого.
-fn update_dcs_for_edt_template(
-    repo_root: &Path,
-    conn: &rusqlite::Connection,
-    path: &Path,
-) -> Result<()> {
-    let Some((owner, template_name)) = edt_template_ident(path) else {
-        return Ok(());
-    };
-    let template_full = format!("{}.Template.{}", owner, template_name);
-    update_dcs_content(
-        conn,
-        &DcsTarget {
-            template_full_name: template_full,
-            owner_full_name: owner,
-            content_rel: rel_path(repo_root, path),
-            content_abs: path.to_path_buf(),
-        },
-    )
 }
 
 /// Инкрементальное обновление extras для батча выгрузки 1C:EDT.
@@ -1963,11 +1952,6 @@ fn run_edt_batch(
     for p in &templates {
         if let Err(e) = update_edt_template_for_file(repo_root, conn, p) {
             tracing::warn!("edt template {}: {}", p.display(), e);
-        }
-        // Содержимое макета — отдельная сущность: у схемы компоновки по нему
-        // пересобираются её строки `dcs_*` и рёбра `dcs_query`.
-        if let Err(e) = update_dcs_for_edt_template(repo_root, conn, p) {
-            tracing::warn!("edt dcs {}: {}", p.display(), e);
         }
     }
 
