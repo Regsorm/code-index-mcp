@@ -7,6 +7,29 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-23
+
+### Added
+
+- The daemon's `/reload` applies a changed `.code-index/config.json`: the folder is scanned again with the new settings and listed in `restarted`. A damaged file is not applied, the previous settings stay in effect (#170).
+- `get_role_rights` called with both `role` and `object` returns in `objects` the role's rights on that object and its children only (#170).
+- Object tools find an object by its name without the type when it is the only one. If there are several, or the type is wrong, exact name matches come first in `did_you_mean` (#170).
+- `posting_map` marks a write with `reached: false` when the traversal from the posting handler did not reach its procedure (#169).
+
+### Fixed
+
+- `posting_map` sees a write through a variable: `RecordSet = RegisterRecords.Sales; RecordSet.Add()`. A record set passed on with no visible write is named in `warnings`: the register is not listed in `registers_without_code`, and `writes.complete` is `false` (#169).
+- `find_references` finds manager access by a name in brackets: `Документы["Накладная"]`, `Catalogs["Goods"]` (#167).
+- `read_file` and `get_file_summary` name the reason when the file's extension is not indexed, not just that the file is missing from the index (#170).
+- A folder waiting in the indexing queue is no longer reported as untracked (#170).
+- `code-index-guard` does not block reading files while the daemon is stopped (#170).
+- The unknown repository hint says that `serve` has `/reload` only when started with `serve.toml` (#170).
+- The description of `include_manager_module` in `posting_map`: writes in the manager module are visible when posting reaches that module (#169).
+
+### Index update
+
+Data version is now 24: usages by a name in brackets (#167) appear after a full pass. Older indexes remain readable but are marked stale until then (`data_version.stale` in `get_stats`). Release the path from the daemon before running `index --force` manually.
+
 ## [1.25.1] - 2026-12-23
 
 ### Fixed
