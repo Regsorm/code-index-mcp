@@ -1284,6 +1284,56 @@ pub fn file_freshness(
 /// Сколько перехватов расширений показывает `get_function` у базового метода.
 const EXTENSION_OVERRIDES_SHOWN: usize = 5;
 
+/// Функции с этим именем: точное написание, для 1С и на пустом ответе — ещё и
+/// написание в другом регистре.
+fn functions_by_name(
+    storage: &crate::storage::Storage,
+    name: &str,
+    bsl: bool,
+) -> anyhow::Result<Vec<FunctionRecord>> {
+    let mut r = storage.get_function_by_name(name)?;
+    if bsl || r.is_empty() {
+        if let Ok(ci) = storage.get_function_by_name_ci(name) {
+            let exact: std::collections::HashSet<_> = r.iter().map(|f| f.id).collect();
+            r.extend(ci.into_iter().filter(|f| !exact.contains(&f.id)));
+        }
+    }
+    Ok(r)
+}
+
+/// Функции по полному имени, каким его отдают другие инструменты: `Тип::метод`
+/// (`qualified_name`), `путь::Метод` (`proc_key`), `[Вид.]Объект.Метод` (граф
+/// вызовов 1С). Подходит несколько — возвращаются все.
+fn functions_by_full_name(
+    storage: &crate::storage::Storage,
+    name: &str,
+    bsl: bool,
+) -> anyhow::Result<Vec<FunctionRecord>> {
+    let qualified = storage.find_symbol(name, None)?.functions;
+    if !qualified.is_empty() {
+        return Ok(qualified);
+    }
+    if let Some((owner, short)) = name.rsplit_once("::") {
+        let owner = owner.to_lowercase();
+        let mut r = functions_by_name(storage, short, bsl)?;
+        r.retain(|f| lookup_path(storage, f.file_id).to_lowercase() == owner);
+        return Ok(r);
+    }
+    let Some((owner, short)) = name.rsplit_once('.') else {
+        return Ok(Vec::new());
+    };
+    // Вид (`Справочники.`) не сверяется: в пути он назван иначе (`Catalogs`).
+    let object = owner.rsplit('.').next().unwrap_or(owner);
+    let folder = format!("/{}/", object.to_lowercase());
+    // Другое написание нужно и при точном совпадении: оно может быть в чужом модуле.
+    let mut r = functions_by_name(storage, short, true)?;
+    r.retain(|f| {
+        let path = lookup_path(storage, f.file_id).to_lowercase();
+        path.ends_with(".bsl") && path.contains(&folder)
+    });
+    Ok(r)
+}
+
 /// Sync-ядро get_function: вся работа на уже взятом соединении. Вызывается
 /// inline одиночным путём и из `spawn_blocking` массовым (`mass_map`).
 pub fn get_function_with(
@@ -1312,14 +1362,15 @@ pub fn get_function_with(
         }
         value
     };
-    match storage.get_function_by_name(&name) {
+    let found = functions_by_name(storage, &name, bsl).and_then(|r| {
+        if r.is_empty() {
+            functions_by_full_name(storage, &name, bsl)
+        } else {
+            Ok(r)
+        }
+    });
+    match found {
         Ok(mut r) => {
-            if bsl || r.is_empty() {
-                if let Ok(ci) = storage.get_function_by_name_ci(&name) {
-                    let exact: std::collections::HashSet<_> = r.iter().map(|f| f.id).collect();
-                    r.extend(ci.into_iter().filter(|f| !exact.contains(&f.id)));
-                }
-            }
             if let Some(ref g) = path_glob {
                 let matcher = match build_path_matcher(g) {
                     Ok(m) => m,
@@ -7034,5 +7085,108 @@ mod call_graph_and_override_tests {
             EXTENSION_OVERRIDES_SHOWN
         );
         assert_eq!(list[0]["extension_overrides_truncated"], true);
+    }
+
+    /// Имя в том виде, в каком его отдают `get_callees` (`Объект.Метод`) и
+    /// `search_terms` (`путь::Метод`), находит метод нужного модуля.
+    #[test]
+    fn get_function_accepts_full_names_from_other_tools() {
+        let a = "base/CommonModules/A/Ext/Module.bsl";
+        let b = "base/CommonModules/B/Ext/Module.bsl";
+        let manager = "base/Catalogs/Товары/Ext/ManagerModule.bsl";
+        let object = "base/Catalogs/Товары/Ext/ObjectModule.bsl";
+        let storage = storage_with(&[
+            (a, "bsl", "Цель"),
+            (b, "bsl", "ЦЕЛЬ"),
+            (manager, "bsl", "Заполнить"),
+            (object, "bsl", "Заполнить"),
+            ("src/tools/lib.py", "python", "plain_name"),
+        ]);
+        let reply = |name: &str, glob: Option<&str>| -> serde_json::Value {
+            let glob = glob.map(String::from);
+            serde_json::from_str(&get_function_with(
+                &storage,
+                Path::new("."),
+                name.into(),
+                glob,
+                true,
+                None,
+            ))
+            .unwrap()
+        };
+        let paths = |name: &str, glob: Option<&str>| -> Vec<String> {
+            let value = reply(name, glob);
+            let list = value.get("result").unwrap_or(&value);
+            let mut paths: Vec<_> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["path"].as_str().unwrap().to_string())
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        assert_eq!(paths("Цель", None), [a, b], "короткое имя - как прежде");
+        assert_eq!(paths("A.Цель", None), [a]);
+        assert_eq!(
+            paths("b.Цель", None),
+            [b],
+            "точное написание в A не мешает B"
+        );
+        assert_eq!(paths(&format!("{a}::Цель"), None), [a]);
+        assert_eq!(paths(&format!("{b}::Цель"), None), [b]);
+        for name in ["Товары.Заполнить", "Справочники.Товары.Заполнить"]
+        {
+            assert_eq!(paths(name, None), [manager, object], "{name}");
+            assert_eq!(paths(name, Some("**/ManagerModule.bsl")), [manager]);
+        }
+
+        // Точка разбирается только для файлов 1С.
+        for name in [
+            "НетТакого.Цель",
+            "base/CommonModules/C/Ext/Module.bsl::Цель",
+            "A.НетТакого",
+            "tools.plain_name",
+        ] {
+            assert!(paths(name, None).is_empty(), "{name}");
+            assert_eq!(reply(name, None)["hint"], HINT_GET_EMPTY, "{name}");
+        }
+    }
+
+    /// `Type::method` и `Class.method` других языков берутся из `qualified_name`,
+    /// а не разбираются как путь.
+    #[test]
+    fn get_function_finds_qualified_names_of_other_languages() {
+        let storage = storage_with(&[("src/a.rs", "rust", "new"), ("src/b.py", "python", "run")]);
+        for (name, qualified) in [("new", "Storage::new"), ("run", "Worker.run")] {
+            storage
+                .conn()
+                .execute(
+                    "UPDATE functions SET qualified_name = ?2 WHERE name = ?1",
+                    [name, qualified],
+                )
+                .unwrap();
+        }
+        let reply = |name: &str| -> serde_json::Value {
+            serde_json::from_str(&get_function_with(
+                &storage,
+                Path::new("."),
+                name.into(),
+                None,
+                false,
+                None,
+            ))
+            .unwrap()
+        };
+        for (name, path) in [("Storage::new", "src/a.rs"), ("Worker.run", "src/b.py")] {
+            let value = reply(name);
+            let list = value.get("result").unwrap_or(&value);
+            assert_eq!(list.as_array().unwrap().len(), 1, "{value}");
+            assert_eq!(list[0]["path"], path);
+        }
+        for name in ["Other::new", "Other.run"] {
+            assert_eq!(reply(name)["hint"], HINT_GET_EMPTY, "{name}");
+        }
     }
 }
