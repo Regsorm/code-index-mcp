@@ -27,7 +27,7 @@ A 1C index updated by the running daemon now matches one built from scratch. Pre
 ### Changed
 
 - `Configuration.xml` defines the list of objects. An object missing only from `ConfigDumpInfo.xml` stays in the index.
-- Editing `Form.xml` and renaming a form folder update only the affected forms: 0.2 s instead of 7.7 s and 1.6 s instead of 8 s on a Trade Management configuration.
+- Editing `Form.xml` and renaming a form folder update only the affected forms: 0.2 s instead of 7.7 s and 1.8 s instead of 8 s on a Trade Management configuration.
 
 ### Index update
 
