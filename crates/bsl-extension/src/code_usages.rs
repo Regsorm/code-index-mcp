@@ -8,7 +8,8 @@
 // Ловит обращения к объектам метаданных:
 //   * `manager`  — обращение к менеджеру коллекции `Документы.X` / `Documents.X`
 //     (ищется в РЕАЛЬНОМ коде: строковые литералы и комментарии вырезаны,
-//     включая многострочные литералы);
+//     включая многострочные литералы), в том числе по имени в скобках
+//     `Документы["X"]` (#167);
 //   * `ref_type` — тип-ссылка в строковом литерале: `"ДокументСсылка.X"` (RU)
 //     либо `"DocumentRef.X"` (EN);
 //   * `query`    — путь метаданных в строковом литерале (текст запроса):
@@ -1670,6 +1671,66 @@ fn dotted_pairs(s: &str) -> Vec<(String, String, bool)> {
     out
 }
 
+/// Обращения к менеджеру по имени в скобках: `Документы["Накладная"]` (#167).
+/// Возвращает пары «канонический префикс, имя объекта».
+///
+///   * в скобках ОДИН строковый литерал, похожий на идентификатор 1С:
+///     `Документы[Имя]` и `Документы["Имя" + Суффикс]` цели не дают;
+///   * коллекция не стоит полем другого объекта (`Форма.Документы["Накладная"]`),
+///     кроме `Метаданные.Документы["Накладная"]`.
+fn bracketed_managers<'a>(code: &str, strings: &'a [String]) -> Vec<(&'static str, &'a str)> {
+    let chars: Vec<char> = code.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    for open in (0..n).filter(|&i| chars[i] == '[') {
+        let mut end = open;
+        while end > 0 && is_space(chars[end - 1]) {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let before: String = chars[..start].iter().collect();
+        if let Some(owner) = before.trim_end_matches(is_space).strip_suffix('.') {
+            let owner = owner.trim_end_matches(is_space).to_lowercase();
+            let field = owner.trim_end_matches(is_word);
+            let word = &owner[field.len()..];
+            if field.ends_with('.') || !matches!(word, "метаданные" | "metadata") {
+                continue;
+            }
+        }
+        let collection: String = chars[start..end].iter().collect();
+        let Some(&canon) = manager_map().get(&collection.to_lowercase()) else {
+            continue;
+        };
+        let mut j = open + 1;
+        while j < n && is_space(chars[j]) {
+            j += 1;
+        }
+        if j >= n || chars[j] != STRING_MARKER {
+            continue;
+        }
+        // Номер маркера = индекс литерала в `strings` этой строки.
+        let ordinal = chars[..j].iter().filter(|c| **c == STRING_MARKER).count();
+        j += 1;
+        while j < n && is_space(chars[j]) {
+            j += 1;
+        }
+        if j >= n || chars[j] != ']' {
+            continue;
+        }
+        let Some(name) = strings.get(ordinal) else {
+            continue;
+        };
+        let starts_as_name = name.starts_with(|c: char| c.is_alphabetic() || c == '_');
+        if starts_as_name && name.chars().all(is_word) {
+            out.push((canon, name.as_str()));
+        }
+    }
+    out
+}
+
 /// Непересекающиеся пути `ident.ident(.ident)?` (аналог regex
 /// `(\w+)\.(\w+)(?:\.(\w+))?` finditer; 3-й сегмент опционален и жадный).
 fn path_triples(s: &str) -> Vec<(String, String, Option<String>)> {
@@ -2060,7 +2121,8 @@ fn literal_call_usage(kind: &'static str, literal: &str, line: usize) -> Option<
 
 /// Извлечь обращения к объектам метаданных из тела `.bsl`-модуля.
 ///
-/// Базовые каналы: `manager` (пары «коллекция.объект» в коде), `ref_type` и
+/// Базовые каналы: `manager` (пары «коллекция.объект» и имя в скобках
+/// `Коллекция["Объект"]` в коде), `ref_type` и
 /// `query` (пути метаданных в строковых литералах). Каналы по строковым
 /// аргументам (`ПолучитьМакет`/`ОбщийМодуль`, «библиотеки» картинок и стиля)
 /// живут в [`extract_extra_usages`]; индексатор складывает оба набора через
@@ -2097,6 +2159,11 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                 if let Some(&canon) = manager_map().get(&g1.to_lowercase()) {
                     out.push(make_usage(canon, &g2, None, "manager", lineno));
                 }
+            }
+        }
+        if code.contains('[') {
+            for (canon, name) in bracketed_managers(&code, &strings) {
+                out.push(make_usage(canon, name, None, "manager", lineno));
             }
         }
 
@@ -2873,6 +2940,64 @@ mod tests {
             r.contains(&("Catalog.Организации".to_string(), None, "manager")),
             "обращение через объект Метаданные обязано попадать в индекс, получено: {r:?}"
         );
+    }
+
+    /// #167: имя объекта литералом в скобках — та же строка, что через точку.
+    #[test]
+    fn manager_by_name_in_brackets() {
+        for (code, expected) in [
+            (
+                "М = Документы[\"Накладная\"].ПустаяСсылка();",
+                "Document.Накладная",
+            ),
+            ("М = Документы[\"Накладная\"];", "Document.Накладная"),
+            (
+                "М = регистрысведений [ \"Цены\" ];",
+                "InformationRegister.Цены",
+            ),
+            ("M = Catalogs[\"Goods\"].EmptyRef();", "Catalog.Goods"),
+            ("M = CATALOGS[\t\"Goods\" ];", "Catalog.Goods"),
+            (
+                "М = Метаданные.Документы[\"Накладная\"];",
+                "Document.Накладная",
+            ),
+            // Литерал берётся свой, а не первый в строке.
+            (
+                "Сообщить(\"Текст\"); М = Документы[\"Накладная\"];",
+                "Document.Накладная",
+            ),
+        ] {
+            let found = extract_code_usages_for_index(code, None);
+            let (kind, name) = expected.split_once('.').unwrap();
+            let usage = make_usage(kind, name, None, "manager", 1);
+            assert_eq!(found, [usage], "{code}");
+        }
+    }
+
+    #[test]
+    fn manager_in_brackets_ignored_without_single_name_literal() {
+        for code in [
+            // Переменная и выражение.
+            "М = Документы[Имя];",
+            "M = Catalogs[Name];",
+            "М = Документы[\"Накладная\" + Суффикс];",
+            "М = Документы[Префикс + \"Накладная\"];",
+            // Поле другого объекта и чужая коллекция.
+            "М = Форма.Документы[\"Накладная\"];",
+            "M = Form.Catalogs[\"Goods\"];",
+            "М = Форма.Метаданные.Документы[\"Накладная\"];",
+            "М = МоиДокументы[\"Накладная\"];",
+            // Комментарий и текст внутри литерала.
+            "// М = Документы[\"Накладная\"];",
+            "С = \"Документы[\"\"Накладная\"\"]\";",
+            // Литерал не похож на имя.
+            "М = Документы[\"\"];",
+            "М = Документы[\"Два слова\"];",
+            "М = Документы[\"1\"];",
+        ] {
+            let found = extract_code_usages_for_index(code, None);
+            assert!(found.is_empty(), "{code}: {found:?}");
+        }
     }
 
     #[test]
