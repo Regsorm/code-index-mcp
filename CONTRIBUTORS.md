@@ -8,7 +8,7 @@
 - [KorvalanAG](https://github.com/KorvalanAG) — вложенные наборы СКД с одинаковыми именами;
 - [AlekseyUAM](https://github.com/AlekseyUAM) — развёртывание в Docker;
 - [byunyar](https://github.com/byunyar) — веб-панель администрирования баз (`deploy/admin-panel`).
-- [AleChief](https://github.com/AleChief) — английский вариант языка BSL, точность разбора и поиска.
+- [AleChief](https://github.com/AleChief) — граф вызовов BSL, английский вариант языка, расширения и выгрузка EDT, точность и полнота ответов, ускорение поиска по коду.
 
 Спасибо всем, кто присылал issues, идеи и pull requests. Если вашей правки здесь нет —
 напишите issue, добавим.
