@@ -611,6 +611,53 @@ fn descriptors_refresh_everything_derived_from_them() {
     p.edit("описание целое", &[(FORM, Some(&form))]);
 }
 
+/// Схема общего макета EDT следует и за содержимым (`Template.dcs` лежит прямо в
+/// папке макета), и за описанием.
+#[test]
+fn edt_common_template_schema_follows_content() {
+    const CONTENT: &str = "src/CommonTemplates/Общая/Template.dcs";
+    const DESCRIPTOR: &str = "src/CommonTemplates/Общая/Общая.mdo";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let conf = mdo("Configuration", "Конф", "");
+    let descriptor = |label: &str| {
+        let body = format!(
+            "<synonym><key>ru</key><value>{label}</value></synonym>\
+             <templateType>DataCompositionSchema</templateType>"
+        );
+        mdo("CommonTemplate", "Общая", &body)
+    };
+    let mut p = Project::new(&[
+        ("src/Configuration/Configuration.mdo", Some(&conf)),
+        (DESCRIPTOR, Some(&descriptor("Общая"))),
+        (CONTENT, Some(&schema("Справочник.Товары"))),
+    ]);
+    let queries = "SELECT COUNT(*) FROM data_links WHERE link_kind = 'dcs_query'";
+    let edited = schema("Документ.Заказ");
+    p.edit("содержимое изменено", &[(CONTENT, Some(&edited))]);
+    p.edit(
+        "описание изменено",
+        &[(DESCRIPTOR, Some(&descriptor("Новая")))],
+    );
+    assert_eq!(p.count(queries), 1);
+    p.edit("описание удалено", &[(DESCRIPTOR, None)]);
+    p.edit(
+        "описание возвращено",
+        &[(DESCRIPTOR, Some(&descriptor("Новая")))],
+    );
+    p.edit("содержимое удалено", &[(CONTENT, None)]);
+    p.edit(
+        "содержимое повреждено",
+        &[(CONTENT, Some(&edited[..edited.len() / 2]))],
+    );
+    p.edit("содержимое возвращено", &[(CONTENT, Some(&edited))]);
+    assert_eq!(p.count(queries), 1);
+}
+
 /// Перечень объектов ведёт `Configuration.xml`: правка описания объекта, которого
 /// в составе нет, его не заводит; порядок прихода описания и состава не важен.
 #[test]
