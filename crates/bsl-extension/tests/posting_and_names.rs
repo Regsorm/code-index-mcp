@@ -1,0 +1,242 @@
+//! Карта проведения на выгрузке, построенной с диска (#169).
+
+use bsl_extension::{
+    index_extras::run_index_extras,
+    schema::SCHEMA_EXTENSIONS,
+    tools::PostingMapTool,
+};
+use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::indexer::Indexer;
+use code_index_core::storage::{Storage, StoragePool};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn index(files: &[(&str, String)]) -> (TempDir, Arc<StoragePool>) {
+    let tmp = TempDir::new().unwrap();
+    for (path, body) in files {
+        let path = tmp.path().join("repo").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let root = tmp.path().join("repo");
+    let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    Indexer::new(&mut storage)
+        .full_reindex(&root, false)
+        .unwrap();
+    run_index_extras(&root, &mut storage).unwrap();
+    storage
+        .set_data_version(Storage::INDEX_DATA_VERSION)
+        .unwrap();
+    (tmp, StoragePool::single(storage))
+}
+
+async fn ask(tool: &dyn IndexTool, storage: &Arc<StoragePool>, args: Value) -> Value {
+    let ctx = ToolContext {
+        repo: "default",
+        root_path: None,
+        language: Some("bsl"),
+        storage,
+    };
+    tool.execute(args, ctx).await["result"].clone()
+}
+
+fn object(kind: &str, name: &str, props: &str) -> String {
+    format!(
+        "<MetaDataObject xmlns:xr=\"x\"><{kind} uuid=\"{name}\"><Properties><Name>{name}</Name>{props}\
+         </Properties></{kind}></MetaDataObject>"
+    )
+}
+
+const REGISTERS: [&str; 5] = ["Sales", "Stock", "Costs", "Bonus", "Debts"];
+
+/// Документ `Order` с пятью регистрами; `manager` — модуль менеджера.
+fn posting(manager: &str) -> Vec<(&'static str, String)> {
+    let list: String = REGISTERS
+        .iter()
+        .map(|r| format!("<AccumulationRegister>{r}</AccumulationRegister>"))
+        .collect();
+    let records: String = REGISTERS
+        .iter()
+        .map(|r| format!("<xr:Item>AccumulationRegister.{r}</xr:Item>"))
+        .collect();
+    vec![
+        (
+            "Configuration.xml",
+            format!(
+                "<MetaDataObject><Configuration><ChildObjects>{list}<Document>Order</Document>\
+                 <CommonModule>OrderPosting</CommonModule></ChildObjects></Configuration></MetaDataObject>"
+            ),
+        ),
+        (
+            "Documents/Order.xml",
+            object(
+                "Document",
+                "Order",
+                &format!("<RegisterRecords>{records}</RegisterRecords>"),
+            ),
+        ),
+        (
+            "Documents/Order/Ext/ObjectModule.bsl",
+            "Procedure Posting(Cancel, PostingMode)\n\
+             \tRegisterRecords.Sales.Write = True;\n\
+             \tNewRecord = RegisterRecords.Sales.Add();\n\
+             \tDocuments.Order.WriteCosts(RegisterRecords);\n\
+             \tOrderPosting.WriteBonus(RegisterRecords);\n\
+             EndProcedure\n"
+                .to_string(),
+        ),
+        ("Documents/Order/Ext/ManagerModule.bsl", manager.to_string()),
+        (
+            "CommonModules/OrderPosting.xml",
+            object("CommonModule", "OrderPosting", "<Server>true</Server>"),
+        ),
+        (
+            "CommonModules/OrderPosting/Ext/Module.bsl",
+            "Procedure WriteBonus(RegisterRecords) Export\n\
+             \tNewRecord = RegisterRecords.Bonus.Add();\n\
+             EndProcedure\n"
+                .to_string(),
+        ),
+    ]
+}
+
+/// Записи одного регистра: `(процедура, строка, член)`.
+fn writes_of(map: &Value, register: &str) -> Vec<(String, i64, String)> {
+    let full = format!("AccumulationRegister.{register}");
+    map["writes"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["register"] == full)
+        .map(|row| {
+            (
+                row["procedure"].as_str().unwrap().to_string(),
+                row["line"].as_i64().unwrap(),
+                row["member"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// #169, случай 1: набор движений лежит в переменной.
+#[tokio::test]
+async fn record_set_in_a_variable_is_a_write() {
+    let (_tmp, storage) = index(&posting(
+        "Procedure WriteCosts(RegisterRecords) Export\n\
+         \t// RecordSet = RegisterRecords.Debts;\n\
+         \tRecordSet = RegisterRecords.Costs;\n\
+         \tRecordSet.Write = True;\n\
+         \tNewRecord = RecordSet.Add();\n\
+         EndProcedure\n",
+    ));
+    let map = ask(
+        &PostingMapTool,
+        &storage,
+        json!({"object": "Document.Order"}),
+    )
+    .await;
+    assert_eq!(
+        writes_of(&map, "Costs"),
+        [("WriteCosts".to_string(), 5, "Add".to_string())]
+    );
+    assert_eq!(
+        map["registers_without_code"],
+        json!(["AccumulationRegister.Debts", "AccumulationRegister.Stock"])
+    );
+    assert_eq!(map["writes"]["complete"], true);
+    assert_eq!(map["warnings"], json!([]));
+}
+
+/// Набор ушёл в другую процедуру: регистр не назван оставшимся без кода, а ответ —
+/// полным.
+#[tokio::test]
+async fn record_set_passed_on_makes_the_answer_incomplete() {
+    let (_tmp, storage) = index(&posting(
+        "Procedure WriteCosts(RegisterRecords) Export\n\
+         \tRecordSet = RegisterRecords.Costs;\n\
+         \tFill(RecordSet);\n\
+         \tFill(RegisterRecords.Stock);\n\
+         \tFor Each Row In RegisterRecords.Debts Do\n\
+         \tEndDo;\n\
+         EndProcedure\n",
+    ));
+    let map = ask(
+        &PostingMapTool,
+        &storage,
+        json!({"object": "Document.Order"}),
+    )
+    .await;
+    assert_eq!(
+        map["registers_without_code"],
+        json!(["AccumulationRegister.Debts"])
+    );
+    assert_eq!(map["registers_without_code_complete"], true);
+    assert_eq!(map["writes"]["complete"], false);
+    let warnings = map["warnings"].to_string();
+    for expected in ["Costs", "Stock", "WriteCosts"] {
+        assert!(warnings.contains(expected), "{expected}: {warnings}");
+    }
+    assert!(!warnings.contains("Debts"), "{warnings}");
+}
+
+/// #169, случай 2: запись из процедуры достижимого файла, которую проведение не
+/// вызывает, отмечена.
+#[tokio::test]
+async fn write_outside_the_posting_path_is_marked() {
+    let (_tmp, storage) = index(&posting(
+        "Procedure WriteCosts(RegisterRecords) Export\n\
+         \tRegisterRecords.Costs.Add();\n\
+         EndProcedure\n\
+         Procedure WriteDebts(RegisterRecords) Export\n\
+         \tRegisterRecords.Debts.Add();\n\
+         EndProcedure\n",
+    ));
+    for args in [
+        json!({"object": "Document.Order"}),
+        json!({"object": "Document.Order", "writes_offset": 0}),
+    ] {
+        let map = ask(&PostingMapTool, &storage, args).await;
+        let marks: Vec<(&str, Option<bool>)> = map["writes"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["procedure"].as_str().unwrap(),
+                    row.get("reached").and_then(Value::as_bool),
+                )
+            })
+            .collect();
+        assert_eq!(marks.len(), 4, "{map}");
+        for (procedure, mark) in marks {
+            let expected = (procedure == "WriteDebts").then_some(false);
+            assert_eq!(mark, expected, "{procedure}");
+        }
+    }
+}
+
+/// Переменная получает другой набор: каждая запись относится к своему регистру.
+#[tokio::test]
+async fn reassigned_variable_follows_the_last_record_set() {
+    let (_tmp, storage) = index(&posting(
+        "Procedure WriteCosts(RegisterRecords) Export\n\
+         \tSet = RegisterRecords.Costs; Set.Load(Table);\n\
+         \tSet = RegisterRecords.Stock;\n\
+         \tSET.write();\n\
+         \tSet = New Array;\n\
+         \tSet.Add(1);\n\
+         EndProcedure\n",
+    ));
+    let map = ask(
+        &PostingMapTool,
+        &storage,
+        json!({"object": "Document.Order"}),
+    )
+    .await;
+    let row = |line, member: &str| ("WriteCosts".to_string(), line, member.to_string());
+    assert_eq!(writes_of(&map, "Costs"), [row(2, "Load")]);
+    assert_eq!(writes_of(&map, "Stock"), [row(4, "write")]);
+    assert_eq!(map["writes"]["complete"], true);
+}

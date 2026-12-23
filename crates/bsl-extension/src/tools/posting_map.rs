@@ -25,8 +25,8 @@
 // (ввод начальных остатков, корректировки регистров) движения формирует именно
 // модуль менеджера. Слой `mentions` модуль менеджера исключает по умолчанию —
 // как источник запросов остатков, — и без `writes` эти записи терялись молча.
-// Теперь фильтр по типу модуля действует только на упоминания, а записи видны
-// везде: они точны независимо от того, в каком модуле лежат.
+// Теперь фильтр по типу модуля действует только на упоминания, а записи видны в
+// любом файле, до которого доходит проведение, в том числе в модуле менеджера.
 //
 // Чего инструмент не делает: в слое `writes` чтение от записи отличается
 // (`.Найти`, `.Количество`, `.ДополнительныеСвойства` отсеиваются), в слое
@@ -129,6 +129,9 @@ struct MentionRow {
 struct Writes {
     rows: Vec<WriteRow>,
     scan_limited: bool,
+    /// Регистры без найденных записей, чей набор движений код передаёт дальше:
+    /// (регистр, где это происходит). Записан ли он там, статически не видно.
+    unclear: Vec<(String, String)>,
 }
 
 /// Результат слоя упоминаний.
@@ -161,15 +164,19 @@ impl IndexTool for PostingMapTool {
          member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
          языка — 'RegisterRecords.<Register>.Add' / '.Write' / '.Load', флаг \
-         '.Write = True' и т. д., с именем процедуры, файла и строки; слой 'mentions' — \
+         '.Write = True' и т. д., с именем процедуры, файла и строки. Запись через \
+         переменную (Набор = Движения.<Регистр>; Набор.Добавить()) тоже учитывается. \
+         Набор, переданный в другую процедуру без видимой записи, назван в warnings, и \
+         writes.complete=false. reached=false у строки writes: файл достижим, но до самой \
+         процедуры обход на глубину depth не дошёл — при проведении она может не вызываться. \
+         Слой 'mentions' — \
          обращения к регистрам из metadata_code_usages, \
          ограниченные достижимыми файлами (модуль менеджера по умолчанию исключён: \
          там запросы остатков). Слои не смешиваются: упоминание — не запись. Если \
          обработчика проведения в модулях объекта и менеджера нет, возвращает \
          heuristic=true и строит карту без ограничения по графу (записи видны и без \
           него). Если writes.has_more=true, передайте writes.next_offset как writes_offset \
-          с теми же object и depth. reached=false у строки writes: файл достижим, но до самой \
-          процедуры обход на глубину depth не дошёл — при проведении она может не вызываться. В этом режиме возвращается только страница writes. \
+          с теми же object и depth. В этом режиме возвращается только страница writes. \
           writes_offset=0 запрашивает её с начала, max_response_bytes задаёт бюджет страницы. \
           registers_without_code учитывает обращения за пределами видимых строк. \
           registers_without_code_complete=false означает неполное покрытие исходных данных. \
@@ -342,7 +349,15 @@ impl IndexTool for PostingMapTool {
             if !heuristic {
                 mark_unreached(&mut writes.rows, &reach_keys);
             }
-            let writes_complete = !declared_truncated && !fts_pending && !writes.scan_limited;
+            let code_complete = !declared_truncated && !fts_pending && !writes.scan_limited;
+            // Набор движений передан дальше, а записи в него не видно: регистр
+            // нельзя назвать ни записанным, ни оставшимся без кода (#169).
+            for (register, place) in &writes.unclear {
+                warnings.push(format!(
+                    "{register}: набор движений используется в {place}, но запись в него не распознана — проверьте это место"
+                ));
+            }
+            let writes_complete = code_complete && writes.unclear.is_empty();
             if let Some(offset) = writes_offset {
                 let requested = args
                     .get("max_response_bytes")
@@ -377,7 +392,9 @@ impl IndexTool for PostingMapTool {
 
             // Регистры без обращений в коде — содержательный ответ: движения
             // формирует универсальный механизм по имени регистра из метаданных.
-            let untouched = registers_without_code(&declared, &writes.rows, &mentions.registers);
+            let mut untouched =
+                registers_without_code(&declared, &writes.rows, &mentions.registers);
+            untouched.retain(|r| !writes.unclear.iter().any(|(register, _)| register == r));
 
             // Счётчики считаем ДО перемещения векторов в json! — модель цитирует
             // готовое число, а не пересчитывает массив.
@@ -437,7 +454,7 @@ impl IndexTool for PostingMapTool {
                         "truncated": mentions.truncated,
                     },
                     "registers_without_code": untouched,
-                    "registers_without_code_complete": writes_complete,
+                    "registers_without_code_complete": code_complete,
                     "warnings": warnings,
                 }),
                 Vec::new(),
@@ -756,6 +773,35 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
 struct ScopeFilter {
     sql: String,
     binds: Vec<rusqlite::types::Value>,
+    /// Область — перечень достижимых файлов, а не вся конфигурация.
+    listed: bool,
+}
+
+impl ScopeFilter {
+    /// Запрос тел процедур области, подходящих под полнотекстовый образец.
+    ///
+    /// Перечень файлов обходится первым. Если начать с полнотекста, читаются строки
+    /// сотен процедур всей конфигурации: они вытесняют из кэша соединения страницы,
+    /// нужные слою упоминаний, и карта небольшого документа строится вдвое дольше.
+    fn bodies_sql(&self, pattern: &str) -> String {
+        let columns = "SELECT f.file_id, fl.path, f.name, f.line_start, f.body";
+        if self.listed {
+            format!(
+                "{columns} FROM files fl CROSS JOIN functions f ON f.file_id = fl.id \
+                  WHERE f.id IN (SELECT rowid FROM fts_functions \
+                                  WHERE fts_functions MATCH 'body : ({pattern})'){}",
+                self.sql
+            )
+        } else {
+            format!(
+                "{columns} FROM fts_functions ft \
+                   JOIN functions f ON f.id = ft.rowid \
+                   JOIN files fl ON fl.id = f.file_id \
+                  WHERE fts_functions MATCH 'body : ({pattern})'{}",
+                self.sql
+            )
+        }
+    }
 }
 
 /// Флаг `Движения.<Регистр>.Записывать = Истина`, найденный в теле процедуры.
@@ -807,16 +853,11 @@ fn collect_write_flags(
 ) -> rusqlite::Result<Vec<WriteFlag>> {
     // Токенайзер unicode61 сворачивает регистр и кириллицы, и латиницы, а точка
     // для него разделитель: `Движения.<Регистр>.Записывать` даёт оба слова.
-    let sql = format!(
-        "SELECT f.file_id, fl.path, f.name, f.line_start, f.body \
-           FROM fts_functions ft \
-           JOIN functions f ON f.id = ft.rowid \
-           JOIN files fl ON fl.id = f.file_id \
-          WHERE fts_functions MATCH 'body : (({}) AND ({}))'{}",
+    let sql = scope.bodies_sql(&format!(
+        "({}) AND ({})",
         MOVEMENT_HEADS.join(" OR "),
-        write_flag_names(" OR "),
-        scope.sql
-    );
+        write_flag_names(" OR ")
+    ));
     let re = write_flag_regex();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(scope.binds.iter()), |r| {
@@ -850,6 +891,234 @@ fn collect_write_flags(
     Ok(out)
 }
 
+/// Запись через переменную с набором движений.
+struct SetWrite {
+    file_id: i64,
+    path: String,
+    procedure: String,
+    register: String,
+    member: String,
+    line: i64,
+    flag: bool,
+}
+
+/// Что делает код с наборами движений вне прямой записи.
+#[derive(Default)]
+struct RecordSets {
+    writes: Vec<SetWrite>,
+    /// Регистр → место, где его набор передан дальше: параметром, в структуру, в
+    /// переменную без последующей записи.
+    passed_on: BTreeMap<String, String>,
+}
+
+/// Код строки без комментария и содержимого строковых литералов. Продолжение
+/// многострочного литерала (`|…`) — текст, а не код.
+fn code_of_line(line: &str) -> String {
+    if line.trim_start().starts_with('|') {
+        return String::new();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut in_literal = false;
+    let mut rest = line.chars().peekable();
+    while let Some(ch) = rest.next() {
+        match ch {
+            '"' => in_literal = !in_literal,
+            '/' if !in_literal && rest.peek() == Some(&'/') => break,
+            _ if in_literal => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn record_set_regexes() -> &'static (regex::Regex, regex::Regex, regex::Regex) {
+    static RE: std::sync::OnceLock<(regex::Regex, regex::Regex, regex::Regex)> =
+        std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        let word = r"[\p{L}_][\p{L}\p{N}_]*";
+        let build = |pattern: String| regex::Regex::new(&pattern).expect("record set regex");
+        (
+            // Присваивание переменной; вторая группа — правая часть.
+            build(format!(r"(?i)^\s*({word})\s*=\s*(.*?)\s*$")),
+            // Набор регистра в коллекции движений.
+            build(format!(
+                r"(?i)(?:^|[^\p{{L}}\p{{N}}_])(?:{})\s*\.\s*({word})",
+                MOVEMENT_HEADS.join("|")
+            )),
+            // Обращение к члену переменной.
+            build(format!(
+                r"(?i)(?:^|[^\p{{L}}\p{{N}}_.])({word})\s*\.\s*({word})\s*(\(|=\s*(?:Истина|True)\s*$)?"
+            )),
+        )
+    })
+}
+
+/// Набор движений, взятый сам по себе: после имени регистра нет ни `.`, ни `[`.
+fn bare_set_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r"(?i)(?:{})\s*\.\s*[\p{{L}}_][\p{{L}}\p{{N}}_]*(?:[ \t]*[^.\[ \t\p{{L}}\p{{N}}_]|[ \t]+[\p{{L}}\p{{N}}_]|[ \t]*\z)",
+            MOVEMENT_HEADS.join("|")
+        ))
+        .expect("bare record set regex")
+    })
+}
+
+/// Есть ли в строке коллекция движений.
+fn names_movements(line: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(&format!("(?i)(?:{})", MOVEMENT_HEADS.join("|"))).expect("heads regex")
+    })
+    .is_match(line)
+}
+
+/// Записи через переменные с наборами движений и наборы, переданные дальше.
+/// Переменная прослеживается внутри одной процедуры: новое присваивание меняет её
+/// набор, как при выполнении сверху вниз.
+///
+/// Построчный разбор дороже самой карты, поэтому тело без отдельно взятого набора
+/// (`Движения.<Регистр>` без члена после него) отсеивает одно выражение.
+fn collect_record_sets(
+    conn: &rusqlite::Connection,
+    scope: &ScopeFilter,
+    declared_by_name: &HashMap<String, String>,
+) -> rusqlite::Result<RecordSets> {
+    let mut stmt = conn.prepare(&scope.bodies_sql(&MOVEMENT_HEADS.join(" OR ")))?;
+    let mut rows = stmt.query(params_from_iter(scope.binds.iter()))?;
+    let bare_set = bare_set_regex();
+    let mut out = RecordSets::default();
+    while let Some(row) = rows.next()? {
+        let body = row.get_ref(4)?.as_str().unwrap_or_default();
+        if !bare_set.is_match(body) {
+            continue;
+        }
+        let (file_id, path): (i64, String) = (row.get(0)?, row.get(1)?);
+        let (procedure, start): (String, i64) = (row.get(2)?, row.get(3)?);
+        scan_record_sets(body, declared_by_name, &mut |register, line, found| {
+            let line = start + line as i64;
+            match found {
+                Some((member, flag)) => out.writes.push(SetWrite {
+                    file_id,
+                    path: path.clone(),
+                    procedure: procedure.clone(),
+                    register: register.to_string(),
+                    member,
+                    line,
+                    flag,
+                }),
+                None => {
+                    out.passed_on
+                        .entry(register.to_string())
+                        .or_insert_with(|| format!("{procedure} ({path}:{line})"));
+                }
+            }
+        });
+    }
+    Ok(out)
+}
+
+/// Приёмник находок: регистр, номер строки тела и запись — член набора с признаком
+/// флага. `None` вместо записи — набор передан дальше.
+type SetReport<'a> = dyn FnMut(&str, usize, Option<(String, bool)>) + 'a;
+
+/// Разобрать тело одной процедуры.
+fn scan_record_sets(
+    body: &str,
+    declared_by_name: &HashMap<String, String>,
+    report: &mut SetReport<'_>,
+) {
+    /// Переменная с набором: регистр, строка присваивания, была ли запись.
+    struct SetVariable<'a> {
+        register: &'a str,
+        line: usize,
+        written: bool,
+    }
+    let (assignment, movement_set, member_access) = record_set_regexes();
+    let mut variables: HashMap<String, SetVariable<'_>> = HashMap::new();
+    for (number, line) in body.lines().enumerate() {
+        // Пока набора в переменной нет, интересна только строка с самой коллекцией.
+        if variables.is_empty() && !names_movements(line) {
+            continue;
+        }
+        let code = code_of_line(line);
+        for statement in code.split(';') {
+            for access in member_access.captures_iter(statement) {
+                let Some(variable) = variables.get_mut(&access[1].to_lowercase()) else {
+                    continue;
+                };
+                let member = access[2].to_lowercase();
+                let tail = access.get(3).map_or("", |m| m.as_str());
+                if tail == "("
+                    && (WRITE_MEMBERS.contains(&member.as_str())
+                        || LOAD_MEMBERS.contains(&member.as_str()))
+                {
+                    variable.written = true;
+                    report(
+                        variable.register,
+                        number,
+                        Some((access[2].to_string(), false)),
+                    );
+                } else if tail.starts_with('=') {
+                    if let Some((_, shown)) = WRITE_FLAGS.iter().find(|(flag, _)| *flag == member) {
+                        variable.written = true;
+                        report(variable.register, number, Some((shown.to_string(), true)));
+                    }
+                }
+            }
+            let assigned = assignment.captures(statement);
+            let mut taken = None;
+            for set in movement_set.captures_iter(statement) {
+                let Some(register) = declared_by_name.get(&set[1].to_lowercase()) else {
+                    continue;
+                };
+                let end = set.get(0).map_or(0, |m| m.end());
+                // `Движения.<Регистр>.Член` разбирают `calls` и поиск флагов, а обход
+                // строк набора его никуда не передаёт.
+                let start = set.get(0).map_or(0, |m| m.start());
+                let before = statement[..start].trim_end().to_lowercase();
+                if statement[end..].trim_start().starts_with(['.', '['])
+                    || before.ends_with(" из")
+                    || before.ends_with(" in")
+                {
+                    continue;
+                }
+                let whole = assigned.as_ref().is_some_and(|a| {
+                    a.get(2).is_some_and(|value| {
+                        value.end() == end && !value.as_str().contains(['(', ',', ' '])
+                    })
+                });
+                if whole {
+                    taken = Some(register.as_str());
+                } else {
+                    report(register, number, None);
+                }
+            }
+            if let Some(target) = assigned {
+                let name = target[1].to_lowercase();
+                let previous = match taken {
+                    Some(register) => variables.insert(
+                        name,
+                        SetVariable {
+                            register,
+                            line: number,
+                            written: false,
+                        },
+                    ),
+                    None => variables.remove(&name),
+                };
+                if let Some(previous) = previous.filter(|v| !v.written) {
+                    report(previous.register, previous.line, None);
+                }
+            }
+        }
+    }
+    for variable in variables.into_values().filter(|v| !v.written) {
+        report(variable.register, variable.line, None);
+    }
+}
+
 /// Фактические записи движений по объявленным регистрам документа.
 ///
 /// Источник — таблица `calls` ядра: `Движения.<Регистр>.Добавить` хранится там
@@ -878,6 +1147,7 @@ fn collect_writes(
         return Ok(Writes {
             rows: Vec::new(),
             scan_limited: false,
+            unclear: Vec::new(),
         });
     }
 
@@ -893,9 +1163,11 @@ fn collect_writes(
                 return Ok(Writes {
                     rows: Vec::new(),
                     scan_limited: false,
+                    unclear: Vec::new(),
                 });
             }
             let placeholders = vec!["?"; files.len()].join(",");
+            scope_filter.listed = true;
             scope_filter.sql = format!(" AND fl.path IN ({})", placeholders);
             let mut sorted: Vec<&String> = files.iter().collect();
             sorted.sort();
@@ -995,6 +1267,21 @@ fn collect_writes(
             line: flag.line,
             caller: flag.procedure,
             flag: true,
+        });
+    }
+
+    // Набор движений в переменной: `Набор = Движения.<Регистр>`, дальше запись
+    // через неё. В `calls` у такого вызова имени коллекции нет (#169).
+    let sets = collect_record_sets(conn, &scope_filter, &declared_by_name)?;
+    for write in sets.writes {
+        pending.push(Pending {
+            file_id: write.file_id,
+            path: write.path,
+            register: Some(write.register),
+            member: write.member,
+            line: write.line,
+            caller: write.procedure,
+            flag: write.flag,
         });
     }
 
@@ -1108,14 +1395,24 @@ fn collect_writes(
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
-    Ok(Writes { rows, scan_limited })
+    let written: HashSet<&str> = rows.iter().filter_map(|r| r.register.as_deref()).collect();
+    let unclear = sets
+        .passed_on
+        .into_iter()
+        .filter(|(register, _)| !written.contains(register.as_str()))
+        .collect();
+    Ok(Writes {
+        rows,
+        scan_limited,
+        unclear,
+    })
 }
 
 /// Карта «регистр → процедура → файл» по обращениям к регистрам в коде. Без
 /// точки входа граф не ограничивает выборку: тогда (и только тогда) отсекаем
 /// формы и переопределяемые модули. Модуль менеджера исключается, пока
 /// `include_manager_module` не выставлен, — и только здесь: фактические записи
-/// движений в нём видны всегда (слой `writes`).
+/// движений в достижимом модуле менеджера видны и без него (слой `writes`).
 fn build_mentions(
     conn: &rusqlite::Connection,
     object: &str,
