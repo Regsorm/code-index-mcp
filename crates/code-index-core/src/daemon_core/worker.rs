@@ -213,10 +213,17 @@ fn process_batch(
     // 1 мин 51 с.
     let (inside, replaced) = expand_folders(ctx, storage, batch);
     if batch_len + inside.len() + replaced.len() > ctx.index_config.bulk_batch_threshold {
+        // Кеш сбрасывается по путям файлов, путь папки ему ничего не говорит.
+        let files: Vec<FileEvent> = batch
+            .iter()
+            .cloned()
+            .chain(inside)
+            .chain(replaced)
+            .collect();
         return process_batch_full_pass(
             ctx,
             storage,
-            batch,
+            &files,
             busy_out,
             batch_started,
             batch_started_local,
