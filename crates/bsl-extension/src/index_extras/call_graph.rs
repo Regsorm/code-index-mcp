@@ -1595,6 +1595,24 @@ fn classify_platform_calls(
     Ok(())
 }
 
+/// Временная таблица `tmp_pmods` — имена общих модулей из путей. Модуль без
+/// экспортных процедур тоже входит.
+fn create_common_modules_table(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS tmp_pmods; CREATE TEMP TABLE tmp_pmods(q TEXT PRIMARY KEY);",
+    )?;
+    let mut paths =
+        conn.prepare("SELECT path FROM files WHERE path LIKE '%CommonModules/%/Module.bsl'")?;
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO tmp_pmods VALUES (?1)")?;
+    let mut rows = paths.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(name) = common_module_name(row.get_ref(0)?.as_str()?) {
+            insert.execute([name])?;
+        }
+    }
+    Ok(())
+}
+
 /// Один проход отсева NULL-рёбер `direct`: платформенный балласт + объектные
 /// вызовы.
 ///
@@ -1635,15 +1653,7 @@ pub(crate) fn prune_null_direct_edges(
         .collect();
 
     // 2. Защиты объектных условий: имена общих модулей и коллекции метаданных.
-    // tmp_pmods — имена общих модулей (сегмент пути после CommonModules/).
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS tmp_pmods;\n\
-         CREATE TEMP TABLE tmp_pmods AS\n\
-           SELECT DISTINCT substr(seg,1,instr(seg,'/')-1) AS q FROM (\n\
-             SELECT substr(path, instr(path,'CommonModules/')+length('CommonModules/')) AS seg\n\
-             FROM files WHERE path LIKE '%CommonModules/%/Module.bsl') WHERE instr(seg,'/')>0;\n\
-         CREATE INDEX tmp_pmods_idx ON tmp_pmods(q);",
-    )?;
+    create_common_modules_table(conn)?;
     // tmp_pcolls — коллекции метаданных (защита одноточечных менеджер-вызовов).
     conn.execute_batch("DROP TABLE IF EXISTS tmp_pcolls; CREATE TEMP TABLE tmp_pcolls(q TEXT);")?;
     {
@@ -1941,6 +1951,7 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
               OR (' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &AtClient %';",
     )?;
 
+    create_common_modules_table(conn)?;
     // Квалификатор вызова не должен быть ни именем общего модуля (его резолвит
     // Tier C), ни коллекцией метаданных (её резолвит Tier D). Имена коллекций —
     // статические, инлайн безопасен (так же сделано для PLATFORM_BALAST).
@@ -1974,17 +1985,18 @@ pub(crate) fn resolve_callee_keys_by_form_owner(
            AND {single_dot} \
            AND {edges}.callee_proc_name NOT GLOB ?2 \
            AND {form_of_caller} IN (SELECT form_path FROM tmp_pcg_formobj) \
-           AND lower({first}) NOT IN (SELECT lower(owner) FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL) \
+           AND lower({first}) NOT IN (SELECT lower(q) FROM tmp_pmods) \
            AND {first} NOT IN ({colls}) \
            AND {edges}.caller_proc_key NOT IN (SELECT k FROM tmp_pcg_formclient) \
-           AND NOT ((lower({first}) LIKE 'модуль%' OR lower({first}) LIKE 'module%') AND lower(substr({first}, 7)) IN (SELECT lower(owner) FROM exported_procs WHERE repo = ?1 AND kind = 'common' AND owner IS NOT NULL)) \
+           AND NOT ((lower({first}) LIKE 'модуль%' OR lower({first}) LIKE 'module%') AND lower(substr({first}, 7)) IN (SELECT lower(q) FROM tmp_pmods)) \
            AND {exists}"
     );
     sql.push_str(scope.clause());
     let result_call = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
     conn.execute(&sql, params![REPO_DEFAULT, format!("{result_call}*")])?;
     conn.execute_batch(
-        "DROP TABLE IF EXISTS tmp_pcg_formobj; DROP TABLE IF EXISTS tmp_pcg_formclient;",
+        "DROP TABLE IF EXISTS tmp_pcg_formobj; DROP TABLE IF EXISTS tmp_pcg_formclient; \
+         DROP TABLE IF EXISTS tmp_pmods;",
     )?;
     Ok(())
 }
