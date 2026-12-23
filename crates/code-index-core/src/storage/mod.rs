@@ -4614,7 +4614,9 @@ impl Storage {
     /// Отдельный пакетный проход по тексту не нужен и был бы неверным.
     ///
     /// Вызывать ДО [`prepare_bulk_load`] (пока индексы `idx_*_file` живы).
-    /// Всё удаление — в одной транзакции.
+    /// Всё удаление — в одной транзакции. В ней же сбрасываются хеш, время и
+    /// размер файлов: если процесс снимут до записи новых строк, а файл вернётся
+    /// к прежнему содержимому, следующий проход обязан его прочитать (#159).
     pub fn delete_file_data_bulk(&self, file_ids: &[i64]) -> Result<()> {
         if file_ids.is_empty() {
             return Ok(());
@@ -4649,6 +4651,15 @@ impl Storage {
                         )
                         .with_context(|| format!("delete_file_data_bulk: DELETE FROM {table}"))?;
                 }
+                self.conn
+                    .execute(
+                        &format!(
+                            "UPDATE files SET content_hash = '', mtime = NULL, file_size = NULL \
+                             WHERE id IN ({list})"
+                        ),
+                        [],
+                    )
+                    .context("delete_file_data_bulk: сброс сведений о файлах")?;
             }
             Ok(())
         })();
@@ -4743,6 +4754,46 @@ impl Storage {
             )
             .context("set_extras_build_complete: не удалось записать отметку")?;
         Ok(())
+    }
+
+    /// Отметить, что надстройка отстала от записанных файлов (#159).
+    ///
+    /// Вызывать до первой записи файлов: внутри открытой транзакции отметка
+    /// фиксируется вместе с ними. В репозитории без надстройки ничего не пишет:
+    /// такой узнаётся по отсутствию [`Self::EXTRAS_BUILD_COMPLETE_KEY`].
+    pub fn mark_extras_stale(&self) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO index_state (key, value) \
+                 SELECT ?1, '1' WHERE EXISTS (SELECT 1 FROM index_state WHERE key = ?2)",
+                params![schema::EXTRAS_STALE_KEY, Self::EXTRAS_BUILD_COMPLETE_KEY],
+            )
+            .context("mark_extras_stale: не удалось поставить отметку")?;
+        Ok(())
+    }
+
+    /// Снять отметку [`Self::mark_extras_stale`]: надстройка догнала файлы.
+    pub fn clear_extras_stale(&self) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM index_state WHERE key = ?1",
+                params![schema::EXTRAS_STALE_KEY],
+            )
+            .context("clear_extras_stale: не удалось снять отметку")?;
+        Ok(())
+    }
+
+    /// Осталась ли отметка об отставшей надстройке: прошлое обновление прервано
+    /// или закончилось ошибкой. Какие строки надстройки успели записаться,
+    /// неизвестно, поэтому догоняет её только полный пересбор.
+    pub fn extras_stale(&self) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM index_state WHERE key = ?1)",
+                params![schema::EXTRAS_STALE_KEY],
+                |r| r.get(0),
+            )
+            .context("extras_stale: не удалось прочитать отметку")
     }
 
     /// Номер версии данных, который собирает ТЕКУЩИЙ бинарник.

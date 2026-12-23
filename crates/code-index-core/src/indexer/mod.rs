@@ -478,6 +478,11 @@ impl<'a> Indexer<'a> {
             Some(candidates) => candidates.len(),
             None => entries_to_read.len(),
         };
+        // Дальше начинается запись. Обрыв до обновления надстройки должен быть
+        // виден следующему запуску (#159); снимает отметку вызывающий.
+        if candidate_count > 0 || existing_files.keys().any(|p| !seen_paths.contains(p)) {
+            self.storage.mark_extras_stale()?;
+        }
 
         // Включаем bulk-load если количество файлов для индексации превышает порог.
         // При продолжении прерванной загрузки — принудительно: индексов в базе
@@ -3525,5 +3530,37 @@ class App:
                 .is_empty(),
             "поиск работает сразу"
         );
+    }
+
+    /// #159: процесс сняли между пакетным удалением прежних строк и записью новых, а
+    /// файл вернулся к прежнему содержимому. Следующий проход обязан его прочитать.
+    #[test]
+    fn обрыв_после_пакетного_удаления_не_теряет_файл() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("main.py"), "def hello():\n    pass\n").unwrap();
+        let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+        storage.set_extras_build_complete(true).unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(&repo, false)
+            .unwrap();
+        assert!(
+            storage.extras_stale().unwrap(),
+            "до надстройки отметка стоит"
+        );
+        storage.clear_extras_stale().unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(&repo, false)
+            .unwrap();
+        assert!(!storage.extras_stale().unwrap(), "менять было нечего");
+
+        let id = storage.get_file_id_by_path("main.py").unwrap().unwrap();
+        storage.delete_file_data_bulk(&[id]).unwrap();
+        assert!(storage.get_function_by_name("hello").unwrap().is_empty());
+        Indexer::new(&mut storage)
+            .full_reindex(&repo, false)
+            .unwrap();
+        assert_eq!(storage.get_function_by_name("hello").unwrap().len(), 1);
     }
 }

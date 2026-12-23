@@ -263,6 +263,19 @@ fn process_batch(
         return BatchStep::Stop;
     }
 
+    // Отметка фиксируется вместе с файлами пакета (#159). Прежняя говорит, что
+    // надстройка отстала ещё до него: точечного обновления тогда мало.
+    let mut extras_behind = false;
+    if ctx.resolved_processor.is_some() {
+        match storage.extras_stale().and_then(|stale| {
+            storage.mark_extras_stale()?;
+            Ok(stale)
+        }) {
+            Ok(stale) => extras_behind = stale,
+            Err(e) => tracing::warn!("[{}] {:#}", ctx.path.display(), e),
+        }
+    }
+
     let apply_started = std::time::Instant::now();
     crate::logging::stage_begin("применение изменившихся файлов");
     let mut progress = crate::logging::Heartbeat::every_secs(5);
@@ -440,10 +453,24 @@ fn process_batch(
                 }
             }
             let t0 = std::time::Instant::now();
-            match proc.index_extras_for_files(ctx.path, storage, &changed_paths, &deleted_paths) {
+            let updated = if extras_behind {
+                tracing::info!(
+                    "[{}] надстройка пересобирается целиком: прошлое обновление не завершено",
+                    ctx.path.display()
+                );
+                proc.index_extras(ctx.path, storage)
+            } else {
+                proc.index_extras_for_files(ctx.path, storage, &changed_paths, &deleted_paths)
+            };
+            match updated.and_then(|()| storage.clear_extras_stale()) {
                 Ok(()) => tracing::info!(
-                    "[{}] надстройка обновлена точечно за {} мс (изменено {}, удалено {})",
+                    "[{}] надстройка обновлена {} за {} мс (изменено {}, удалено {})",
                     ctx.path.display(),
+                    if extras_behind {
+                        "целиком"
+                    } else {
+                        "точечно"
+                    },
                     t0.elapsed().as_millis(),
                     changed_paths.len(),
                     deleted_paths.len()
@@ -672,7 +699,10 @@ fn process_batch_full_pass(
         if let Some(proc) = ctx.resolved_processor {
             let t0 = std::time::Instant::now();
             crate::logging::stage_begin("надстройка целиком");
-            match proc.index_extras(ctx.path, storage) {
+            match proc
+                .index_extras(ctx.path, storage)
+                .and_then(|()| storage.clear_extras_stale())
+            {
                 Ok(()) => tracing::info!(
                     "[{}] надстройка пересобрана целиком за {} мс",
                     ctx.path.display(),
@@ -1331,7 +1361,10 @@ pub(crate) fn run_worker(
     let parse_collector = resolved_processor
         .as_ref()
         .and_then(|proc| proc.parse_collector());
-    let incomplete_before_reindex = storage.bulk_in_progress();
+    // Обрыв между записью файлов и надстройкой лечит только её полный пересбор
+    // (#159). Не прочитали отметку — считаем, что она есть.
+    let incomplete_before_reindex =
+        storage.bulk_in_progress() || storage.extras_stale().unwrap_or(true);
     // Пути, не прочитанные стартовым проходом: уходят в ту же очередь
     // ограниченных повторов, что и занятые файлы цикла слежения.
     let startup_retries: Vec<FileEvent>;
@@ -1492,6 +1525,12 @@ pub(crate) fn run_worker(
             }
         }
 
+        if !need_full {
+            if let Err(e) = storage.clear_extras_stale() {
+                tracing::warn!("[{}] {:#}", path.display(), e);
+            }
+        }
+
         // Прогрессивная готовность: полный пересбор надстройки идёт минутами,
         // а базовое ядро уже записано в готовую базу. Если база на диске —
         // объявляем папку Ready сейчас: инструменты ядра начинают отвечать
@@ -1530,7 +1569,9 @@ pub(crate) fn run_worker(
                 path.display(),
                 proc.name()
             );
-            let full_outcome = proc.index_extras(&path, &mut storage);
+            let full_outcome = proc
+                .index_extras(&path, &mut storage)
+                .and_then(|()| storage.clear_extras_stale());
             extras_ms = t0.elapsed().as_millis();
             if let Err(e) = full_outcome {
                 extras_full_ok = false;
@@ -2551,6 +2592,85 @@ mod tests {
         assert!(
             storage.search_text("прежний", 10, None).unwrap().is_empty(),
             "прежний текст из полнотекста снят (leftover={leftover})"
+        );
+    }
+
+    /// #159: обновление надстройки прервано или упало после записи файлов — точечного
+    /// обновления следующей пачки мало, надстройка пересобирается целиком.
+    #[test]
+    fn незавершённое_обновление_надстройки_лечит_полный_пересбор() {
+        #[derive(Default)]
+        struct Counter {
+            broken: AtomicBool,
+            calls: std::sync::Mutex<Vec<&'static str>>,
+        }
+        impl LanguageProcessor for Counter {
+            fn name(&self) -> &str {
+                "bsl"
+            }
+            fn index_extras(&self, _: &Path, _: &mut Storage) -> anyhow::Result<()> {
+                self.calls.lock().unwrap().push("целиком");
+                Ok(())
+            }
+            fn index_extras_for_files(
+                &self,
+                _: &Path,
+                _: &mut Storage,
+                _: &[PathBuf],
+                _: &[PathBuf],
+            ) -> anyhow::Result<()> {
+                self.calls.lock().unwrap().push("точечно");
+                anyhow::ensure!(!self.broken.load(Ordering::Acquire), "обрыв");
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("x.bsl");
+        std::fs::write(&file, "").unwrap();
+        let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+        storage.set_extras_build_complete(true).unwrap();
+        let entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            root.display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        let state = DaemonState::new();
+        let registry = ParserRegistry::new_all();
+        let index_config = IndexConfig::default();
+        let wal_warned_at = std::cell::Cell::new(None);
+        let stop = AtomicBool::new(false);
+        let counter = Arc::new(Counter::default());
+        let processor: Arc<dyn LanguageProcessor> = counter.clone();
+        let ctx = BatchContext {
+            path: &root,
+            entry: &entry,
+            state: &state,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            repo_language: Some("bsl"),
+            extra_text_extensions: &[],
+            resolved_processor: Some(&processor),
+            cache_client: None,
+            index_config: &index_config,
+            wal_warned_at: &wal_warned_at,
+            stop: &stop,
+        };
+        let batch = [FileEvent::Modified(file)];
+        let mut left_stale = Vec::new();
+        for broken in [true, false, false] {
+            counter.broken.store(broken, Ordering::Release);
+            process_batch(&ctx, &mut storage, &batch, &mut Vec::new());
+            left_stale.push(storage.extras_stale().unwrap());
+        }
+        assert_eq!(left_stale, [true, false, false]);
+        assert_eq!(
+            *counter.calls.lock().unwrap(),
+            ["точечно", "целиком", "точечно"]
         );
     }
 

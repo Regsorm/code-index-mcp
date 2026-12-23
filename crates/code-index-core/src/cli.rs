@@ -1479,6 +1479,8 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
                     proc.name(),
                     e
                 );
+            } else {
+                storage.clear_extras_stale()?;
             }
         }
     }
