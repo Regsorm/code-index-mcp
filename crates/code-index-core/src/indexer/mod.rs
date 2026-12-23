@@ -1080,12 +1080,11 @@ impl<'a> Indexer<'a> {
             self.storage.delete_imports_by_file(file_id)?;
             self.storage.delete_calls_by_file(file_id)?;
             self.storage.delete_variables_by_file(file_id)?;
-            // Для языков с двойной индексацией убираем старую запись text_files,
-            // чтобы не дублировать при upsert.
-            if text_for_fts.is_some() {
-                self.storage.delete_text_file_by_file(file_id)?;
-            }
         }
+        // Прежний текст убираем и в пакетном режиме: он там не чистится. У языков с
+        // двойной индексацией его пишут заново, у прочих он остаётся от времени,
+        // когда файл считался текстом: описание 1С было оборвано (#164).
+        self.storage.delete_text_file_by_file(file_id)?;
 
         // Передаём строки парсера прямо в накопитель. Ссылочные параметры
         // оставлены для совместимости с вызывающим кодом, сохраняющим разбор.
@@ -1250,14 +1249,27 @@ impl<'a> Indexer<'a> {
         };
         let file_id = self.storage.upsert_file(&file_record)?;
 
-        // Удаляем старую запись текстового файла и вставляем новую
-        if !skip_delete {
-            self.storage.delete_text_file_by_file(file_id)?;
-        }
+        self.clear_before_text(file_id, skip_delete)?;
 
         self.storage.insert_text_content(file_id, content)?;
 
         Ok(())
+    }
+
+    /// Убрать прежние строки файла перед записью его как текста. Раньше он мог
+    /// считаться кодом: описание 1С оборвали, и разбирать в нём нечего (#164).
+    /// `skip_delete` — строки разбора уже удалены пакетно или база пуста.
+    fn clear_before_text(&self, file_id: i64, skip_delete: bool) -> Result<()> {
+        if !skip_delete {
+            self.storage.delete_text_file_by_file(file_id)?;
+            self.storage.delete_functions_by_file(file_id)?;
+            self.storage.delete_classes_by_file(file_id)?;
+            self.storage.delete_imports_by_file(file_id)?;
+            self.storage.delete_calls_by_file(file_id)?;
+            self.storage.delete_variables_by_file(file_id)?;
+            self.storage.set_file_parse_issue(file_id, None)?;
+        }
+        self.storage.delete_file_content(file_id)
     }
 
     /// То же, что [`Self::write_text_to_db`], но content УЖЕ сжат (blob из
@@ -1291,9 +1303,7 @@ impl<'a> Indexer<'a> {
         };
         let file_id = self.storage.upsert_file(&file_record)?;
 
-        if !skip_delete {
-            self.storage.delete_text_file_by_file(file_id)?;
-        }
+        self.clear_before_text(file_id, skip_delete)?;
 
         self.storage
             .insert_text_file_blob(file_id, content_blob, content)?;
