@@ -70,6 +70,7 @@ pub struct DataLinkEdge {
     /// / `*DefinedType.X` (обобщённая, терминал обхода).
     pub to_object: String,
     /// Тип ребра: `attr` | `tabular_attr` | `register_dim` | `recorder` |
+    /// `addressing_attr` (реквизит адресации задачи, #153) |
     /// `value_type` (тип значения характеристик ПВХ, `from_path = "Type"`).
     /// `recorder` — движение документа в регистр (документ → регистр),
     /// источник — `<RegisterRecords>` в XML документа. У него `from_path`
@@ -183,9 +184,11 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         // Имя ТЧ придёт в её Properties/Name.
                         expecting_tabular_name = true;
                     }
-                    "Attribute" | "Dimension" | "Resource" => {
+                    "Attribute" | "Dimension" | "Resource" | "AddressingAttribute" => {
                         let kind = if local == "Dimension" {
                             "register_dim"
+                        } else if local == "AddressingAttribute" {
+                            "addressing_attr"
                         } else if tabular.is_some() {
                             "tabular_attr"
                         } else {
@@ -350,7 +353,7 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
                 match local {
-                    "Attribute" | "Dimension" | "Resource" => {
+                    "Attribute" | "Dimension" | "Resource" | "AddressingAttribute" => {
                         if let Some(f) = field.take() {
                             emit_field_edges(&f, tabular.as_deref(), &mut out);
                         }
@@ -2994,6 +2997,12 @@ mod tests {
             js["addressing_attributes"],
             json!([{"name": "Исполнитель", "type": "СправочникСсылка.Пользователи"}])
         );
+        // #153: реквизит адресации даёт связь со справочником.
+        let links = parse_object_attributes_xml(xml).unwrap();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].link_kind, "addressing_attr");
+        assert_eq!(links[0].from_path, "Исполнитель");
+        assert_eq!(links[0].to_object, "Catalog.Пользователи");
         // include_xml: исходный тип реквизита адресации.
         let mut object = json!({"full_name": "Task.ЗадачаИсполнителя", "attributes": js});
         add_xml_details(xml, &mut object, None).unwrap();

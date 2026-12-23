@@ -587,6 +587,10 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     // этой ветки в выгрузке EDT терялась основная масса ссылок
                     // регистров сведений (E-9).
                     "resources" => field = Some(FieldBuild::new(FieldKind::Resource)),
+                    // Реквизит адресации задачи (#153).
+                    "addressingAttributes" => {
+                        field = Some(FieldBuild::new(FieldKind::AddressingAttribute))
+                    }
                     // Владелец подчинённого справочника: `<owners>Catalog.X</owners>`,
                     // значение уже каноническое. Берём только у самого объекта.
                     "owners" => {
@@ -727,7 +731,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     continue;
                 }
                 match local {
-                    "attributes" | "dimensions" | "resources" => {
+                    "attributes" | "dimensions" | "resources" | "addressingAttributes" => {
                         if let Some(fb) = field.take() {
                             if let Some(name) = fb.name.filter(|n| !n.is_empty()) {
                                 // Классифицируем каждый ссылочный тип в цель ребра.
@@ -743,6 +747,9 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                                         "tabular_attr",
                                     ),
                                     FieldKind::Dimension => (name.clone(), "register_dim"),
+                                    FieldKind::AddressingAttribute => {
+                                        (name.clone(), "addressing_attr")
+                                    }
                                     _ => (name.clone(), "attr"),
                                 };
                                 for (to_object, is_universal) in refs {
@@ -2035,6 +2042,21 @@ mod tests {
                 "type": "СправочникСсылка.Пользователи",
                 "synonym": "Кому поручено"
             }])
+        );
+        // #153: оба реквизита дают связь со справочником, вид связи у них разный.
+        let mut links: Vec<_> = parse_mdo_datalinks_xml(mdo)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.link_kind, e.from_path, e.to_object))
+            .collect();
+        links.sort();
+        assert_eq!(
+            links,
+            [("addressing_attr", "Исполнитель"), ("attr", "Автор")].map(|(kind, from)| (
+                kind,
+                from.to_string(),
+                "Catalog.Пользователи".to_string()
+            ))
         );
     }
 

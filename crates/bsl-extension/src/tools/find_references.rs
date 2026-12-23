@@ -3,7 +3,7 @@
 // index_extras:
 //
 //   * data_links (по to_object_key, idx_dl_to_key) — кто ссылается на объект
-//     через реквизиты/измерения (attr/tabular_attr/register_dim), движения
+//     через реквизиты/измерения (attr/tabular_attr/register_dim/addressing_attr), движения
 //     (recorder), владение (owner), ссылки из СВОЙСТВ метаданных
 //     (metadata_property: `<MainDataCompositionSchema>` отчёта → его макет),
 //     а также состав подсистем/планов обмена и определяемые типы

@@ -121,7 +121,8 @@ impl IndexTool for BslSqlTool {
          data_source, object_name, query_text, fields_json, parent_set, nested_schema — путь \
          вложенной схемы через точку, '' у корня). \
          link_kind в data_links: объектные attr/tabular_attr/register_dim/recorder/owner \
-         (owner: подчинённый справочник → владелец); value_type — тип значения \
+         (owner: подчинённый справочник → владелец); addressing_attr — реквизит \
+         адресации задачи; value_type — тип значения \
          характеристик ПВХ (from_path = 'Type'); metadata_property — ссылка из \
          СВОЙСТВА метаданных (from_object — владелец свойства, from_path — имя свойства, \
          to_object — цель; сегодня это <MainDataCompositionSchema> отчёта → его макет); \
