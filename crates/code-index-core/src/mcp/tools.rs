@@ -2236,6 +2236,11 @@ pub(crate) async fn get_call_tree(
     repo: &str,
 ) -> String {
     bail_if_not_ready!(entry);
+    get_call_tree_ready(entry, options, repo).await
+}
+
+/// Тело [`get_call_tree`] после проверки готовности репозитория.
+async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: &str) -> String {
     let CallTreeOptions {
         root,
         direction,
@@ -6239,6 +6244,215 @@ mod tests {
             let path: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(path["result"]["found"], found, "{from}: {path}");
         }
+    }
+
+    /// Вызовы для [`get_call_tree_keeps_namesakes_apart`]: файл, вызывающая,
+    /// вызов как записан, файл определения (пусто — граф вызов не привязал).
+    const NAMESAKE_CALLS: [(&str, &str, &str, &str); 21] = [
+        ("Start", "Main", "Goods.Fill", "Goods"),
+        ("Goods", "Fill", "Prices.Load", "Prices"),
+        ("Goods", "Fill", "Fill", "Goods"),
+        ("Prices", "Load", "PricesEnd", "Prices"),
+        ("Prices", "Load", "Foreign.Fill", "Foreign"),
+        ("Prices", "PricesEnd", "Notify", ""),
+        ("Foreign", "Fill", "Step", "Foreign"),
+        ("Foreign", "Step", "Start.Main", "Start"),
+        ("Global", "Notify", "Done", "Global"),
+        ("Auto", "Dynamic", "Load", ""),
+        ("Namesake", "Fill", "Wrong", "Namesake"),
+        ("Namesake", "Load", "Wrong", "Namesake"),
+        ("OtherStart", "Run", "Namesake.Fill", "Namesake"),
+        ("OtherStart", "RunLoad", "Namesake.Load", "Namesake"),
+        ("Pair", "Both", "Goods.Check", "Goods"),
+        ("Pair", "Both", "Prices.Check", "Prices"),
+        ("Pair", "OnlyGoods", "Goods.Check", "Goods"),
+        ("Goods", "Check", "StepGoods", "Goods"),
+        ("Goods", "Check", "Shared.End", "Shared"),
+        ("Prices", "Check", "StepPrices", "Prices"),
+        ("Prices", "Check", "Shared.End", "Shared"),
+    ];
+
+    struct NamesakeGraph;
+
+    impl crate::extension::LanguageProcessor for NamesakeGraph {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn qualified_callers(&self, storage: &Storage, name: &str) -> Vec<CallRecord> {
+            NAMESAKE_CALLS
+                .iter()
+                .filter(|call| call.2.ends_with(&format!(".{name}")))
+                .flat_map(|call| storage.get_callers(call.2, None).unwrap())
+                .collect()
+        }
+
+        fn callers_of_definition(
+            &self,
+            storage: &Storage,
+            name: &str,
+            path: &str,
+        ) -> Vec<CallRecord> {
+            NAMESAKE_CALLS
+                .iter()
+                .filter(|call| call.3 == path && call.2.rsplit('.').next() == Some(name))
+                .flat_map(|call| storage.get_callers(call.2, None).unwrap())
+                .collect()
+        }
+
+        fn bound_callees(
+            &self,
+            _storage: &Storage,
+            caller_path: &str,
+            caller: &str,
+        ) -> std::collections::HashMap<String, (String, String)> {
+            NAMESAKE_CALLS
+                .iter()
+                .filter(|call| call.0 == caller_path && call.1 == caller && !call.3.is_empty())
+                .map(|call| {
+                    let name = call.2.rsplit('.').next().unwrap();
+                    (call.2.to_string(), (call.3.to_string(), name.to_string()))
+                })
+                .collect()
+        }
+    }
+
+    /// #151: одноимённые процедуры разных модулей — разные узлы дерева. Чужие
+    /// вызовы в него не попадают, законный вызов тёзки остаётся, вызов без адреса
+    /// остаётся листом, рекурсия не разворачивается.
+    #[tokio::test]
+    async fn get_call_tree_keeps_namesakes_apart() {
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, caller, callee, target) in &NAMESAKE_CALLS {
+            let conn = storage.conn();
+            for file in [path, target].into_iter().filter(|f| !f.is_empty()) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO files (path, content_hash, language) VALUES (?1, '', 'bsl')",
+                    [file],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO calls (file_id, caller, callee, line)
+                 VALUES ((SELECT id FROM files WHERE path = ?1), ?2, ?3, 1)",
+                rusqlite::params![path, caller, callee],
+            )
+            .unwrap();
+        }
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(NamesakeGraph)),
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        let run = |root: &str, direction: &str, depth: i64| {
+            let options = CallTreeOptions {
+                root: root.to_string(),
+                direction: Some(direction.to_string()),
+                max_depth: Some(depth),
+                max_nodes: None,
+                language: None,
+                max_response_bytes: None,
+            };
+            let entry = &entry;
+            async move {
+                let raw = get_call_tree_ready(entry, options, "default").await;
+                let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let edges: Vec<String> = answer["result"]["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        let text = |key: &str| e[key].as_str().unwrap().to_string();
+                        let (path, caller, callee) = (text("path"), text("caller"), text("callee"));
+                        let target = e.get("callee_path").and_then(|v| v.as_str());
+                        let target = target.map(|p| format!(" @{p}")).unwrap_or_default();
+                        format!("{} {path}: {caller} -> {callee}{target}", e["depth"])
+                    })
+                    .collect();
+                (edges, answer)
+            }
+        };
+
+        let (down, answer) = run("Main", "callees", 6).await;
+        assert_eq!(
+            down,
+            [
+                "1 Start: Main -> Fill @Goods",
+                "2 Goods: Fill -> Fill",
+                "2 Goods: Fill -> Load @Prices",
+                "3 Prices: Load -> Fill @Foreign",
+                "3 Prices: Load -> PricesEnd",
+                "4 Foreign: Fill -> Step",
+                "4 Prices: PricesEnd -> Notify",
+                "5 Foreign: Step -> Main @Start",
+            ]
+        );
+        // Main → Fill (Goods) → Load → Fill (Foreign): вложенное дерево тоже
+        // не принимает второй Fill за повтор первого.
+        let namesake = &answer["result"]["tree"]["children"][0]["children"][1]["children"][0];
+        assert_eq!(namesake["name"], "Fill", "{answer}");
+        assert_eq!(namesake["children"][0]["name"], "Step", "{answer}");
+
+        let (up, _) = run("PricesEnd", "callers", 3).await;
+        assert_eq!(
+            up,
+            [
+                "1 Prices: Load -> PricesEnd",
+                "2 Goods: Fill -> Load @Prices",
+                "3 Goods: Fill -> Fill",
+                "3 Start: Main -> Fill @Goods",
+            ]
+        );
+
+        // Два тёзки одного уровня, оба вызова в одной строке: у каждого узла
+        // только свои дети, а рёбра различаются файлом определения.
+        let branches = |answer: &serde_json::Value| -> Vec<(String, Vec<String>)> {
+            let name = |node: &serde_json::Value| node["name"].as_str().unwrap().to_string();
+            let children = |node: &serde_json::Value| node["children"].as_array().unwrap().clone();
+            children(&answer["result"]["tree"])
+                .iter()
+                .map(|node| (name(node), children(node).iter().map(name).collect()))
+                .collect()
+        };
+        let branch = |kids: [&str; 2]| ("Check".to_string(), kids.map(String::from).to_vec());
+
+        let (down, answer) = run("Both", "callees", 2).await;
+        assert_eq!(
+            down,
+            [
+                "1 Pair: Both -> Check @Goods",
+                "1 Pair: Both -> Check @Prices",
+                "2 Goods: Check -> End @Shared",
+                "2 Prices: Check -> End @Shared",
+                "2 Goods: Check -> StepGoods",
+                "2 Prices: Check -> StepPrices",
+            ]
+        );
+        assert_eq!(
+            branches(&answer),
+            [branch(["End", "StepGoods"]), branch(["End", "StepPrices"])],
+            "{answer}"
+        );
+
+        let (up, answer) = run("End", "callers", 2).await;
+        assert_eq!(
+            up,
+            [
+                "1 Goods: Check -> End",
+                "1 Prices: Check -> End",
+                "2 Pair: Both -> Check @Goods",
+                "2 Pair: Both -> Check @Prices",
+                "2 Pair: OnlyGoods -> Check @Goods",
+            ]
+        );
+        assert_eq!(
+            branches(&answer),
+            [
+                branch(["Both", "OnlyGoods"]),
+                ("Check".to_string(), vec!["Both".to_string()])
+            ],
+            "{answer}"
+        );
     }
 
     #[tokio::test]
