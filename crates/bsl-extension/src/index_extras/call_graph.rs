@@ -407,6 +407,7 @@ fn resolve_extension_override_keys(conn: &rusqlite::Connection) -> Result<()> {
 pub(crate) fn resolve_proceed_call_keys(conn: &rusqlite::Connection) -> Result<()> {
     use code_index_core::parser::bsl::is_proceed_call;
 
+    let t = std::time::Instant::now();
     let interceptors = conn
         .prepare(
             "SELECT DISTINCT fl.path, f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
@@ -467,6 +468,7 @@ pub(crate) fn resolve_proceed_call_keys(conn: &rusqlite::Connection) -> Result<(
             }
         }
     }
+    tracing::debug!("резолв ПродолжитьВызов: {} мс", t.elapsed().as_millis());
     Ok(())
 }
 
@@ -952,13 +954,17 @@ pub(crate) fn drop_batch_scope(conn: &rusqlite::Connection) -> Result<()> {
 
 /// Этап 4e: заполнить `callee_proc_key` для direct-рёбер графа — адрес
 /// вызываемой процедуры в формате `<rel_path>::<name>` (тот же, что у
-/// `caller_proc_key` и `procedure_enrichment.proc_key`). Две безопасные
-/// ступени; всё, что статически не выводится однозначно, остаётся NULL
+/// `caller_proc_key` и `procedure_enrichment.proc_key`). Безопасные ступени
+/// идут по порядку; всё, что статически не выводится однозначно, остаётся NULL
 /// (ложная привязка хуже честного NULL).
 ///
 ///   (а) **локальный вызов** — голое имя callee объявлено как процедура в том
 ///       же файле, что и вызыватель (1С: безымянный вызов разрешается в
 ///       локальный модуль). Адрес = `<файл вызывателя>::<callee>`.
+///   (а2) **модуль основы** — вызыватель лежит в расширении, а процедура
+///       объявлена в том же модуле основной конфигурации: расширение дополняет
+///       модуль и зовёт его процедуры по имени, в том числе не экспортные.
+///       Раньше (б): своя процедура важнее экспортной тёзки из другого модуля.
 ///   (б) **уникальный экспорт** — имя callee принадлежит ровно одной экспортной
 ///       процедуре во всей конфигурации. Ядро при разборе вызова теряет
 ///       квалификатор модуля (`Модуль.Метод` → `Метод`), но единственность
@@ -980,12 +986,14 @@ pub(crate) fn resolve_direct_callee_keys(
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_exports; DROP TABLE IF EXISTS tmp_pcg_funcs;",
     )?;
+    build_base_module_map(conn, scope)?;
     if scope == EdgeScope::All {
         conn.execute_batch("CREATE TEMP TABLE tmp_pcg_exports AS SELECT name, path, owner, kind FROM exported_procs;
             CREATE TEMP TABLE tmp_pcg_funcs AS SELECT f.path, p.name FROM functions p JOIN files f ON f.id=p.file_id WHERE p.name IS NOT NULL;")?;
     } else {
         conn.execute_batch("CREATE TEMP TABLE tmp_pcg_exports(name TEXT,path TEXT,owner TEXT,kind TEXT);
-            CREATE TEMP TABLE tmp_pcg_funcs AS SELECT f.path,p.name FROM tmp_pcg_scope s JOIN files f ON f.path=s.path JOIN functions p ON p.file_id=f.id WHERE p.name IS NOT NULL;")?;
+            CREATE TEMP TABLE tmp_pcg_funcs AS SELECT f.path,p.name FROM tmp_pcg_scope s JOIN files f ON f.path=s.path JOIN functions p ON p.file_id=f.id WHERE p.name IS NOT NULL
+              UNION SELECT f.path,p.name FROM tmp_pcg_base b JOIN files f ON f.path=b.base JOIN functions p ON p.file_id=f.id WHERE p.name IS NOT NULL;")?;
         let mut names=conn.prepare(&format!("SELECT DISTINCT callee_proc_name FROM {edges} WHERE repo=? AND call_type='direct' AND callee_proc_key IS NULL {}",scope.clause()))?;
         let mut seen = std::collections::HashSet::new();
         let mut insert=conn.prepare("INSERT INTO tmp_pcg_exports SELECT name,path,owner,kind FROM exported_procs WHERE repo=? AND name=?")?;
@@ -1006,6 +1014,9 @@ pub(crate) fn resolve_direct_callee_keys(
         (SELECT min(t.path||'::'||t.name) FROM tmp_pcg_funcs t
           WHERE t.path=substr({edges}.caller_proc_key,1,instr({edges}.caller_proc_key,'::')-1)
             AND lower(t.name)=lower({edges}.callee_proc_name)),
+        (SELECT min(t.path||'::'||t.name) FROM tmp_pcg_base b CROSS JOIN tmp_pcg_funcs t ON t.path=b.base
+          WHERE b.path=substr({edges}.caller_proc_key,1,instr({edges}.caller_proc_key,'::')-1)
+            AND lower(t.name)=lower({edges}.callee_proc_name)),
         (SELECT target FROM tmp_pcg_uexp WHERE nm=lower({edges}.callee_proc_name)))
         WHERE repo=? AND call_type='direct' AND callee_proc_key IS NULL AND instr(callee_proc_name,'.')=0 {}",scope.clause()),[REPO_DEFAULT])?;
     // (в) квалифицированный вызов общего модуля: callee хранится склеенным
@@ -1023,9 +1034,44 @@ pub(crate) fn resolve_direct_callee_keys(
 
     conn.execute_batch(
         "DROP TABLE IF EXISTS tmp_pcg_exports; DROP TABLE IF EXISTS tmp_pcg_funcs; \
-         DROP TABLE IF EXISTS tmp_pcg_uexp; \
+         DROP TABLE IF EXISTS tmp_pcg_uexp; DROP TABLE IF EXISTS tmp_pcg_base; \
          DROP TABLE IF EXISTS tmp_pcg_cmeth;",
     )?;
+    Ok(())
+}
+
+/// Построить temp-таблицу `tmp_pcg_base`: модуль расширения → тот же модуль
+/// основной конфигурации, для правила (а2). На точечном проходе — только модули
+/// области.
+fn build_base_module_map(conn: &rusqlite::Connection, scope: EdgeScope) -> Result<()> {
+    let t = std::time::Instant::now();
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS tmp_pcg_base;
+         CREATE TEMP TABLE tmp_pcg_base(path TEXT PRIMARY KEY, base TEXT NOT NULL);",
+    )?;
+    let mut sql = "SELECT code_path FROM metadata_modules \
+                   WHERE repo = ?1 AND extension_name > '' AND code_path IS NOT NULL"
+        .to_string();
+    if scope == EdgeScope::Batch {
+        sql.push_str(" AND code_path IN (SELECT path FROM tmp_pcg_scope)");
+    }
+    let modules = conn
+        .prepare(&sql)?
+        .query_map([REPO_DEFAULT], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO tmp_pcg_base VALUES (?1, ?2)")?;
+    let mut found = 0usize;
+    for path in &modules {
+        if let Some(base) = crate::declarative_bindings::base_module_path(conn, path)? {
+            found += insert.execute(params![path, base])?;
+        }
+    }
+    tracing::debug!(
+        "модули расширений: {}, с модулем основы {} — {} мс",
+        modules.len(),
+        found,
+        t.elapsed().as_millis()
+    );
     Ok(())
 }
 

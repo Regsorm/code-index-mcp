@@ -412,14 +412,9 @@ pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Valu
     }
 }
 
-/// Исходный метод `target` для перехватчика из модуля `path`: `(путь, имя)`.
-/// Ищется в том же модуле основной конфигурации. `None`: модуль или метод не
-/// определяется однозначно.
-pub(crate) fn override_origin(
-    conn: &Connection,
-    path: &str,
-    target: &str,
-) -> rusqlite::Result<Option<(String, String)>> {
+/// Путь того же модуля в основной конфигурации для модуля расширения `path`.
+/// `None`: `path` не из расширения или основа не определяется однозначно.
+pub(crate) fn base_module_path(conn: &Connection, path: &str) -> rusqlite::Result<Option<String>> {
     let mut copies_of = conn.prepare_cached(
         "SELECT base.code_path, base.full_name FROM metadata_modules ext
          JOIN metadata_modules base ON base.repo = ext.repo AND base.full_name = ext.full_name
@@ -429,10 +424,21 @@ pub(crate) fn override_origin(
     let copies = copies_of
         .query_map(params![REPO_DEFAULT, path], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-    let Some((origin, _)) = copies
+    Ok(copies
         .into_iter()
         .find(|(code_path, full_name)| is_base_module(conn, full_name, code_path))
-    else {
+        .map(|(code_path, _)| code_path))
+}
+
+/// Исходный метод `target` для перехватчика из модуля `path`: `(путь, имя)`.
+/// Ищется в том же модуле основной конфигурации. `None`: модуль или метод не
+/// определяется однозначно.
+pub(crate) fn override_origin(
+    conn: &Connection,
+    path: &str,
+    target: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let Some(origin) = base_module_path(conn, path)? else {
         return Ok(None);
     };
     let mut methods_of = conn.prepare_cached(

@@ -195,3 +195,68 @@ fn call_tree_up_keeps_calls_without_address() {
         ])
     );
 }
+
+/// Дерево проходит из расширения в модуль основы: через вызов процедуры по имени
+/// и через `ПродолжитьВызов` (#152), в обе стороны.
+#[test]
+fn call_tree_passes_from_extension_to_base() {
+    let xml = |root: &str, name: &str| {
+        (
+            format!("{root}/CommonModules/{name}.xml"),
+            format!("<MetaDataObject><CommonModule uuid=\"{root}-{name}\"><Properties><Name>{name}</Name></Properties></CommonModule></MetaDataObject>"),
+        )
+    };
+    let configuration = |root: &str| {
+        (
+            format!("{root}/Configuration.xml"),
+            "<MetaDataObject><Configuration><ChildObjects><CommonModule>Цель</CommonModule></ChildObjects></Configuration></MetaDataObject>".to_string(),
+        )
+    };
+    let extension = "extensions/Доработка";
+    let mut files = vec![
+        configuration("base"),
+        configuration(extension),
+        xml("base", "Цель"),
+        xml(extension, "Цель"),
+        (
+            TARGET.0.to_string(),
+            "Процедура Записать() Экспорт\n\tШаг();\nКонецПроцедуры\n\nПроцедура Шаг()\n\tКонецШага();\nКонецПроцедуры\n\nПроцедура КонецШага()\nКонецПроцедуры\n".to_string(),
+        ),
+    ];
+    files.push((
+        format!("{extension}/CommonModules/Цель/Ext/Module.bsl"),
+        "&Вместо(\"Записать\")\nПроцедура д_Записать()\n\tПродолжитьВызов();\nКонецПроцедуры\n\nПроцедура д_Прямо()\n\tШаг();\nКонецПроцедуры\n".to_string(),
+    ));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let (_tmp, storage) = index(&files);
+    assert_eq!(
+        tree(&storage, "д_Записать", true),
+        edges(&[
+            (1, "д_Записать", "Записать", "Цель"),
+            (2, "Записать", "Шаг", "Цель"),
+            (3, "Шаг", "КонецШага", "Цель"),
+        ])
+    );
+    assert_eq!(
+        tree(&storage, "д_Прямо", true),
+        edges(&[
+            (1, "д_Прямо", "Шаг", "Цель"),
+            (2, "Шаг", "КонецШага", "Цель"),
+        ])
+    );
+    let up = tree(&storage, "КонецШага", false);
+    for (depth, caller) in [
+        (1, "Шаг"),
+        (2, "Записать"),
+        (2, "д_Прямо"),
+        (3, "д_Записать"),
+    ] {
+        assert!(
+            up.iter().any(|e| e.0 == depth && e.1 == caller),
+            "{caller}: {up:?}"
+        );
+    }
+}

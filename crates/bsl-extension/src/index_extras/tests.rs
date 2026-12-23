@@ -2402,6 +2402,98 @@ fn proceed_call_is_bound_to_the_original_method() {
     }
 }
 
+/// Вызов по имени из модуля расширения ведёт в тот же модуль основы, если своей
+/// процедуры с этим именем нет, и не уходит к экспортной тёзке другого модуля.
+#[test]
+fn extension_calls_reach_the_same_base_module() {
+    const FORM: &str = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+    const MANAGER: &str = "Catalogs/Товары/Ext/ManagerModule.bsl";
+    let modules = [FORM, MANAGER, "Catalogs/Товары/Ext/ObjectModule.bsl"];
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    proceed_call_repo(&repo);
+    let mut st = fresh_storage(&tmp);
+    let put =
+        |st: &Storage, path: &str, text: &str| put_parsed_module(&repo, st.conn(), path, text);
+    let base_text = "Процедура Шаг()\nКонецПроцедуры\n\nПроцедура Своя()\nКонецПроцедуры\n";
+    // Единственный экспорт с этим именем во всей конфигурации.
+    let foreign =
+        "Процедура Шаг() Экспорт\nКонецПроцедуры\n\nПроцедура Чужой() Экспорт\nКонецПроцедуры\n";
+    put(&st, "base/CommonModules/Цены/Ext/Module.bsl", foreign);
+    for module in modules {
+        put(&st, &format!("base/{module}"), base_text);
+        put(
+            &st,
+            &format!("extensions/А/{module}"),
+            "Процедура А_Старт()\n\tшАГ();\n\tСвоя();\n\tЧужой();\n\tНетТакой();\nКонецПроцедуры\n\n\
+             Процедура Своя()\nКонецПроцедуры\n",
+        );
+    }
+    run_index_extras(&repo, &mut st).unwrap();
+
+    let bound = |st: &Storage, module: &str| -> Vec<String> {
+        let path = format!("extensions/А/{module}");
+        let mut found: Vec<String> = crate::qualified_callers::bound_callees(st, &path, "А_Старт")
+            .into_values()
+            .map(|(path, name)| format!("{path}::{name}"))
+            .collect();
+        found.sort();
+        found
+    };
+    let foreign_key = |name: &str| format!("base/CommonModules/Цены/Ext/Module.bsl::{name}");
+    for module in modules {
+        assert_eq!(
+            bound(&st, module),
+            [
+                format!("base/{module}::Шаг"),
+                foreign_key("Чужой"),
+                format!("extensions/А/{module}::Своя"),
+            ],
+            "{module}"
+        );
+    }
+
+    // Правится только модуль основы: процедура переименована, вернулась, модуль
+    // удалён и появился снова. Граф после пачки равен полному пересбору.
+    let base = format!("base/{FORM}");
+    let renamed = "Процедура Шаг2()\nКонецПроцедуры\n";
+    for (step, text) in [
+        ("переименована", Some(renamed)),
+        ("вернулась", Some(base_text)),
+        ("модуль удалён", None),
+        ("модуль появился", Some(base_text)),
+    ] {
+        let file = repo.join(&base);
+        match text {
+            Some(text) => {
+                put(&st, &base, text);
+                run_incremental_extras(&repo, &mut st, &[file], &[]).unwrap();
+            }
+            None => {
+                std::fs::remove_file(&file).unwrap();
+                for table in ["functions", "calls"] {
+                    let sql = format!(
+                        "DELETE FROM {table} WHERE file_id = (SELECT id FROM files WHERE path = ?1)"
+                    );
+                    st.conn().execute(&sql, [&base]).unwrap();
+                }
+                st.conn()
+                    .execute("DELETE FROM files WHERE path = ?1", [&base])
+                    .unwrap();
+                run_incremental_extras(&repo, &mut st, &[], &[file]).unwrap();
+            }
+        }
+        let expected = match text {
+            Some(text) if text == base_text => format!("{base}::Шаг"),
+            _ => foreign_key("Шаг"),
+        };
+        assert!(bound(&st, FORM).contains(&expected), "{step}");
+        let incremental = snapshot_direct_keys(st.conn());
+        build_call_graph(st.conn()).unwrap();
+        assert_eq!(snapshot_direct_keys(st.conn()), incremental, "{step}");
+    }
+}
+
 #[test]
 fn call_graph_combines_subscriptions_and_form_events() {
     let tmp = TempDir::new().unwrap();

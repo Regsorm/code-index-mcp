@@ -11,6 +11,7 @@ use crate::xml::object_attributes::{
 use anyhow::Result;
 use code_index_core::storage::Storage;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
@@ -500,7 +501,13 @@ fn is_config_template_content(path: &Path) -> bool {
 
 /// Обновить справочник экспорта и пересчитать рёбра файлов пакета и зависящих
 /// от них процедур. Сброс возвращает и рёбра, отброшенные прежним отсевом.
-fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Result<()> {
+/// `modules_before` — имена модулей пакета до обновления перечня: по ним находятся
+/// модули расширений, у которых в этом пакете исчез модуль основы.
+fn refresh_batch_call_graph(
+    conn: &rusqlite::Connection,
+    batch: &[String],
+    mut modules_before: HashSet<String>,
+) -> Result<()> {
     let t = std::time::Instant::now();
     let _ = conn.execute("ROLLBACK", []);
     let tx = conn.unchecked_transaction()?;
@@ -522,6 +529,8 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
     let t = std::time::Instant::now();
     create_batch_scope(&tx, batch)?;
     let mut dependents = module_variable_dependents(&tx, batch, &unchanged_managers)?;
+    modules_before.extend(module_names(&tx, batch)?);
+    dependents.extend(base_module_dependents(&tx, batch, &modules_before)?);
     if !affected.is_empty() {
         // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
         let mut callers = tx.prepare(
@@ -535,9 +544,9 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
             let rows = callers.query_map([callee], |r| Ok((r.get(0)?, r.get(1)?)))?;
             dependents.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
-        dependents.sort_unstable();
-        dependents.dedup();
     }
+    dependents.sort_unstable();
+    dependents.dedup();
     let found = t.elapsed();
     reset_direct_edges_of_callers(&tx, &dependents)?;
     extend_batch_scope(&tx, &dependents)?;
@@ -551,6 +560,42 @@ fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Re
     drop_batch_scope(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Имена модулей (`metadata_modules.full_name`) по путям `.bsl`.
+fn module_names(conn: &rusqlite::Connection, paths: &[String]) -> Result<HashSet<String>> {
+    let mut stmt =
+        conn.prepare("SELECT full_name FROM metadata_modules WHERE repo = ?1 AND code_path = ?2")?;
+    let mut names = HashSet::new();
+    for path in paths {
+        let rows = stmt.query_map(params![REPO_DEFAULT, path], |r| r.get(0))?;
+        names.extend(rows.collect::<rusqlite::Result<Vec<String>>>()?);
+    }
+    Ok(names)
+}
+
+/// Процедуры модулей расширений вне пакета, которые зовут что-то по имени без
+/// точки: адрес такого вызова зависит от модуля основы (правило (а2)), а он мог
+/// измениться, появиться или исчезнуть. `modules` — имена модулей пакета.
+fn base_module_dependents(
+    conn: &rusqlite::Connection,
+    batch: &[String],
+    modules: &HashSet<String>,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT d.source_file, d.caller FROM metadata_modules m
+         CROSS JOIN direct_edge_files d ON d.repo = m.repo AND d.source_file = m.code_path
+         WHERE m.repo = ?1 AND m.full_name = ?2 AND m.extension_name > ''
+           AND instr(d.callee, '.') = 0",
+    )?;
+    let mut out = Vec::new();
+    for name in modules {
+        let rows = stmt.query_map(params![REPO_DEFAULT, name], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        out.extend(rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?);
+    }
+    let batch: HashSet<&str> = batch.iter().map(String::as_str).collect();
+    out.retain(|(file, _)| !batch.contains(file.as_str()));
+    Ok(out)
 }
 
 fn common_module_spellings(
@@ -765,6 +810,8 @@ pub fn run_incremental_extras(
     // поэтому здесь НЕ делаем return и НЕ зовём полный run_index_extras — это
     // убирает многоминутный re-enrichment на ходу (зависание daemon на bulk git).
     let conn = storage.conn();
+    let bsl_batch: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
+    let modules_before = module_names(conn, &bsl_batch)?;
     // sub_config_roots (обход дерева repo) считаем ОДИН раз на пачку и прокидываем
     // в пофайловые функции — иначе каждая пере-сборка объекта делала бы свой обход
     // (до трёх на объект). Ленивое: только когда есть объектные/описные события,
@@ -974,8 +1021,7 @@ pub fn run_incremental_extras(
     // квадратичная деградация на bulk-батче в тысячи файлов).
     let t = std::time::Instant::now();
     if !bsl_paths.is_empty() {
-        let paths: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
-        refresh_batch_call_graph(conn, &paths)?;
+        refresh_batch_call_graph(conn, &bsl_batch, modules_before)?;
     }
     // Слой extension_override зависит от functions.override_* (обновляется
     // core-индексатором при правке .bsl) — полный пересбор дёшев (один SELECT).
@@ -2018,6 +2064,12 @@ fn run_edt_batch(
     }
 
     let conn = storage.conn();
+    let bsl_batch: Vec<String> = bsl_changed
+        .iter()
+        .chain(bsl_deleted.iter())
+        .map(|p| rel_path(repo_root, p))
+        .collect();
+    let modules_before = module_names(conn, &bsl_batch)?;
 
     let in_primary = |path: &Path| {
         primary.is_none_or(|src| {
@@ -2108,13 +2160,8 @@ fn run_edt_batch(
         )?;
     }
 
-    let bsl_batch: Vec<String> = bsl_changed
-        .iter()
-        .chain(bsl_deleted.iter())
-        .map(|p| rel_path(repo_root, p))
-        .collect();
     if !bsl_batch.is_empty() {
-        refresh_batch_call_graph(conn, &bsl_batch)?;
+        refresh_batch_call_graph(conn, &bsl_batch, modules_before)?;
         rebuild_call_graph_extension_override(conn)?;
     }
     if form_rows_changed
