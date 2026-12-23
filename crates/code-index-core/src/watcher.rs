@@ -111,7 +111,7 @@ pub(crate) fn entry_kind_in_root(root: &Path, path: &Path) -> EntryKind {
 /// только регистра продолжает открываться, и без этой сверки событие
 /// переименования «откуда» выглядело бы правкой живого файла (issue #116).
 /// Каталог не читается — отвечаем «да», как раньше.
-fn name_present_exactly(path: &Path) -> bool {
+pub(crate) fn name_present_exactly(path: &Path) -> bool {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return true;
     };
