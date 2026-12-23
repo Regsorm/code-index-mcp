@@ -1596,6 +1596,15 @@ pub(crate) struct TemplateRow {
     content_size: Option<u64>,
 }
 
+impl TemplateRow {
+    /// Файл содержимого, если макет — схема компоновки.
+    pub(crate) fn schema_content(&self) -> Option<&str> {
+        self.content_rel
+            .as_deref()
+            .filter(|_| self.template_type.as_deref() == Some("DataCompositionSchema"))
+    }
+}
+
 /// Как содержимое макета относится к текстовому индексу — по расширению файла.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TemplateContentKind {
