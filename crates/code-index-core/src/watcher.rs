@@ -302,6 +302,13 @@ fn eligible_event_kind(
     if path.extension().is_none() {
         return true;
     }
+    // Опись выгрузки 1С в индекс файлов не входит, но по ней надстройка ведёт
+    // версии объектов и модулей.
+    if repo_language == Some("bsl")
+        && path.file_name().and_then(|n| n.to_str()) == Some("ConfigDumpInfo.xml")
+    {
+        return true;
+    }
     !matches!(
         crate::indexer::file_types::categorize_file_in_repo(path, repo_language, extra_text),
         crate::indexer::file_types::FileCategory::Binary
@@ -1146,5 +1153,10 @@ mod boundary_tests {
         let binary = tmp.path().join("queue.db");
         std::fs::write(&binary, "x").unwrap();
         assert!(!event_can_change_index(&binary, None, &[]));
+        // Опись выгрузки нужна надстройке 1С, прочим репозиториям — нет.
+        let dump_info = dir.join("ConfigDumpInfo.xml");
+        std::fs::write(&dump_info, "<x/>").unwrap();
+        assert!(event_can_change_index(&dump_info, Some("bsl"), &[]));
+        assert!(!event_can_change_index(&dump_info, None, &[]));
     }
 }

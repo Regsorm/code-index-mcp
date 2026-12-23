@@ -5,7 +5,7 @@
 // — на этапе 3 парсер переедет сюда вместе с XML-парсером метаданных.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use code_index_core::extension::{IndexTool, LanguageProcessor, ParseExtrasCollector};
@@ -204,8 +204,8 @@ impl LanguageProcessor for BslLanguageProcessor {
         &self,
         repo_root: &std::path::Path,
         storage: &mut Storage,
-        changed: &[std::path::PathBuf],
-        deleted: &[std::path::PathBuf],
+        changed: &[PathBuf],
+        deleted: &[PathBuf],
     ) -> anyhow::Result<()> {
         crate::index_extras::run_incremental_extras(repo_root, storage, changed, deleted)
     }
@@ -216,6 +216,13 @@ impl LanguageProcessor for BslLanguageProcessor {
     /// (из .bsl). Любая отсутствует/пуста (старая схема, прерванный прогон) →
     /// `false` → демон сделает полный `index_extras`. Прочие extras
     /// (event_subscriptions/forms) не проверяем — они легитимно бывают пусты.
+    fn changed_side_files(&self, repo_root: &Path, storage: &Storage) -> Vec<PathBuf> {
+        crate::index_extras::changed_dump_infos(repo_root, storage.conn()).unwrap_or_else(|e| {
+            tracing::warn!("описи выгрузки не сверены: {e:#}");
+            Vec::new()
+        })
+    }
+
     fn extras_present(&self, storage: &Storage) -> bool {
         let conn = storage.conn();
         let meta: i64 = conn

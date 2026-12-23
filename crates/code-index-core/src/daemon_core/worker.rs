@@ -1462,8 +1462,14 @@ pub(crate) fn run_worker(
         // минуты). Любое изменение данных, новая БД или пустые extras → полный
         // проход как раньше. Инкрементальные правки покрывает watcher-цикл через
         // index_extras_for_files.
+        let side_files = if db_has_rows && !incomplete_before_reindex {
+            proc.changed_side_files(&path, &storage)
+        } else {
+            Vec::new()
+        };
         let skip_extras = !incomplete_before_reindex
             && db_has_rows
+            && side_files.is_empty()
             && reindex.files_indexed == 0
             && reindex.files_deleted == 0
             && storage.extras_build_complete()
@@ -1490,8 +1496,12 @@ pub(crate) fn run_worker(
                 path.display(), proc.name()
             );
         } else if incremental_extras {
-            let changed: Vec<PathBuf> =
-                reindex.changed_paths.iter().map(|p| path.join(p)).collect();
+            let changed: Vec<PathBuf> = reindex
+                .changed_paths
+                .iter()
+                .map(|p| path.join(p))
+                .chain(side_files)
+                .collect();
             let deleted: Vec<PathBuf> =
                 reindex.deleted_paths.iter().map(|p| path.join(p)).collect();
             let t0 = std::time::Instant::now();

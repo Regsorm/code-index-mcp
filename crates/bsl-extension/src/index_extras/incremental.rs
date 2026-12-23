@@ -1066,6 +1066,7 @@ pub(crate) fn reconcile_area(
     area_root: &Path,
 ) -> Result<ReconcileStats> {
     let area = compute_extension_name(repo_root, area_root);
+    let stamp = dump_info_stamp(area_root);
     // Опись могла исчезнуть (область целиком удалена в этом батче) → трактуем как
     // пустую: все прежние строки области — пропавшие, объекты чистятся по дому.
     let fresh: std::collections::HashMap<String, String> =
@@ -1158,6 +1159,7 @@ pub(crate) fn reconcile_area(
     }
     conn.execute("COMMIT", [])?;
     sync_module_versions(repo_root, conn, area_root)?;
+    save_dump_info_stamp(conn, repo_root, area_root, stamp)?;
 
     Ok(stats)
 }

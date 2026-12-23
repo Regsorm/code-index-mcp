@@ -395,6 +395,49 @@ fn configuration_lists_objects() {
     p.edit("убран из состава", &[("Configuration.xml", Some(&plain))]);
 }
 
+fn dump_info(objects: &[&str], version: &str) -> String {
+    let rows: String = objects
+        .iter()
+        .map(|name| {
+            format!("<Metadata name=\"{name}\" id=\"{name}\" configVersion=\"{version}\"/>")
+        })
+        .collect();
+    format!("<ConfigDumpInfo><ConfigVersions>{rows}</ConfigVersions></ConfigDumpInfo>")
+}
+
+/// Опись выгрузки в индекс файлов не входит, поэтому её правку при остановленном
+/// демоне находит отдельная проверка, а не проход по файлам.
+#[test]
+fn dump_info_edits_are_seen() {
+    let mut p = project();
+    let changed =
+        |p: &Project| BslLanguageProcessor::new().changed_side_files(p.dir.path(), &p.storage);
+    let file = "ConfigDumpInfo.xml";
+    let path = p.dir.path().join(file);
+    assert!(changed(&p).is_empty());
+
+    let first = dump_info(&["Catalog.Товары", "Document.Заказ"], "a1");
+    apply(p.dir.path(), &[(file, Some(&first))]);
+    assert_eq!(changed(&p), std::slice::from_ref(&path));
+    p.edit("опись появилась", &[(file, Some(&first))]);
+    assert!(changed(&p).is_empty());
+
+    p.edit(
+        "версии",
+        &[(
+            file,
+            Some(&dump_info(&["Catalog.Товары", "Document.Заказ"], "b2")),
+        )],
+    );
+    p.edit(
+        "объекта нет в описи",
+        &[(file, Some(&dump_info(&["Document.Заказ"], "b2")))],
+    );
+    assert!(changed(&p).is_empty());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(changed(&p), [path]);
+}
+
 /// Объект убран из состава, а его модули остались: слова процедур теряют его
 /// синоним. Повреждённая схема компоновки не держит прежних строк.
 #[test]

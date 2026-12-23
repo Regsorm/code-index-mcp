@@ -42,6 +42,10 @@ pub(crate) fn index_config_manifest(scan: &RepoScan, conn: &rusqlite::Connection
         "DELETE FROM config_manifest WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
+    conn.execute(
+        "DELETE FROM index_state WHERE key GLOB ?1 || '*'",
+        params![DUMP_INFO_KEY],
+    )?;
     let mut stmt = conn.prepare(
         "INSERT OR IGNORE INTO config_manifest (repo, area, full_name, config_version) \
          VALUES (?, ?, ?, ?)",
@@ -49,6 +53,7 @@ pub(crate) fn index_config_manifest(scan: &RepoScan, conn: &rusqlite::Connection
     let mut total = 0usize;
     for sub_root in roots {
         let area = compute_extension_name(&scan.repo_root, sub_root);
+        let stamp = dump_info_stamp(sub_root);
         let rows = match parse_config_dump_info_rows(sub_root) {
             Ok(r) => r,
             Err(e) => {
@@ -60,6 +65,7 @@ pub(crate) fn index_config_manifest(scan: &RepoScan, conn: &rusqlite::Connection
             stmt.execute(params![REPO_DEFAULT, &area, &full_name, &config_version])?;
             total += 1;
         }
+        save_dump_info_stamp(conn, &scan.repo_root, sub_root, stamp)?;
     }
     drop(stmt);
     conn.execute("COMMIT", [])?;
@@ -74,6 +80,60 @@ pub(crate) fn index_config_manifest(scan: &RepoScan, conn: &rusqlite::Connection
         roots.len(),
     );
     Ok(())
+}
+
+/// Начало ключей `index_state` с отметками прочитанных описей.
+const DUMP_INFO_KEY: &str = "dump_info:";
+
+/// Размер и время описи области. Снимать ДО чтения: опись, переписанная во время
+/// разбора, должна считаться изменившейся. `None` — описи нет.
+pub(crate) fn dump_info_stamp(area_root: &Path) -> Option<String> {
+    let meta = std::fs::metadata(area_root.join("ConfigDumpInfo.xml")).ok()?;
+    let mtime = meta.modified().ok()?;
+    let mtime = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}", meta.len(), mtime.as_nanos()))
+}
+
+/// Запомнить, какая опись области учтена в `config_manifest`.
+pub(crate) fn save_dump_info_stamp(
+    conn: &rusqlite::Connection,
+    repo_root: &Path,
+    area_root: &Path,
+    stamp: Option<String>,
+) -> Result<()> {
+    let key = format!("{DUMP_INFO_KEY}{}", rel_path(repo_root, area_root));
+    match stamp {
+        Some(stamp) => conn.execute(
+            "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
+            params![key, stamp],
+        )?,
+        None => conn.execute("DELETE FROM index_state WHERE key = ?1", params![key])?,
+    };
+    Ok(())
+}
+
+/// Описи, которые изменились, появились или исчезли с прошлого прохода. В индекс
+/// файлов они не входят, и правку при остановленном демоне больше не видит никто.
+pub(crate) fn changed_dump_infos(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut known: std::collections::HashMap<String, String> = conn
+        .prepare("SELECT key, value FROM index_state WHERE key GLOB ?1 || '*'")?
+        .query_map(params![DUMP_INFO_KEY], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut changed = Vec::new();
+    for root in sub_config_roots(repo_root) {
+        let key = format!("{DUMP_INFO_KEY}{}", rel_path(repo_root, &root));
+        if known.remove(&key) != dump_info_stamp(&root) {
+            changed.push(root.join("ConfigDumpInfo.xml"));
+        }
+    }
+    changed.extend(known.into_keys().map(|key| {
+        let area = &key[DUMP_INFO_KEY.len()..];
+        repo_root.join(area).join("ConfigDumpInfo.xml")
+    }));
+    Ok(changed)
 }
 
 /// Общая карта «идентификатор объекта → полное имя» по описям всех областей.
