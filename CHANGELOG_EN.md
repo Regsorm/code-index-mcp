@@ -7,6 +7,23 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-12-23
+
+### Added
+
+- `find_references` and `get_data_links` find a task that refers to an object only through an addressing attribute. The link kind is `addressing_attr`; Configurator and EDT dumps are both supported (#153).
+- A `ПродолжитьВызов` / `ProceedWithCall` call in an `&Вместо` (`&Around`) override has the address of the original method: `get_callees` returns `callee_path`, `callee_line` and `override_target`. `find_path`, `find_path_bsl` and `get_call_tree` pass through such a call, and `get_callers` with `callee_path_glob` sees it (#152).
+
+### Fixed
+
+- A large 1C module no longer disappears from the index on a busy machine. The 10-second parsing limit counts CPU time (Windows and Linux) instead of wall-clock time. Modules whose parsing was stopped by the clock are read again on the next pass, including those in indexes of earlier versions. A stopped parse is reported by a log warning and in the `index` command summary (#156).
+- A call by name from an extension module leads to the procedure of the same module in the main configuration, exported or not. Previously such a call had no address and `get_call_tree` stopped there, or it led to an exported procedure with the same name in another module.
+- A bulk pass, including `index --force`, clears the `parse_incomplete` mark of a module that is now parsed completely.
+
+### Index update
+
+Data version is now 22. Older indexes remain readable but are marked stale until a full pass (`data_version.stale` in `get_stats`), including indexes without 1C code. A full pass is needed for #152, #153 and calls from extensions. Modules lost because of #156 also come back with an ordinary pass. Release the path from the daemon before running `index --force` manually.
+
 ## [1.24.1] - 2026-12-23
 
 ### Fixed
