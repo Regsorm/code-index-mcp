@@ -30,6 +30,10 @@ use crate::xml::dcs::{self, DcsDataSet, DcsNestedSchema, DcsSchema};
 use super::common::{like_escape, rel_path, sub_config_roots, REPO_DEFAULT};
 use super::full_scan::template_content_in_dir;
 
+/// Вид связей, которые пишет разбор схем компоновки: источник — файл схемы, а не
+/// XML объекта-владельца.
+pub(crate) const DCS_LINK_KIND: &str = "dcs_query";
+
 /// Крупный макет может быть печатной формой, а не схемой.
 const MAX_DCS_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -65,6 +69,41 @@ pub(crate) fn split_template_full_name(full: &str) -> (String, String) {
         Some(i) => (full[..i].to_string(), full[i + 1..].to_string()),
         None => (full.to_string(), full.to_string()),
     }
+}
+
+/// Пересобрать `dcs_*` общего макета `name` формата Конфигуратора после правки его
+/// описания или содержимого (#164). Копия выбирается как в [`dcs_targets`]: первая
+/// область, где у макета есть содержимое. Схемы больше нет — строки снимаются.
+pub(crate) fn update_dcs_for_common_template(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    roots: &[PathBuf],
+    name: &str,
+) -> Result<()> {
+    let full_name: String =
+        unicode_normalization::UnicodeNormalization::nfc(format!("CommonTemplate.{name}").as_str())
+            .collect();
+    let known: bool = conn
+        .prepare("SELECT 1 FROM metadata_objects WHERE repo = ?1 AND full_name = ?2")?
+        .exists(params![REPO_DEFAULT, &full_name])?;
+    let content = roots
+        .iter()
+        .find_map(|root| {
+            template_content_in_dir(&root.join("CommonTemplates").join(name).join("Ext"))
+        })
+        .filter(|_| known);
+    let Some(abs) = content else {
+        return with_dcs_savepoint(conn, || delete_dcs_for_template(conn, &full_name));
+    };
+    update_dcs_content(
+        conn,
+        &DcsTarget {
+            template_full_name: full_name.clone(),
+            owner_full_name: full_name,
+            content_rel: rel_path(repo_root, &abs),
+            content_abs: abs,
+        },
+    )
 }
 
 /// Собрать все макеты-схемы компоновки репо: где лежит содержимое каждого.
@@ -239,26 +278,35 @@ pub(crate) fn rebuild_dcs_schema(
     with_dcs_savepoint(conn, || write_dcs_schema(conn, target, &schema))
 }
 
-/// Обновить схему по событию на файле содержимого. При ошибке чтения, разбора
-/// или записи прежняя схема целиком остаётся в индексе.
+/// Обновить схему по событию на файле содержимого. Повреждённый файл схемы не даёт,
+/// как и в полном проходе: прежняя уже не соответствует диску. При сбое чтения или
+/// записи прежняя схема целиком остаётся в индексе.
 pub(crate) fn update_dcs_content(conn: &rusqlite::Connection, target: &DcsTarget) -> Result<()> {
     let content = match std::fs::metadata(&target.content_abs) {
         Ok(metadata) if metadata.len() <= MAX_DCS_BYTES => {
-            crate::xml::read_text(&target.content_abs)?
+            match crate::xml::read_text(&target.content_abs) {
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    tracing::warn!("dcs {}: {}", target.content_abs.display(), e);
+                    String::new()
+                }
+                other => other?,
+            }
         }
         Ok(_) => String::new(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    if dcs::is_dcs_content(&content) {
-        let schema = dcs::parse_dcs(&content)?;
-        with_dcs_savepoint(conn, || write_dcs_schema(conn, target, &schema))?;
+    let schema = if dcs::is_dcs_content(&content) {
+        dcs::parse_dcs(&content)
+            .map_err(|e| tracing::warn!("dcs {}: {}", target.template_full_name, e))
+            .ok()
     } else {
-        with_dcs_savepoint(conn, || {
-            delete_dcs_for_template(conn, &target.template_full_name)
-        })?;
-    }
-    Ok(())
+        None
+    };
+    with_dcs_savepoint(conn, || match &schema {
+        Some(schema) => write_dcs_schema(conn, target, schema).map(|_| ()),
+        None => delete_dcs_for_template(conn, &target.template_full_name),
+    })
 }
 
 /// Восстановить схемы, которые старая запись оборвала между наборами и
@@ -563,8 +611,8 @@ pub(crate) fn delete_dcs_for_template(
 }
 
 /// Снести строки `dcs_*` объекта-владельца (или самого общего макета).
-/// Рёбра `dcs_query` не трогаем: при удалении объекта их уносит существующий
-/// каскад (`delete_object_cascade` чистит `data_links` в обе стороны).
+/// Рёбра `dcs_query` не трогаем: для EDT их уносит вызывающий вместе со всеми
+/// связями объекта — там схемы описаны в его же `.mdo`.
 pub(crate) fn delete_dcs_for_owner(
     conn: &rusqlite::Connection,
     owner_full_name: &str,

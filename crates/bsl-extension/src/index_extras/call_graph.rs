@@ -163,7 +163,7 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     conn.execute(DELETE_CALL_LAYER_SQL, params![REPO_DEFAULT, "form_event"])?;
-    let form_count = insert_form_event_edges(conn)?;
+    let form_count = insert_form_event_edges(conn, None)?;
     resolve_form_event_keys(conn)?;
     conn.execute("COMMIT", [])?;
     tracing::debug!(
@@ -173,16 +173,106 @@ pub(crate) fn rebuild_call_graph_form_event(conn: &rusqlite::Connection) -> Resu
     Ok(())
 }
 
-fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
+/// Больше стольких форм слой дешевле пересобрать целиком.
+const MAX_FORMS_POINTWISE: usize = 200;
+
+/// Пересобрать рёбра `form_event` только перечисленных форм `(владелец, имя)`:
+/// изменился их `Form.xml` или набор процедур их модуля (#163). Итог тот же, что у
+/// [`rebuild_call_graph_form_event`].
+pub(crate) fn refresh_form_event_edges(
+    conn: &rusqlite::Connection,
+    forms: &std::collections::BTreeSet<(String, String)>,
+) -> Result<()> {
+    if forms.is_empty() {
+        return Ok(());
+    }
+    if forms.len() > MAX_FORMS_POINTWISE {
+        return rebuild_call_graph_form_event(conn);
+    }
+    let _ = conn.execute("ROLLBACK", []);
+    let tx = conn.unchecked_transaction()?;
+    for (owner, form) in forms {
+        // Двоичный диапазон: за вторым двоеточием сразу идёт точка с запятой.
+        let (lo, hi) = (
+            format!("form::{owner}::{form}::"),
+            format!("form::{owner}::{form}:;"),
+        );
+        // Без унарного плюса планировщик взял бы индекс слоя целиком.
+        tx.prepare_cached(
+            "DELETE FROM proc_call_graph WHERE repo = ?1 AND caller_proc_key >= ?2 \
+             AND caller_proc_key < ?3 AND +call_type = 'form_event'",
+        )?
+        .execute(params![REPO_DEFAULT, &lo, &hi])?;
+        insert_form_event_edges(&tx, Some((owner, form)))?;
+
+        let module = if owner.starts_with("CommonForms.") {
+            owner.clone()
+        } else {
+            format!("{owner}.Form.{form}")
+        };
+        let mut keys: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut procs = tx.prepare_cached(
+            "SELECT DISTINCT fl.path, fn.name FROM metadata_modules mm \
+             JOIN files fl ON fl.path = mm.code_path JOIN functions fn ON fn.file_id = fl.id \
+             WHERE mm.repo = ?1 AND mm.object_name = ?2 AND mm.module_type = 'FormModule' \
+               AND fn.name IS NOT NULL AND fn.name != ''",
+        )?;
+        let mut rows = procs.query(params![REPO_DEFAULT, &module])?;
+        while let Some(row) = rows.next()? {
+            let (path, name): (String, String) = (row.get(0)?, row.get(1)?);
+            let key = format!("{path}::{name}");
+            // Второе определение того же имени лишает его адреса.
+            keys.entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(key));
+        }
+        let edges: Vec<(i64, String)> = tx
+            .prepare_cached(
+                "SELECT id, callee_proc_name FROM proc_call_graph \
+                 WHERE repo = ?1 AND caller_proc_key >= ?2 AND caller_proc_key < ?3 \
+                   AND +call_type = 'form_event' AND +callee_proc_key IS NULL \
+                   AND instr(caller_proc_key, '::source=') = 0",
+            )?
+            .query_map(params![REPO_DEFAULT, &lo, &hi], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut update =
+            tx.prepare_cached("UPDATE proc_call_graph SET callee_proc_key = ?2 WHERE id = ?1")?;
+        let prefix = format!("{owner}::{form}::");
+        for (id, callee) in edges {
+            let handler = callee.strip_prefix(&prefix).unwrap_or_default();
+            if let Some(Some(key)) = keys.get(handler) {
+                update.execute(params![id, key])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Рёбра обработчиков форм: всех или одной `(владелец, имя)`.
+fn insert_form_event_edges(
+    conn: &rusqlite::Connection,
+    only: Option<(&str, &str)>,
+) -> Result<usize> {
     let rows: Vec<(String, String, String, Option<String>)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT owner_full_name, form_name, handlers_json,
                     CASE WHEN source_paths_json LIKE '%/Form.form\"]'
                          THEN json_extract(source_paths_json, '$[0]') END \
-             FROM metadata_forms WHERE repo = ?",
-        )?;
+             FROM metadata_forms WHERE repo = ?1{}",
+            if only.is_some() {
+                " AND owner_full_name = ?2 AND form_name = ?3"
+            } else {
+                ""
+            }
+        ))?;
+        let mut args = vec![REPO_DEFAULT];
+        args.extend(only.iter().flat_map(|(owner, form)| [*owner, *form]));
         let mapped = stmt
-            .query_map(params![REPO_DEFAULT], |r| {
+            .query_map(rusqlite::params_from_iter(args), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -195,12 +285,12 @@ fn insert_form_event_edges(conn: &rusqlite::Connection) -> Result<usize> {
     };
     let mut form_count = 0usize;
     {
-        let mut insert = conn.prepare(
+        let mut insert = conn.prepare_cached(
             "INSERT OR IGNORE INTO proc_call_graph \
              (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
              VALUES (?, ?, ?, ?, 'form_event')",
         )?;
-        let mut target = conn.prepare(
+        let mut target = conn.prepare_cached(
             "SELECT f.path || '::' || fn.name
              FROM files f JOIN functions fn ON f.id = fn.file_id
              WHERE f.path = ?1 AND lower(unicode_nfc(fn.name)) = ?2
@@ -647,7 +737,7 @@ pub(crate) fn build_call_graph(conn: &rusqlite::Connection) -> Result<()> {
         params![REPO_DEFAULT, REPO_DEFAULT],
     )?;
 
-    let form_count = insert_form_event_edges(conn)?;
+    let form_count = insert_form_event_edges(conn, None)?;
 
     // ── extension_override: перехваты расширений (&Перед/&После/&Вместо) ──
     // Данные уже в functions.override_type/override_target (заполняет парсер

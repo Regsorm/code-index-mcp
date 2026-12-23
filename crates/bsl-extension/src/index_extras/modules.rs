@@ -510,6 +510,65 @@ pub(crate) fn insert_module_row(conn: &rusqlite::Connection, row: &ModuleRow) ->
     Ok(())
 }
 
+/// Стоит ли уже в индексе такая строка модуля, не считая версии.
+pub(crate) fn module_row_kept(
+    conn: &rusqlite::Connection,
+    code_path: &str,
+    row: &ModuleRow,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM metadata_modules WHERE repo = ?1 AND code_path = ?2 \
+             AND full_name = ?3 AND object_id = ?4 AND extension_name IS ?5",
+        )?
+        .exists(params![
+            REPO_DEFAULT,
+            code_path,
+            &row.full_name,
+            &row.object_id,
+            &row.extension_name,
+        ])?)
+}
+
+/// Заменить строку модуля `code_path` на `row` (`None` — строки быть не должно).
+/// Возвращает, изменилась ли она. Транзакцию ведёт вызывающий.
+pub(crate) fn replace_module_row(
+    conn: &rusqlite::Connection,
+    code_path: &str,
+    row: Option<&ModuleRow>,
+) -> Result<bool> {
+    let same = match row {
+        Some(row) => conn
+            .prepare_cached(
+                "SELECT 1 FROM metadata_modules WHERE repo = ?1 AND code_path = ?2 \
+                 AND full_name = ?3 AND object_id = ?4 AND config_version IS ?5 \
+                 AND extension_name IS ?6",
+            )?
+            .exists(params![
+                REPO_DEFAULT,
+                code_path,
+                &row.full_name,
+                &row.object_id,
+                row.config_version.as_deref(),
+                &row.extension_name,
+            ])?,
+        None => !conn
+            .prepare_cached("SELECT 1 FROM metadata_modules WHERE repo = ?1 AND code_path = ?2")?
+            .exists(params![REPO_DEFAULT, code_path])?,
+    };
+    if same {
+        return Ok(false);
+    }
+    conn.execute(
+        "DELETE FROM metadata_modules WHERE repo = ?1 AND code_path = ?2",
+        params![REPO_DEFAULT, code_path],
+    )?;
+    if let Some(row) = row {
+        insert_module_row(conn, row)?;
+    }
+    Ok(true)
+}
+
 /// Per-file точечное обновление `metadata_modules` для одного изменённого `.bsl`.
 /// Закрывает дыру «строка нового модуля не заводится без Configuration.xml в
 /// батче». Не .bsl-модуль известного типа / без владельца / без UUID → no-op.
@@ -666,6 +725,14 @@ pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, St
     ];
     let xml_path = candidates.into_iter().find(|p| p.is_file())?;
     Some((xml_path, name))
+}
+
+/// Форма, которой принадлежит модуль `path`: `(владелец, имя)` как в
+/// `metadata_forms`. Только по пути: файла может уже не быть.
+pub(crate) fn form_of_module(path: &Path) -> Option<(String, String)> {
+    use unicode_normalization::UnicodeNormalization;
+    let (owner, name) = form_owner_from_dir(form_module_directory(path)?)?;
+    Some((owner.nfc().collect(), name.nfc().collect()))
 }
 
 fn form_module_directory(path: &Path) -> Option<&Path> {

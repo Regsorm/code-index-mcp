@@ -1368,6 +1368,12 @@ fn reconcile_home_delete_cascades_object() {
     );
 
     // Удаляемый пропал из свежей описи (Живой остался) — уронила домашняя область.
+    // Перечень ведёт Configuration.xml: объекта, оставшегося в составе, сверка по
+    // описи не убирает — полный проход его бы вернул.
+    write(
+        &repo.join("base").join("Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Catalog>Живой</Catalog></ChildObjects></Configuration></MetaDataObject>"#,
+    );
     write(
         &repo.join("base").join("ConfigDumpInfo.xml"),
         r#"<ConfigDumpInfo><ConfigVersions>
@@ -1602,7 +1608,7 @@ fn incremental_dumpinfo_change_dispatches_reconcile_cascade() {
     // Фаза 3: изменение ConfigDumpInfo.xml в батче run_incremental_extras
     // маршрутизируется в reconcile_area затронутой области. Объект пропал из
     // свежей описи домашней (base) области → каскадное удаление из индекса,
-    // БЕЗ опоры на Configuration.xml как триггер.
+    // хотя события на Configuration.xml в пачке нет.
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     write(
@@ -1642,6 +1648,12 @@ fn incremental_dumpinfo_change_dispatches_reconcile_cascade() {
 
     // Удаляемый пропал из описи; его XML тоже удалён с диска. Батч: изменённая
     // опись (триггер сверки) + удаление объектного XML.
+    // Перечень ведёт Configuration.xml: объекта, оставшегося в составе, сверка по
+    // описи не убирает — полный проход его бы вернул.
+    write(
+        &repo.join("base").join("Configuration.xml"),
+        r#"<MetaDataObject><Configuration><ChildObjects><Catalog>Живой</Catalog></ChildObjects></Configuration></MetaDataObject>"#,
+    );
     write(
         &repo.join("base").join("ConfigDumpInfo.xml"),
         r#"<ConfigDumpInfo><ConfigVersions>
@@ -3120,7 +3132,13 @@ fn incremental_updates_and_removes_object_template() {
 <MetaDataObject><Template><Properties><Name>Ценник</Name>
 <TemplateType>DataCompositionSchema</TemplateType></Properties></Template></MetaDataObject>"#,
     );
-    update_object_template_for_file(&repo, storage.conn(), &template_xml).unwrap();
+    update_object_template_for_file(
+        &repo,
+        storage.conn(),
+        &sub_config_roots(&repo),
+        &template_xml,
+    )
+    .unwrap();
     let passport: String = storage
         .conn()
         .query_row(
@@ -3137,7 +3155,13 @@ fn incremental_updates_and_removes_object_template() {
 
     // Файл удалён — строка уходит.
     std::fs::remove_file(&template_xml).unwrap();
-    update_object_template_for_file(&repo, storage.conn(), &template_xml).unwrap();
+    update_object_template_for_file(
+        &repo,
+        storage.conn(),
+        &sub_config_roots(&repo),
+        &template_xml,
+    )
+    .unwrap();
     let left: i64 = storage
         .conn()
         .query_row(
@@ -4057,7 +4081,11 @@ fn descriptor_delete_without_manifest_preserves_other_copy() {
     let xml = roots[0].join("Catalogs/Units.xml");
     let other = roots[1].join("Catalogs/Units.xml");
     for p in &roots {
-        write(&p.join("Configuration.xml"), "<Configuration/>");
+        write(
+            &p.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><ChildObjects><Catalog>Units</Catalog>\
+             </ChildObjects></Configuration></MetaDataObject>",
+        );
     }
     write(&xml, "<Catalog/>");
     write(&other, "<Catalog/>");
@@ -4067,7 +4095,12 @@ fn descriptor_delete_without_manifest_preserves_other_copy() {
     run_incremental_extras(repo, &mut st, &[], &[xml]).unwrap();
     assert!(lookup_object_meta(st.conn(), "Catalog.Units").is_some());
     std::fs::remove_file(&other).unwrap();
-    run_incremental_extras(repo, &mut st, &[], &[other]).unwrap();
+    let listed = roots.iter().map(|p| p.join("Configuration.xml"));
+    let listed: Vec<_> = listed.collect();
+    for conf in &listed {
+        write(conf, "<MetaDataObject><Configuration/></MetaDataObject>");
+    }
+    run_incremental_extras(repo, &mut st, &listed, &[other]).unwrap();
     assert!(lookup_object_meta(st.conn(), "Catalog.Units").is_none());
 }
 

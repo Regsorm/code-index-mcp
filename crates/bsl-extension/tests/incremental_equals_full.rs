@@ -1,0 +1,414 @@
+//! Индекс после правки файлов обязан совпадать с построенным с нуля на тех же
+//! файлах (#158–#164): сравниваются все таблицы, а не отдельные ответы.
+
+use bsl_extension::{schema::SCHEMA_EXTENSIONS, BslLanguageProcessor};
+use code_index_core::extension::LanguageProcessor;
+use code_index_core::indexer::Indexer;
+use code_index_core::storage::Storage;
+use rusqlite::types::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+/// Правка файла: новое содержимое или удаление.
+type Edit<'a> = (&'a str, Option<&'a str>);
+
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+struct Project {
+    dir: TempDir,
+    storage: Storage,
+}
+
+fn apply(root: &Path, edits: &[Edit]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut changed, mut deleted) = (Vec::new(), Vec::new());
+    for (rel, body) in edits {
+        let path = root.join(rel);
+        match body {
+            Some(body) => {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, body).unwrap();
+                // Правки идут чаще раза в секунду: без сдвига проход счёл бы файл
+                // того же размера неизменным.
+                let shift = 2 * CLOCK.fetch_add(1, Ordering::Relaxed);
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(SystemTime::now() + Duration::from_secs(shift))
+                    .unwrap();
+                changed.push(path);
+            }
+            None => {
+                std::fs::remove_file(&path).unwrap();
+                deleted.push(path);
+            }
+        }
+    }
+    (changed, deleted)
+}
+
+fn build(root: &Path) -> Storage {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    Indexer::new(&mut storage)
+        .full_reindex(root, false)
+        .unwrap();
+    BslLanguageProcessor::new()
+        .index_extras(root, &mut storage)
+        .unwrap();
+    storage
+}
+
+impl Project {
+    fn new(files: &[Edit]) -> Self {
+        let dir = TempDir::new().unwrap();
+        apply(dir.path(), files);
+        let storage = build(dir.path());
+        Self { dir, storage }
+    }
+
+    /// Внести правки точечно и сравнить с построением с нуля.
+    fn edit(&mut self, step: &str, edits: &[Edit]) {
+        let root = self.dir.path();
+        let (changed, deleted) = apply(root, edits);
+        Indexer::new(&mut self.storage)
+            .full_reindex(root, false)
+            .unwrap();
+        BslLanguageProcessor::new()
+            .index_extras_for_files(root, &mut self.storage, &changed, &deleted)
+            .unwrap();
+        let (updated, full) = (dump(&self.storage), dump(&build(root)));
+        let mut report = String::new();
+        for (row, count) in &updated {
+            if full.get(row) != Some(count) {
+                report += &format!("  лишнее: {row}\n");
+            }
+        }
+        for (row, count) in &full {
+            if updated.get(row) != Some(count) {
+                report += &format!("  нет: {row}\n");
+            }
+        }
+        assert!(report.is_empty(), "{step}:\n{report}");
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.storage
+            .conn()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+/// Все строки всех таблиц, кроме служебных, без номеров и времени записи.
+fn dump(storage: &Storage) -> BTreeMap<String, usize> {
+    let conn = storage.conn();
+    let files: HashMap<i64, String> = conn
+        .prepare("SELECT id, path FROM files")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%fts%' \
+             AND name NOT LIKE 'sqlite_%' AND name NOT IN ('index_state', 'embedding_meta')",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let skip = [
+        "id",
+        "repo",
+        "indexed_at",
+        "updated_at",
+        "mtime",
+        "parent_id",
+    ];
+    let mut out = BTreeMap::new();
+    for table in tables {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let mut line = table.clone();
+            for (i, column) in columns.iter().enumerate() {
+                if skip.contains(&column.as_str()) {
+                    continue;
+                }
+                let value: Value = row.get(i).unwrap();
+                let value = match value {
+                    Value::Integer(id) if column == "file_id" => files[&id].clone(),
+                    Value::Blob(blob) => format!("{} байт", blob.len()),
+                    other => format!("{other:?}"),
+                };
+                line += &format!(" | {column}={value}");
+            }
+            *out.entry(line).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+fn object(kind: &str, name: &str, uuid: &str, props: &str, children: &str) -> String {
+    format!(
+        "<MetaDataObject xmlns:v8=\"v\" xmlns:cfg=\"c\" xmlns:xr=\"x\"><{kind} uuid=\"{uuid}\">\
+         <Properties><Name>{name}</Name>{props}</Properties>\
+         <ChildObjects>{children}</ChildObjects></{kind}></MetaDataObject>"
+    )
+}
+
+fn synonym(text: &str) -> String {
+    format!("<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>{text}</v8:content></v8:item></Synonym>")
+}
+
+fn configuration(children: &str) -> String {
+    object("Configuration", "Конф", "0", "", children)
+}
+
+fn schema(table: &str) -> String {
+    format!(
+        "<DataCompositionSchema xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+         <dataSet xsi:type=\"DataSetQuery\"><name>Набор</name>\
+         <query>ВЫБРАТЬ Т.Ссылка ИЗ {table} КАК Т</query></dataSet></DataCompositionSchema>"
+    )
+}
+
+const LISTED: &str = "<Catalog>Товары</Catalog><Document>Заказ</Document>\
+    <CommonModule>Общий</CommonModule><CommonModule>Вызывающий</CommonModule>\
+    <EventSubscription>Подписка</EventSubscription><DefinedType>Владелец</DefinedType>\
+    <ExchangePlan>Обмен</ExchangePlan><Report>Отчет</Report>\
+    <CommonTemplate>Общая</CommonTemplate><Subsystem>Склад</Subsystem>";
+const CATALOG: &str = "Catalogs/Товары.xml";
+const CATALOG_MODULE: &str = "Catalogs/Товары/Ext/ObjectModule.bsl";
+const FORM: &str = "Catalogs/Товары/Forms/Форма.xml";
+const FORM_MODULE: &str = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+const SHARED: &str = "CommonModules/Общий/Ext/Module.bsl";
+const PLAN: &str = "ExchangePlans/Обмен.xml";
+const REPORT: &str = "Reports/Отчет.xml";
+const NESTED: &str = "Subsystems/Склад/Subsystems/Виды.xml";
+const DEFINED: &str = "DefinedTypes/Владелец.xml";
+const SHARED_BODY: &str = "Процедура Прочая() Экспорт\nКонецПроцедуры\n";
+const FORM_BODY: &str = "&НаСервере\nПроцедура ПриОткрытии()\n\
+    \tОб = РеквизитФормыВЗначение(\"Объект\");\n\tОб.Заполнить();\nКонецПроцедуры\n";
+
+fn catalog(uuid: &str, label: &str) -> String {
+    object(
+        "Catalog",
+        "Товары",
+        uuid,
+        &synonym(label),
+        "<Form>Форма</Form>",
+    )
+}
+
+fn defined_type() -> String {
+    let ty = "<Type><v8:Type>cfg:CatalogRef.Товары</v8:Type></Type>";
+    object("DefinedType", "Владелец", "9", ty, "")
+}
+
+fn template(kind: &str, name: &str) -> String {
+    let ty = "<TemplateType>DataCompositionSchema</TemplateType>";
+    object(kind, name, "t", ty, "")
+}
+
+fn project() -> Project {
+    let conf = configuration(LISTED);
+    let cat = catalog("1", "Номенклатура");
+    let form = object("Form", "Форма", "2", "<FormType>Managed</FormType>", "");
+    let order = object(
+        "Document",
+        "Заказ",
+        "3",
+        "",
+        "<Attribute uuid=\"4\"><Properties><Name>Товар</Name>\
+         <Type><v8:Type>cfg:CatalogRef.Товары</v8:Type></Type></Properties></Attribute>",
+    );
+    let sub = object(
+        "EventSubscription",
+        "Подписка",
+        "5",
+        "<Source><v8:Type>cfg:CatalogObject.Товары</v8:Type></Source>\
+         <Event>OnWrite</Event><Handler>CommonModule.Общий.ПриЗаписи</Handler>",
+        "",
+    );
+    let schema = schema("Справочник.Товары");
+    Project::new(&[
+        ("Configuration.xml", Some(&conf)),
+        (CATALOG, Some(&cat)),
+        (CATALOG_MODULE, Some("Процедура Заполнить() Экспорт\nКонецПроцедуры\n")),
+        (FORM, Some(&form)),
+        (
+            "Catalogs/Товары/Forms/Форма/Ext/Form.xml",
+            Some("<Form><Events><Event name=\"OnOpen\">ПриОткрытии</Event></Events></Form>"),
+        ),
+        (FORM_MODULE, Some(FORM_BODY)),
+        ("Documents/Заказ.xml", Some(&order)),
+        ("CommonModules/Общий.xml", Some(&object("CommonModule", "Общий", "6", "", ""))),
+        (SHARED, Some(SHARED_BODY)),
+        ("CommonModules/Вызывающий.xml", Some(&object("CommonModule", "Вызывающий", "7", "", ""))),
+        (
+            "CommonModules/Вызывающий/Ext/Module.bsl",
+            Some("Процедура Начать() Экспорт\n\tОбщий.НОВАЯ();\n\tГолая();\nКонецПроцедуры\n"),
+        ),
+        ("EventSubscriptions/Подписка.xml", Some(&sub)),
+        (DEFINED, Some(&defined_type())),
+        (PLAN, Some(&object("ExchangePlan", "Обмен", "10", "", ""))),
+        (
+            "ExchangePlans/Обмен/Ext/Content.xml",
+            Some("<ExchangePlanContent><Item><Metadata>Catalog.Товары</Metadata></Item></ExchangePlanContent>"),
+        ),
+        (REPORT, Some(&object("Report", "Отчет", "11", "", "<Template>Схема</Template>"))),
+        ("Reports/Отчет/Templates/Схема.xml", Some(&template("Template", "Схема"))),
+        ("Reports/Отчет/Templates/Схема/Ext/Template.xml", Some(&schema)),
+        ("CommonTemplates/Общая.xml", Some(&template("CommonTemplate", "Общая"))),
+        ("CommonTemplates/Общая/Ext/Template.xml", Some(&schema)),
+        ("Subsystems/Склад.xml", Some(&object("Subsystem", "Склад", "12", "", "<Subsystem>Виды</Subsystem>"))),
+        (NESTED, Some(&object("Subsystem", "Виды", "13", "", ""))),
+    ])
+}
+
+/// #158: описание удалили и вернули — формы, модули, макеты и ссылки на месте.
+#[test]
+fn object_descriptor_removed_and_returned() {
+    let mut p = project();
+    let read = |rel: &str| std::fs::read_to_string(p.dir.path().join(rel)).unwrap();
+    let files = [CATALOG, PLAN, REPORT];
+    let bodies = files.map(read);
+    p.edit("описания удалены", &files.map(|f| (f, None)));
+    let back: Vec<Edit> = files
+        .iter()
+        .zip(&bodies)
+        .map(|(f, b)| (*f, Some(b.as_str())))
+        .collect();
+    p.edit("описания возвращены", &back);
+    for kind in ["exchange_plan_content", "dcs_query"] {
+        let sql = format!("SELECT COUNT(*) FROM data_links WHERE link_kind = '{kind}'");
+        assert!(p.count(&sql) > 0, "{kind}");
+    }
+}
+
+/// #158: объект убран из состава вместе со всеми файлами — не остаётся ничего.
+#[test]
+fn object_removed_with_its_files() {
+    let mut p = project();
+    let listed = LISTED
+        .replace("<Report>Отчет</Report>", "")
+        .replace("<ExchangePlan>Обмен</ExchangePlan>", "");
+    p.edit(
+        "объекты удалены",
+        &[
+            ("Configuration.xml", Some(&configuration(&listed))),
+            (REPORT, None),
+            ("Reports/Отчет/Templates/Схема.xml", None),
+            ("Reports/Отчет/Templates/Схема/Ext/Template.xml", None),
+            (PLAN, None),
+            ("ExchangePlans/Обмен/Ext/Content.xml", None),
+        ],
+    );
+    assert_eq!(
+        p.count("SELECT COUNT(*) FROM data_links WHERE from_object IN ('Report.Отчет', 'ExchangePlan.Обмен')"),
+        0
+    );
+}
+
+/// #161: повреждённый определяемый тип не убирает подписки.
+#[test]
+fn broken_defined_type_keeps_subscriptions() {
+    let mut p = project();
+    let whole = defined_type();
+    let half = &whole[..whole.len() / 2];
+    let half = &half[..half.rfind('<').unwrap() + 1];
+    p.edit("тип повреждён", &[(DEFINED, Some(half))]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM event_subscriptions"), 1);
+    p.edit("тип исправлен", &[(DEFINED, Some(&whole))]);
+}
+
+/// #163: вызовы, подписки и обработчики следуют за правкой чужого модуля.
+#[test]
+fn call_graph_follows_other_modules() {
+    let mut p = project();
+    let export = |name: &str| format!("{SHARED_BODY}Процедура {name}() Экспорт\nКонецПроцедуры\n");
+    p.edit("другой регистр", &[(SHARED, Some(&export("Новая")))]);
+    p.edit("голое имя", &[(SHARED, Some(&export("Голая")))]);
+    p.edit(
+        "обработчик подписки",
+        &[(SHARED, Some(&export("ПриЗаписи")))],
+    );
+    p.edit("методов нет", &[(SHARED, Some(SHARED_BODY))]);
+    let private = "Процедура Заполнить()\nКонецПроцедуры\n";
+    p.edit("вызов из формы", &[(CATALOG_MODULE, Some(private))]);
+    let other = "Процедура Другая()\nКонецПроцедуры\n";
+    p.edit("обработчика формы нет", &[(FORM_MODULE, Some(other))]);
+    p.edit("обработчик формы есть", &[(FORM_MODULE, Some(FORM_BODY))]);
+}
+
+/// #164: вложенная подсистема, общий макет, идентификатор и синоним объекта,
+/// описание, сменившее вид файла.
+#[test]
+fn descriptors_refresh_everything_derived_from_them() {
+    let mut p = project();
+    p.edit("вложенная подсистема удалена", &[(NESTED, None)]);
+    p.edit(
+        "запрос общего макета",
+        &[(
+            "CommonTemplates/Общая/Ext/Template.xml",
+            Some(&schema("Документ.Заказ")),
+        )],
+    );
+    p.edit(
+        "идентификатор",
+        &[(CATALOG, Some(&catalog("99", "Номенклатура")))],
+    );
+    p.edit("синоним", &[(CATALOG, Some(&catalog("99", "Ассортимент")))]);
+    let form = std::fs::read_to_string(p.dir.path().join(FORM)).unwrap();
+    let broken = &form[..form.find("<Name>").unwrap()];
+    p.edit("описание оборвано", &[(FORM, Some(broken))]);
+    p.edit("описание целое", &[(FORM, Some(&form))]);
+}
+
+/// Перечень объектов ведёт `Configuration.xml`: правка описания объекта, которого
+/// в составе нет, его не заводит; порядок прихода описания и состава не важен.
+#[test]
+fn configuration_lists_objects() {
+    let mut p = project();
+    let body = |note: &str| {
+        object(
+            "Report",
+            "Новый",
+            "20",
+            &format!("<Comment>{note}</Comment>"),
+            "",
+        )
+    };
+    let listed = configuration(&format!("{LISTED}<Report>Новый</Report>"));
+    let plain = configuration(LISTED);
+    let file = "Reports/Новый.xml";
+    p.edit("описание без состава", &[(file, Some(&body("1")))]);
+    p.edit("правка вне состава", &[(file, Some(&body("2")))]);
+    p.edit("добавлен в состав", &[("Configuration.xml", Some(&listed))]);
+    p.edit("описание удалено", &[(file, None)]);
+    p.edit("описание возвращено", &[(file, Some(&body("3")))]);
+    p.edit("убран из состава", &[("Configuration.xml", Some(&plain))]);
+}
+
+/// Объект убран из состава, а его модули остались: слова процедур теряют его
+/// синоним. Повреждённая схема компоновки не держит прежних строк.
+#[test]
+fn unlisted_object_and_broken_schema() {
+    let mut p = project();
+    let without = configuration(&LISTED.replace("<Catalog>Товары</Catalog>", ""));
+    p.edit("убран из состава", &[("Configuration.xml", Some(&without))]);
+    p.edit(
+        "возвращён в состав",
+        &[("Configuration.xml", Some(&configuration(LISTED)))],
+    );
+    let file = "Reports/Отчет/Templates/Схема/Ext/Template.xml";
+    let whole = schema("Справочник.Товары");
+    let broken = whole.replace("</query>", "");
+    p.edit("схема повреждена", &[(file, Some(&broken))]);
+    p.edit("схема исправлена", &[(file, Some(&whole))]);
+}

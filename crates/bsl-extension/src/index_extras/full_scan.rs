@@ -333,11 +333,23 @@ pub(crate) fn index_data_links(
     Ok(())
 }
 
+/// Виды связей, которые пишет [`index_metadata_refs`]. Их источник — не XML
+/// реквизитов объекта, поэтому [`update_data_links_for_object`] их не трогает.
+pub(crate) const CONFIG_LINK_KINDS: &[&str] = &[
+    "subsystem_content",
+    "exchange_plan_content",
+    "defined_type_content",
+    "functional_option_location",
+    "functional_option_content",
+];
+
 /// Заполнить рёбра `data_links` КОНФИГУРАЦИОННОГО уровня (этап 3.1):
 /// `subsystem_content`, `exchange_plan_content`, `defined_type_content`,
 /// `functional_option_location`. Источники — отдельные XML, которые
 /// `index_data_links` не читает (Subsystems/**, ExchangePlans/<X>/Ext/Content.xml,
 /// DefinedTypes/<X>.xml, FunctionalOptions/<X>.xml).
+///
+/// Виды связей — [`CONFIG_LINK_KINDS`].
 ///
 /// ВАЖНО: вызывать ПОСЛЕ `index_data_links` — она wipe-ит все рёбра repo и
 /// пишет объектные. Эта функция сносит только СВОИ `link_kind` (идемпотентность
@@ -350,12 +362,12 @@ pub(crate) fn index_metadata_refs(scan: &RepoScan, conn: &rusqlite::Connection) 
 
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM data_links WHERE repo = ?1 AND link_kind IN \
-         ('subsystem_content','exchange_plan_content','defined_type_content',\
-          'functional_option_location','functional_option_content')",
-        params![REPO_DEFAULT],
-    )?;
+    for kind in CONFIG_LINK_KINDS {
+        conn.execute(
+            "DELETE FROM data_links WHERE repo = ?1 AND link_kind = ?2",
+            params![REPO_DEFAULT, kind],
+        )?;
+    }
     let mut stmt = conn.prepare(
         "INSERT OR IGNORE INTO data_links \
          (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \

@@ -5,26 +5,22 @@ use crate::code_usages::extract_code_usages_for_index;
 use crate::xml::config_dump_info::parse_config_dump_info_rows;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
 use crate::xml::forms::parse_form_file;
-use crate::xml::object_attributes::{
-    parse_object_attributes_file, parse_object_header_xml_labels, synonyms_json,
-};
+use crate::xml::object_attributes::{parse_object_attributes_file, synonyms_json};
 use anyhow::Result;
 use code_index_core::storage::Storage;
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
 use super::*;
 
-/// Per-object обновление `data_links` для одного объекта: удалить его прежние
-/// рёбра (`from_object = X`) и переразобрать только его XML. Покрывает и
-/// recorder-рёбра (движения документа), т.к. они тоже имеют `from_object`
-/// = документ. Если файл удалён — рёбра просто исчезают.
-///
-/// Состав плана обмена (`Ext/Content.xml`) и запросы схем компоновки
-/// (`Templates/…`) описаны не здесь, а в своих файлах. Их рёбра не трогаем:
-/// вернуть их отсюда нечем, а при правке этих файлов их обновляют свои ветки.
+/// Per-object обновление `data_links` для одного объекта: удалить рёбра, которые
+/// дал его XML, и переразобрать только этот XML. Покрывает и recorder-рёбра
+/// (движения документа), т.к. они тоже имеют `from_object` = документ. Если файл
+/// удалён — рёбра просто исчезают. Связи того же объекта из других файлов (состав
+/// плана обмена, запросы схем компоновки) остаются: те файлы не менялись, и
+/// вернуть их связи было бы некому (#162).
 pub(crate) fn update_data_links_for_object(
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
@@ -51,11 +47,17 @@ pub(crate) fn update_data_links_for_object(
     };
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
+    let foreign = CONFIG_LINK_KINDS
+        .iter()
+        .chain([&DCS_LINK_KIND])
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     conn.execute(
-        "DELETE FROM data_links WHERE repo = ? AND from_object = ? \
-         AND link_kind NOT IN ('subsystem_content', 'exchange_plan_content', \
-          'defined_type_content', 'functional_option_location', \
-          'functional_option_content', 'dcs_query')",
+        &format!(
+            "DELETE FROM data_links \
+             WHERE repo = ?1 AND from_object = ?2 AND link_kind NOT IN ({foreign})"
+        ),
         params![REPO_DEFAULT, &owner_full],
     )?;
     {
@@ -145,135 +147,15 @@ pub(crate) fn update_object_attributes_for_object(
     Ok(())
 }
 
-/// Per-object upsert строки `metadata_objects` (перечень + синоним + владелец
-/// `sub_config`) из шапки объектного XML. В отличие от `index_metadata_objects`
-/// (полный DELETE repo + reinsert из Configuration.xml на триггере
-/// `config_changed`), ведёт ОДИН объект точечно на объектном событии — закрывает
-/// дыру «синоним/перечень изменённого объекта не обновляются, если в батче нет
-/// Configuration.xml».
-///
-/// Синоним и владелец вычисляются ПЕРЕСБОРОМ по всем sub-config'ам объекта
-/// (base-first), а не по одному пришедшему файлу — результат детерминирован при
-/// любом порядке прихода событий (как в `update_object_attributes_for_object`).
-/// `attributes_json` НЕ трогаем: его отдельно ведёт
-/// `update_object_attributes_for_object`, `ON CONFLICT` его сохраняет.
-///
-/// Владелец ([`is_own_extension_object`]): копия в base ИЛИ `Adopted` → база
-/// (`''`); собственный объект расширения → путь расширения. Строку из воздуха не
-/// создаём — если на диске нет ни одной копии (объект удалён), выходим (удаление
-/// ведёт отдельная ветка Фазы 2).
+#[cfg(test)]
 pub(crate) fn upsert_metadata_object(
     repo_root: &Path,
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
     xml_path: &Path,
 ) -> Result<()> {
-    let (meta_type, mut full_name) = match object_full_name_any(xml_path) {
-        Some(x) => x,
-        None => return Ok(()),
-    };
-    let stem = match xml_path.file_stem().and_then(|s| s.to_str()) {
-        Some(s) => s.to_string(),
-        None => return Ok(()),
-    };
-    // Путь копии внутри области. У подсистемы он берётся целиком от папки
-    // `Subsystems`, а имя — цепочкой родителей (#120): вложенная лежит глубже
-    // и по листовому имени совпала бы с тёзкой из другого раздела.
-    let rel_in_root: std::path::PathBuf = if meta_type == "Subsystem" {
-        let Some(dir) = subsystems_dir_of(roots, xml_path) else {
-            return Ok(());
-        };
-        let Some(chain) = subsystem_full_name(&dir, xml_path) else {
-            return Ok(());
-        };
-        full_name = chain;
-        match xml_path.strip_prefix(dir.parent().unwrap_or(&dir)) {
-            Ok(rel) => rel.to_path_buf(),
-            Err(_) => return Ok(()),
-        }
-    } else {
-        match xml_path
-            .parent()
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-        {
-            Some(folder) => Path::new(folder).join(format!("{}.xml", stem)),
-            None => return Ok(()),
-        }
-    };
-
-    let mut synonym: Option<String> = None;
-    // Подписи по языкам (#123) — из той же копии, что и основной синоним, как в
-    // полном проходе `index_object_synonyms`.
-    let mut synonyms: Option<String> = None;
-    let mut owner = String::new();
-    let mut owner_is_base = false;
-    let mut any_copy = false;
-    for sub_root in roots {
-        let Some(cand) = equivalent_path(&sub_root.join(&rel_in_root)) else {
-            continue;
-        };
-        if !cand.is_file() {
-            continue;
-        }
-        let content = match crate::xml::read_text(&cand) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        any_copy = true;
-        // Синоним base-first: первый непустой (roots идут base-first).
-        if synonym.is_none() {
-            if let Some((_mt, _nm, Some(s), labels)) = parse_object_header_xml_labels(&content) {
-                if !s.is_empty() {
-                    synonym = Some(s);
-                    synonyms = synonyms_json(&labels);
-                }
-            }
-        }
-        if owner_is_base {
-            continue;
-        }
-        if is_own_extension_object(repo_root, sub_root, &content) {
-            // Тёзка в нескольких расширениях — за первым: оттуда же при слиянии
-            // берутся типы реквизитов и синоним.
-            if owner.is_empty() {
-                owner = compute_extension_name(repo_root, sub_root);
-            }
-        } else {
-            owner = String::new();
-            owner_is_base = true;
-        }
-    }
-
-    if !any_copy {
-        return Ok(());
-    }
-
-    let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "INSERT INTO metadata_objects \
-         (repo, full_name, meta_type, name, synonym, synonyms_json, sub_config) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(repo, full_name) DO UPDATE SET \
-             meta_type = excluded.meta_type, \
-             name = excluded.name, \
-             synonym = excluded.synonym, \
-             synonyms_json = excluded.synonyms_json, \
-             sub_config = excluded.sub_config",
-        params![
-            REPO_DEFAULT,
-            &full_name,
-            meta_type,
-            stem.nfc().collect::<String>(),
-            synonym,
-            synonyms,
-            &owner
-        ],
-    )?;
-    crate::schema::backfill_metadata_object_keys(conn)?;
-    conn.execute("COMMIT", [])?;
-    Ok(())
+    let listed = ListedObjects::new(roots);
+    refresh_object_row(repo_root, conn, roots, &listed, xml_path, false).map(|_| ())
 }
 
 /// Per-file обновление строки `metadata_forms` для одной формы по её Form.xml.
@@ -352,6 +234,38 @@ pub(crate) fn update_metadata_forms_for_file(
     Ok(())
 }
 
+/// Описание макета, которое взял бы полный проход: у заимствованного макета копий
+/// несколько, и строку даёт первая область (#145). Копий нет — путь как есть.
+fn template_copy(roots: &[std::path::PathBuf], descriptor: &Path) -> std::path::PathBuf {
+    // `<Вид>/<Объект>/Templates/<Имя>.xml`
+    let tail: Vec<_> = descriptor.components().rev().take(4).collect();
+    let rel: std::path::PathBuf = tail.into_iter().rev().collect();
+    roots
+        .iter()
+        .find_map(|root| equivalent_path(&root.join(&rel)).filter(|path| path.is_file()))
+        .unwrap_or_else(|| descriptor.to_path_buf())
+}
+
+/// Паспорт макета после правки его содержимого: в нём путь и размер файла.
+fn refresh_template_passport(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    descriptor: &Path,
+) -> Result<()> {
+    let Some(row) = template_row_from_path(repo_root, descriptor) else {
+        return Ok(());
+    };
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute("BEGIN", [])?;
+    conn.execute(
+        "DELETE FROM metadata_objects WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
+        params![REPO_DEFAULT, &row.full_name],
+    )?;
+    insert_template_row(conn, &row)?;
+    conn.execute("COMMIT", [])?;
+    Ok(())
+}
+
 /// Per-file обновление паспорта макета объекта по его описанию. Файл удалён —
 /// строка просто уходит из перечня.
 ///
@@ -360,8 +274,10 @@ pub(crate) fn update_metadata_forms_for_file(
 pub(crate) fn update_object_template_for_file(
     repo_root: &Path,
     conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
     template_xml_path: &Path,
 ) -> Result<()> {
+    let template_xml_path = &template_copy(roots, template_xml_path);
     let Some(owner) = template_owner_from_path(template_xml_path) else {
         return Ok(());
     };
@@ -400,49 +316,42 @@ pub(crate) fn update_object_template_for_file(
     Ok(())
 }
 
-/// Пересобрать `dcs_*` макета формата Конфигуратора по файлу его СОДЕРЖИМОГО
-/// (`<…>/Templates/<Имя>/Ext/Template.<ext>`). Имя макета — папка-прародитель
-/// (`<Имя>`), владелец — из восстановленного пути описания
-/// `<…>/Templates/<Имя>.xml`.
-fn update_dcs_for_config_template(
+/// Обновить паспорт и `dcs_*` макета формата Конфигуратора по файлу его
+/// СОДЕРЖИМОГО (`<…>/<Имя>/Ext/Template.<ext>`): макета объекта из папки
+/// `Templates` или общего из `CommonTemplates`.
+fn update_config_template_content(
     repo_root: &Path,
     conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
     path: &Path,
 ) -> Result<()> {
     let Some(template_dir) = path.parent().and_then(|d| d.parent()) else {
         return Ok(());
     };
-    let Some(name) = template_dir.file_name().and_then(|s| s.to_str()) else {
+    let (Some(name), Some(templates_dir)) = (
+        template_dir.file_name().and_then(|s| s.to_str()),
+        template_dir.parent(),
+    ) else {
         return Ok(());
     };
-    let Some(templates_dir) = template_dir.parent() else {
+    // Общий макет — сам себе объект: владельца по пути у него нет.
+    if templates_dir.file_name().and_then(|s| s.to_str()) == Some("CommonTemplates") {
+        return update_dcs_for_common_template(repo_root, conn, roots, name);
+    }
+    let descriptor = template_copy(roots, &templates_dir.join(format!("{name}.xml")));
+    let Some(owner) = template_owner_from_path(&descriptor) else {
         return Ok(());
     };
-    // Общие макеты лежат прямо в `CommonTemplates/<Имя>/Ext` — папки
-    // `Templates` у них нет, и `template_owner_from_path` тут ничего не разберёт
-    // (объекта-владельца у общего макета не существует).
-    let owner = match templates_dir.file_name().and_then(|s| s.to_str()) {
-        Some("CommonTemplates") => format!("CommonTemplate.{}", name),
-        _ => {
-            let descriptor = templates_dir.join(format!("{}.xml", name));
-            match template_owner_from_path(&descriptor) {
-                Some(o) => o,
-                None => return Ok(()),
-            }
-        }
-    };
-    let template_full = if owner.starts_with("CommonTemplate.") {
-        owner.clone()
-    } else {
-        format!("{}.Template.{}", owner, name)
-    };
+    refresh_template_passport(repo_root, conn, &descriptor)?;
+    let content = template_content_in_dir(&descriptor.with_extension("").join("Ext"))
+        .unwrap_or_else(|| path.to_path_buf());
     update_dcs_content(
         conn,
         &DcsTarget {
-            template_full_name: template_full,
+            template_full_name: format!("{owner}.Template.{name}"),
             owner_full_name: owner,
-            content_rel: rel_path(repo_root, path),
-            content_abs: path.to_path_buf(),
+            content_rel: rel_path(repo_root, &content),
+            content_abs: content,
         },
     )
 }
@@ -485,7 +394,7 @@ pub(crate) fn update_event_subscription_for_file(
 
 /// Файл СОДЕРЖИМОГО макета формата Конфигуратора по его пути:
 /// `<…>/Templates/<Имя>/Ext/Template.<ext>` — стем `Template`, родительская
-/// папка `Ext`, а её прародитель лежит в `Templates`. Расширение не проверяем:
+/// папка `Ext`, а её прародитель лежит в `Templates` или `CommonTemplates`. Расширение не проверяем:
 /// у схемы компоновки это `.xml`, у табличного документа `.mxl`, и вид макета
 /// из раскладки не виден.
 fn is_config_template_content(path: &Path) -> bool {
@@ -498,32 +407,40 @@ fn is_config_template_content(path: &Path) -> bool {
     if ext_dir.file_name().and_then(|s| s.to_str()) != Some("Ext") {
         return false;
     }
-    ext_dir
-        .parent()
-        .and_then(|d| d.parent())
-        .and_then(|d| d.file_name())
-        .and_then(|s| s.to_str())
-        == Some("Templates")
+    matches!(
+        ext_dir
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str()),
+        Some("Templates" | "CommonTemplates")
+    )
 }
 
 /// Обновить справочник экспорта и пересчитать рёбра файлов пакета и зависящих
 /// от них процедур. Сброс возвращает и рёбра, отброшенные прежним отсевом.
-/// `modules_before` — имена модулей пакета до обновления перечня: по ним находятся
-/// модули расширений, у которых в этом пакете исчез модуль основы.
+/// `before` — состояние модулей пакета до обновления надстройки: по нему находятся
+/// исчезнувшие процедуры и модули расширений, у которых исчез модуль основы.
+///
+/// Возвращает `true`, если граф пересобран целиком вместе с остальными слоями.
 fn refresh_batch_call_graph(
     conn: &rusqlite::Connection,
     batch: &[String],
-    mut modules_before: HashSet<String>,
-) -> Result<()> {
+    before: &ModulesBefore,
+) -> Result<bool> {
     let t = std::time::Instant::now();
     let _ = conn.execute("ROLLBACK", []);
     let tx = conn.unchecked_transaction()?;
-    let mut affected = std::collections::HashSet::new();
-    let mut unchanged_managers = std::collections::HashSet::new();
+    let mut affected = HashSet::new();
+    let mut exports_by_file = std::collections::HashMap::new();
+    let mut unchanged_managers = HashSet::new();
     for path in batch {
-        let (changed, unchanged_manager) = update_exported_procs_for_file(&tx, path)?;
-        affected.extend(changed);
-        if unchanged_manager {
+        let changes = update_exported_procs_for_file(&tx, path)?;
+        affected.extend(changes.calls);
+        if !changes.names.is_empty() {
+            exports_by_file.insert(path.clone(), changes.names);
+        }
+        if changes.unchanged_manager {
             unchanged_managers.insert(path.as_str());
         }
     }
@@ -534,26 +451,18 @@ fn refresh_batch_call_graph(
     code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
 
     let t = std::time::Instant::now();
+    let Some(mut dependents) = dependents_by_rule(&tx, batch, before, &affected, &exports_by_file)?
+    else {
+        drop(tx);
+        build_call_graph(conn)?;
+        return Ok(true);
+    };
     create_batch_scope(&tx, batch)?;
-    let mut dependents = module_variable_dependents(&tx, batch, &unchanged_managers)?;
-    modules_before.extend(module_names(&tx, batch)?);
-    dependents.extend(base_module_dependents(&tx, batch, &modules_before)?);
-    if !affected.is_empty() {
-        // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
-        let mut callers = tx.prepare(
-            "SELECT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \
-             WHERE c.callee = ?1 AND c.caller IS NOT NULL \
-               AND NOT EXISTS (SELECT 1 FROM tmp_pcg_keys k \
-                               WHERE k.key = f.path || '::' || c.caller)",
-        )?;
-        let variants = common_module_spellings(&tx, &affected)?;
-        for callee in affected.iter().chain(&variants) {
-            let rows = callers.query_map([callee], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            dependents.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
-        }
-    }
-    dependents.sort_unstable();
-    dependents.dedup();
+    dependents.extend(module_variable_dependents(&tx, batch, &unchanged_managers)?);
+    let mut modules = before.names.clone();
+    modules.extend(module_names(&tx, batch)?);
+    dependents.extend(base_module_dependents(&tx, batch, &modules)?);
+    let dependents: Vec<Caller> = dependents.into_iter().collect();
     let found = t.elapsed();
     reset_direct_edges_of_callers(&tx, &dependents)?;
     extend_batch_scope(&tx, &dependents)?;
@@ -566,11 +475,14 @@ fn refresh_batch_call_graph(
     resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
     drop_batch_scope(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(false)
 }
 
 /// Имена модулей (`metadata_modules.full_name`) по путям `.bsl`.
-fn module_names(conn: &rusqlite::Connection, paths: &[String]) -> Result<HashSet<String>> {
+pub(crate) fn module_names(
+    conn: &rusqlite::Connection,
+    paths: &[String],
+) -> Result<HashSet<String>> {
     let mut stmt =
         conn.prepare("SELECT full_name FROM metadata_modules WHERE repo = ?1 AND code_path = ?2")?;
     let mut names = HashSet::new();
@@ -605,79 +517,22 @@ fn base_module_dependents(
     Ok(out)
 }
 
-fn common_module_spellings(
-    conn: &rusqlite::Connection,
-    affected: &std::collections::HashSet<String>,
-) -> Result<std::collections::HashSet<String>> {
-    let mut modules = std::collections::HashMap::<_, std::collections::HashSet<&str>>::new();
-    for callee in affected {
-        if let Some((module, method)) = callee
-            .split_once('.')
-            .filter(|(_, method)| !method.contains('.'))
-        {
-            modules
-                .entry(module.to_lowercase())
-                .or_default()
-                .insert(method);
-        }
-    }
-
-    // The covering callee index yields each spelling once. Match all changed
-    // methods of a module before fetching the actual calls.
-    let mut spellings = conn
-        .prepare_cached("SELECT DISTINCT callee FROM calls WHERE callee >= ?1 AND callee < ?2")?;
-    let mut variants = std::collections::HashSet::new();
-    for (module, methods) in modules {
-        for prefix in common_module_prefixes(&module) {
-            let upper = format!("{prefix}\u{10ffff}");
-            let mut rows = spellings.query(params![&prefix, &upper])?;
-            while let Some(row) = rows.next()? {
-                let raw: String = row.get(0)?;
-                if raw.split_once('.').is_some_and(|(owner, method)| {
-                    methods.contains(method) && owner.to_lowercase() == module
-                }) && !affected.contains(&raw)
-                {
-                    variants.insert(raw);
-                }
-            }
-        }
-    }
-    Ok(variants)
-}
-
-fn common_module_prefixes(owner: &str) -> std::collections::BTreeSet<String> {
-    let mut prefixes = std::collections::BTreeSet::from([String::new()]);
-    for ch in owner.chars().take(3) {
-        let lower = ch.to_lowercase().collect::<String>();
-        let upper = ch.to_uppercase().collect::<String>();
-        prefixes = prefixes
-            .into_iter()
-            .flat_map(|prefix| [format!("{prefix}{lower}"), format!("{prefix}{upper}")])
-            .collect();
-    }
-    if owner.chars().count() <= 3 {
-        prefixes = prefixes
-            .into_iter()
-            .map(|prefix| format!("{prefix}."))
-            .collect();
-    }
-    prefixes
-}
-
 /// Инкрементально обновить extras для файлов одного watcher-батча.
 ///
 /// Маршрутизация по типу файла:
 ///   * `.bsl` → slice-rebuild слоя `direct` из `calls` (без чтения файлов);
+///   * `Configuration.xml` → состав перечня объектов;
 ///   * объектный XML (в `OBJECT_FOLDERS`) → per-object `data_links` +
-///     структура (только этот объект);
+///     структура (только этот объект), а также идентификаторы его модулей и
+///     слова процедур, если сменился синоним (#164);
+///   * описание формы (`Forms/<Имя>.xml`) → идентификатор её модуля;
 ///   * `Form.xml` → per-form строка + slice-rebuild слоя `form_event`;
 ///   * `EventSubscriptions/*.xml` → per-sub строка + slice-rebuild слоя
 ///     `subscription`.
 ///
 /// Изменение `ConfigDumpInfo.xml` (опись выгрузки) = триггер сверки состава
 /// объектов области (Фаза 3): `reconcile_area` точечно diff-ит реестр
-/// `config_manifest` и удаляет из индекса ТОЛЬКО пропавшие объекты (каскад по
-/// дому / пере-сборка заимствователя). Добавленные и изменённые объекты
+/// `config_manifest` и сверяет с диском ТОЛЬКО пропавшие объекты. Добавленные и изменённые объекты
 /// индексируются своим ходом пофайловыми ветками — квадратичный полный пересбор
 /// метаданного слоя на каждую область больше не нужен.
 ///
@@ -719,6 +574,9 @@ pub fn run_incremental_extras(
     // Файлы содержимого макетов (`<Объект>/Templates/<Имя>/Ext/Template.<ext>`):
     // для схемы компоновки по ним пересобираются `dcs_*`.
     let mut dcs_contents: Vec<&std::path::PathBuf> = Vec::new();
+    // Описания форм (`<Объект>/Forms/<Имя>.xml`): в них идентификатор модуля.
+    let mut form_descriptors: Vec<&std::path::PathBuf> = Vec::new();
+    let mut listing_dirty = false;
     // XML-выгрузка, годная как источник ссылок в коде (`CommonPicture.X`,
     // `style:X`): формы, схемы, стили, объектные XML. Обрабатывается тем же
     // пофайловым разбором, что и .bsl (`update_code_usages_for_file`), чтобы
@@ -751,16 +609,25 @@ pub fn run_incremental_extras(
         } else if fname == "ConfigDumpInfo.xml" {
             // Опись выгрузки области — триггер сверки реестра config_manifest
             // (Фаза 3). Область = каталог описи (рядом с Configuration.xml).
-            // Configuration.xml триггером БОЛЬШЕ не служит: источник истины о
-            // составе объектов — опись, а не манифест. Дедуп областей батча.
+            // Состав перечня ведёт Configuration.xml (ветка ниже), опись — реестр
+            // и версии. Дедуп областей батча.
             if let Some(area_root) = p.parent() {
                 let ar = area_root.to_path_buf();
                 if !dump_info_areas.contains(&ar) {
                     dump_info_areas.push(ar);
                 }
             }
+        } else if fname == "Configuration.xml" {
+            listing_dirty = true;
         } else if is_form_content_xml(p) {
             form_xmls.push(p);
+        } else if ext == "xml"
+            && p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str())
+                == Some("Forms")
+        {
+            form_descriptors.push(p);
         } else if ext == "xml"
             && p.parent()
                 .and_then(|d| d.file_name())
@@ -809,24 +676,27 @@ pub fn run_incremental_extras(
         }
     }
 
-    // Структурное изменение состава объектов (Configuration.xml в батче): мог
-    // добавиться/удалиться/переименоваться объект. Пересобираем ТОЛЬКО лёгкий
-    // XML-слой (перечень + структура + связи + права + формы + подписки + модули,
-    // обход XML — секунды), а НЕ тяжёлый код-слой (термы ~260K / граф / usages).
-    // Код-слой держат точечные update_*_for_file по .bsl этого батча (ниже),
-    // поэтому здесь НЕ делаем return и НЕ зовём полный run_index_extras — это
-    // убирает многоминутный re-enrichment на ходу (зависание daemon на bulk git).
     let conn = storage.conn();
-    let bsl_batch: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
-    let modules_before = module_names(conn, &bsl_batch)?;
+    // Модули, чьи вызовы и адреса пересчитываются в конце: изменившиеся `.bsl` и
+    // те, у кого правка XML сменила строку в перечне модулей.
+    let mut modules: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
+    let mut before = ModulesBefore::load(conn, &modules)?;
+    // Формы, у которых пересобираются рёбра обработчиков.
+    let mut touched_forms: BTreeSet<(String, String)> = BTreeSet::new();
+    // Модули с новой строкой перечня и модули, чьи слова зависят от синонима.
+    let mut rows_changed: BTreeSet<String> = BTreeSet::new();
+    let mut renamed: BTreeSet<String> = BTreeSet::new();
     // sub_config_roots (обход дерева repo) считаем ОДИН раз на пачку и прокидываем
     // в пофайловые функции — иначе каждая пере-сборка объекта делала бы свой обход
     // (до трёх на объект). Ленивое: только когда есть объектные/описные события,
     // иначе пачка «только .bsl» не платила бы за лишний обход дерева.
     let need_roots = !dump_info_areas.is_empty()
+        || listing_dirty
         || !all_object_xmls.is_empty()
         || !object_xmls.is_empty()
-        || !form_xmls.is_empty();
+        || !form_xmls.is_empty()
+        || !template_xmls.is_empty()
+        || !dcs_contents.is_empty();
     let roots: Vec<std::path::PathBuf> = if need_roots {
         sub_config_roots(repo_root)
     } else {
@@ -834,10 +704,9 @@ pub fn run_incremental_extras(
     };
     // Фаза 3: сверка затронутых областей по свежей описи вместо квадратичного
     // полного пересбора метаданного слоя. Каждая область → точечный diff реестра
-    // config_manifest; индексные действия — ТОЛЬКО на удалении объектов (каскад
-    // по дому / пере-сборка заимствователя). Добавление и изменение объектов
-    // приезжает своим ходом через пофайловые ветки ниже (upsert_metadata_object
-    // / update_*_for_*). reconcile_area ведёт собственные транзакции, поэтому
+    // config_manifest; индексные действия — ТОЛЬКО на удалении объектов.
+    // Добавление и изменение объектов приезжает своим ходом через пофайловые
+    // ветки ниже (refresh_object_row / update_*_for_*). reconcile_area ведёт собственные транзакции, поэтому
     // безопасен до пофайловых веток; home объекта читается ДО их правок.
     // Этапы называются так же, как при полной переиндексации: тот же слой —
     // то же имя, только объём работы другой. Время копится по имени, потому что
@@ -845,15 +714,18 @@ pub fn run_incremental_extras(
     let started = std::time::Instant::now();
     for area_root in &dump_info_areas {
         match reconcile_area(repo_root, conn, &roots, area_root) {
-            Ok(s) => tracing::info!(
-                "reconcile_area {}: +{} ~{} -{} (объектов удалено {}, пере-собрано {})",
-                area_root.display(),
-                s.added,
-                s.updated,
-                s.removed,
-                s.deleted_objects,
-                s.remerged_objects,
-            ),
+            Ok(s) => {
+                tracing::info!(
+                    "reconcile_area {}: +{} ~{} -{} (объектов удалено {}, пере-собрано {})",
+                    area_root.display(),
+                    s.added,
+                    s.updated,
+                    s.removed,
+                    s.deleted_objects,
+                    s.remerged_objects,
+                );
+                touched_forms.extend(s.touched_forms);
+            }
             Err(e) => tracing::warn!("reconcile_area {}: {}", area_root.display(), e),
         }
     }
@@ -869,19 +741,39 @@ pub fn run_incremental_extras(
             ),
         );
     }
-    // Точечный upsert перечня/синонима/владельца по каждому изменённому объекту.
-    // Идёт ПОСЛЕ config_changed-блока: если тот сделал полный reinsert (sub_config
-    // там всегда '' — Configuration.xml не знает ObjectBelonging), upsert поверх
-    // выставит корректного владельца Native-объектам.
-    for p in &all_object_xmls {
-        if deleted.contains(p) {
-            remove_missing_descriptor(repo_root, conn, &roots, p)?;
-        }
+    // Состав перечня — до самих объектов: описание, пришедшее в этой же пачке,
+    // должно застать объект уже заведённым.
+    let listed = ListedObjects::new(&roots);
+    let mut versions = VersionCache::new();
+    let mut listed_now: Vec<std::path::PathBuf> = Vec::new();
+    if listing_dirty {
         let t = std::time::Instant::now();
-        if let Err(e) = upsert_metadata_object(repo_root, conn, &roots, p) {
-            tracing::warn!("upsert_metadata_object {}: {}", p.display(), e);
+        listed_now = sync_listed_objects(repo_root, conn, &roots, &listed)?;
+        for p in &listed_now {
+            renamed.extend(all_modules(repo_root, conn, &roots, p)?);
         }
         code_index_core::logging::stage_add("объекты", t.elapsed());
+    }
+    // Точечно перечень/синоним/владелец по каждому изменённому объекту.
+    for p in &all_object_xmls {
+        let t = std::time::Instant::now();
+        match refresh_object_row(repo_root, conn, &roots, &listed, p, false) {
+            Ok(true) => renamed.extend(all_modules(repo_root, conn, &roots, p)?),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("refresh_object_row {}: {}", p.display(), e),
+        }
+        code_index_core::logging::stage_add("объекты", t.elapsed());
+        let t = std::time::Instant::now();
+        let own = own_modules(repo_root, conn, &roots, p)?;
+        before.names.extend(module_names(conn, &own)?);
+        rows_changed.extend(refresh_module_rows(repo_root, conn, &own, &mut versions)?);
+        code_index_core::logging::stage_add("модули", t.elapsed());
+    }
+    for p in &form_descriptors {
+        let t = std::time::Instant::now();
+        let own = modules_under(conn, &rel_path(repo_root, &p.with_extension("")))?;
+        rows_changed.extend(refresh_module_rows(repo_root, conn, &own, &mut versions)?);
+        code_index_core::logging::stage_add("модули", t.elapsed());
     }
     for p in &object_xmls {
         let t = std::time::Instant::now();
@@ -894,19 +786,32 @@ pub fn run_incremental_extras(
     for p in &form_xmls {
         let t = std::time::Instant::now();
         update_metadata_forms_for_file(repo_root, conn, &roots, p)?;
+        touched_forms.extend(decode_form_path(repo_root, p));
         code_index_core::logging::stage_add("формы", t.elapsed());
     }
     for p in &template_xmls {
         let t = std::time::Instant::now();
-        update_object_template_for_file(repo_root, conn, p)?;
+        update_object_template_for_file(repo_root, conn, &roots, p)?;
         code_index_core::logging::stage_add("макеты", t.elapsed());
     }
     for p in &dcs_contents {
         let t = std::time::Instant::now();
-        if let Err(e) = update_dcs_for_config_template(repo_root, conn, p) {
+        if let Err(e) = update_config_template_content(repo_root, conn, &roots, p) {
             tracing::warn!("dcs {}: {}", p.display(), e);
         }
         code_index_core::logging::stage_add("схемы компоновки", t.elapsed());
+    }
+    // Общий макет — объект верхнего уровня: от его строки в перечне зависит, есть
+    // ли у схемы владелец.
+    for p in all_object_xmls.iter().copied().chain(&listed_now) {
+        if let (Some(("CommonTemplate", _)), Some(name)) = (
+            object_full_name_any(p),
+            p.file_stem().and_then(|s| s.to_str()),
+        ) {
+            if let Err(e) = update_dcs_for_common_template(repo_root, conn, &roots, name) {
+                tracing::warn!("dcs {}: {}", p.display(), e);
+            }
+        }
     }
     for p in &sub_xmls {
         let t = std::time::Instant::now();
@@ -949,7 +854,7 @@ pub fn run_incremental_extras(
     // База прежней версии несёт ключ metadata_modules без extension_name, и
     // точечная запись строки модуля падает на ON CONFLICT. Перенос ключа делают
     // полные проходы, а до них дело может не дойти вовсе — зовём и здесь.
-    if !bsl_paths.is_empty() {
+    if !bsl_paths.is_empty() || !rows_changed.is_empty() {
         if let Err(e) = migrate_metadata_modules_key_tx(conn) {
             tracing::warn!("migrate_metadata_modules_key: {}", e);
         }
@@ -1027,19 +932,50 @@ pub fn run_incremental_extras(
     // здесь единожды — вместо N-кратного повтора на каждый файл (была
     // квадратичная деградация на bulk-батче в тысячи файлов).
     let t = std::time::Instant::now();
-    if !bsl_paths.is_empty() {
-        refresh_batch_call_graph(conn, &bsl_batch, modules_before)?;
+    let in_batch: HashSet<&String> = modules.iter().collect();
+    // Синоним объекта входит в слова процедур всех его модулей.
+    for module in renamed.iter().filter(|m| !in_batch.contains(m)) {
+        update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
     }
-    // Слой extension_override зависит от functions.override_* (обновляется
-    // core-индексатором при правке .bsl) — полный пересбор дёшев (один SELECT).
-    if !bsl_paths.is_empty() {
-        rebuild_call_graph_extension_override(conn)?;
+    // Строка модуля сменилась без правки `.bsl`: его собственные вызовы тоже
+    // пересчитываются, для расширения важен модуль основы.
+    let by_xml: Vec<String> = rows_changed
+        .iter()
+        .filter(|m| !in_batch.contains(m))
+        .cloned()
+        .collect();
+    for module in &by_xml {
+        update_call_graph_direct_for_file(repo_root, conn, &repo_root.join(module))?;
     }
-    if !form_xmls.is_empty() {
-        rebuild_call_graph_form_event(conn)?;
+    before.merge(ModulesBefore::load(conn, &by_xml)?);
+    modules.extend(by_xml);
+    let mut rebuilt = false;
+    if !modules.is_empty() {
+        rebuilt = refresh_batch_call_graph(conn, &modules, &before)?;
     }
-    if !sub_xmls.is_empty() {
-        rebuild_call_graph_subscription(conn)?;
+    if !rebuilt {
+        // Слой extension_override зависит от functions.override_* (обновляется
+        // core-индексатором при правке .bsl) — полный пересбор дёшев (один SELECT).
+        if !modules.is_empty() {
+            rebuild_call_graph_extension_override(conn)?;
+        }
+        // Обработчики форм и подписок лежат в модулях: появилась или исчезла
+        // процедура — меняется адрес ребра, даже если описание не трогали (#163).
+        let mut procs_changed = modules_with_changed_procs(conn, &modules, &before)?;
+        procs_changed.extend(rows_changed);
+        touched_forms.extend(
+            procs_changed
+                .iter()
+                .filter_map(|m| form_of_module(Path::new(m))),
+        );
+        refresh_form_event_edges(conn, &touched_forms)?;
+        if !sub_xmls.is_empty()
+            || procs_changed
+                .iter()
+                .any(|m| common_module_name(m).is_some())
+        {
+            rebuild_call_graph_subscription(conn)?;
+        }
     }
     code_index_core::logging::stage_add("граф вызовов", t.elapsed());
     // Конфиг-уровневые источники: полный пересбор затронутой таблицы. Каждая
@@ -1084,6 +1020,8 @@ pub(crate) struct ReconcileStats {
     pub(crate) removed: usize,
     pub(crate) deleted_objects: usize,
     pub(crate) remerged_objects: usize,
+    /// Формы `(владелец, имя)`, чьи рёбра в графе надо пересобрать.
+    pub(crate) touched_forms: std::collections::BTreeSet<(String, String)>,
 }
 
 /// Метаданные объекта по его singular full_name (`Catalog.X`) из
@@ -1113,160 +1051,14 @@ pub(crate) fn lookup_object_meta(
     }
 }
 
-/// A standalone delete can arrive without a manifest change. Do not remove
-/// a shared object on loss of one extension, a transient I/O error, a nested
-/// lookalike XML, or a rename that already restored the descriptor.
-fn remove_missing_descriptor(
-    repo: &Path,
-    conn: &rusqlite::Connection,
-    roots: &[std::path::PathBuf],
-    xml: &Path,
-) -> Result<()> {
-    let Some((kind, full)) = object_full_name_any(xml) else {
-        return Ok(());
-    };
-    let Some(root) = xml.parent().and_then(Path::parent) else {
-        return Ok(());
-    };
-    if root != repo && !roots.iter().any(|r| r == root) {
-        return Ok(());
-    }
-    let Ok(relative) = xml.strip_prefix(root) else {
-        return Ok(());
-    };
-    for base in roots.iter().map(|p| p.as_path()).chain([repo]) {
-        let file = base.join(relative);
-        if file.try_exists()? || equivalent_path(&file).is_some_and(|p| p.is_file()) {
-            return Ok(());
-        }
-    }
-    if let Some((actual, name, _)) = lookup_object_meta(conn, &full) {
-        if actual == kind {
-            delete_object_cascade(conn, &full, kind, &name)?;
-        }
-    }
-    Ok(())
-}
-
-/// Каскадное удаление объекта — когда его уронила ДОМАШНЯЯ область (реальное
-/// удаление). Сносит: строку объекта, связи данных в обе стороны, формы, модули
-/// и ВСЕ строки объекта (сам + под-элементы) во ВСЕХ областях реестра. Роли и
-/// конфиг-связи не трогаем — их ведут отдельные проходы. Граф вызовов модулей
-/// чистится по удалению .bsl-файлов (direct_edge_files).
-pub(crate) fn delete_object_cascade(
-    conn: &rusqlite::Connection,
-    full_name: &str,
-    meta_type: &str,
-    name: &str,
-) -> Result<()> {
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM metadata_objects WHERE repo = ? AND full_name = ?",
-        params![REPO_DEFAULT, full_name],
-    )?;
-    // Макеты объекта — его же строки перечня (`<Объект>.Template.<Имя>`).
-    conn.execute(
-        "DELETE FROM metadata_objects \
-         WHERE repo = ? AND meta_type = 'Template' AND full_name LIKE ? ESCAPE '\\'",
-        params![
-            REPO_DEFAULT,
-            format!("{}.Template.%", like_escape(full_name))
-        ],
-    )?;
-    conn.execute(
-        "DELETE FROM data_links WHERE repo = ? AND (from_object = ? OR to_object = ?)",
-        params![REPO_DEFAULT, full_name, full_name],
-    )?;
-    // Строки схем компоновки объекта (и общих макетов, владелец которых — сам
-    // макет) уносим вместе с объектом; его рёбра `dcs_query` уже унёс DELETE
-    // строкой выше.
-    delete_dcs_for_owner(conn, full_name)?;
-    if let Some(folder) = plural_folder(meta_type) {
-        let plural = format!("{}.{}", folder, name);
-        conn.execute(
-            "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ?",
-            params![REPO_DEFAULT, &plural],
-        )?;
-        conn.execute(
-            "DELETE FROM metadata_modules WHERE repo = ? AND object_name = ?",
-            params![REPO_DEFAULT, &plural],
-        )?;
-    }
-    // Признаки неполного разбора файлов объекта (#138) уходят вместе с ним.
-    clear_parse_issues(conn, ISSUE_OBJECT, Some(full_name))?;
-    // Сам объект + его под-элементы/модули (`X.*`) во ВСЕХ областях реестра.
-    conn.execute(
-        "DELETE FROM config_manifest WHERE repo = ? AND (full_name = ? OR full_name LIKE ? ESCAPE '\\')",
-        params![REPO_DEFAULT, full_name, format!("{}.%", like_escape(full_name))],
-    )?;
-    conn.execute("COMMIT", [])?;
-    Ok(())
-}
-
-/// Пере-сборка объекта после ухода ЗАИМСТВОВАТЕЛЯ (дом жив): объект не удаляем,
-/// перечитываем перечень/синоним/владельца и структуру реквизитов по ОСТАВШИМСЯ
-/// на диске областям (упавшая копия расширения уже исчезла с диска, мердж её не
-/// подхватит). Переиспользует пофайловые `upsert_metadata_object` +
-/// `update_object_attributes_for_object` (каждая ведёт свою транзакцию).
-pub(crate) fn remerge_object(
-    repo_root: &Path,
-    conn: &rusqlite::Connection,
-    roots: &[std::path::PathBuf],
-    full_name: &str,
-    meta_type: &str,
-    name: &str,
-    cfgver_cache: &mut std::collections::HashMap<
-        std::path::PathBuf,
-        std::collections::HashMap<String, String>,
-    >,
-) -> Result<()> {
-    let folder = match plural_folder(meta_type) {
-        Some(f) => f,
-        None => return Ok(()),
-    };
-    // Вложенная подсистема лежит по цепочке родителей (#120):
-    // `Subsystem.A.Subsystem.B` → `Subsystems/A/Subsystems/B.xml`.
-    let rel = match full_name
-        .strip_prefix("Subsystem.")
-        .filter(|_| meta_type == "Subsystem")
-    {
-        Some(chain) => format!(
-            "Subsystems/{}.xml",
-            chain.replace(".Subsystem.", "/Subsystems/")
-        ),
-        None => format!("{}/{}.xml", folder, name),
-    };
-    let xml_path = roots
-        .iter()
-        .map(|root| root.join(&rel))
-        .find(|p| p.is_file());
-    let xml_path = match xml_path {
-        Some(p) => p,
-        None => return Ok(()), // корневого XML нет (объект без структуры) — пере-сливать нечего
-    };
-    upsert_metadata_object(repo_root, conn, roots, &xml_path)?;
-    update_object_attributes_for_object(repo_root, conn, roots, &xml_path)?;
-    // data_links симметрично attributes_json: пересобрать по оставшимся копиям.
-    // Первично для ухода заимствователя, когда delete объектного XML watcher-ом
-    // не доставлен (надёжный сигнал — MODIFY описи → сюда). Идемпотентно при
-    // повторной пересборке в этой же пачке.
-    update_data_links_for_object(conn, roots, &xml_path)?;
-    // metadata_modules симметрично: пересобрать модули объекта по оставшимся
-    // копиям (DELETE + обход .bsl во всех roots). Без этого config_version
-    // модулей формы заимствователя устаревал бы при уходе — расхождение с полным
-    // reindex, пойман федеративным smoke на типовой торговой конфигурации.
-    update_metadata_modules_for_object(repo_root, conn, roots, &xml_path, cfgver_cache)?;
-    Ok(())
-}
-
 /// Сверка ОДНОЙ области: свежая опись `ConfigDumpInfo.xml` ↔ строки этой области
-/// в реестре. Появились/изменились → правим ТОЛЬКО реестр (объектные файлы
-/// приедут своим ходом через пофайловую обработку). Пропали → приводим реестр к
-/// свежему виду, а по индексу действуем ТОЛЬКО для пропавших ОБЪЕКТОВ по правилу
-/// дома (`metadata_objects.sub_config`): дом уронил → каскадное удаление;
-/// заимствователь уронил → пере-сборка. Пропавшие под-элементы — только реестр
-/// (их объект-владелец чинит своя пофайловая обработка, Вариант А).
+/// в реестре. Появились/изменились → правим реестр и версии модулей (объектные
+/// файлы приедут своим ходом через пофайловую обработку). Пропали → приводим
+/// реестр к свежему виду, а по индексу действуем ТОЛЬКО для пропавших ОБЪЕКТОВ:
+/// [`resync_object`] сверяет их строки с файлами на диске, а остаётся ли объект в
+/// перечне, решает `Configuration.xml`, как в полном проходе. Пропавшие
+/// под-элементы — только реестр (их объект-владелец чинит своя пофайловая
+/// обработка, Вариант А).
 pub(crate) fn reconcile_area(
     repo_root: &Path,
     conn: &rusqlite::Connection,
@@ -1300,37 +1092,33 @@ pub(crate) fn reconcile_area(
     }
 
     let mut stats = ReconcileStats::default();
-    // Кэш описей sub-config'ов на всю область — общий для пере-сборки
-    // metadata_modules всех объектов (parse_config_dump_info дорогой, не читаем
-    // одну опись повторно для каждого объекта/модуля).
-    let mut cfgver_cache: std::collections::HashMap<
-        std::path::PathBuf,
-        std::collections::HashMap<String, String>,
-    > = std::collections::HashMap::new();
+    // Опись и состав читаются один раз на все пропавшие объекты.
+    let mut versions = VersionCache::new();
+    let listed = ListedObjects::new(roots);
 
-    // 1) Пропавшие строки — индексные действия только для объектов (по дому).
-    //    Каскад/пере-сборка ведут собственные транзакции, поэтому делаем их ДО
-    //    транзакции синхронизации реестра (шаг 2).
+    // 1) Пропавшие строки — индексные действия только для объектов. Они ведут
+    //    собственные транзакции, поэтому идут ДО синхронизации реестра (шаг 2).
     for full_name in old.keys() {
         if fresh.contains_key(full_name) {
             continue;
         }
         stats.removed += 1;
-        if let Some((meta_type, name, home)) = lookup_object_meta(conn, full_name) {
-            if area == home {
-                delete_object_cascade(conn, full_name, &meta_type, &name)?;
-                stats.deleted_objects += 1;
-            } else {
-                remerge_object(
-                    repo_root,
-                    conn,
-                    roots,
-                    full_name,
-                    &meta_type,
-                    &name,
-                    &mut cfgver_cache,
-                )?;
+        if let Some((meta_type, name, _)) = lookup_object_meta(conn, full_name) {
+            let kept = resync_object(
+                repo_root,
+                conn,
+                roots,
+                &listed,
+                full_name,
+                &meta_type,
+                &name,
+                &mut versions,
+                &mut stats.touched_forms,
+            )?;
+            if kept {
                 stats.remerged_objects += 1;
+            } else {
+                stats.deleted_objects += 1;
             }
         }
         // под-элемент/модуль → никаких индексных действий (Вариант А), только реестр ниже
@@ -1369,6 +1157,7 @@ pub(crate) fn reconcile_area(
         }
     }
     conn.execute("COMMIT", [])?;
+    sync_module_versions(repo_root, conn, area_root)?;
 
     Ok(stats)
 }
@@ -2076,7 +1865,7 @@ fn run_edt_batch(
         .chain(bsl_deleted.iter())
         .map(|p| rel_path(repo_root, p))
         .collect();
-    let modules_before = module_names(conn, &bsl_batch)?;
+    let mut before = ModulesBefore::load(conn, &bsl_batch)?;
 
     let in_primary = |path: &Path| {
         primary.is_none_or(|src| {
@@ -2091,14 +1880,52 @@ fn run_edt_batch(
             })
         })
     };
+    // Модули, у которых правка `.mdo` сменила строку перечня, и модули, чьи слова
+    // зависят от синонима объекта (#164).
+    let mut rows_changed: BTreeSet<String> = BTreeSet::new();
+    let mut renamed: BTreeSet<String> = BTreeSet::new();
     for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
+        if let Some(dir) = path.parent() {
+            renamed.extend(modules_under(conn, &rel_path(repo_root, dir))?);
+        }
         if let Err(e) = delete_edt_object(repo_root, conn, primary, path, folder, name) {
             tracing::warn!("edt delete {}: {}", path.display(), e);
         }
     }
+    let mut mdo_cache = std::collections::HashMap::new();
     for (path, _folder, name) in objects.iter().filter(|(p, _, _)| in_primary(p)) {
+        let own = match path.parent() {
+            Some(dir) => modules_under(conn, &rel_path(repo_root, dir))?,
+            None => Vec::new(),
+        };
+        let synonym = |conn: &rusqlite::Connection| -> Result<Option<String>> {
+            let Some((folder, object)) = edt_object_from_mdo(path) else {
+                return Ok(None);
+            };
+            let Some(kind) = edt_meta_type_by_folder(&folder) else {
+                return Ok(None);
+            };
+            Ok(conn
+                .query_row(
+                    "SELECT synonym FROM metadata_objects WHERE repo = ?1 AND full_name = ?2",
+                    params![REPO_DEFAULT, format!("{kind}.{object}")],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+        };
+        let old = synonym(conn)?;
         if let Err(e) = upsert_edt_object(repo_root, primary, conn, path, name) {
             tracing::warn!("edt upsert {}: {}", path.display(), e);
+        }
+        if synonym(conn)? != old {
+            renamed.extend(own.iter().cloned());
+        }
+        for module in own {
+            let row = build_module_row_edt(repo_root, &repo_root.join(&module), &mut mdo_cache);
+            if replace_module_row(conn, &module, row.as_ref())? {
+                rows_changed.insert(module);
+            }
         }
     }
     let form_rows_changed = if let Some(src) = primary {
@@ -2160,6 +1987,8 @@ fn run_edt_batch(
     }
     for p in &bsl_deleted {
         update_call_graph_direct_for_file(repo_root, conn, p)?;
+        update_code_usages_for_file(repo_root, conn, p)?;
+        update_procedure_terms_for_file(repo_root, conn, p)?;
         let code_path = rel_path(repo_root, p);
         conn.execute(
             "DELETE FROM metadata_modules WHERE repo = ? AND code_path = ?",
@@ -2167,19 +1996,43 @@ fn run_edt_batch(
         )?;
     }
 
-    if !bsl_batch.is_empty() {
-        refresh_batch_call_graph(conn, &bsl_batch, modules_before)?;
+    let in_batch: HashSet<&String> = bsl_batch.iter().collect();
+    for module in renamed.iter().filter(|m| !in_batch.contains(m)) {
+        update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
+    }
+    let by_mdo: Vec<String> = rows_changed
+        .iter()
+        .filter(|m| !in_batch.contains(m))
+        .cloned()
+        .collect();
+    let mut modules = bsl_batch.clone();
+    if !by_mdo.is_empty() {
+        for module in &by_mdo {
+            update_call_graph_direct_for_file(repo_root, conn, &repo_root.join(module))?;
+        }
+        before.merge(ModulesBefore::load(conn, &by_mdo)?);
+        modules.extend(by_mdo);
+    }
+    let mut procs_changed = HashSet::new();
+    if !modules.is_empty() {
+        procs_changed = modules_with_changed_procs(conn, &modules, &before)?;
+        procs_changed.extend(rows_changed);
+        refresh_batch_call_graph(conn, &modules, &before)?;
         rebuild_call_graph_extension_override(conn)?;
     }
     if form_rows_changed
-        || bsl_changed.iter().chain(&bsl_deleted).any(|path| {
-            path.file_name().is_some_and(|name| name == "Module.bsl")
-                && path.with_file_name("Form.form").is_file()
-        })
+        || procs_changed
+            .iter()
+            .any(|m| form_of_module(Path::new(m)).is_some())
     {
         rebuild_call_graph_form_event(conn)?;
     }
-    if !objects.is_empty() || !removed_objects.is_empty() {
+    if !objects.is_empty()
+        || !removed_objects.is_empty()
+        || procs_changed
+            .iter()
+            .any(|m| common_module_name(m).is_some())
+    {
         rebuild_call_graph_subscription(conn)?;
     }
     if !bsl_changed.is_empty() || !objects.is_empty() || !removed_objects.is_empty() {

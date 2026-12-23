@@ -223,26 +223,25 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
         let mut path: Option<String> = None;
         let mut confirmed = false;
         for cand in &candidates {
-            let found: Option<String> = conn
+            // Модуль бывает и в основе, и в расширениях: берём копию, где процедура
+            // объявлена, при равенстве — основу. Порядок строк в таблице зависит от
+            // очерёдности правок и выбор определять не должен (#163).
+            let found: Option<(String, bool)> = conn
                 .query_row(
-                    "SELECT mm.code_path FROM metadata_modules mm \
+                    "SELECT mm.code_path, EXISTS ( \
+                         SELECT 1 FROM functions fn JOIN files fl ON fl.id = fn.file_id \
+                         WHERE fl.path = mm.code_path AND +fn.name = ?4) AS has_proc \
+                     FROM metadata_modules mm \
                      WHERE mm.repo = ?1 AND mm.module_type = 'Module' AND mm.object_name = ?2 \
-                       AND mm.code_path IS NOT NULL AND (?3 IS NULL OR mm.code_path = ?3) LIMIT 1",
-                    params![REPO_DEFAULT, cand, only],
-                    |r| r.get(0),
+                       AND mm.code_path IS NOT NULL AND (?3 IS NULL OR mm.code_path = ?3) \
+                     ORDER BY has_proc DESC, mm.extension_name, mm.code_path LIMIT 1",
+                    params![REPO_DEFAULT, cand, only, function_name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .ok();
-            let Some(p) = found else { continue };
-            let has_proc: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM functions fn JOIN files fl ON fl.id = fn.file_id \
-                     WHERE fl.path = ?1 AND fn.name = ?2",
-                    params![&p, function_name],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+            let Some((p, has_proc)) = found else { continue };
             path = Some(p);
-            confirmed = has_proc > 0;
+            confirmed = has_proc;
             if confirmed {
                 break;
             }

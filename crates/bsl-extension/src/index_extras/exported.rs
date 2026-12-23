@@ -115,14 +115,23 @@ struct Export {
     folder: Option<String>,
 }
 
-/// Обновить справочник и вернуть имена квалифицированных вызовов, у которых
-/// изменилась цель, и признак модуля менеджера с подтверждённым неизменным
-/// набором экспортов. Для удалённого файла строк в `functions` уже нет,
+/// Что изменила правка файла в справочнике экспортных процедур.
+#[derive(Default)]
+pub(crate) struct ExportChanges {
+    /// Квалифицированные вызовы, у которых изменилась цель.
+    pub(crate) calls: HashSet<String>,
+    /// Имена, ставшие или переставшие быть экспортными в этом файле.
+    pub(crate) names: HashSet<String>,
+    /// Модуль менеджера с подтверждённым неизменным набором экспортов.
+    pub(crate) unchanged_manager: bool,
+}
+
+/// Обновить справочник по одному файлу. Для удалённого файла строк в `functions` уже нет,
 /// но прежние объявления ещё можно прочитать из справочника.
 pub(crate) fn update_exported_procs_for_file(
     conn: &rusqlite::Connection,
     rel_path: &str,
-) -> Result<(HashSet<String>, bool)> {
+) -> Result<ExportChanges> {
     let (kind, owner, folder) = classify_module(rel_path);
     let current: HashSet<Export> = {
         let mut st = conn.prepare_cached(
@@ -156,7 +165,10 @@ pub(crate) fn update_exported_procs_for_file(
     if current == previous {
         // Пустой набор не доказывает, что файл существовал, поэтому модуль
         // менеджера без экспортов пересчитываем с запасом.
-        return Ok((HashSet::new(), kind == "manager" && !current.is_empty()));
+        return Ok(ExportChanges {
+            unchanged_manager: kind == "manager" && !current.is_empty(),
+            ..ExportChanges::default()
+        });
     }
 
     let mut del = conn
@@ -180,8 +192,10 @@ pub(crate) fn update_exported_procs_for_file(
     }
 
     let mut affected = HashSet::new();
+    let mut names = HashSet::new();
     let collections = crate::code_usages::collection_folder_pairs();
     for export in previous.symmetric_difference(&current) {
+        names.insert(export.name.clone());
         match (
             export.kind.as_str(),
             export.owner.as_deref(),
@@ -201,7 +215,11 @@ pub(crate) fn update_exported_procs_for_file(
             _ => {}
         }
     }
-    Ok((affected, false))
+    Ok(ExportChanges {
+        calls: affected,
+        names,
+        unchanged_manager: false,
+    })
 }
 
 /// Пуст ли справочник. База, проиндексированная прежней версией, справочника
