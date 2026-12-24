@@ -186,10 +186,46 @@ pub fn write_language_back(
     }
 
     if updated {
-        fs::write(daemon_toml_path, doc.to_string())
+        replace_file(daemon_toml_path, &doc.to_string())
             .with_context(|| format!("Не удалось записать {}", daemon_toml_path.display()))?;
     }
     Ok(updated)
+}
+
+/// Записать файл настроек так, чтобы нехватка места не обрезала прежний:
+/// новый текст пишется рядом и встаёт на место переименованием.
+///
+/// Если рядом создать файл нельзя или на место не встать (файл примонтирован
+/// отдельно, папка закрыта на запись), пишем поверх, как раньше.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    // Ссылка остаётся ссылкой: меняется файл, на который она указывает.
+    let real = fs::canonicalize(path)?;
+    // Закрытый на запись файл переименованием не подменяем.
+    let permissions = fs::OpenOptions::new()
+        .write(true)
+        .open(&real)?
+        .metadata()?
+        .permissions();
+    let mut name = real.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = real.with_file_name(name);
+    let Ok(mut file) = fs::File::create(&temporary) else {
+        return fs::write(&real, text);
+    };
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = match written {
+        Ok(()) if fs::rename(&temporary, &real).is_ok() => return Ok(()),
+        Ok(()) => fs::write(&real, text),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_file(&temporary);
+    result
 }
 
 /// Удобный тип результата прохода auto-detect: какие репо
@@ -386,5 +422,50 @@ path = "/srv/repos/other"
         let updated =
             write_language_back(&toml_path, Path::new("/srv/repos/missing"), "bsl").unwrap();
         assert!(!updated);
+    }
+
+    /// Прежний файл не переписывается на месте: иначе нехватка места обрезала
+    /// бы настройки. Вторая жёсткая ссылка показывает, что с ним стало.
+    #[test]
+    fn write_language_back_replaces_file_instead_of_truncating() {
+        let tmp = TempDir::new().unwrap();
+        let toml_path = tmp.path().join("daemon.toml");
+        let previous = tmp.path().join("previous");
+        let original = "[[paths]]\npath = \"/srv/repos/ut\"\n# конец\n";
+        fs::write(&toml_path, original).unwrap();
+        fs::hard_link(&toml_path, &previous).unwrap();
+
+        assert!(write_language_back(&toml_path, Path::new("/srv/repos/ut"), "bsl").unwrap());
+
+        assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+        let updated = fs::read_to_string(&toml_path).unwrap();
+        assert!(updated.contains("language = \"bsl\""));
+        assert!(updated.contains("# конец"));
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            2,
+            "временный файл остался"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_language_back_keeps_symlink_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real.toml");
+        let link = tmp.path().join("daemon.toml");
+        fs::write(&real, "[[paths]]\npath = \"/srv/repos/ut\"\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(write_language_back(&link, Path::new("/srv/repos/ut"), "bsl").unwrap());
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("bsl"));
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
