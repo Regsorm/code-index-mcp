@@ -426,7 +426,12 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// выбирается по его виду (#176), обращения `ОбщийМодуль(` с переносом строки видны, а
 /// навигационные ссылки не считаются запросом (#192). Точечные обновления прежних версий могли разойтись с
 /// полным проходом. База версии 24 читается, исправит её `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 25;
+///
+/// 26 — в графе вызовов появились пропущенные вызовы Go, JavaScript, TypeScript, C++,
+/// Rust и Swift, у классов TypeScript и Java верны `bases`, а операции C++ записаны под
+/// своими именами (#194). База версии 25 читается, новые сведения появятся после
+/// `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 26;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";
