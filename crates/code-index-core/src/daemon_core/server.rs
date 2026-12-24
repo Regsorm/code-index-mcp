@@ -30,6 +30,21 @@ pub struct AppState {
     pub pid: u32,
 }
 
+/// Слушатель, у которого на принятых соединениях включён `TCP_NODELAY`.
+pub(crate) type NoDelayListener =
+    axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)>;
+
+/// Включить `TCP_NODELAY` на принятых соединениях. Ответ уходит в сокет двумя
+/// частями, заголовки и тело; без этого вторая часть ждёт, пока клиент
+/// подтвердит первую, а подтверждение он откладывает на десятки миллисекунд.
+pub(crate) fn no_delay(listener: tokio::net::TcpListener) -> NoDelayListener {
+    axum::serve::ListenerExt::tap_io(listener, |stream| {
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::debug!("TCP_NODELAY не включён: {e}");
+        }
+    })
+}
+
 /// Собрать роутер. Биндинг порта выполняется в `runner.rs` — здесь только маршруты.
 pub fn build_router(app_state: AppState) -> Router {
     Router::new()
@@ -238,3 +253,18 @@ mod normalize_tests {
 
 // Используются внутри сервера для более точных ответов на OPTIONS/HEAD, но
 // сейчас мы не реализуем CORS — demon слушает только loopback.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_connections_have_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = no_delay(listener);
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
+        assert!(stream.nodelay().unwrap());
+    }
+}
