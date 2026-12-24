@@ -57,6 +57,11 @@ const MAX_UNWRAP_STEPS: usize = 16;
 /// оказывался текст выражения, который всё равно не находился поиском.
 pub fn callee_name(node: Node, source: &[u8]) -> Option<String> {
     let mut cur = node;
+    // TypeScript: `await load<T>(1)` грамматика разбирает как `(await load)<T>(1)`.
+    // Только без скобок: в `(await handler)(1)` вызывается результат ожидания.
+    if cur.kind() == "await_expression" {
+        cur = cur.named_child(0)?;
+    }
 
     for _ in 0..MAX_UNWRAP_STEPS {
         if let Some(inner) = unwrap_transparent(cur) {
