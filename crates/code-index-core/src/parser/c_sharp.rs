@@ -283,7 +283,10 @@ fn visit_using(node: tree_sitter::Node, ctx: &mut VisitContext) {
     let mut module: Option<String> = None;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.is_named() && Some(child.id()) != alias_node.map(|n| n.id()) {
+        if child.is_named()
+            && child.kind() != "comment"
+            && Some(child.id()) != alias_node.map(|n| n.id())
+        {
             module = Some(node_text(child, source).to_string());
         }
     }
@@ -495,5 +498,22 @@ enum Color { Red, Green }
         assert!(result.classes.iter().any(|c| c.name == "Point"));
         assert!(result.classes.iter().any(|c| c.name == "Color"));
         assert!(result.variables.iter().any(|v| v.name == "X"));
+    }
+
+    /// Комментарий внутри `using` не становится именем модуля.
+    #[test]
+    fn test_parse_using_with_comment() {
+        let parser = CSharpParser::new();
+        let source = "using System /* c */;\nusing Alias = Foo.Bar /* d */;\n";
+        let result = parser.parse(source, "test.cs").unwrap();
+        let imports: Vec<(Option<&str>, Option<&str>)> = result
+            .imports
+            .iter()
+            .map(|i| (i.module.as_deref(), i.alias.as_deref()))
+            .collect();
+        assert_eq!(
+            imports,
+            [(Some("System"), None), (Some("Foo.Bar"), Some("Alias"))]
+        );
     }
 }
