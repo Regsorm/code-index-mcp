@@ -2532,6 +2532,51 @@ async fn search_terms_empty_query_returns_error() {
     );
 }
 
+/// Ошибка в синтаксисе FTS — отказ, а не «0 совпадений». Испорченная строка
+/// по-прежнему только считается: остальные отдаются.
+#[tokio::test]
+async fn search_terms_tells_rejected_query_from_unreadable_row() {
+    let (_tmp, storage) = fresh_storage();
+    seed_enrichment(&storage).await;
+    let rejected = run_tool(
+        &SearchTermsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "query": "\"заказ"}),
+    )
+    .await;
+    assert!(
+        rejected["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("отвергнут")),
+        "{rejected}"
+    );
+    assert!(rejected.get("results").is_none(), "{rejected}");
+
+    storage
+        .get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "UPDATE procedure_enrichment SET signature = x'00' \
+             WHERE proc_key = 'Продажи.СоздатьЗаказ'",
+            [],
+        )
+        .unwrap();
+    let partial = run_tool(
+        &SearchTermsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "query": "заказ OR журнал"}),
+    )
+    .await;
+    assert_eq!(partial["rows_unreadable"], 1, "{partial}");
+    assert_eq!(
+        partial["results"].as_array().map(Vec::len),
+        Some(1),
+        "{partial}"
+    );
+}
+
 #[tokio::test]
 async fn search_terms_respects_limit() {
     let (_tmp, storage) = fresh_storage();

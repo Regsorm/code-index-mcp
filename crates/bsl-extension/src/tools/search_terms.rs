@@ -210,29 +210,37 @@ impl IndexTool for SearchTermsTool {
                 ))
             });
 
+            // Типичная причина — невалидный FTS5 синтаксис в query. Возвращаем
+            // структурированную ошибку, чтобы LLM подкорректировала запрос.
+            let rejected = |e: rusqlite::Error| {
+                crate::tools::wrap_error(json!({
+                    "error": format!("FTS-запрос '{}' отвергнут: {}", query, e)
+                }))
+            };
+            let rows_iter = match rows_iter {
+                Ok(iter) => iter,
+                Err(e) => return rejected(e),
+            };
             // Нечитаемые строки считаем, а не выбрасываем молча: иначе неполная
             // выдача неотличима от честного «столько и нашлось».
             let mut rows_unreadable: usize = 0;
-            let mut found: Vec<(Relevance, Value)> = match rows_iter {
-                Ok(iter) => iter
-                    .filter_map(|r| match r {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            tracing::warn!("search_terms: строка результата не прочитана: {}", e);
-                            rows_unreadable += 1;
-                            None
-                        }
-                    })
-                    .collect(),
-                Err(e) => {
-                    // Типичная причина — невалидный FTS5 синтаксис в query.
-                    // Возвращаем структурированную ошибку, чтобы LLM
-                    // подкорректировала запрос.
-                    return crate::tools::wrap_error(json!({
-                        "error": format!("FTS-запрос '{}' отвергнут: {}", query, e)
-                    }));
+            let mut found: Vec<(Relevance, Value)> = Vec::new();
+            for row in rows_iter {
+                match row {
+                    Ok(v) => found.push(v),
+                    // Синтаксис запроса FTS5 разбирает при чтении первой строки:
+                    // не выполнился сам запрос, а не испорчена строка.
+                    Err(e @ rusqlite::Error::SqliteFailure(..))
+                        if found.is_empty() && rows_unreadable == 0 =>
+                    {
+                        return rejected(e);
+                    }
+                    Err(e) => {
+                        tracing::warn!("search_terms: строка результата не прочитана: {}", e);
+                        rows_unreadable += 1;
+                    }
                 }
-            };
+            }
 
             // Сортировка устойчивая: при равенстве остаётся порядок BM25.
             found.sort_by_key(|(relevance, _)| *relevance);
