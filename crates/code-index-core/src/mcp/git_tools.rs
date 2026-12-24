@@ -1729,7 +1729,9 @@ pub async fn git_show_file(entry: &RepoEntry, params: super::GitShowFileParams) 
             "rev-parse".into(),
             "--verify".into(),
             "--quiet".into(),
-            format!("{spec}^{{tree}}"),
+            // `^{tree}` после двоеточия git прочёл бы как часть имени файла, а
+            // косая черта в конце пути верна только у каталога.
+            format!("{}/", spec.trim_end_matches('/')),
         ])
         .await
     {
@@ -2392,6 +2394,40 @@ mod tests {
             zero["error"].as_str().unwrap_or_default().contains(">= 1"),
             "{zero}"
         );
+    }
+
+    /// Каталог — ошибка, а не его список; файл внутри каталога читается.
+    #[tokio::test]
+    async fn git_show_file_rejects_directory() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        write_file(&dir.path().join("sub/a.txt"), "a\n");
+        commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
+        let entry = entry(dir.path(), true);
+        let show = |path: &str| GitShowFileParams {
+            repo: "demo".to_string(),
+            path: path.to_string(),
+            rev: None,
+            line_start: None,
+            line_end: None,
+            max_chars: None,
+            tz: None,
+        };
+
+        for path in ["sub", "sub/"] {
+            let out = parse(&git_show_file(&entry, show(path)).await);
+            assert!(
+                out["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("каталог, а не файл"),
+                "{path}: {out}"
+            );
+        }
+        let file = parse(&git_show_file(&entry, show("sub/a.txt")).await);
+        assert_eq!(file["content"].as_str(), Some("a"), "{file}");
     }
 
     /// `GIT_NO_REPLACE_OBJECTS` из окружения serve доходит до git: версия файла
