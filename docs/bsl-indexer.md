@@ -125,7 +125,7 @@ enrichment: attempted=5, written=4, empty=1, failed=0
 Параметры:
 
 * `repo` (string, required) — алиас репозитория из `--path` или `daemon.toml`;
-* `query` (string, required) — FTS5-выражение: `"скидки"`, `"товары AND склад"`, `'"приём заказа"'`, `"провед*"`;
+* `query` (string, required) — FTS5-выражение: `"скидки"`, `"товары AND склад"`, `'"приём заказа"'`, `"отправ"` (слово ищется подстрокой, давайте основу);
 * `limit` (integer, optional, default=20) — максимум результатов.
 
 Ответ:

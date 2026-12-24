@@ -1,10 +1,10 @@
 //! Ответы инструментов на выгрузке, построенной с диска: карта проведения (#169),
-//! имя объекта без типа и права роли на один объект (#170).
+//! имя объекта без типа и права роли на один объект (#170), порядок `search_terms` (#182).
 
 use bsl_extension::{
     index_extras::run_index_extras,
     schema::SCHEMA_EXTENSIONS,
-    tools::{GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool},
+    tools::{GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool, SearchTermsTool},
 };
 use code_index_core::extension::{IndexTool, ToolContext};
 use code_index_core::indexer::Indexer;
@@ -351,4 +351,67 @@ async fn role_rights_are_filtered_by_object() {
     assert_eq!(missing["object_found"], false);
     assert_eq!(missing["objects"], json!([]));
     assert_eq!(missing["role_found"], true);
+}
+
+/// #182: процедура с подробным комментарием не уходит ниже процедур, у которых слов
+/// запроса в имени не больше. #178: слово ищется подстрокой, как сказано в описании.
+#[tokio::test]
+async fn search_terms_prefers_words_in_the_name() {
+    let empty = |name: &str| format!("Процедура {name}() Экспорт\nКонецПроцедуры\n\n");
+    let comment = "// Отправляет письмо получателю через учётную запись, заданную в настройках.\n\
+         // Поддерживает вложения, важность и уведомление о прочтении.\n\
+         // Получатель - Строка - адрес получателя, Тема - Строка - тема сообщения.\n";
+    let (_dir, storage) = index(&[
+        (
+            "Configuration.xml",
+            "<MetaDataObject><Configuration><ChildObjects><CommonModule>Почта</CommonModule>\
+             <CommonModule>ПочтаСлужебный</CommonModule></ChildObjects></Configuration></MetaDataObject>"
+                .to_string(),
+        ),
+        ("CommonModules/Почта.xml", object("CommonModule", "Почта", "")),
+        (
+            "CommonModules/ПочтаСлужебный.xml",
+            object("CommonModule", "ПочтаСлужебный", ""),
+        ),
+        (
+            "CommonModules/Почта/Ext/Module.bsl",
+            format!("\u{feff}{comment}{}", empty("ОтправитьПисьмо")),
+        ),
+        (
+            "CommonModules/ПочтаСлужебный/Ext/Module.bsl",
+            ["ОтправитьПисьмо", "ОтправитьПисьмоПовторно", "ПодготовитьПисьмо"]
+                .map(empty)
+                .concat(),
+        ),
+    ]);
+    let names = |query: &'static str, limit: u32| {
+        let storage = &storage;
+        async move {
+            let args = json!({"repo": "default", "query": query, "limit": limit});
+            let answer = ask(&SearchTermsTool, storage, args).await;
+            let rows = answer["results"].as_array().unwrap();
+            rows.iter()
+                .map(|r| {
+                    r["proc_key"]
+                        .as_str()
+                        .unwrap()
+                        .replace("/Ext/Module.bsl", "")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut first = names("отправить письмо", 2).await;
+    first.sort();
+    assert_eq!(
+        first,
+        [
+            "CommonModules/Почта::ОтправитьПисьмо",
+            "CommonModules/ПочтаСлужебный::ОтправитьПисьмо"
+        ]
+    );
+    assert_eq!(names("отправить письмо", 20).await.len(), 4);
+    // Первая строка комментария после метки порядка байтов (#184).
+    assert_eq!(names("получателю", 20).await.len(), 1);
+    assert_eq!(names("отправ", 20).await.len(), 3);
+    assert!(names("отправка", 20).await.is_empty());
 }

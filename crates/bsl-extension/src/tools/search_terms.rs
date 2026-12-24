@@ -25,6 +25,31 @@ use serde_json::{json, Value};
 
 pub struct SearchTermsTool;
 
+/// Сколько лучших по BM25 совпадений пересортировывается по [`relevance`].
+const RERANK_POOL: i64 = 1000;
+
+/// Меньше — выше в выдаче: слов запроса не нашлось в термах, не нашлось в имени
+/// процедуры, лишних слов в имени.
+type Relevance = (usize, usize, usize);
+
+/// BM25 снижает оценку длинным строкам, и процедура с подробным комментарием уходила
+/// ниже одноимённой без комментария (#182). Поэтому сначала считаются сами совпадения,
+/// имя важнее комментария, а BM25 решает при равенстве.
+fn relevance(words: &[String], proc_key: &str, terms: &str) -> Relevance {
+    if words.is_empty() {
+        return (0, 0, 0);
+    }
+    let name = proc_key.rsplit("::").next().unwrap_or(proc_key);
+    let name_words = crate::terms::split_identifier(name);
+    let name_text = name_words.join(" ");
+    let missed = |text: &str| words.iter().filter(|w| !text.contains(w.as_str())).count();
+    let extra = name_words
+        .iter()
+        .filter(|n| !words.iter().any(|w| n.contains(w.as_str())))
+        .count();
+    (missed(terms), missed(&name_text), extra)
+}
+
 impl IndexTool for SearchTermsTool {
     fn name(&self) -> &str {
         "search_terms"
@@ -37,10 +62,11 @@ impl IndexTool for SearchTermsTool {
          (CamelCase-сплит: УточнитьДанныеПоШтрихкоду → уточнить данные по штрихкоду), \
          имя и СИНОНИМ объекта-владельца (русское представление ↔ английский \
          идентификатор), комментарий над процедурой. КАК СПРАШИВАТЬ: 1-3 ключевых \
-         слова или корень слова — 'штрихкод', 'резерв склад', 'расчет цен'. Слова \
-         объединяются по ИЛИ, лучшие совпадения (больше слов совпало) — сверху; НЕ \
-         нужно угадывать точную фразу. Словоформы и подстроки от 3 символов работают \
-         (триграммы: 'штрихкод' найдёт 'ПоШтрихкоду'), регистр и ё/е не важны. Явный \
+         слова — 'штрихкод', 'резерв склад', 'расчет цен'. Слова объединяются по ИЛИ, \
+         сверху те, где совпало больше слов и слова есть в имени процедуры; НЕ нужно \
+         угадывать точную фразу. Слово ищется подстрокой от 3 символов ('штрихкод' \
+         найдёт 'ПоШтрихкоду'), другую форму слова даёт только общая основа: пишите \
+         'отправ', а не 'отправка'. Регистр и ё/е не важны. Явный \
          FTS-синтаксис (AND/OR/NOT/\"фраза\") тоже поддержан. Возвращает {proc_key, \
          terms, score}; proc_key = '<путь>::<имя процедуры>' — тело дальше брать \
          через get_function. Точное написание символа известно → \
@@ -58,7 +84,7 @@ impl IndexTool for SearchTermsTool {
                 },
                 "query": {
                     "type": "string",
-                    "description": "FTS5-запрос: 'скидки' / 'товары AND склад' / '\"приём заказа\"' / 'провед*'"
+                    "description": "FTS5-запрос: 'скидки' / 'товары AND склад' / '\"приём заказа\"' / 'отправ'"
                 },
                 "limit": {
                     "type": "integer",
@@ -103,20 +129,23 @@ impl IndexTool for SearchTermsTool {
                 || query.contains('"')
                 || query.contains('(')
                 || query.contains('*');
-            let fts_query = if has_ops {
-                query.replace('ё', "е").replace('Ё', "Е")
+            // Слова короче 3 символов триграммами не ищутся — отбрасываем.
+            let words: Vec<String> = if has_ops {
+                Vec::new()
             } else {
-                // Слова короче 3 символов триграммами не ищутся — отбрасываем.
-                let words: Vec<String> = crate::terms::fold_text(&query)
+                crate::terms::fold_text(&query)
                     .split_whitespace()
                     .filter(|w| w.chars().count() >= 3)
-                    .map(|w| format!("\"{}\"", w))
-                    .collect();
-                if words.is_empty() {
-                    crate::terms::fold_text(&query)
-                } else {
-                    words.join(" OR ")
-                }
+                    .map(str::to_string)
+                    .collect()
+            };
+            let fts_query = if has_ops {
+                query.replace('ё', "е").replace('Ё', "Е")
+            } else if words.is_empty() {
+                crate::terms::fold_text(&query)
+            } else {
+                let quoted: Vec<String> = words.iter().map(|w| format!("\"{w}\"")).collect();
+                quoted.join(" OR ")
             };
             let limit: i64 = args
                 .get("limit")
@@ -142,6 +171,7 @@ impl IndexTool for SearchTermsTool {
             //
             // ORDER BY rank — стандартное FTS5-ранжирование (BM25). Меньше
             // — лучше; в выводе отдаём как `score` для прозрачности LLM.
+            // Обычный запрос берёт с запасом и пересортировывает (`relevance`).
             let sql = "
                 SELECT pe.proc_key, pe.terms, pe.signature, fts.rank
                 FROM fts_procedure_enrichment fts
@@ -161,19 +191,29 @@ impl IndexTool for SearchTermsTool {
             };
             // Репо-колонка в per-repo БД всегда 'default' (см. index_extras::REPO_DEFAULT);
             // ctx.repo — алиас маршрутизации, в данных его нет (как во всех BSL-tools).
-            let rows_iter = stmt.query_map(params!["default", &fts_query, limit], |r| {
-                Ok(json!({
-                    "proc_key": r.get::<_, String>(0)?,
-                    "terms": r.get::<_, Option<String>>(1)?,
-                    "signature": r.get::<_, Option<String>>(2)?,
-                    "score": r.get::<_, f64>(3)?,
-                }))
+            let pool = if words.is_empty() {
+                limit
+            } else {
+                limit.max(RERANK_POOL)
+            };
+            let rows_iter = stmt.query_map(params!["default", &fts_query, pool], |r| {
+                let proc_key: String = r.get(0)?;
+                let terms: Option<String> = r.get(1)?;
+                Ok((
+                    relevance(&words, &proc_key, terms.as_deref().unwrap_or("")),
+                    json!({
+                        "proc_key": proc_key,
+                        "terms": terms,
+                        "signature": r.get::<_, Option<String>>(2)?,
+                        "score": r.get::<_, f64>(3)?,
+                    }),
+                ))
             });
 
             // Нечитаемые строки считаем, а не выбрасываем молча: иначе неполная
             // выдача неотличима от честного «столько и нашлось».
             let mut rows_unreadable: usize = 0;
-            let rows: Vec<Value> = match rows_iter {
+            let mut found: Vec<(Relevance, Value)> = match rows_iter {
                 Ok(iter) => iter
                     .filter_map(|r| match r {
                         Ok(v) => Some(v),
@@ -193,6 +233,14 @@ impl IndexTool for SearchTermsTool {
                     }));
                 }
             };
+
+            // Сортировка устойчивая: при равенстве остаётся порядок BM25.
+            found.sort_by_key(|(relevance, _)| *relevance);
+            let rows: Vec<Value> = found
+                .into_iter()
+                .take(limit as usize)
+                .map(|(_, row)| row)
+                .collect();
 
             // fts_query показываем для прозрачности: агент видит, как его
             // запрос был переписан (OR-семантика), и может скорректироваться.
@@ -224,8 +272,8 @@ impl IndexTool for SearchTermsTool {
                         }
                         _ => {
                             "0 совпадений. Триграммный поиск: запрос должен быть ≥3 символов; \
-                         попробуйте другую словоформу/корень слова ('провед' вместо \
-                         'проведение'), синоним понятия или OR-комбинацию. Точное имя \
+                         слово ищется подстрокой, поэтому дайте его основу ('отправ' вместо \
+                         'отправка'), синоним понятия или OR-комбинацию. Точное имя \
                          символа → find_symbol/get_function."
                         }
                     };
