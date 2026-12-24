@@ -115,10 +115,10 @@ fn visit_node(
 
     match node.kind() {
         "function_declaration" => {
-            visit_function_decl(node, ctx, current_func);
+            visit_function_decl(node, ctx, current_func, depth);
         }
         "method_declaration" => {
-            visit_method_decl(node, ctx, current_func);
+            visit_method_decl(node, ctx, current_func, depth);
         }
         "type_declaration" => {
             visit_type_decl(node, ctx);
@@ -168,6 +168,7 @@ fn visit_function_decl(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
     _parent_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -217,13 +218,18 @@ fn visit_function_decl(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&func_name), false, 1);
+            visit_node(child, ctx, Some(&func_name), false, depth + 1);
         }
     }
 }
 
 /// Обработать method_declaration → functions с qualified_name ReceiverType.method
-fn visit_method_decl(node: tree_sitter::Node, ctx: &mut VisitContext, _parent_func: Option<&str>) {
+fn visit_method_decl(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    _parent_func: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     // Имя метода: поле name (field_identifier или identifier)
@@ -278,7 +284,7 @@ fn visit_method_decl(node: tree_sitter::Node, ctx: &mut VisitContext, _parent_fu
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&func_name), false, 1);
+            visit_node(child, ctx, Some(&func_name), false, depth + 1);
         }
     }
 }

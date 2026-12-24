@@ -174,6 +174,56 @@ pub fn get_parser_for_extension(ext: &str) -> Option<Box<dyn LanguageParser>> {
 mod tests {
     use super::*;
 
+    /// Тысячи вложенных объявлений не переполняют стек (issue #198), а верх файла
+    /// разобран.
+    #[test]
+    fn deep_nesting_does_not_overflow_stack() {
+        let nest = |open: &str, mid: &str, close: &str| {
+            format!("{}{mid}{}", open.repeat(3000), close.repeat(3000))
+        };
+        let reg = ParserRegistry::new_all();
+        for (ext, source) in [
+            ("cpp", nest("struct A{", "", "};")),
+            ("c", format!("int {}f(){{}}", "*".repeat(20000))),
+            ("c", format!("int {}(void){{}}", nest("(*", "f", ")"))),
+            ("cs", nest("class A{", "", "}")),
+            (
+                "java",
+                format!(
+                    "class A{{void m(){{{}}}}}",
+                    nest("new B(){void m(){", "g();", "}};")
+                ),
+            ),
+            ("js", nest("function f(){", "g();", "}")),
+            ("ts", nest("function f(){", "g();", "}")),
+            (
+                "php",
+                format!("<?php {}", nest("function f(){", "g();", "}")),
+            ),
+            (
+                "php",
+                format!(
+                    "<?php {}",
+                    nest("$a=new class{function m(){", "g();", "}};")
+                ),
+            ),
+            ("rb", nest("def f\n", "g()\n", "end\n")),
+            ("rs", nest("fn f(){", "g();", "}")),
+            ("swift", nest("func f(){", "g()", "}")),
+        ] {
+            let parser = reg.get_parser(ext).unwrap();
+            // Сам разбор может упереться в предел времени — важно, что процесс жив.
+            if let Ok(parsed) = parser.parse(&source, &format!("a.{ext}")) {
+                if !source.starts_with("int") {
+                    assert!(
+                        !parsed.functions.is_empty() || !parsed.classes.is_empty(),
+                        "{ext}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_parser_registry_new_all() {
         let reg = ParserRegistry::new_all();

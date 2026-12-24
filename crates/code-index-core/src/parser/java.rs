@@ -129,10 +129,10 @@ fn visit_node(
             visit_class(node, ctx, "enum", current_func, depth);
         }
         "method_declaration" => {
-            visit_method(node, ctx, class_name, current_func);
+            visit_method(node, ctx, class_name, current_func, depth);
         }
         "constructor_declaration" => {
-            visit_constructor(node, ctx, class_name, current_func);
+            visit_constructor(node, ctx, class_name, current_func, depth);
         }
         "import_declaration" => {
             visit_import(node, ctx);
@@ -250,6 +250,7 @@ fn visit_method(
     ctx: &mut VisitContext,
     class_name: Option<&str>,
     _current_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -305,7 +306,14 @@ fn visit_method(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
@@ -316,6 +324,7 @@ fn visit_constructor(
     ctx: &mut VisitContext,
     class_name: Option<&str>,
     _current_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -360,7 +369,14 @@ fn visit_constructor(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }

@@ -136,14 +136,14 @@ fn visit_node(
         | "constructor_declaration"
         | "destructor_declaration"
         | "local_function_statement" => {
-            visit_function(node, ctx, class_name);
+            visit_function(node, ctx, class_name, depth);
         }
         "class_declaration"
         | "interface_declaration"
         | "struct_declaration"
         | "enum_declaration"
         | "record_declaration" => {
-            visit_class(node, ctx);
+            visit_class(node, ctx, depth);
         }
         "using_directive" => {
             visit_using(node, ctx);
@@ -169,7 +169,12 @@ fn visit_node(
 }
 
 /// Обработать method_declaration / constructor_declaration / local_function_statement
-fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: Option<&str>) {
+fn visit_function(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     let name = node
@@ -219,13 +224,13 @@ fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: O
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), 1);
+            visit_node(child, ctx, class_name, Some(&name), depth + 1);
         }
     }
 }
 
 /// Обработать class/interface/struct/enum/record
-fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
+fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     let source = ctx.source;
 
     let name = node
@@ -260,7 +265,7 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&name), None, 1);
+            visit_node(child, ctx, Some(&name), None, depth + 1);
         }
     }
 }

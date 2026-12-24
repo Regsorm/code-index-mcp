@@ -107,10 +107,10 @@ fn visit_node(
 
     match node.kind() {
         "method" | "singleton_method" => {
-            visit_method(node, ctx, class_name);
+            visit_method(node, ctx, class_name, depth);
         }
         "class" | "module" | "singleton_class" => {
-            visit_class(node, ctx);
+            visit_class(node, ctx, depth);
         }
         "call" => {
             visit_call(node, ctx, current_func);
@@ -139,7 +139,12 @@ fn visit_node(
 }
 
 /// Обработать method / singleton_method
-fn visit_method(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: Option<&str>) {
+fn visit_method(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     let name = node
@@ -188,13 +193,13 @@ fn visit_method(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: Opt
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), false, 1);
+            visit_node(child, ctx, class_name, Some(&name), false, depth + 1);
         }
     }
 }
 
 /// Обработать class / module / singleton_class
-fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
+fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     let source = ctx.source;
 
     // У singleton_class (`class << self`) имени нет — берём значение после `<<`
@@ -232,7 +237,7 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&name), None, false, 1);
+            visit_node(child, ctx, Some(&name), None, false, depth + 1);
         }
     }
 }

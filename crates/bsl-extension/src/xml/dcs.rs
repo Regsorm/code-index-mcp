@@ -244,8 +244,14 @@ fn attach(node: Node, stack: &mut [Node], root: &mut Option<Node>) {
     }
 }
 
+/// Предел вложенности элементов схемы. Дерево дальше обходится рекурсией, и файл из
+/// тысяч вложенных наборов переполнял стек и ронял демон (issue #198). Живые схемы
+/// на порядок мельче.
+const MAX_XML_DEPTH: usize = 500;
+
 /// Собрать дерево элементов. Незнакомые теги остаются в дереве как есть —
-/// интерпретация их просто не находит. `Err` — только непарсимый XML.
+/// интерпретация их просто не находит. `Err` — непарсимый XML либо вложенность
+/// глубже `MAX_XML_DEPTH`.
 fn build_tree(content: &str) -> Result<Node> {
     let mut reader = Reader::from_str(content);
     // Обрезку пробелов читателю не доверяем: с quick-xml 0.38 текст с
@@ -258,7 +264,14 @@ fn build_tree(content: &str) -> Result<Node> {
     let mut root: Option<Node> = None;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => stack.push(node_from_start(&e)),
+            Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(anyhow::anyhow!(
+                        "DCS XML: вложенность элементов больше {MAX_XML_DEPTH}"
+                    ));
+                }
+                stack.push(node_from_start(&e));
+            }
             Ok(Event::Empty(e)) => {
                 let node = node_from_start(&e);
                 attach(node, &mut stack, &mut root);
@@ -951,5 +964,19 @@ mod tests {
   <rowsItem/><format/></document>"#;
         assert!(!is_dcs_content(mxl));
         assert!(!is_dcs_content(""));
+    }
+
+    /// Тысячи вложенных наборов — ошибка разбора, а не переполнение стека (issue #198).
+    #[test]
+    fn deep_nesting_is_an_error() {
+        let nest = |n: usize| {
+            format!(
+                "<DataCompositionSchema>{}{}</DataCompositionSchema>",
+                "<dataSet><item>".repeat(n),
+                "</item></dataSet>".repeat(n)
+            )
+        };
+        assert!(parse_dcs(&nest(50)).is_ok());
+        assert!(parse_dcs(&nest(20_000)).is_err());
     }
 }

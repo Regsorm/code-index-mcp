@@ -129,13 +129,13 @@ fn visit_node(
 
     match node.kind() {
         "function_definition" | "method_declaration" => {
-            visit_function(node, ctx, class_name);
+            visit_function(node, ctx, class_name, depth);
         }
         "class_declaration"
         | "interface_declaration"
         | "trait_declaration"
         | "enum_declaration" => {
-            visit_class(node, ctx);
+            visit_class(node, ctx, depth);
         }
         "namespace_use_declaration" => {
             visit_use(node, ctx);
@@ -184,7 +184,12 @@ fn visit_node(
 }
 
 /// Обработать function_definition / method_declaration
-fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: Option<&str>) {
+fn visit_function(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     let name = find_child_by_field(node, "name")
@@ -237,13 +242,20 @@ fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: O
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
 
 /// Обработать class_declaration / interface_declaration / trait_declaration / enum_declaration
-fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
+fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     let source = ctx.source;
 
     let name = find_child_by_field(node, "name")
@@ -287,7 +299,7 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext) {
     if let Some(body_node) = find_body_node(node) {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&name), None, body_node.kind(), 1);
+            visit_node(child, ctx, Some(&name), None, body_node.kind(), depth + 1);
         }
     }
 }

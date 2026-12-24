@@ -136,7 +136,7 @@ fn visit_node(
 
     match node.kind() {
         "function_item" => {
-            visit_function(node, ctx, impl_type, current_func);
+            visit_function(node, ctx, impl_type, current_func, depth);
         }
         "impl_item" => {
             visit_impl(node, ctx, current_func, depth);
@@ -198,6 +198,7 @@ fn visit_function(
     ctx: &mut VisitContext,
     impl_type: Option<&str>,
     _current_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -266,7 +267,14 @@ fn visit_function(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, impl_type, Some(&func_name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                impl_type,
+                Some(&func_name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
@@ -302,7 +310,7 @@ fn visit_impl(
         let mut cursor = body.walk();
         for child in body.children(&mut cursor) {
             if child.kind() == "function_item" {
-                visit_function(child, ctx, impl_type, current_func);
+                visit_function(child, ctx, impl_type, current_func, depth);
             } else {
                 visit_node(child, ctx, impl_type, current_func, body.kind(), depth + 1);
             }
@@ -386,7 +394,7 @@ fn visit_trait(
         for child in body_node.children(&mut cursor) {
             if child.kind() == "function_item" {
                 // Методы трейта с реализацией по умолчанию — qualified_name TypeName::method
-                visit_function(child, ctx, Some(&name), current_func);
+                visit_function(child, ctx, Some(&name), current_func, depth);
             } else {
                 visit_node(
                     child,
