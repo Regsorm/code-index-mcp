@@ -56,17 +56,15 @@ pub(crate) const LIST_FILES_DEFAULT_LIMIT: usize = 500;
 // форма ответа не меняется, JSON-потребители не ломаются).
 
 /// search_function / search_class вернул 0 — куда идти дальше.
-pub(crate) const HINT_SEARCH_EMPTY: &str = "0 совпадений. Это нечёткий FTS-поиск по словам (OR между словами) в имени/docstring/теле. \
-Для ТОЧНОГО имени символа — get_function/get_class/find_symbol. Для произвольного regex по коду — grep_code(regex=…). \
-Для текста xml/md/yaml — grep_text(regex=…). Попробуйте меньше слов или синонимы.";
+pub(crate) const HINT_SEARCH_EMPTY: &str =
+    "0 совпадений: этих слов нет ни в имени, ни в docstring, ни в теле. \
+Точное имя — find_symbol, regex по коду — grep_code, текст xml/md/yaml — grep_text.";
 /// search_function вернул 0 на BSL-репо — дополнительно подсказываем search_terms
 /// (термы есть только у BSL; по находке бенча 11.06 модель до него сама не доходит).
-pub(crate) const HINT_SEARCH_EMPTY_BSL: &str = "0 совпадений. search_function ищет по словам, реально встречающимся \
-в имени/docstring/теле функции — он промахивается, если функционал назван по-английски, а ты ищешь русским смыслом, \
-либо словоформа не совпала. ▸ search_terms(query=…) идёт по ДРУГОМУ индексу — триграммному FTS по обогащённым термам, \
-куда механически добавлен СИНОНИМ объекта-владельца (русское представление ↔ английский идентификатор) и комментарий; \
-словоформы/регистр/ё неважны. Поэтому search_terms находит процедуру по смыслу там, где search_function по словам пуст. \
-Дай ему 1-3 слова. Для ТОЧНОГО имени — get_function/find_symbol; regex по коду — grep_code(regex=…).";
+pub(crate) const HINT_SEARCH_EMPTY_BSL: &str =
+    "0 совпадений: этих слов нет ни в имени, ни в docstring, ни в теле. \
+Синоним объекта и комментарий к процедуре ищет search_terms: 1-3 слова, лучше основа слова. \
+Точное имя — find_symbol, regex по коду — grep_code.";
 
 /// Выбор hint'а пустого search_function по языку репо (search_terms есть только на BSL).
 pub(crate) fn search_empty_hint(language: Option<&str>) -> &'static str {
@@ -132,25 +130,16 @@ pub(crate) const MULTI_DEF_THRESHOLD: usize = 5;
 pub(crate) const LOCATION_CAP: usize = 50;
 /// find_symbol вернул 0 по всем категориям.
 pub(crate) const HINT_FIND_SYMBOL_EMPTY: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр игнорируется). \
-Для нечёткого поиска по словам — search_function/search_class; по коду — grep_code(regex=…).";
+По словам ищут search_function/search_class, по коду — grep_code.";
 /// grep_code вернул 0 совпадений.
 ///
-/// Про ключ поиска здесь сказано ФАКТОМ (какие ключи принимаются), а не
-/// упрёком «ты назвал параметр неверно»: раньше подсказка печаталась и на
-/// вызове с правильно заданным `pattern=`, и на верном `regex=` — читалось как
-/// ошибка вызывающего там, где её нет (issue #22).
-pub(crate) const HINT_GREP_CODE_EMPTY: &str = "0 совпадений. Ключ поиска — regex= (синтаксис crate regex) \
-либо pattern= (буквальная подстрока, регистр не важен); query= — синоним regex=. \
-Поиск по ВСЕМУ коду файла. Только по телам функций/классов — grep_body; по xml/md/yaml/json — grep_text. \
-Проверьте language=/path_glob= (oversize-файлы пропускаются).";
+/// Пустых поисков подряд бывает много, и каждый ответ остаётся в контексте модели,
+/// поэтому здесь одна фраза. Про фильтры и размер файлов говорится, только когда они
+/// касаются этого запроса (#183).
+pub(crate) const HINT_GREP_CODE_EMPTY: &str =
+    "0 совпадений в коде. Тексты xml/md/yaml/json ищет grep_text.";
 /// grep_body вернул 0 совпадений.
-pub(crate) const HINT_GREP_BODY_EMPTY: &str = "0 совпадений в телах функций/классов. \
-Для module-level кода, комментариев и идентификаторов ВНЕ тел — grep_code(regex=…); по xml/md/yaml — grep_text. \
-Параметры: pattern= (подстрока) или regex= (regexp). Проверьте language=. \
-СОСТАВНОЕ имя (Объект.Поле): в коде и особенно в тексте запроса 1С части и точка бывают разорваны \
-переносами/пробелами/символом | — возьмите КОРОТКИЙ якорь (только Объект ИЛИ только Поле) либо \
-regex с гибким пробелом, напр. Объект\\s*\\.\\s*Поле. Тексты запросов внутри строк — это тоже тело, \
-ищите по одному слову, не по всей цепочке.";
+pub(crate) const HINT_GREP_BODY_EMPTY: &str = "0 совпадений в телах функций/классов. Код вне тел и комментарии ищет grep_code, тексты xml/md/yaml — grep_text.";
 /// grep_text вернул 0 совпадений.
 pub(crate) const HINT_GREP_TEXT_EMPTY: &str =
     "0 совпадений в text-файлах (md/yaml/json/toml и прочий текст). \
@@ -163,35 +152,17 @@ pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str =
 Для regex по тексту — grep_text(regex=…); для кода — grep_code(regex=…)/grep_body.";
 
 // ── BSL-варианты пустых hint'ов поиска процедур (бенч 11.06) ────────────────
-// Пустой поиск процедуры по имени/тексту на BSL-репо часто означает, что код
-// живёт в общем модуле БСП и привязан подпиской — точный поиск его не находит.
-// Хвост `▸ search_terms…` приклеен к каждому такому пустому ответу (НЕ только
-// первому: hint выдаётся всякий раз, когда результат пуст), чтобы оборвать
-// серию слепых grep'ов (наблюдение test03: ходы 17/20/21 ушли вслепую, т.к.
-// пустой grep_body не звал в search_terms). std::concat! требует литералы —
-// поэтому хвост выписан в каждой константе целиком (без внешних крейтов).
-pub(crate) const HINT_GREP_CODE_EMPTY_BSL: &str = "0 совпадений. Ключ поиска — regex= (синтаксис crate regex) \
-либо pattern= (буквальная подстрока, регистр не важен); query= — синоним regex=. \
-Поиск по ВСЕМУ коду файла. Только по телам функций/классов — grep_body; по xml/md/yaml/json — grep_text. \
-Проверьте language=/path_glob= (oversize-файлы пропускаются). \
-▸ grep ищет ТОЧНЫЙ текст в файлах — он пуст, если слово в другой форме/регистре или код в общем модуле БСП. \
-search_terms(query=…) идёт по ДРУГОМУ, триграммному FTS-индексу (словоформы, регистр/ё неважны, подстроки ≥3) \
-по обогащённым термам = имя процедуры + СИНОНИМ объекта-владельца + комментарий — находит по смыслу то, что точный grep пропускает. Дай 1-3 слова.";
-pub(crate) const HINT_GREP_BODY_EMPTY_BSL: &str = "0 совпадений в телах функций/классов. \
-Для module-level кода, комментариев и идентификаторов ВНЕ тел — grep_code(regex=…); по xml/md/yaml — grep_text. \
-Параметры: pattern= (подстрока) или regex= (regexp). Проверьте language=. \
-СОСТАВНОЕ имя (Объект.Поле): в коде и особенно в тексте запроса 1С части и точка бывают разорваны \
-переносами/пробелами/символом | — возьмите КОРОТКИЙ якорь (только Объект ИЛИ только Поле) либо \
-regex с гибким пробелом, напр. Объект\\s*\\.\\s*Поле. Тексты запросов внутри строк — это тоже тело, \
-ищите по одному слову, не по всей цепочке. \
-▸ grep_body ищет ТОЧНЫЙ текст в телах — он пуст, если слово в другой форме/регистре или код в общем модуле БСП. \
-search_terms(query=…) идёт по ДРУГОМУ, триграммному FTS-индексу (словоформы, регистр/ё неважны, подстроки ≥3) \
-по обогащённым термам = имя процедуры + СИНОНИМ объекта-владельца + комментарий — находит по смыслу то, что точный grep пропускает. Дай 1-3 слова.";
+// Код часто живёт в общем модуле БСП под другим именем. Совет про search_terms
+// приклеен к КАЖДОМУ пустому ответу, чтобы оборвать серию слепых grep'ов.
+pub(crate) const HINT_GREP_CODE_EMPTY_BSL: &str = "0 совпадений в коде. По смыслу ищет search_terms: 1-3 слова, лучше основа слова. Тексты xml/md/yaml/json — grep_text.";
+pub(crate) const HINT_GREP_BODY_EMPTY_BSL: &str = "0 совпадений в телах функций/классов. По смыслу ищет search_terms: 1-3 слова, лучше основа слова. \
+Код вне тел и комментарии — grep_code, тексты xml/md/yaml — grep_text.";
 pub(crate) const HINT_FIND_SYMBOL_EMPTY_BSL: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр игнорируется). \
-Для нечёткого поиска по словам — search_function/search_class; по коду — grep_code(regex=…). \
-▸ find_symbol ищет ТОЧНОЕ имя символа — он пуст, если функционал назван иначе/в другой словоформе или код в общем модуле БСП. \
-search_terms(query=…) идёт по ДРУГОМУ, триграммному FTS-индексу (словоформы, регистр/ё неважны, подстроки ≥3) \
-по обогащённым термам = имя процедуры + СИНОНИМ объекта-владельца + комментарий — находит по смыслу то, что точное имя пропускает. Дай 1-3 слова.";
+По смыслу ищет search_terms: 1-3 слова, лучше основа слова. По коду — grep_code.";
+
+/// Дополнение к пустому grep_body, когда искали составное имя.
+const HINT_COMPOSITE_NAME: &str = " Составное имя (Объект.Поле) в коде и в тексте запроса бывает \
+разорвано переносом: возьмите одно слово или regex Объект\\s*\\.\\s*Поле.";
 
 /// Выбор hint'а пустого grep_code по языку репо.
 pub(crate) fn grep_code_empty_hint(language: Option<&str>) -> &'static str {
@@ -416,6 +387,16 @@ macro_rules! bail_if_not_ready {
     ($entry:expr) => {{
         if let Some(json) = crate::mcp::tools::check_path_status($entry).await {
             return json;
+        }
+    }};
+}
+
+/// Папка уже `Ready`, но граф вызовов ещё строит надстройка: пустой ответ читался бы
+/// как «никто не вызывает» (#179). У репозитория без надстройки отметки нет.
+macro_rules! bail_if_extras_building {
+    ($entry:expr) => {{
+        if let Some(value) = extras_building_response($entry.storage_pool()).await {
+            return value.to_string();
         }
     }};
 }
@@ -1651,6 +1632,42 @@ fn ambiguous_name_note(
     }))
 }
 
+/// Имена внутри найденной цепочки, где переход не подтверждён: у имени несколько
+/// определений, и вызвана могла быть не та функция, что продолжает путь (#177).
+/// Подтверждают переход вызов без приёмника внутри одного файла и адрес из графа.
+fn unconfirmed_joints(
+    entry: &RepoEntry,
+    storage: &crate::storage::Storage,
+    path: &[crate::storage::models::CallEdge],
+    bsl: bool,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for pair in path.windows(2) {
+        let (call, next) = (&pair[0], &pair[1]);
+        let (Some(from), Some(target)) = (&call.path, &next.path) else {
+            continue;
+        };
+        let confirmed = (from == target && !call.callee.contains('.'))
+            || bound_callees_of(entry, storage, from, &call.caller)
+                .get(&call.callee)
+                .is_some_and(|(bound, _)| bound == target);
+        if confirmed {
+            continue;
+        }
+        if let Some(mut note) = ambiguous_name_note(storage, &next.caller, false) {
+            note["note"] = serde_json::json!(if bsl {
+                "Цепочка проходит через имя с несколькими определениями, и вызвана могла быть не та \
+                 процедура, что продолжает путь. Одноимённые процедуры различает find_path_bsl."
+            } else {
+                "Цепочка проходит через имя с несколькими определениями, и вызвана могла быть не та \
+                 функция, что продолжает путь. Сверьте файлы соседних звеньев в path."
+            });
+            out.push(note);
+        }
+    }
+    out
+}
+
 /// Пропускает ли фильтр по пути ребро с этим файлом-источником.
 ///
 /// `None` (фильтр не задан) — пропускает всё. Ребро без файла в индексе
@@ -1789,6 +1806,7 @@ pub async fn get_callers(entry: &RepoEntry, params: super::CallerParams) -> Stri
 }
 
 async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> String {
+    bail_if_extras_building!(entry);
     let storage = acquire_storage!(entry);
     let super::FunctionNameParams {
         function_name,
@@ -2164,6 +2182,7 @@ async fn find_path_ready(
     max_depth: Option<i64>,
     language: Option<String>,
 ) -> String {
+    bail_if_extras_building!(entry);
     let depth = max_depth.unwrap_or(5);
     let storage = acquire_storage!(entry);
     // Концы пути до обхода: символ объявлен функцией либо есть в графе вызовов
@@ -2247,6 +2266,7 @@ async fn find_path_ready(
             // ответ не попадал в обратный индекс и точечной инвалидацией не
             // вытеснялся: после правки кода обход графа отдавал старую картину.
             let deps: Vec<String> = path.iter().filter_map(|e| e.path.clone()).collect();
+            let joints = unconfirmed_joints(entry, &storage, &path, bsl_bound);
             let mut result = serde_json::json!({
                 "from": from,
                 "to": to,
@@ -2256,6 +2276,9 @@ async fn find_path_ready(
                 "from_found": true,
                 "to_found": true,
             });
+            if !joints.is_empty() {
+                result["ambiguous_names"] = serde_json::json!(joints);
+            }
             // Обход мог оборваться — тогда «не найден» означает лишь «не
             // досмотрели». Признаки ставим только на пустом результате: на
             // найденном пути они ничего не значат.
@@ -2309,6 +2332,7 @@ pub(crate) async fn get_call_tree(
 
 /// Тело [`get_call_tree`] после проверки готовности репозитория.
 async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: &str) -> String {
+    bail_if_extras_building!(entry);
     let CallTreeOptions {
         root,
         direction,
@@ -3716,10 +3740,12 @@ pub async fn grep_body(
                 })
                 .flatten();
             let hint = if shown == 0 {
+                let composite = pattern.as_deref().is_some_and(|p| p.contains('.'));
                 Some(grep_body_no_matches_hint(
                     &storage,
                     entry.language.as_deref(),
                     no_files_selected,
+                    composite,
                 ))
             } else {
                 declarative
@@ -3743,13 +3769,17 @@ fn grep_body_no_matches_hint(
     storage: &crate::storage::Storage,
     repo_language: Option<&str>,
     no_files_selected: bool,
+    composite: bool,
 ) -> String {
     if index_empty(storage) == Some(true) {
         return HINT_EMPTY_INDEX.to_owned();
     }
-    let mut hint = grep_body_empty_hint(repo_language).to_owned();
     if no_files_selected {
-        hint = format!("{} {hint}", filter_hint("в индексе"));
+        return filter_hint("в индексе");
+    }
+    let mut hint = grep_body_empty_hint(repo_language).to_owned();
+    if composite {
+        hint.push_str(HINT_COMPOSITE_NAME);
     }
     hint
 }
@@ -4034,11 +4064,20 @@ fn grep_path_hint(
     if glob.is_none() || usage.files != 0 || !usage.complete() {
         return;
     }
-    let message = filter_hint(&format!("категории {category}"));
-    *hint = Some(match hint.take() {
-        Some(hint) => format!("{message} {hint}"),
-        None => message,
-    });
+    // Искать было негде: совет по самому запросу здесь лишний (#183).
+    *hint = Some(filter_hint(&format!("категории {category}")));
+}
+
+/// О размере файлов — только когда они в области поиска действительно пропущены:
+/// общая фраза уводила в сторону (#23, #183).
+fn with_oversize_note(hint: &str, oversize: usize) -> String {
+    if oversize == 0 {
+        return hint.to_owned();
+    }
+    format!(
+        "{hint} Пропущено по размеру (содержимого в индексе нет): {oversize}. \
+         Такие файлы читаются через get_function/grep_body."
+    )
 }
 
 fn filter_hint(scope: &str) -> String {
@@ -4284,23 +4323,10 @@ pub async fn grep_code(
                 .then(|| declarative_binding_hint(entry, &storage, &regex))
                 .flatten();
             let hint = if shown == 0 {
-                // Сколько файлов в области поиска реально пропущено по размеру:
-                // общая фраза «oversize пропускаются» уводила в сторону при
-                // честном нуле (issue #23). Число называем прямо.
-                let oversize = usage.oversize;
                 let base = empty_hint
                     .as_deref()
                     .unwrap_or_else(|| grep_code_empty_hint(entry.language.as_deref()));
-                Some(format!(
-                    "{} Пропущено по размеру (oversize, содержимого в индексе нет): {}.{}",
-                    base,
-                    oversize,
-                    if oversize == 0 {
-                        " Значит, дело не в размере файлов."
-                    } else {
-                        " Такие файлы читаются через get_function/grep_body."
-                    }
-                ))
+                Some(with_oversize_note(base, usage.oversize))
             } else {
                 declarative
             };
@@ -6240,6 +6266,112 @@ mod tests {
         }
     }
 
+    fn call_graph_repo(sql: &str, language: &str) -> crate::mcp::RepoEntry {
+        let mut entry = variables_repo(&[]);
+        let storage = Storage::open_in_memory().unwrap();
+        storage.conn().execute_batch(sql).unwrap();
+        entry.storage = Some(StoragePool::single(storage));
+        entry.language = Some(language.to_string());
+        entry
+    }
+
+    /// #177: цепочка, склеенная из разных функций с одним именем, помечается, а
+    /// переход внутри одного файла и однозначное имя — нет.
+    #[tokio::test]
+    async fn find_path_marks_joints_through_ambiguous_names() {
+        let sql = "INSERT INTO files (id, path, content_hash, language) VALUES
+                (1, 'orders', '', 'python'), (2, 'reports', '', 'python');
+             INSERT INTO functions (file_id, name) VALUES
+                (1, 'start'), (1, 'save'), (1, 'log'), (2, 'save'), (2, 'send'), (2, 'only');
+             INSERT INTO calls (file_id, caller, callee, line) VALUES
+                (1, 'start', 'save', 1), (2, 'save', 'send', 2),
+                (1, 'log', 'only', 3), (2, 'only', 'send', 4),
+                (2, 'send', 'save', 5), (2, 'save', 'tail', 6);";
+        for language in ["python", "bsl"] {
+            let entry = call_graph_repo(&sql.replace("python", language), language);
+            let run = |from: &str, to: &str| {
+                let (from, to) = (from.to_string(), to.to_string());
+                let entry = &entry;
+                async move {
+                    let raw = find_path_ready(entry, from, to, Some(5), None).await;
+                    serde_json::from_str::<serde_json::Value>(&raw).unwrap()["result"].clone()
+                }
+            };
+            let glued = run("start", "send").await;
+            assert_eq!(glued["found"], true, "{glued}");
+            let marks = glued["ambiguous_names"].as_array().unwrap();
+            assert_eq!(marks.len(), 1, "{glued}");
+            assert_eq!(marks[0]["name"], "save");
+            assert_eq!(marks[0]["definitions_total"], 2);
+            let bsl_tool = marks[0]["note"].as_str().unwrap().contains("find_path_bsl");
+            assert_eq!(bsl_tool, language == "bsl", "{glued}");
+
+            for (from, to) in [("log", "send"), ("send", "tail")] {
+                let sure = run(from, to).await;
+                assert_eq!(sure["found"], true, "{sure}");
+                assert!(sure.get("ambiguous_names").is_none(), "{sure}");
+            }
+        }
+    }
+
+    /// #179: пока граф вызовов достраивается, инструменты графа отвечают
+    /// «индексируется», а не «вызовов нет».
+    #[tokio::test]
+    async fn call_graph_tools_wait_for_extras() {
+        let entry = call_graph_repo("", "bsl");
+        let storage = entry.storage_pool().get().await.unwrap();
+        storage.set_extras_build_complete(false).unwrap();
+        drop(storage);
+        let function: crate::mcp::CallerParams =
+            serde_json::from_value(serde_json::json!({"repo": "r", "function_name": "a"})).unwrap();
+        let options = CallTreeOptions {
+            root: "a".into(),
+            direction: None,
+            max_depth: None,
+            max_nodes: None,
+            language: None,
+            max_response_bytes: None,
+        };
+        for answer in [
+            get_callers_ready(&entry, function).await,
+            find_path_ready(&entry, "a".into(), "b".into(), None, None).await,
+            get_call_tree_ready(&entry, options, "r").await,
+        ] {
+            let value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(value["status"], "indexing", "{answer}");
+            assert_eq!(value["layer"], "extras", "{answer}");
+        }
+    }
+
+    /// #183: в пустом ответе только то, что относится к запросу.
+    #[test]
+    fn empty_answers_are_short_and_to_the_point() {
+        for hint in [
+            search_empty_hint(Some("bsl")),
+            grep_code_empty_hint(Some("bsl")),
+            grep_body_empty_hint(Some("bsl")),
+            find_symbol_empty_hint(Some("bsl")),
+        ] {
+            assert!(hint.len() < 500, "{hint}");
+            assert!(!hint.contains("path_glob"), "{hint}");
+            assert!(!hint.contains("словоформ"), "{hint}");
+        }
+        let base = grep_code_empty_hint(Some("bsl"));
+        assert_eq!(with_oversize_note(base, 0), base);
+        assert!(with_oversize_note(base, 3).contains(": 3."));
+
+        // Фильтр не отобрал ни одного файла: говорится только о нём.
+        let usage = crate::storage::search_support::SearchUsage::default();
+        let mut hint = Some(base.to_string());
+        grep_path_hint(&mut hint, Some("**/missing/**"), "code", &usage);
+        let hint = hint.unwrap();
+        assert!(hint.starts_with("Фильтры path_glob"), "{hint}");
+        assert!(!hint.contains("search_terms"), "{hint}");
+        let mut plain = Some(base.to_string());
+        grep_path_hint(&mut plain, None, "code", &usage);
+        assert_eq!(plain.as_deref(), Some(base));
+    }
+
     /// Процессор без единого подтверждённого вызова: ответ с `callee_path_glob`
     /// всегда пуст, и различать его причины остаётся по признакам.
     struct NoCallers;
@@ -6655,7 +6787,7 @@ mod tests {
         assert_eq!(listed_value(&full, glob, 3)["hint"], HINT_LIST_FILES_EMPTY);
         assert!(grep_body_selects_no_files(&empty, Some(glob), None));
         assert_eq!(
-            grep_body_no_matches_hint(&empty, Some("bsl"), true),
+            grep_body_no_matches_hint(&empty, Some("bsl"), true, false),
             HINT_EMPTY_INDEX
         );
 
@@ -6666,8 +6798,9 @@ mod tests {
         ] {
             let no_files_selected = grep_body_selects_no_files(&full, glob, language);
             assert_eq!(no_files_selected, !selected);
-            let hint = grep_body_no_matches_hint(&full, Some("bsl"), no_files_selected);
+            let hint = grep_body_no_matches_hint(&full, Some("bsl"), no_files_selected, true);
             assert_eq!(hint.starts_with("Фильтры path_glob/language"), !selected);
+            assert_eq!(hint.ends_with(HINT_COMPOSITE_NAME), selected);
         }
     }
 
