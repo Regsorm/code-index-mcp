@@ -349,26 +349,13 @@ fn visit_class_node(
     let line_start = node.start_position().row + 1;
     let line_end = node.end_position().row + 1;
 
-    // Базовые классы: heritage clause (extends/implements)
-    let bases = if kind_hint == "interface" {
-        node.child_by_field_name("extends_clause")
-            .map(|n| node_text(n, source).to_string())
+    // Базовые классы (extends/implements) в грамматике — узлы-потомки, не поля
+    let heritage_kind = if kind_hint == "interface" {
+        "extends_type_clause"
     } else {
-        node.child_by_field_name("superclass")
-            .map(|n| {
-                let extends_text = node_text(n, source).to_string();
-                // Добавляем implements если есть
-                if let Some(impl_clause) = node.child_by_field_name("implements_clause") {
-                    format!("{} {}", extends_text, node_text(impl_clause, source))
-                } else {
-                    extends_text
-                }
-            })
-            .or_else(|| {
-                node.child_by_field_name("implements_clause")
-                    .map(|n| node_text(n, source).to_string())
-            })
+        "class_heritage"
     };
+    let bases = find_child_by_kind(node, heritage_kind).map(|n| node_text(n, source).to_string());
 
     // Для интерфейсов добавляем пометку в bases
     let bases = if kind_hint == "interface" {
@@ -489,7 +476,7 @@ fn visit_variable_declarator(
 
     if let Some(val) = value_node {
         match val.kind() {
-            "arrow_function" | "function" => {
+            "arrow_function" | "function_expression" => {
                 let line_start = node.start_position().row + 1;
                 let line_end = node.end_position().row + 1;
 
@@ -530,17 +517,16 @@ fn visit_variable_declarator(
                 });
 
                 if let Some(body_node) = val.child_by_field_name("body") {
-                    let mut cursor = body_node.walk();
-                    for child in body_node.children(&mut cursor) {
-                        visit_node(
-                            child,
-                            ctx,
-                            class_name,
-                            Some(&var_name),
-                            body_node.kind(),
-                            depth + 1,
-                        );
-                    }
+                    // Обходим сам узел, а не его детей: телом бывает и
+                    // выражение, `x => g(x)`.
+                    visit_node(
+                        body_node,
+                        ctx,
+                        class_name,
+                        Some(&var_name),
+                        val.kind(),
+                        depth + 1,
+                    );
                 }
             }
             _ => {
@@ -772,5 +758,61 @@ mod tests {
         let result = parser.parse(source, "test.tsx").unwrap();
         assert!(!result.functions.is_empty());
         assert!(result.functions.iter().any(|f| f.name == "App"));
+    }
+
+    /// Базовые классы и интерфейсы попадают в `bases`.
+    #[test]
+    fn test_parse_ts_bases() {
+        let parser = TypeScriptParser::new();
+        let source = "class A { }\n\
+class B extends Base<string> implements One, Two { }\n\
+abstract class C implements One { }\n\
+interface I { }\n\
+export interface J extends I, One { }\n";
+        let result = parser.parse(source, "test.ts").unwrap();
+        let bases: Vec<(&str, Option<&str>)> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.bases.as_deref()))
+            .collect();
+        assert_eq!(
+            bases,
+            [
+                ("A", None),
+                ("B", Some("extends Base<string> implements One, Two")),
+                ("C", Some("implements One")),
+                ("I", Some("interface")),
+                ("J", Some("interface extends I, One")),
+            ]
+        );
+    }
+
+    /// Стрелочная функция с выражением вместо тела, `function () {…}` и
+    /// `await f<T>()`.
+    #[test]
+    fn test_parse_ts_calls_in_short_arrow_and_await() {
+        let parser = TypeScriptParser::new();
+        let source = "const g = (x: number) => inShort(x);\n\
+const h = function () { return inExpr(1); };\n\
+async function m() { return await inAwait<string>(1); }\n\
+async function n() { return await api.inMember<string>(1); }\n\
+async function p() { return (await handler)(1); }\n";
+        let result = parser.parse(source, "test.ts").unwrap();
+        let calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("g", "inShort"),
+                ("h", "inExpr"),
+                ("m", "inAwait"),
+                ("n", "inMember"),
+            ]
+        );
+        assert!(result.functions.iter().any(|f| f.name == "h"));
+        assert!(result.variables.is_empty(), "{:?}", result.variables);
     }
 }
