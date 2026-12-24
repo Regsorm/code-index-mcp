@@ -346,7 +346,14 @@ fn process_batch(
     let processed_batch = if inside.is_empty() && replaced.is_empty() {
         &batch[..done]
     } else {
-        expanded = batch[..done].to_vec();
+        // На месте прежнего файла теперь папка: надстройке нужно удаление файла, а
+        // событие о самой папке ей ничего не говорит.
+        let gone: std::collections::HashSet<_> = replaced.iter().map(event_path).collect();
+        expanded = batch[..done]
+            .iter()
+            .filter(|ev| !gone.contains(event_path(ev)))
+            .cloned()
+            .collect::<Vec<_>>();
         let mut paths: std::collections::HashSet<_> =
             expanded.iter().map(|ev| event_path(ev).clone()).collect();
         expanded.extend(
@@ -512,9 +519,10 @@ fn process_batch(
 ///
 /// Папку, которую создали, переименовали или удалили, ОС отдаёт одним событием.
 /// Ядро раскрывает её само, а надстройке и сбросу кэша нужны сами файлы: по
-/// пути папки они ничего не находят. Второй список - файлы индекса, которых
-/// нет в папке, подменившей прежнюю с тем же именем: их удаление ещё надо
-/// применить, своих событий они не пришлют.
+/// пути папки они ничего не находят. Второй список - файлы индекса, которых на
+/// диске больше нет, потому что путь занял другой файл или папка (#193): их
+/// удаление ещё надо применить, своих событий они не пришлют. От «удалили и тут же
+/// создали» в пачке остаётся только «создали».
 fn expand_folders(
     ctx: &BatchContext<'_>,
     storage: &Storage,
@@ -523,35 +531,57 @@ fn expand_folders(
     let mut inside = Vec::new();
     let mut replaced = Vec::new();
     for event in batch {
+        use crate::watcher::EntryKind;
         match event {
             FileEvent::Deleted(path) => inside.extend(
                 indexed_children(storage, ctx.path, path)
                     .into_iter()
                     .map(FileEvent::Deleted),
             ),
-            FileEvent::Created(path) | FileEvent::Modified(path)
-                if crate::watcher::entry_kind_in_root(ctx.path, path)
-                    == crate::watcher::EntryKind::Dir =>
-            {
-                replaced.extend(
-                    indexed_children(storage, ctx.path, path)
-                        .into_iter()
-                        .filter(|child| {
-                            crate::watcher::entry_kind_in_root(ctx.path, child)
-                                == crate::watcher::EntryKind::Missing
-                        })
-                        .map(FileEvent::Deleted),
-                );
-                inside.extend(
-                    files_in_dir(ctx.path, path, &ctx.index_config.exclude_dirs)
-                        .into_iter()
-                        .map(FileEvent::Created),
-                );
+            FileEvent::Created(path) | FileEvent::Modified(path) => {
+                match crate::watcher::entry_kind_in_root(ctx.path, path) {
+                    EntryKind::Dir => {
+                        if indexed_file(storage, ctx.path, path) {
+                            replaced.push(FileEvent::Deleted(path.clone()));
+                        }
+                        replaced.extend(
+                            indexed_children(storage, ctx.path, path)
+                                .into_iter()
+                                .filter(|child| {
+                                    crate::watcher::entry_kind_in_root(ctx.path, child)
+                                        == EntryKind::Missing
+                                })
+                                .map(FileEvent::Deleted),
+                        );
+                        inside.extend(
+                            files_in_dir(ctx.path, path, &ctx.index_config.exclude_dirs)
+                                .into_iter()
+                                .map(FileEvent::Created),
+                        );
+                    }
+                    // Файл встал на место папки: внутри него других файлов нет.
+                    EntryKind::File => replaced.extend(
+                        indexed_children(storage, ctx.path, path)
+                            .into_iter()
+                            .map(FileEvent::Deleted),
+                    ),
+                    _ => {}
+                }
             }
-            _ => {}
+            FileEvent::Rescan(..) => {}
         }
     }
     (inside, replaced)
+}
+
+/// Лежит ли сам путь в индексе файлом.
+fn indexed_file(storage: &Storage, root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        let key = rel.to_string_lossy().replace('\\', "/");
+        storage
+            .get_file_id_by_path(&key)
+            .is_ok_and(|id| id.is_some())
+    })
 }
 
 /// Файлы, которые индекс знает внутри папки `dir`. Для пути, который сам лежит
@@ -2859,6 +2889,36 @@ mod tests {
             "переименованная папка: {changed:?}"
         );
         assert!(deleted.contains(&x), "переименованная папка: {deleted:?}");
+        let files: Vec<String> = storage
+            .conn()
+            .prepare("SELECT path FROM files")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(files, ["b/Ext/x.bsl"]);
+
+        // #193: место файла заняла папка с тем же именем, а потом наоборот.
+        // Удаление в пачку не попало: его заменило создание.
+        let mut seen = |batch: &[FileEvent]| {
+            process_batch(&ctx, &mut storage, batch, &mut Vec::new());
+            recorder.0.lock().unwrap().pop().unwrap()
+        };
+        let path = root.join("b/Ext/x.bsl");
+        let inner = path.join("z.bsl");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(&inner, "").unwrap();
+        let (changed, deleted) = seen(&[FileEvent::Created(path.clone())]);
+        assert_eq!(changed, std::slice::from_ref(&inner), "файл стал папкой");
+        assert_eq!(deleted, std::slice::from_ref(&path), "файл стал папкой");
+
+        std::fs::rename(&path, tmp.path().join("away")).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let (changed, deleted) = seen(&[FileEvent::Created(path.clone())]);
+        assert_eq!(changed, std::slice::from_ref(&path), "папка стала файлом");
+        assert_eq!(deleted, [inner], "папка стала файлом");
         let files: Vec<String> = storage
             .conn()
             .prepare("SELECT path FROM files")
