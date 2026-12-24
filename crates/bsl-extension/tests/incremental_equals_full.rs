@@ -888,6 +888,37 @@ fn edt_module_outside_projects() {
     );
 }
 
+/// Копия модуля проекта в посторонней папке не подменяет его строку в перечне, а
+/// удаление копии её не убирает.
+#[test]
+fn edt_same_named_module_outside_projects() {
+    let mdo = |kind: &str, name: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name></mdclass:{kind}>"
+        )
+    };
+    let module = mdo("CommonModule", "Общий");
+    let code = "Процедура Проверить() Экспорт\nКонецПроцедуры\n";
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф")),
+        ),
+        ("src/CommonModules/Общий/Общий.mdo", Some(&module)),
+        ("src/CommonModules/Общий/Module.bsl", Some(code)),
+        ("old/src/CommonModules/Общий/Общий.mdo", Some(&module)),
+    ]);
+    let own = "SELECT COUNT(*) FROM metadata_modules \
+               WHERE code_path = 'src/CommonModules/Общий/Module.bsl'";
+    assert_eq!(p.count(own), 1);
+    const COPY: &str = "old/src/CommonModules/Общий/Module.bsl";
+    p.edit("копия модуля", &[(COPY, Some(code))]);
+    assert_eq!(p.count(own), 1);
+    p.edit("копия удалена", &[(COPY, None)]);
+    assert_eq!(p.count(own), 1);
+}
+
 /// Объект убран из состава, а его модули остались: слова процедур теряют его
 /// синоним. Повреждённая схема компоновки не держит прежних строк.
 #[test]
