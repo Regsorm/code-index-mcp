@@ -143,6 +143,9 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
     // Все проекты EDT репозитория (#137): основа первой, затем расширения.
     let edt_srcs = edt_srcs_for_full(repo_root, &scan, conn);
     let layer_resume = if !edt_srcs.is_empty() {
+        // Проход EDT переписывает те же таблицы. Отметки прежней выгрузки
+        // Конфигуратора после него неверны: вернись она, фазы были бы пропущены.
+        ExtrasResume::forget(conn)?;
         None
     } else {
         Some(&resume)
