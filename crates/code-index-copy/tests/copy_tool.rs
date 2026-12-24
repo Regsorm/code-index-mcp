@@ -445,3 +445,58 @@ fn failed_backup_rolls_back_worktree_and_branch() {
         .unwrap();
     assert!(!branch.status.success());
 }
+
+/// Откат убирает только своё дерево. Запись о чужом, чья папка сейчас недоступна,
+/// хранит правки, подготовленные в нём к коммиту.
+#[test]
+fn rollback_keeps_records_of_other_worktrees() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.src.join(".code-index")).unwrap();
+    fs::write(fixture.src.join(".code-index/index.db"), b"invalid").unwrap();
+    let away = fixture._temp.path().join("away");
+    let elsewhere = fixture._temp.path().join("other");
+    // Недоступная папка стояла в стороне и на месте самого приёмника.
+    for (branch, other, stage) in [
+        ("other-1", &elsewhere, "backup"),
+        ("other-2", &fixture.dest, "copy"),
+    ] {
+        let path = other.to_string_lossy();
+        git(&fixture.src, &["worktree", "add", "-b", branch, &path]);
+        fs::write(other.join("sample.py"), "staged\n").unwrap();
+        git(other, &["add", "."]);
+        fs::rename(other, &away).unwrap();
+
+        let (_, report) = fixture.run(&["--worktree", "--branch", "copy-test"]);
+        assert_eq!(report["error"]["stage"], stage, "{report}");
+        assert!(!fixture.dest.exists());
+
+        fs::rename(&away, other).unwrap();
+        let status = git(other, &["status", "--porcelain"]);
+        assert_eq!(status.stdout, b"M  sample.py\n", "{branch}");
+    }
+}
+
+/// Относительный приёмник: откат находит дерево там, где его создал git.
+#[test]
+fn rollback_removes_worktree_with_relative_destination() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.src.join(".code-index")).unwrap();
+    fs::write(fixture.src.join(".code-index/index.db"), b"invalid").unwrap();
+    let output = clean_command(env!("CARGO_BIN_EXE_code-index-copy"))
+        .current_dir(fixture._temp.path())
+        .args([
+            "source",
+            "destination",
+            "--worktree",
+            "--branch",
+            "copy-test",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!fixture.dest.exists());
+    assert!(!fixture.src.join("destination").exists());
+    let worktrees = git(&fixture.src, &["worktree", "list", "--porcelain"]);
+    let listed = String::from_utf8_lossy(&worktrees.stdout);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+}
