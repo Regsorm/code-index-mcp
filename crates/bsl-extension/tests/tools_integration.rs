@@ -2634,6 +2634,46 @@ async fn form_handler_binding_is_reported_as_caller() {
     );
 }
 
+/// Выгрузка в корне репозитория: путь начинается с `CommonForms/`, слева от
+/// папки ничего нет. Общий модуль с тем же именем процедуры формой не считается.
+#[tokio::test]
+async fn common_form_handler_is_found_with_and_without_a_parent_folder() {
+    for prefix in ["", "base/"] {
+        let (_tmp, storage) = fresh_storage();
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        for module in [
+            "CommonForms/ФормаА/Ext/Form/Module.bsl",
+            "CommonModules/CommonForms/Ext/Module.bsl",
+        ] {
+            conn.execute(
+                "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'bsl')",
+                params![format!("{prefix}{module}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO functions (file_id, name, line_start, line_end) \
+                 VALUES (?1, 'ПриОткрытииА', 1, 2)",
+                params![conn.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
+             VALUES (?1, 'CommonForms.ФормаА', 'ФормаА', ?2)",
+            params![
+                REPO,
+                serde_json::json!([{"event": "OnOpen", "handler": "ПриОткрытииА"}]).to_string()
+            ],
+        )
+        .unwrap();
+
+        let found = bsl_extension::form_bindings::form_bindings(&s, "ПриОткрытииА");
+        assert_eq!(found.len(), 1, "{prefix:?}: {found:?}");
+        assert_eq!(found[0]["kind"], "form_binding", "{prefix:?}: {found:?}");
+    }
+}
+
 #[tokio::test]
 async fn same_handler_name_in_other_form_is_not_mixed_in() {
     // Имена вроде «ПриОткрытии» встречаются в сотнях форм. Связь идёт по файлу

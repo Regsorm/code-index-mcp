@@ -61,7 +61,8 @@ fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocati
     let sql = "SELECT f.path FROM functions fn \
                JOIN files f ON f.id = fn.file_id \
                WHERE fn.name = ?1 \
-                 AND (f.path LIKE '%/Forms/%' OR f.path LIKE '%/CommonForms/%') \
+                 AND (f.path LIKE '%/Forms/%' OR f.path LIKE '%/CommonForms/%' \
+                      OR f.path LIKE 'CommonForms/%') \
                ORDER BY f.path";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
