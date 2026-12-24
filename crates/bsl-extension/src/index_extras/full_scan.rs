@@ -1165,11 +1165,18 @@ pub(crate) fn index_object_synonyms(
     Ok(())
 }
 
+/// Строки, которые полный проход собирает заново, и слова модели о файлах,
+/// которых в индексе больше нет.
+const DELETE_REBUILT_TERMS: &str = "DELETE FROM procedure_enrichment \
+     WHERE repo = ?1 AND (signature LIKE 'mech:%' \
+        OR NOT EXISTS (SELECT 1 FROM files \
+                       WHERE path = substr(proc_key, 1, instr(proc_key, '::') - 1)))";
+
 /// Полный проход механического обогащения термов (без LLM): для каждой
 /// процедуры из `functions` собрать `terms` (слова имени + слова объекта +
 /// синоним объекта + комментарий над процедурой) и записать в
 /// `procedure_enrichment` с подписью `mech:v1`. Строки с ДРУГОЙ подписью
-/// (LLM-enrich) не трогаются: свои строки предварительно сносятся, вставка —
+/// (LLM-enrich) живых файлов не трогаются: свои строки сносятся, вставка —
 /// `ON CONFLICT DO NOTHING`. Комментарии читаются с диска (один read на файл,
 /// файлы сгруппированы по пути). См. `crate::terms`.
 pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
@@ -1261,10 +1268,7 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
-        params![REPO_DEFAULT],
-    )?;
+    conn.execute(DELETE_REBUILT_TERMS, params![REPO_DEFAULT])?;
     let mut ins = conn.prepare(
         "INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(repo, proc_key) DO NOTHING",
@@ -1342,10 +1346,7 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
 
         let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
         conn.execute("BEGIN", [])?;
-        conn.execute(
-            "DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
-            params![REPO_DEFAULT],
-        )?;
+        conn.execute(DELETE_REBUILT_TERMS, params![REPO_DEFAULT])?;
         let mut filled = 0usize;
         {
             let mut ins = conn.prepare("INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(repo, proc_key) DO NOTHING")?;

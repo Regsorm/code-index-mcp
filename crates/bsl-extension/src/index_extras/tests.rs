@@ -2125,6 +2125,71 @@ fn mechanical_terms_dont_touch_llm_rows() {
     assert_eq!(sig, "openai_compatible:m");
 }
 
+/// Слова модели переживают правку файла и уходят вместе с ним — и при точечном
+/// обновлении, и при полном проходе обоими путями. Файл, ставший двоичным,
+/// остаётся на диске, но из индекса убран.
+#[test]
+fn model_terms_go_away_with_their_file() {
+    for (way, on_disk) in [
+        ("точечно", false),
+        ("точечно", true),
+        ("целиком", false),
+        ("целиком из разбора", false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut storage = fresh_storage(&tmp);
+        write_terms_fixture(&repo, &storage);
+        run_index_extras(&repo, &mut storage).unwrap();
+        let rel = "CommonModules/РаботаСоШтрихкодами/Ext/Module.bsl";
+        storage
+            .conn()
+            .execute(
+                "UPDATE procedure_enrichment SET terms = 'слова модели', signature = 'gpt-x'",
+                [],
+            )
+            .unwrap();
+        let rebuild = |storage: &mut Storage,
+                       changed: &[std::path::PathBuf],
+                       deleted: &[std::path::PathBuf]| match way {
+            "точечно" => run_incremental_extras(&repo, storage, changed, deleted).unwrap(),
+            "целиком" => index_procedure_terms(&repo, storage.conn()).unwrap(),
+            _ => {
+                storage
+                    .conn()
+                    .execute_batch(
+                        "CREATE TABLE _proc_terms_staging (proc_key TEXT, proc_name TEXT, \
+                         object_meta_type TEXT, object_name TEXT, comment TEXT)",
+                    )
+                    .unwrap();
+                build_procedure_terms_from_staging(storage.conn()).unwrap();
+            }
+        };
+        let rows = |storage: &Storage| -> (i64, i64) {
+            let count = |sql: &str| storage.conn().query_row(sql, [], |r| r.get(0)).unwrap();
+            (
+                count("SELECT COUNT(*) FROM procedure_enrichment WHERE signature = 'gpt-x'"),
+                count("SELECT COUNT(*) FROM fts_procedure_enrichment WHERE terms MATCH 'модели'"),
+            )
+        };
+
+        let module = repo.join(rel);
+        rebuild(&mut storage, std::slice::from_ref(&module), &[]);
+        assert_eq!(rows(&storage), (1, 1), "{way}: файл на месте");
+
+        let id = storage.get_file_id_by_path(rel).unwrap().unwrap();
+        storage.delete_file(id).unwrap();
+        if on_disk {
+            rebuild(&mut storage, &[module], &[]);
+        } else {
+            std::fs::remove_file(&module).unwrap();
+            rebuild(&mut storage, &[], &[module]);
+        }
+        assert_eq!(rows(&storage), (0, 0), "{way}, на диске: {on_disk}");
+    }
+}
+
 #[test]
 fn incremental_terms_update_and_cleanup() {
     let tmp = TempDir::new().unwrap();
