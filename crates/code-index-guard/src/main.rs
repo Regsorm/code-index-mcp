@@ -798,22 +798,47 @@ fn home_dir() -> Option<String> {
     Some(fold_path(norm.trim_end_matches('/')))
 }
 
-/// Подставляет known-переменные в звено: `$root` и `${root}`. Длинные имена первыми,
-/// иначе `$a` испортил бы `$abc`. Неизвестные подстановки остаются как есть — по ним
-/// вызывающий воздерживается.
+/// Предел длины звена после подстановки переменных, в байтах.
+const EXPAND_LIMIT: usize = 64 * 1024;
+
+/// Подставляет known-переменные в звено: `$root` и `${root}`, за один проход и только
+/// по полному имени: `$a` внутри `$abc` — другая переменная. Неизвестные подстановки
+/// остаются как есть — по ним вызывающий воздерживается. Если подстановка раздувает
+/// звено сверх `EXPAND_LIMIT`, оно тоже остаётся как есть: цепочка
+/// `v1=$v0$v0; v2=$v1$v1; …` удваивает строку на каждом шаге, и хук считал бы её
+/// секундами (issue #198).
 fn expand_vars(text: &str, vars: &std::collections::HashMap<String, String>) -> String {
-    if vars.is_empty() || !text.contains('$') {
-        return text.to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let hit = vars.iter().find_map(|(name, value)| {
+            let braced = tail
+                .strip_prefix('{')
+                .and_then(|t| t.strip_prefix(name.as_str()))
+                .and_then(|t| t.strip_prefix('}'));
+            let bare = || {
+                tail.strip_prefix(name.as_str())
+                    .filter(|t| !t.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            };
+            braced.or_else(bare).map(|after| (value, after))
+        });
+        match hit {
+            Some((value, after)) => {
+                out.push_str(value);
+                rest = after;
+            }
+            None => {
+                out.push('$');
+                rest = tail;
+            }
+        }
+        if out.len() + rest.len() > EXPAND_LIMIT {
+            return text.to_string();
+        }
     }
-    let mut names: Vec<&String> = vars.keys().collect();
-    names.sort_by_key(|имя| std::cmp::Reverse(имя.len()));
-    let mut out = text.to_string();
-    for name in names {
-        let value = &vars[name];
-        out = out
-            .replace(&format!("${{{name}}}"), value)
-            .replace(&format!("${name}"), value);
-    }
+    out.push_str(rest);
     out
 }
 
@@ -2320,5 +2345,20 @@ mod sed_awk_tests {
         ] {
             assert!(awk_read(&args(cmd)).is_none(), "{cmd}");
         }
+    }
+
+    /// Цепочка удваивающих подстановок не раздувает звено (issue #198), обычная
+    /// подстановка работает как прежде.
+    #[test]
+    fn expansion_is_bounded() {
+        let mut vars = std::collections::HashMap::from([("v0".to_string(), "xx".to_string())]);
+        assert_eq!(expand_vars("cat $v0/${v0}", &vars), "cat xx/xx");
+        assert_eq!(expand_vars("cat $v01 $", &vars), "cat $v01 $");
+        for i in 1..60 {
+            let value = expand_vars(&format!("$v{0}$v{0}", i - 1), &vars);
+            assert!(value.len() <= EXPAND_LIMIT);
+            vars.insert(format!("v{i}"), value);
+        }
+        assert!(expand_vars("cat $v59", &vars).contains('$'));
     }
 }
