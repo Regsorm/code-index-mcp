@@ -39,6 +39,8 @@ const NAME_FIELD_BY_KIND: &[(&str, &str)] = &[
     ("qualified_identifier", "name"),     // C++: ns::func
     ("template_function", "name"),        // C++: func<T>
     ("template_method", "name"),          // C++: obj.func<T>
+    ("prefix_expression", "target"),      // Swift: !func(x) разобрано как (!func)(x)
+    ("additive_expression", "rhs"),       // Swift: a + func(x) разобрано как (a + func)(x)
 ];
 
 /// Узлы-обёртки, у которых имя лежит глубже и берётся без выбора поля.

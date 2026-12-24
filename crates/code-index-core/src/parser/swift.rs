@@ -545,4 +545,25 @@ func retryCount() -> Int {
         assert!(!result.variables.iter().any(|v| v.name == "local"));
         assert!(result.functions.iter().any(|f| f.name == "retryCount"));
     }
+
+    /// Вызов в составе выражения грамматика разбирает как `(!f)(x)` и
+    /// `(a + g)(x)`, но вызывается в них `f` и `g`.
+    #[test]
+    fn test_parse_calls_inside_expressions() {
+        let parser = SwiftParser::new();
+        let source = r#"
+func m(x: Int) {
+    let a = !inNot(x)
+    let b = 1 + inSum(x)
+    let c = 1 - obj.inMember(x)
+    Foo<Int>.inGeneric(1)
+    let d = (x + y)
+}
+"#;
+        let result = parser.parse(source, "test.swift").unwrap();
+        let mut names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["inGeneric", "inMember", "inNot", "inSum"]);
+        assert!(result.calls.iter().all(|c| c.caller == "m"));
+    }
 }
