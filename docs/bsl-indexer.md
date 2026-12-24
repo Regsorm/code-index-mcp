@@ -84,15 +84,20 @@ batch_size = 20
 # Установите ключ один раз в окружение, бинарник прочитает по api_key_env:
 export OPENROUTER_API_KEY=sk-or-v1-xxxxxxxxx
 
-# Smoke на 5 процедурах (рекомендуется ВСЕГДА перед большим прогоном):
-bsl-indexer enrich --path /srv/repos/ut --limit 5
-
-# Полный прогон по всем необогащённым процедурам:
+# Сколько процедур уйдёт модели. Ничего не отправляет:
 bsl-indexer enrich --path /srv/repos/ut
+
+# Smoke на 5 процедурах (рекомендуется ВСЕГДА перед большим прогоном):
+bsl-indexer enrich --path /srv/repos/ut --limit 5 --confirm
+
+# Полный прогон по всем процедурам, которых модель ещё не видела:
+bsl-indexer enrich --path /srv/repos/ut --confirm
 
 # Принудительно переобогатить — например, после смены модели:
 bsl-indexer enrich --path /srv/repos/ut --reenrich
 ```
+
+Без `--confirm` (и без `--reenrich`) команда ничего не отправляет: слова для `search_terms` индексация считает сама, а модель на большой конфигурации — это сотни тысяч платных запросов.
 
 Команда печатает в конце сводку:
 

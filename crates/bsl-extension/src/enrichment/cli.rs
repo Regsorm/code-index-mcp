@@ -14,7 +14,7 @@ use clap::Parser;
 use code_index_core::daemon_core::config::EnrichmentConfig;
 use code_index_core::storage::Storage;
 
-use super::batch::{run as run_batch, RunOptions};
+use super::batch::{count_candidates, run as run_batch, RunOptions};
 use super::client::{ChatClient, ReqwestChatClient};
 
 /// Параметры подкоманды `enrich`.
@@ -40,6 +40,33 @@ pub struct EnrichArgs {
     /// Принудительно переобогатить даже те процедуры, у которых уже есть terms.
     #[arg(long)]
     pub reenrich: bool,
+
+    /// Подтвердить отправку текстов процедур модели из `[enrichment]`. Без этого
+    /// ключа (и без --reenrich) команда только показывает, сколько их уйдёт.
+    #[arg(long)]
+    pub confirm: bool,
+}
+
+/// Что показать вместо отправки, если её не подтвердили.
+///
+/// Слова для поиска индексация считает сама, поэтому модель — осознанный выбор:
+/// на большой конфигурации это сотни тысяч платных запросов. `--reenrich` —
+/// такой же явный приказ, ему подтверждение не нужно.
+fn unconfirmed_notice(
+    storage: &Storage,
+    args: &EnrichArgs,
+    signature: &str,
+) -> Result<Option<String>> {
+    if args.confirm || args.reenrich {
+        return Ok(None);
+    }
+    let pending = count_candidates(storage)?;
+    let count = args.limit.map_or(pending, |limit| limit.min(pending));
+    Ok(Some(format!(
+        "enrichment: модели ничего не отправлено. К отправке процедур: {count}, модель {signature}. \
+         Поиск search_terms работает и без неё, по словам, посчитанным при индексации. \
+         Отправить — тот же запуск с ключом --confirm, для пробы вместе с --limit 5."
+    )))
 }
 
 /// Точка входа подкоманды `enrich`. `argv` — аргументы ПОСЛЕ `enrich`
@@ -108,6 +135,11 @@ pub async fn run_cli(argv: Vec<String>) -> Result<()> {
         .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
         .context("apply_schema_extensions для enrichment")?;
 
+    if let Some(notice) = unconfirmed_notice(&storage, &args, &signature)? {
+        println!("{notice}");
+        return Ok(());
+    }
+
     match super::signature::check_signature(storage.conn(), &signature)? {
         super::signature::SignatureCheck::Mismatch { stored } => {
             if !args.reenrich {
@@ -169,4 +201,29 @@ fn load_enrichment_config(custom: Option<&Path>) -> Result<EnrichmentConfig> {
     cfg.enrichment.ok_or_else(|| {
         anyhow!("В daemon.toml нет секции [enrichment] — добавьте её и установите enabled=true.")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Модель получает тексты только по явному ключу: обычный запуск и проба с
+    /// --limit без него лишь называют число процедур.
+    #[test]
+    fn sending_needs_explicit_confirmation() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let notice = |argv: &[&str]| {
+            let argv = std::iter::once("enrich").chain(argv.iter().copied());
+            let args = EnrichArgs::try_parse_from(argv).unwrap();
+            unconfirmed_notice(&storage, &args, "p:m").unwrap()
+        };
+        assert!(notice(&[]).unwrap().contains("--confirm"));
+        assert!(notice(&["--limit", "5"]).unwrap().contains("процедур: 0"));
+        assert!(notice(&["--confirm"]).is_none());
+        assert!(notice(&["--limit", "5", "--confirm"]).is_none());
+        assert!(notice(&["--reenrich"]).is_none());
+    }
 }

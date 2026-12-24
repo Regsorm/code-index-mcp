@@ -412,7 +412,7 @@ pub struct CapSection {
 pub struct EnrichmentConfig {
     /// Главный тумблер фичи. `false` — конфиг загружен, но enrichment
     /// не запускается даже при `bsl-indexer enrich`. `true` — фича
-    /// активна, ждёт явного вызова подкоманды.
+    /// активна, ждёт явного вызова подкоманды с ключом `--confirm`.
     #[serde(default)]
     pub enabled: bool,
 

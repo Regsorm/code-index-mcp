@@ -192,6 +192,28 @@ pub async fn run(
     Ok(stats)
 }
 
+/// Условие «модель эту процедуру ещё не видела»: записи нет, слов в ней нет либо
+/// их посчитала сама индексация (`mech:` она пишет всем процедурам, #195).
+const NOT_ENRICHED: &str = " AND NOT EXISTS (\
+    SELECT 1 FROM procedure_enrichment pe \
+    WHERE pe.repo = ? \
+      AND pe.proc_key = files.path || '::' || functions.name \
+      AND pe.terms IS NOT NULL \
+      AND COALESCE(pe.signature, '') NOT LIKE 'mech:%'\
+)";
+
+/// Сколько процедур ушло бы модели при обычном запуске.
+pub(super) fn count_candidates(storage: &Storage) -> Result<usize> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM functions JOIN files ON files.id = functions.file_id \
+         WHERE files.language = 'bsl'{NOT_ENRICHED}"
+    );
+    let count: i64 = storage
+        .conn()
+        .query_row(&sql, params![REPO_DEFAULT], |r| r.get(0))?;
+    Ok(count as usize)
+}
+
 /// Подобрать процедуры BSL, которые ещё не обогащены (или все, если
 /// `reenrich = true`). Возвращает `Vec<ProcedureRow>` с уже готовым
 /// `proc_key`.
@@ -208,18 +230,7 @@ fn collect_candidates(
         FROM functions \
         JOIN files ON files.id = functions.file_id \
         WHERE files.language = 'bsl'";
-    let filter_sql = if reenrich {
-        ""
-    } else {
-        // LEFT JOIN на procedure_enrichment по proc_key — оставляем только
-        // те, у кого записи нет либо terms IS NULL.
-        " AND NOT EXISTS (\
-              SELECT 1 FROM procedure_enrichment pe \
-              WHERE pe.repo = ? \
-                AND pe.proc_key = files.path || '::' || functions.name \
-                AND pe.terms IS NOT NULL\
-            )"
-    };
+    let filter_sql = if reenrich { "" } else { NOT_ENRICHED };
     let limit_sql = match limit {
         Some(n) => format!(" LIMIT {}", n),
         None => String::new(),
@@ -595,5 +606,26 @@ mod tests {
         let stats = run(&mut storage, client, &opts).await.unwrap();
         assert_eq!(stats.failed, 1);
         assert_eq!(stats.written, 0);
+    }
+
+    /// Посчитанные при индексации слова — не работа модели: обычный запуск берёт
+    /// такую процедуру, а уже обработанную моделью пропускает (issue #195).
+    #[test]
+    fn mechanical_terms_do_not_count_as_enriched() {
+        let tmp = TempDir::new().unwrap();
+        let storage = open_storage_with_bsl_function(&tmp, "G.bsl", "P", "//b");
+        for (signature, expected) in [("mech:v1", 1), ("gpt-x", 0)] {
+            storage
+                .conn()
+                .execute(
+                    "INSERT OR REPLACE INTO procedure_enrichment (repo, proc_key, terms, signature) \
+                     VALUES (?1, 'G.bsl::P', 'слова', ?2)",
+                    params![REPO_DEFAULT, signature],
+                )
+                .unwrap();
+            let found = collect_candidates(&storage, false, None).unwrap();
+            assert_eq!(found.len(), expected, "{signature}");
+            assert_eq!(count_candidates(&storage).unwrap(), expected);
+        }
     }
 }
