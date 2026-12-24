@@ -692,6 +692,7 @@ const MACRO_KEYWORDS: &[&str] = &["dyn", "else", "extern", "in", "move", "ref", 
 /// - `matches!(v, Some(x))` — образец неотличим от конструктора, поэтому имена с
 ///   заглавной буквы пропускаем;
 /// - `fn name(..)` и `macro_rules! name (..)` — объявления;
+/// - `#name(..)` — подстановка в `quote!`;
 /// - `#[cfg(any(..))]` — атрибут.
 fn visit_macro_tokens(
     node: tree_sitter::Node,
@@ -736,7 +737,8 @@ fn visit_macro_tokens(
         }
         let is_declaration = kind_before(i, 1) == Some("fn")
             || (kind_before(i, 1) == Some("!") && i >= 2 && is_name(tokens[i - 2]));
-        if is_declaration {
+        let is_substitution = kind_before(i, 1) == Some("#");
+        if is_declaration || is_substitution {
             continue;
         }
         ctx.calls.push(ParsedCall {
@@ -1075,6 +1077,7 @@ fn m() {
     matches!(v, Some(x) | Kind::Other(y));
     outer!(inner!(1), nested![2]);
     each! { for x in (0..3) { if (x) { return (x); } } match (x) { _ => {} } }
+    quote!(#func(#arg));
     define! {
         #[cfg(any(feature))]
         fn declared(x: u8) {}
