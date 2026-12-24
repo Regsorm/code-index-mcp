@@ -1512,11 +1512,43 @@ fn push_non_literal_marker(
 /// EN-форма (`CommonModule("Имя")`) принята симметрично остальным формам этого
 /// модуля; в проверенных выгрузках (prod3, ЗУП) она не встречалась — там только
 /// RU-форма (проверено сплошным сканом всех `.bsl`).
-fn common_module_literals(code: &str, strings: &[String], line: usize) -> Vec<CodeUsage> {
+///   * аргумент и закрывающая скобка могут стоять на следующих строках (#192):
+///     незаконченный вызов хранится в `open`, номер строки — у литерала.
+fn common_module_literals(
+    code: &str,
+    strings: &[String],
+    line: usize,
+    open: &mut Option<OpenModuleCall>,
+) -> Vec<CodeUsage> {
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
     let mut out = Vec::new();
     let mut i = 0usize;
+    // Продолжение вызова с прошлых строк. Пустая строка и комментарий его не рвут.
+    if let Some(call) = open.take() {
+        let head = code.trim_start_matches(is_gap);
+        let (usage, tail) = match call {
+            _ if head.is_empty() => {
+                *open = Some(call);
+                return out;
+            }
+            OpenModuleCall::Argument => match head.strip_prefix(STRING_MARKER) {
+                Some(tail) => (
+                    strings.first().and_then(|s| common_module_usage(s, line)),
+                    tail.trim_start_matches(is_gap),
+                ),
+                None => (None, ""),
+            },
+            OpenModuleCall::Closing(usage) => (Some(usage), head),
+        };
+        if let Some(usage) = usage {
+            if tail.is_empty() {
+                *open = Some(OpenModuleCall::Closing(usage));
+                return out;
+            }
+            out.extend(tail.starts_with(')').then_some(usage));
+        }
+    }
     while i < n {
         if !is_word(chars[i]) {
             i += 1;
@@ -1542,8 +1574,12 @@ fn common_module_literals(code: &str, strings: &[String], line: usize) -> Vec<Co
         while j < n && is_space(chars[j]) {
             j += 1;
         }
-        if j >= n || chars[j] != STRING_MARKER {
-            continue; // аргумент не литерал (выражение/переменная/перенос строки)
+        if chars[j..].iter().all(|c| is_gap(*c)) {
+            *open = Some(OpenModuleCall::Argument);
+            break;
+        }
+        if chars[j] != STRING_MARKER {
+            continue; // аргумент не литерал (выражение/переменная)
         }
         // Номер маркера = индекс литерала в `strings` этой строки.
         let ordinal = chars[..j].iter().filter(|c| **c == STRING_MARKER).count();
@@ -1552,30 +1588,42 @@ fn common_module_literals(code: &str, strings: &[String], line: usize) -> Vec<Co
         while j < n && is_space(chars[j]) {
             j += 1;
         }
-        if j >= n || chars[j] != ')' {
+        let usage = strings
+            .get(ordinal)
+            .and_then(|literal| common_module_usage(literal, line));
+        if chars[j..].iter().all(|c| is_gap(*c)) {
+            *open = usage.map(OpenModuleCall::Closing);
+            break;
+        }
+        if chars[j] != ')' {
             continue;
         }
         i = j + 1;
-        let is_name = |name: &str| !name.is_empty() && name.chars().all(is_word);
-        let Some(literal) = strings.get(ordinal) else {
-            continue;
-        };
-        let (kind, name, usage_kind) = match literal.split_once('.') {
-            None => (
-                "CommonModule",
-                literal.as_str(),
-                "common_module_via_literal",
-            ),
-            Some((manager, name)) => match manager_map().get(&manager.to_lowercase()) {
-                Some(&kind) => (kind, name, "full_name_via_literal"),
-                None => continue,
-            },
-        };
-        if is_name(name) {
-            out.push(make_usage(kind, name, None, usage_kind, line));
-        }
+        out.extend(usage);
     }
     out
+}
+
+/// Вызов `ОбщийМодуль(`, который не кончился на своей строке.
+enum OpenModuleCall {
+    /// Ждём аргумент.
+    Argument,
+    /// Аргумент прочитан, ждём закрывающую скобку.
+    Closing(CodeUsage),
+}
+
+/// Обращение по аргументу `ОбщийМодуль("…")`; `None` — это не имя.
+fn common_module_usage(literal: &str, line: usize) -> Option<CodeUsage> {
+    let (kind, name, usage_kind) = match literal.split_once('.') {
+        None => ("CommonModule", literal, "common_module_via_literal"),
+        Some((manager, name)) => (
+            *manager_map().get(&manager.to_lowercase())?,
+            name,
+            "full_name_via_literal",
+        ),
+    };
+    let is_name = !name.is_empty() && name.chars().all(is_word);
+    is_name.then(|| make_usage(kind, name, None, usage_kind, line))
 }
 
 /// Владелец макета из менеджер-приёмника метод-вызова: `dot` указывает на `.`
@@ -2063,6 +2111,23 @@ fn standalone_full_name_usage(literal: &str, line: usize) -> Option<CodeUsage> {
     })
 }
 
+/// Литерал называет объект, но текстом запроса быть не может (#192): навигационная
+/// ссылка `e1cib/list/Справочник.Товары` или имя типа с пространством имён
+/// `{http://…}Справочник.Товары`. Начало имени, склеенное с переменной
+/// (`"Справочник.Товары." + Имя`), остаётся `query`: так собирают и таблицу запроса.
+fn names_object_outside_query(literal: &str) -> bool {
+    let text = literal.trim();
+    let link = text
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("e1cib/"));
+    let typed = text.starts_with('{')
+        && text.split_once('}').is_some_and(|(_, name)| {
+            name.split('.')
+                .all(|part| !part.is_empty() && part.chars().all(is_word))
+        });
+    link || typed
+}
+
 /// Пространство блокировки `<Тип>.<Объект>[.<Член>]` из аргумента
 /// `<Блокировка>.Добавить("…")`.
 fn data_lock_usage(literal: &str, line: usize) -> Option<CodeUsage> {
@@ -2224,6 +2289,7 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                     continue;
                 }
             }
+            let named = !(k == 0 && started_in_string) && names_object_outside_query(content);
             for (g1, g2, g3) in path_triples(content) {
                 let low = g1.to_lowercase();
                 // У типа табличной части за объектом всегда идёт имя табличной
@@ -2246,7 +2312,12 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
                     continue;
                 }
                 if let Some(&canon) = query_map().get(&low) {
-                    out.push(make_usage(canon, &g2, g3, "query", lineno));
+                    let kind = if named {
+                        "full_name_via_literal"
+                    } else {
+                        "query"
+                    };
+                    out.push(make_usage(canon, &g2, g3, kind, lineno));
                     continue;
                 }
                 if let Some(&canon) = en_reftype_map().get(&low) {
@@ -2406,6 +2477,7 @@ pub fn extract_code_usages_for_index(content: &str, owner_ref: Option<&str>) -> 
 pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
     let mut in_string = false;
+    let mut open_module: Option<OpenModuleCall> = None;
 
     for (idx, raw) in content.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -2443,7 +2515,12 @@ pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeU
         // common_module_via_literal — `ОбщийМодуль("Имя")`: строковый доступ к
         // общему модулю по имени (канал общих модулей, F1b). Имя модуля уже
         // канонично (`CommonModule.<Имя>`) — резолв по файлу не нужен.
-        out.extend(common_module_literals(&code, &strings, lineno));
+        out.extend(common_module_literals(
+            &code,
+            &strings,
+            lineno,
+            &mut open_module,
+        ));
     }
     out
 }
@@ -5057,6 +5134,81 @@ mod tests {
                 "common_module_via_literal"
             )]
         );
+    }
+
+    /// #192: аргумент и скобка на следующих строках. Номер строки — у литерала.
+    #[test]
+    fn common_module_call_split_between_lines() {
+        let found = |code: &str| -> Vec<(String, &'static str, usize)> {
+            extract_extra_usages(code, None)
+                .into_iter()
+                .map(|u| (u.object_ref, u.usage_kind, u.line))
+                .collect()
+        };
+        let module = |line| {
+            (
+                "CommonModule.Цель".to_string(),
+                "common_module_via_literal",
+                line,
+            )
+        };
+        for (code, line) in [
+            ("М = ОбщегоНазначения.ОбщийМодуль(\n\t\"Цель\");", 2),
+            (
+                "М = ОбщийМодуль( // имя ниже\r\n\r\n\t// вот\r\n\t\"Цель\"\r\n);",
+                4,
+            ),
+            ("М = ОбщийМодуль(\"Цель\"\n);", 1),
+        ] {
+            assert_eq!(found(code), [module(line)], "{code}");
+        }
+        assert_eq!(
+            found("М = ОбщийМодуль(\n\"РегистрыСведений.Цены\"); Д = ОбщийМодуль(\"Цель\");"),
+            [
+                (
+                    "InformationRegister.Цены".to_string(),
+                    "full_name_via_literal",
+                    2
+                ),
+                module(2)
+            ]
+        );
+        for code in [
+            "М = ОбщийМодуль(\n\"Цель\" + Имя);",
+            "М = ОбщийМодуль(\n\"Цель\"\n+ Имя);",
+            "М = ОбщийМодуль(\n\"Цель\", Имя);",
+            "М = ОбщийМодуль(\nИмя, \"Цель\");",
+            "М = ОбщийМодуль(\n\"Не имя\");",
+        ] {
+            assert_eq!(found(code), [], "{code}");
+        }
+    }
+
+    /// #192: ссылка и имя типа с пространством имён — не запрос, а часть имени,
+    /// склеенная с переменной, и настоящий запрос остаются `query`.
+    #[test]
+    fn links_and_xdto_types_are_not_queries() {
+        for (literal, kind) in [
+            ("e1cib/list/Справочник.Товары", "full_name_via_literal"),
+            (
+                "E1CIB/command/Справочник.Товары.Команда.Список",
+                "full_name_via_literal",
+            ),
+            (
+                "{http://v8.1c.ru/edi/EnterpriseData/1.8}Справочник.Товары",
+                "full_name_via_literal",
+            ),
+            ("Справочник.Товары", "full_name_via_literal"),
+            ("Справочник.Товары.", "query"),
+            ("ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т", "query"),
+            ("{ВЫБРАТЬ Т.Ссылка} ИЗ Справочник.Товары КАК Т", "query"),
+        ] {
+            let found: Vec<_> = extract_code_usages(&format!("А = \"{literal}\";"))
+                .into_iter()
+                .map(|u| (u.object_ref, u.usage_kind))
+                .collect();
+            assert_eq!(found, [("Catalog.Товары".to_string(), kind)], "{literal}");
+        }
     }
 
     /// Непокрытые формы не извлекаются вовсе: имя не литерал, склейка, второй
