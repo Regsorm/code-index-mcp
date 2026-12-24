@@ -26,10 +26,51 @@
 // без построения DOM.
 
 use anyhow::Result;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::HashMap;
 use std::path::Path;
+
+/// Обойти записи `<Metadata>` описи. Обрыв файла — ошибка: на ровном конце тега
+/// чтение просто заканчивается без жалоб, поэтому проверяем, что корневой элемент
+/// был и все открытые теги закрыты (issue #195).
+fn each_metadata(xml: &str, mut visit: impl FnMut(&BytesStart<'_>)) -> Result<()> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut buf = Vec::new();
+    let mut open = 0usize;
+    let mut seen_root = false;
+    loop {
+        let event = reader.read_event_into(&mut buf);
+        match &event {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                seen_root = true;
+                open += usize::from(matches!(event, Ok(Event::Start(_))));
+                // Тег может быть с namespace — ловим по local-name.
+                if e.local_name().as_ref() == b"Metadata" {
+                    visit(e);
+                }
+            }
+            Ok(Event::End(_)) => open = open.saturating_sub(1),
+            Ok(Event::Eof) if open > 0 || !seen_root => {
+                return Err(anyhow::anyhow!(
+                    "ConfigDumpInfo.xml: ошибка разбора: файл оборван, незакрытых тегов {open}"
+                ))
+            }
+            Ok(Event::Eof) => return Ok(()),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "ConfigDumpInfo.xml: ошибка разбора на позиции {}: {}",
+                    reader.buffer_position(),
+                    e
+                ))
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+}
 
 /// Прочитать `ConfigDumpInfo.xml` и вернуть карту UUID → configVersion
 /// для всех объектов и форм. Записи с suffix-id (`uuid.Module`) пропускаются.
@@ -53,61 +94,35 @@ pub fn parse_config_dump_info(cfg_root: &Path) -> Result<HashMap<String, String>
 /// потребитель по такому списку удаляет из индекса всё, чего в нём нет.
 pub fn parse_config_dump_info_str(xml: &str) -> Result<HashMap<String, String>> {
     let mut result: HashMap<String, String> = HashMap::new();
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                // Тег может быть с namespace — ловим по local-name.
-                let name = e.name();
-                let raw = name.as_ref();
-                let tag = std::str::from_utf8(raw).unwrap_or("");
-                let local = tag.split(':').next_back().unwrap_or(tag);
-                if local != "Metadata" {
-                    continue;
+    each_metadata(xml, |e| {
+        let mut id: Option<String> = None;
+        let mut config_version: Option<String> = None;
+        for attr in e.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"id" => {
+                    id = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|cow| cow.to_string());
                 }
-                let mut id: Option<String> = None;
-                let mut config_version: Option<String> = None;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        b"id" => {
-                            id = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|cow| cow.to_string());
-                        }
-                        b"configVersion" => {
-                            config_version = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|cow| cow.to_string());
-                        }
-                        _ => {}
-                    }
+                b"configVersion" => {
+                    config_version = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|cow| cow.to_string());
                 }
-                if let (Some(id), Some(cv)) = (id, config_version) {
-                    // Пропускаем suffix-id (`uuid.Module` / `uuid.FormModule` / ...) —
-                    // configVersion модуля = configVersion владельца, дубликат
-                    // не нужен.
-                    if !id.contains('.') {
-                        result.insert(id, cv);
-                    }
-                }
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "ConfigDumpInfo.xml: ошибка разбора на позиции {}: {}",
-                    reader.buffer_position(),
-                    e
-                ))
-            }
-            _ => {}
         }
-        buf.clear();
-    }
+        if let (Some(id), Some(cv)) = (id, config_version) {
+            // Пропускаем suffix-id (`uuid.Module` / `uuid.FormModule` / ...) —
+            // configVersion модуля = configVersion владельца, дубликат
+            // не нужен.
+            if !id.contains('.') {
+                result.insert(id, cv);
+            }
+        }
+    })?;
     Ok(result)
 }
 
@@ -140,57 +155,32 @@ pub fn parse_config_dump_info_rows(cfg_root: &Path) -> Result<Vec<(String, Strin
 /// половины конфигурации.
 pub fn parse_config_dump_info_rows_str(xml: &str) -> Result<Vec<(String, String)>> {
     let mut result: Vec<(String, String)> = Vec::new();
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let name = e.name();
-                let raw = name.as_ref();
-                let tag = std::str::from_utf8(raw).unwrap_or("");
-                let local = tag.split(':').next_back().unwrap_or(tag);
-                if local != "Metadata" {
-                    continue;
+    each_metadata(xml, |e| {
+        let mut full_name: Option<String> = None;
+        let mut config_version: Option<String> = None;
+        for attr in e.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"name" => {
+                    full_name = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|cow| cow.to_string());
                 }
-                let mut full_name: Option<String> = None;
-                let mut config_version: Option<String> = None;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        b"name" => {
-                            full_name = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|cow| cow.to_string());
-                        }
-                        b"configVersion" => {
-                            config_version = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|cow| cow.to_string());
-                        }
-                        _ => {}
-                    }
+                b"configVersion" => {
+                    config_version = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|cow| cow.to_string());
                 }
-                // `name` обязателен (ключ строки); `configVersion` опционален —
-                // у структурных под-элементов его нет, пишем пустую строку.
-                if let Some(full_name) = full_name {
-                    result.push((full_name, config_version.unwrap_or_default()));
-                }
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "ConfigDumpInfo.xml: ошибка разбора на позиции {}: {}",
-                    reader.buffer_position(),
-                    e
-                ))
-            }
-            _ => {}
         }
-        buf.clear();
-    }
+        // `name` обязателен (ключ строки); `configVersion` опционален —
+        // у структурных под-элементов его нет, пишем пустую строку.
+        if let Some(full_name) = full_name {
+            result.push((full_name, config_version.unwrap_or_default()));
+        }
+    })?;
     Ok(result)
 }
 
@@ -210,59 +200,33 @@ pub fn parse_config_dump_info_id_map(cfg_root: &Path) -> Result<HashMap<String, 
 /// Тот же разбор, но из строки (для тестов и mock-сценариев).
 pub fn parse_config_dump_info_id_map_str(xml: &str) -> Result<HashMap<String, String>> {
     let mut result: HashMap<String, String> = HashMap::new();
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let name = e.name();
-                let raw = name.as_ref();
-                let tag = std::str::from_utf8(raw).unwrap_or("");
-                let local = tag.split(':').next_back().unwrap_or(tag);
-                if local != "Metadata" {
-                    buf.clear();
-                    continue;
+    each_metadata(xml, |e| {
+        let mut id: Option<String> = None;
+        let mut full_name: Option<String> = None;
+        for attr in e.attributes().flatten() {
+            match attr.key.as_ref() {
+                b"id" => {
+                    id = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|c| c.to_string())
                 }
-                let mut id: Option<String> = None;
-                let mut full_name: Option<String> = None;
-                for attr in e.attributes().flatten() {
-                    match attr.key.as_ref() {
-                        b"id" => {
-                            id = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|c| c.to_string())
-                        }
-                        b"name" => {
-                            full_name = attr
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .ok()
-                                .map(|c| c.to_string())
-                        }
-                        _ => {}
-                    }
+                b"name" => {
+                    full_name = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .ok()
+                        .map(|c| c.to_string())
                 }
-                if let (Some(id), Some(full_name)) = (id, full_name) {
-                    // `uuid.Module` и прочие суффиксные записи — не объекты.
-                    if !id.contains('.') {
-                        result.insert(id, full_name);
-                    }
-                }
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "ConfigDumpInfo.xml: ошибка разбора на позиции {}: {}",
-                    reader.buffer_position(),
-                    e
-                ))
-            }
-            _ => {}
         }
-        buf.clear();
-    }
+        if let (Some(id), Some(full_name)) = (id, full_name) {
+            // `uuid.Module` и прочие суффиксные записи — не объекты.
+            if !id.contains('.') {
+                result.insert(id, full_name);
+            }
+        }
+    })?;
     Ok(result)
 }
 
@@ -295,8 +259,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_xml_returns_empty_map() {
-        assert!(parse_config_dump_info_str("").unwrap().is_empty());
+    fn truncated_dump_info_is_error() {
+        let full = "<?xml version=\"1.0\"?>\n<ConfigDumpInfo><ConfigVersions>\n\
+                    <Metadata name=\"Catalog.A\" id=\"1\" configVersion=\"a\"/>\n\
+                    <Metadata name=\"Catalog.B\" id=\"2\" configVersion=\"b\">\n\
+                    </Metadata></ConfigVersions></ConfigDumpInfo>";
+        assert_eq!(parse_config_dump_info_rows_str(full).unwrap().len(), 2);
+        // Обрыв на ровном конце тега, до первого тега и пустой файл (issue #195).
+        for end in ["\"a\"/>", "\"b\">", "</Metadata>", "?>"] {
+            let part = &full[..full.find(end).unwrap() + end.len()];
+            assert!(parse_config_dump_info_rows_str(part).is_err(), "{part}");
+            assert!(parse_config_dump_info_str(part).is_err(), "{part}");
+            assert!(parse_config_dump_info_id_map_str(part).is_err(), "{part}");
+        }
+        assert!(parse_config_dump_info_str("").is_err());
     }
 
     #[test]
