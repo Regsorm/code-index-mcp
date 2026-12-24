@@ -1265,6 +1265,7 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
         "DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
         params![REPO_DEFAULT],
     )?;
+    drop_orphan_terms(conn)?;
     let mut ins = conn.prepare(
         "INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(repo, proc_key) DO NOTHING",
@@ -1284,6 +1285,32 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
         "процедур",
     ));
     tracing::info!("procedure_terms: механически обогащено {} процедур", filled);
+    Ok(())
+}
+
+/// Убрать слова модели о процедурах, которых в индексе больше нет (#195).
+/// Вызывается, когда посчитанные строки уже снесены: в таблице остались только
+/// строки модели, обычно их нет вовсе.
+fn drop_orphan_terms(conn: &rusqlite::Connection) -> Result<()> {
+    let keys: Vec<String> = conn
+        .prepare("SELECT proc_key FROM procedure_enrichment WHERE repo = ?1")?
+        .query_map(params![REPO_DEFAULT], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut alive = conn.prepare(
+        "SELECT 1 FROM files fl JOIN functions f ON f.file_id = fl.id \
+         WHERE fl.path = ?1 AND f.name = ?2",
+    )?;
+    let mut drop_row =
+        conn.prepare("DELETE FROM procedure_enrichment WHERE repo = ?1 AND proc_key = ?2")?;
+    for key in keys {
+        let known = match key.rsplit_once("::") {
+            Some((path, name)) => alive.exists(params![path, name])?,
+            None => false,
+        };
+        if !known {
+            drop_row.execute(params![REPO_DEFAULT, key])?;
+        }
+    }
     Ok(())
 }
 
@@ -1346,6 +1373,7 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
             "DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
             params![REPO_DEFAULT],
         )?;
+        drop_orphan_terms(conn)?;
         let mut filled = 0usize;
         {
             let mut ins = conn.prepare("INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(repo, proc_key) DO NOTHING")?;

@@ -2148,18 +2148,58 @@ fn incremental_terms_update_and_cleanup() {
     assert!(terms.contains("напечатать этикетку"), "{terms}");
     assert!(terms.contains("печатает этикетку"), "{terms}");
 
-    // Файл удалён → mech-строки файла зачищены.
+    // Слова обеих процедур теперь дала модель. Процедура исчезла из файла — её
+    // строка уходит, строка живой остаётся (issue #195).
+    let llm = |storage: &Storage| -> Vec<String> {
+        let conn = storage.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT proc_key FROM procedure_enrichment WHERE signature = 'gpt-x' ORDER BY 1",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    storage
+        .conn()
+        .execute_batch(
+            "UPDATE procedure_enrichment SET signature = 'gpt-x', terms = 'слова от модели'; \
+             DELETE FROM functions WHERE name = 'НапечататьЭтикетку';",
+        )
+        .unwrap();
+    run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&bsl_abs), &[]).unwrap();
+    let left = llm(&storage);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].ends_with("::УточнитьДанныеПоШтрихкоду"), "{left:?}");
+
+    // Полный проход: то же правило.
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO procedure_enrichment (repo, proc_key, terms, signature) \
+             VALUES (?1, 'Нет/Module.bsl::Пропала', 'слова от модели', 'gpt-x')",
+            params![REPO_DEFAULT],
+        )
+        .unwrap();
+    run_index_extras(&repo, &mut storage).unwrap();
+    assert_eq!(llm(&storage), left);
+
+    // Файл удалён → строк о нём не остаётся, чьи бы слова там ни были.
     std::fs::remove_file(&bsl_abs).unwrap();
+    storage
+        .conn()
+        .execute_batch("DELETE FROM functions; DELETE FROM files;")
+        .unwrap();
     run_incremental_extras(&repo, &mut storage, &[], &[bsl_abs]).unwrap();
     let after: i64 = storage
         .conn()
         .query_row(
-            "SELECT COUNT(*) FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
+            "SELECT COUNT(*) FROM procedure_enrichment WHERE repo = ?1",
             params![REPO_DEFAULT],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(after, 0, "после удаления файла mech-строки зачищены");
+    assert_eq!(after, 0, "после удаления файла строки о нём зачищены");
 }
 
 #[test]
