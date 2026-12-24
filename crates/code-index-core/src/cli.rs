@@ -1464,29 +1464,32 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
     // (это standalone разовая индексация), поэтому работает только
     // auto-detect по маркерам. Логика идентична daemon-режиму, что
     // даёт единый контракт «индексация» независимо от запуска.
-    if let Some(reg) = registry.as_ref() {
-        if let Some(proc) = reg.resolve(None, &abs_path) {
-            if let Err(e) = proc.migrate_repo_index(&abs_path, storage.conn()) {
-                tracing::warn!("migrate_schema процессора '{}' упал: {}", proc.name(), e);
-            }
-            let exts = proc.schema_extensions();
-            if !exts.is_empty() {
-                storage.apply_schema_extensions(exts)?;
-                tracing::info!(
-                    "Применены schema_extensions процессора '{}' ({} DDL-statement'ов)",
-                    proc.name(),
-                    exts.len(),
-                );
-            }
+    //
+    // Маркера могло не стать (удалён `Configuration.xml`), а надстройка в базе
+    // осталась: её процессор и должен убрать прежние данные.
+    let processor = registry.as_ref().and_then(|reg| {
+        reg.resolve(None, &abs_path)
+            .or_else(|| reg.iter().find(|p| p.has_extras_data(&storage)))
+            .cloned()
+    });
+    if let Some(proc) = processor.as_ref() {
+        if let Err(e) = proc.migrate_repo_index(&abs_path, storage.conn()) {
+            tracing::warn!("migrate_schema процессора '{}' упал: {}", proc.name(), e);
+        }
+        let exts = proc.schema_extensions();
+        if !exts.is_empty() {
+            storage.apply_schema_extensions(exts)?;
+            tracing::info!(
+                "Применены schema_extensions процессора '{}' ({} DDL-statement'ов)",
+                proc.name(),
+                exts.len(),
+            );
         }
     }
 
     // 5. Создать Indexer с конфигом. Сборщик extras (bsl-indexer)
     //    берём заранее — он владеет собой, storage не занимает.
-    let parse_collector = registry
-        .as_ref()
-        .and_then(|reg| reg.resolve(None, &abs_path))
-        .and_then(|proc| proc.parse_collector());
+    let parse_collector = processor.as_ref().and_then(|proc| proc.parse_collector());
     let mut indexer = Indexer::with_config(&mut storage, config);
 
     // 6. Запустить индексацию
@@ -1504,19 +1507,17 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
     // только в памяти и пропали бы при выходе.
     let extras_start = std::time::Instant::now();
     let mut extras_ok = true;
-    if let Some(reg) = registry.as_ref() {
-        if let Some(proc) = reg.resolve(None, &abs_path) {
-            if let Err(e) = proc.index_extras(&abs_path, &mut storage) {
-                extras_ok = false;
-                tracing::warn!(
-                    "index_extras процессора '{}' завершился с ошибкой: {}. \
-                     Базовая индексация при этом сохранена.",
-                    proc.name(),
-                    e
-                );
-            } else {
-                storage.clear_extras_stale()?;
-            }
+    if let Some(proc) = processor.as_ref() {
+        if let Err(e) = proc.index_extras(&abs_path, &mut storage) {
+            extras_ok = false;
+            tracing::warn!(
+                "index_extras процессора '{}' завершился с ошибкой: {}. \
+                 Базовая индексация при этом сохранена.",
+                proc.name(),
+                e
+            );
+        } else {
+            storage.clear_extras_stale()?;
         }
     }
     let extras_ms = extras_start.elapsed().as_millis();

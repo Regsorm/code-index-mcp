@@ -254,6 +254,20 @@ impl LanguageProcessor for BslLanguageProcessor {
         terms > 0
     }
 
+    /// Слова процедур тоже считаются: после удаления `Configuration.xml` объектов
+    /// нет, а слова и граф оставшегося кода нужно обновлять и дальше.
+    fn has_extras_data(&self, storage: &Storage) -> bool {
+        ["metadata_objects", "procedure_enrichment"]
+            .iter()
+            .any(|table| {
+                let sql = format!("SELECT EXISTS(SELECT 1 FROM {table})");
+                storage
+                    .conn()
+                    .query_row(&sql, [], |r| r.get(0))
+                    .unwrap_or(false)
+            })
+    }
+
     /// Декларативные привязки процедуры — то, что зовёт её не код, а платформа:
     /// обработчик события формы (по записи в описании формы), обработчик
     /// подписки на событие (по строке подписки) и перехват расширением. Рёбер в
