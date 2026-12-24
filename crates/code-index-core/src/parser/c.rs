@@ -302,6 +302,14 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         Some(name) => name,
         None => return,
     };
+    // `static_cast<T>(x)` грамматика разбирает как вызов шаблона, но это
+    // приведение типа, а не функция. Вызовы внутри скобок обходятся отдельно.
+    if matches!(
+        callee.as_str(),
+        "static_cast" | "dynamic_cast" | "const_cast" | "reinterpret_cast"
+    ) {
+        return;
+    }
 
     let caller = current_func.unwrap_or("<module>").to_string();
     ctx.calls.push(ParsedCall {

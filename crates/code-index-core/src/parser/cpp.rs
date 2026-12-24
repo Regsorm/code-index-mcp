@@ -72,4 +72,33 @@ namespace app {
         assert!(result.functions.iter().any(|f| f.name == "start"));
         assert!(result.calls.iter().any(|c| c.callee == "init"));
     }
+
+    /// Вызовы с пространством имён и с параметрами шаблона дают одно ребро с
+    /// голым именем, а приведения типов вызовами не считаются.
+    #[test]
+    fn test_parse_cpp_qualified_and_template_calls() {
+        let parser = CppParser::new();
+        let source = r#"
+void m() {
+    ns::inNs();
+    a::b::inDeep();
+    ::inGlobal();
+    inTpl<int>(1);
+    ns::inNsTpl<int>(1);
+    p->inMember<int>(2);
+    plain();
+    static_cast<int>(inCast());
+    dynamic_cast<A*>(p);
+    const_cast<A*>(p);
+    reinterpret_cast<A*>(p);
+}
+"#;
+        let result = parser.parse(source, "test.cpp").unwrap();
+        let names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(
+            names,
+            ["inNs", "inDeep", "inGlobal", "inTpl", "inNsTpl", "inMember", "plain", "inCast"]
+        );
+        assert!(result.calls.iter().all(|c| c.caller == "m"));
+    }
 }
