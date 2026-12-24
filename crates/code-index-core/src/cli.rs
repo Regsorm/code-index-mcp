@@ -590,7 +590,7 @@ async fn serve_http(
 
     tracing::info!("MCP HTTP слушает http://{}/mcp", addr);
     axum::serve(
-        listener,
+        crate::daemon_core::server::no_delay(listener),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await

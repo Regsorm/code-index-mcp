@@ -135,7 +135,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     let router = build_router(app_state);
 
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
+        if let Err(e) = axum::serve(super::server::no_delay(listener), router).await {
             tracing::error!("HTTP-сервер упал: {}", e);
         }
     });
