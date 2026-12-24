@@ -168,3 +168,21 @@ fn bsl_tool_names_the_language_of_a_foreign_repository() {
     let own = call(&ws, "get_object_structure", args("ut"));
     assert!(!own.contains("работает только с репозиториями"), "{own}");
 }
+
+/// Неверное выражение и неверный образец пути: в тексте ошибки есть кавычка и
+/// переводы строк, ответ остаётся верным JSON.
+#[test]
+fn invalid_patterns_are_reported_as_valid_json() {
+    let ws = Workspace::new("json");
+    let grep = call_json(&ws, "grep_body", json!({"repo": "py", "regex": "\"["}));
+    let error = grep["error"].as_str().unwrap_or_default();
+    assert!(error.contains("\"["), "{grep}");
+
+    let search = call_json(
+        &ws,
+        "search_function",
+        json!({"repo": "py", "query": "f", "path_glob": "\"["}),
+    );
+    let error = search["error"].as_str().unwrap_or_default();
+    assert!(error.contains("path_glob"), "{search}");
+}
