@@ -309,6 +309,9 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
 
 /// Обработать call_expression — вызываемое лежит в первом именованном потомке
 fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+    if is_subscript(node) {
+        return;
+    }
     let source = ctx.source;
     let line = node.start_position().row + 1;
 
@@ -329,6 +332,21 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         callee,
         line,
     });
+}
+
+/// `items[i]` грамматика тоже отдаёт как `call_expression`: от вызова его отличают
+/// только квадратные скобки у аргументов.
+fn is_subscript(call: tree_sitter::Node) -> bool {
+    let mut cursor = call.walk();
+    let suffix = call
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "call_suffix")
+        .last();
+    suffix
+        .and_then(|n| n.named_child(0))
+        .filter(|n| n.kind() == "value_arguments")
+        .and_then(|n| n.child(0))
+        .is_some_and(|n| n.kind() == "[")
 }
 
 /// Обработать property_declaration на верхнем уровне файла (`let x = ...`)
@@ -570,5 +588,26 @@ func m(x: Int) {
         names.sort_unstable();
         assert_eq!(names, ["inGeneric", "inMember", "inNot", "inSum"]);
         assert!(result.calls.iter().all(|c| c.caller == "m"));
+    }
+
+    /// Обращение по индексу - не вызов, в том числе после операции. Вызов внутри
+    /// скобок и метод у элемента остаются вызовами.
+    #[test]
+    fn test_parse_subscripts_are_not_calls() {
+        let parser = SwiftParser::new();
+        let source = r#"
+func m(table: [Int], flags: [Bool], rows: [Row]) {
+    let a = 1 + table[2]
+    let b = -table[0]
+    let c = !flags[1]
+    let d = table[3]
+    let e = table[inIndex(1)]
+    rows[0].load()
+}
+"#;
+        let result = parser.parse(source, "test.swift").unwrap();
+        let mut names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["inIndex", "load"]);
     }
 }
