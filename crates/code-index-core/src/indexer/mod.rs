@@ -395,8 +395,8 @@ impl<'a> Indexer<'a> {
         let candidates_start = std::time::Instant::now();
         let FileWalk {
             entries,
-            seen_paths,
-            oversized_paths,
+            mut seen_paths,
+            mut oversized_paths,
             unreadable_dirs,
             cancelled,
         } = self.collect_entries(root, &mut result, stop)?;
@@ -424,6 +424,9 @@ impl<'a> Indexer<'a> {
         // переиндексировать нечего — обновляются одни сведения о файле. Копятся
         // по всем порциям, применяются одним проходом в конце.
         let mut metadata_updates: Vec<(String, i64, i64)> = Vec::new();
+        // Файлы, содержимое которых оказалось двоичным. Прежняя запись такого
+        // файла убирается, как у текста, превысившего лимит.
+        let mut binary_paths: Vec<String> = Vec::new();
 
         // Порционный разбор нужен там, где в работу идёт всё дерево: первичная
         // индексация, принудительный полный разбор и продолжение прерванной
@@ -447,9 +450,14 @@ impl<'a> Indexer<'a> {
                 &existing_files,
                 &mut result,
                 &mut metadata_updates,
+                &mut binary_paths,
                 stop,
             ))
         };
+        for path in binary_paths.drain(..) {
+            seen_paths.remove(&path);
+            oversized_paths.insert(path);
+        }
         if stop_requested(stop) {
             result.elapsed_ms = start.elapsed().as_millis() as u64;
             return Ok(result);
@@ -686,6 +694,7 @@ impl<'a> Indexer<'a> {
                                 &existing_files,
                                 &mut result,
                                 &mut metadata_updates,
+                                &mut binary_paths,
                                 stop,
                             );
                             let candidate_chunk_size = if stop.is_some() {
@@ -841,8 +850,14 @@ impl<'a> Indexer<'a> {
         // ── Этап 5: удаление устаревших записей ──────────────────────────────
         // seen_paths уже собран в Этапе 1 — повторный обход дерева не нужен
         let cleanup_start = std::time::Instant::now();
+        // Порционный путь узнаёт о двоичных файлах только при чтении порций.
+        for path in binary_paths {
+            seen_paths.remove(&path);
+            oversized_paths.insert(path);
+        }
 
-        // Удаляем записи пропавших файлов и текста, превысившего лимит.
+        // Удаляем записи пропавших файлов, текста, превысившего лимит, и файлов,
+        // ставших двоичными.
         self.storage.begin_batch()?;
         let mut kept_unreadable = 0usize;
         for (path, (id, _, _, _)) in &existing_files {
@@ -1546,6 +1561,7 @@ impl<'a> Indexer<'a> {
         existing_files: &ExistingFiles,
         result: &mut IndexResult,
         metadata_updates: &mut Vec<(String, i64, i64)>,
+        binary_paths: &mut Vec<String>,
         stop: Option<&AtomicBool>,
     ) -> Vec<Candidate> {
         let read_results: Vec<_> = entries
@@ -1586,6 +1602,7 @@ impl<'a> Indexer<'a> {
                     // в индекс не идут — ни парсинга, ни записи.
                     if matches!(category, FileCategory::Binary) {
                         result.files_not_indexable += 1;
+                        binary_paths.push(rel_path);
                         continue;
                     }
                     if !force {
@@ -2741,6 +2758,57 @@ class App:
             stats.total_files, 0,
             "БД должна быть пуста после удаления файла"
         );
+    }
+
+    /// Файл стал двоичным: прежний текст из индекса уходит при любом виде
+    /// прохода, соседний файл остаётся, а вернувшийся текст индексируется.
+    #[test]
+    fn file_turned_binary_leaves_the_index() {
+        for (force, bulk_threshold) in [(false, 10), (false, 0), (true, 10)] {
+            let tmp = TempDir::new().unwrap();
+            let note = tmp.path().join("n.txt");
+            fs::write(&note, "прежний текст\n").unwrap();
+            fs::write(tmp.path().join("a.py"), "def a():\n    pass\n").unwrap();
+            let mut storage = Storage::open_in_memory().unwrap();
+            let pass = |storage: &mut Storage, force: bool| {
+                let config = IndexConfig {
+                    bulk_threshold,
+                    ..IndexConfig::default()
+                };
+                Indexer::with_config(storage, config)
+                    .full_reindex(tmp.path(), force)
+                    .unwrap()
+            };
+            let paths = |storage: &Storage| {
+                let mut paths: Vec<_> = storage
+                    .get_all_files()
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.path)
+                    .collect();
+                paths.sort();
+                paths
+            };
+            pass(&mut storage, false);
+            assert_eq!(paths(&storage), ["a.py", "n.txt"]);
+
+            fs::write(&note, b"\0\x01\x02").unwrap();
+            let result = pass(&mut storage, force);
+            let step = format!("force={force}, порог {bulk_threshold}");
+            assert_eq!(paths(&storage), ["a.py"], "{step}");
+            assert_eq!(result.files_deleted, 1, "{step}");
+            // Для надстройки файл изменился, а не исчез: на диске он есть.
+            assert!(
+                result.changed_paths.contains(&"n.txt".to_string()),
+                "{step}"
+            );
+            assert!(result.deleted_paths.is_empty(), "{step}");
+
+            assert_eq!(pass(&mut storage, false).files_deleted, 0, "{step}");
+            fs::write(&note, "новый текст\n").unwrap();
+            pass(&mut storage, false);
+            assert_eq!(paths(&storage), ["a.py", "n.txt"], "{step}");
+        }
     }
 
     #[test]

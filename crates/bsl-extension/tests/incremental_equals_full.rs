@@ -296,6 +296,18 @@ fn object_descriptor_removed_and_returned() {
     }
 }
 
+/// Модуль подменили двоичным образом, а потом вернули текст.
+#[test]
+fn module_turned_binary_and_back() {
+    let mut p = project();
+    let functions = "SELECT COUNT(*) FROM functions WHERE name = 'Прочая'";
+    assert_eq!(p.count(functions), 1);
+    p.edit("модуль стал двоичным", &[(SHARED, Some("\0\u{1}\u{2}"))]);
+    assert_eq!(p.count(functions), 0);
+    p.edit("текст вернулся", &[(SHARED, Some(SHARED_BODY))]);
+    assert_eq!(p.count(functions), 1);
+}
+
 /// Проект EDT с подпиской; `src` — папка проекта с косой чертой на конце или пусто.
 fn edt_project(src: &str) -> Vec<(String, String)> {
     let mdo = |kind: &str, name: &str, body: &str| {

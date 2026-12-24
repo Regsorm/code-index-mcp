@@ -2421,6 +2421,48 @@ mod tests {
         assert_eq!(count("removed"), 0, "удалённый файл остался в индексе");
     }
 
+    /// Файл стал двоичным: прежний текст уходит из индекса, соседний остаётся.
+    #[test]
+    fn файл_ставший_двоичным_уходит_из_индекса() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let note = root.join("n.txt");
+        std::fs::write(&note, "прежний текст\n").unwrap();
+        std::fs::write(root.join("a.py"), "def a():\n    pass\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        Indexer::with_config(&mut storage, IndexConfig::default())
+            .full_reindex(&root, true)
+            .unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            max_file_size: 1024 * 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        let event = FileEvent::Modified(note.clone());
+        let indexed =
+            |storage: &Storage, path: &str| storage.get_file_id_by_path(path).unwrap().is_some();
+
+        std::fs::write(&note, b"\0\x01\x02").unwrap();
+        assert_eq!(
+            apply_event(&mut storage, &event, &ctx),
+            ApplyOutcome::Applied
+        );
+        assert!(!indexed(&storage, "n.txt"), "прежний текст остался");
+        assert!(indexed(&storage, "a.py"));
+
+        std::fs::write(&note, "новый текст\n").unwrap();
+        assert_eq!(
+            apply_event(&mut storage, &event, &ctx),
+            ApplyOutcome::Applied
+        );
+        assert!(indexed(&storage, "n.txt"));
+    }
+
     /// Папку переименовали, сменив только регистр: файл по прежнему имени папки
     /// на Windows и macOS открывается, но его удаление остаётся удалением.
     #[test]
@@ -3761,7 +3803,10 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                     }
                     crate::logging::stage_add("запись в базу", text_started.elapsed());
                 }
-                FileCategory::Binary => {}
+                // Прежний текст файла, ставшего двоичным, из индекса убираем.
+                FileCategory::Binary => {
+                    return apply_event(storage, &FileEvent::Deleted(abs.clone()), ctx);
+                }
             }
             if ok {
                 ApplyOutcome::Applied
