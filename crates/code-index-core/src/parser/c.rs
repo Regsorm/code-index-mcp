@@ -77,13 +77,17 @@ fn extract_doc(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
 fn find_descendant_by_kind<'a>(
     node: tree_sitter::Node<'a>,
     kind: &str,
+    depth: usize,
 ) -> Option<tree_sitter::Node<'a>> {
+    if depth > MAX_VISIT_DEPTH {
+        return None;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == kind {
             return Some(child);
         }
-        if let Some(found) = find_descendant_by_kind(child, kind) {
+        if let Some(found) = find_descendant_by_kind(child, kind, depth + 1) {
             return Some(found);
         }
     }
@@ -93,7 +97,10 @@ fn find_descendant_by_kind<'a>(
 /// Извлечь имя из декларатора C: спускаемся через
 /// function_declarator / pointer_declarator / parenthesized_declarator / array_declarator
 /// до identifier / field_identifier.
-fn declarator_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Option<String> {
+    if depth > MAX_VISIT_DEPTH {
+        return None;
+    }
     match node.kind() {
         "identifier" | "field_identifier" | "type_identifier" | "operator_name" => {
             Some(node_text(node, source).to_string())
@@ -103,7 +110,7 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
         "operator_cast" => {
             let params = node
                 .child_by_field_name("declarator")
-                .and_then(|d| find_descendant_by_kind(d, "parameter_list"))?;
+                .and_then(|d| find_descendant_by_kind(d, "parameter_list", 0))?;
             let name = std::str::from_utf8(&source[node.start_byte()..params.start_byte()]).ok()?;
             Some(name.trim_end().to_string())
         }
@@ -114,14 +121,20 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
             } else {
                 "declarator"
             };
-            if let Some(d) = node.child_by_field_name(field) {
-                if let Some(name) = declarator_name(d, source) {
+            let declarator = node.child_by_field_name(field);
+            if let Some(d) = declarator {
+                if let Some(name) = declarator_name(d, source, depth + 1) {
                     return Some(name);
                 }
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                if let Some(name) = declarator_name(child, source) {
+                // Второй раз в ту же ветку не идём: у глубокого декларатора
+                // число шагов удваивалось бы на каждом уровне.
+                if Some(child) == declarator {
+                    continue;
+                }
+                if let Some(name) = declarator_name(child, source, depth + 1) {
                     return Some(name);
                 }
             }
@@ -168,10 +181,10 @@ fn visit_node(
 
     match node.kind() {
         "function_definition" => {
-            visit_function(node, ctx, class_name);
+            visit_function(node, ctx, class_name, depth);
         }
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
-            visit_record(node, ctx);
+            visit_record(node, ctx, depth);
         }
         "call_expression" => {
             visit_call(node, ctx, current_func);
@@ -192,12 +205,17 @@ fn visit_node(
     }
 }
 
-fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: Option<&str>) {
+fn visit_function(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     let declarator = node.child_by_field_name("declarator");
     let name = declarator
-        .and_then(|d| declarator_name(d, source))
+        .and_then(|d| declarator_name(d, source, 0))
         .unwrap_or_default();
 
     if name.is_empty() {
@@ -211,7 +229,7 @@ fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: O
 
     // Параметры — parameter_list внутри function_declarator
     let args = declarator
-        .and_then(|d| find_descendant_by_kind(d, "parameter_list"))
+        .and_then(|d| find_descendant_by_kind(d, "parameter_list", 0))
         .map(|n| node_text(n, source).to_string());
 
     let return_type = node
@@ -241,13 +259,13 @@ fn visit_function(node: tree_sitter::Node, ctx: &mut VisitContext, class_name: O
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), 1);
+            visit_node(child, ctx, class_name, Some(&name), depth + 1);
         }
     }
 }
 
 /// struct / union / enum / (C++) class — как «класс»
-fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext) {
+fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     let source = ctx.source;
 
     let name = node
@@ -282,7 +300,7 @@ fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext) {
         if let Some(body_node) = node.child_by_field_name("body") {
             let mut cursor = body_node.walk();
             for child in body_node.children(&mut cursor) {
-                visit_node(child, ctx, Some(&name), None, 1);
+                visit_node(child, ctx, Some(&name), None, depth + 1);
             }
         }
     }

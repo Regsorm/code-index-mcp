@@ -104,16 +104,16 @@ fn visit_node(
 
     match node.kind() {
         "function_definition" => {
-            visit_function(node, ctx, class_name, current_func, parent_kind);
+            visit_function(node, ctx, class_name, current_func, parent_kind, depth);
         }
         "decorated_definition" => {
             // Декорированное определение может содержать async function_definition
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "function_definition" {
-                    visit_function(child, ctx, class_name, current_func, node.kind());
+                    visit_function(child, ctx, class_name, current_func, node.kind(), depth);
                 } else if child.kind() == "class_definition" {
-                    visit_class(child, ctx, current_func);
+                    visit_class(child, ctx, current_func, depth);
                 } else {
                     // Рекурсивно обходим остальные дочерние узлы (например, декораторы)
                     visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
@@ -121,7 +121,7 @@ fn visit_node(
             }
         }
         "class_definition" => {
-            visit_class(node, ctx, current_func);
+            visit_class(node, ctx, current_func, depth);
         }
         "import_statement" => {
             visit_import(node, ctx, false);
@@ -203,6 +203,7 @@ fn visit_function(
     class_name: Option<&str>,
     _current_func: Option<&str>,
     parent_kind: &str,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -272,7 +273,14 @@ fn visit_function(
     {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
@@ -300,7 +308,12 @@ fn is_async_function(node: tree_sitter::Node, source: &[u8], _parent_kind: &str)
 }
 
 /// Обработать class_definition
-fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+fn visit_class(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    current_func: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
 
     // Имя класса
@@ -347,7 +360,14 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Op
     {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, Some(&name), current_func, body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                Some(&name),
+                current_func,
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }

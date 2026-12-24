@@ -108,14 +108,14 @@ fn visit_node(
 
     match node.kind() {
         "function_declaration" => {
-            visit_function_declaration(node, ctx, class_name, current_func);
+            visit_function_declaration(node, ctx, class_name, current_func, depth);
         }
         "function" => {
             // Анонимная функция — только если это выражение-значение переменной
             // (обрабатывается в visit_variable_declarator)
         }
         "method_definition" => {
-            visit_method_definition(node, ctx, class_name, current_func);
+            visit_method_definition(node, ctx, class_name, current_func, depth);
         }
         "class_declaration" | "class" => {
             visit_class(node, ctx, current_func, depth);
@@ -142,7 +142,7 @@ fn visit_node(
             for child in node.children(&mut cursor) {
                 match child.kind() {
                     "function_declaration" => {
-                        visit_function_declaration(child, ctx, class_name, current_func);
+                        visit_function_declaration(child, ctx, class_name, current_func, depth);
                     }
                     "class_declaration" => {
                         visit_class(child, ctx, current_func, depth);
@@ -179,6 +179,7 @@ fn visit_function_declaration(
     ctx: &mut VisitContext,
     class_name: Option<&str>,
     _current_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -229,7 +230,14 @@ fn visit_function_declaration(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
@@ -240,6 +248,7 @@ fn visit_method_definition(
     ctx: &mut VisitContext,
     class_name: Option<&str>,
     _current_func: Option<&str>,
+    depth: usize,
 ) {
     let source = ctx.source;
 
@@ -288,7 +297,14 @@ fn visit_method_definition(
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), body_node.kind(), 1);
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
