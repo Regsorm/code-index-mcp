@@ -101,4 +101,44 @@ void m() {
         );
         assert!(result.calls.iter().all(|c| c.caller == "m"));
     }
+
+    /// Операции записываются под своим именем, а не под именем параметра.
+    #[test]
+    fn test_parse_cpp_operators() {
+        let parser = CppParser::new();
+        let source = r#"
+struct T {
+    operator bool() { return true; }
+    operator const char*() const { return text; }
+    T& operator=(const T& other) { return *this; }
+    int operator()(int x) { return x; }
+};
+T operator+(T a, T b) { return a; }
+T T::operator-(T b) { return b; }
+void T::method(int c) { }
+template <class T> Vec<T>& Vec<T>::operator=(const Vec<T>& other) { return *this; }
+template <class T> void Vec<T>::push(T value) { }
+"#;
+        let result = parser.parse(source, "test.cpp").unwrap();
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "operator bool",
+                "operator const char*",
+                "operator=",
+                "operator()",
+                "operator+",
+                "operator-",
+                "method",
+                "operator=",
+                "push",
+            ]
+        );
+        assert_eq!(
+            result.functions[0].qualified_name.as_deref(),
+            Some("T::operator bool")
+        );
+        assert_eq!(result.functions[4].args.as_deref(), Some("(T a, T b)"));
+    }
 }
