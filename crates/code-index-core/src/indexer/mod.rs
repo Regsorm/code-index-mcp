@@ -56,7 +56,8 @@ pub fn estimate_source_bytes(root: &Path, config: &IndexConfig) -> u64 {
     let total = WalkDir::new(root)
         .into_iter()
         .filter_entry(move |e| {
-            if e.file_type().is_dir() {
+            // Имя самого корня не проверяется: он может называться `build`.
+            if e.depth() > 0 && e.file_type().is_dir() {
                 if let Some(name) = e.file_name().to_str() {
                     return !filter.is_excluded_dir(name);
                 }
@@ -1368,6 +1369,10 @@ impl<'a> Indexer<'a> {
                             return false;
                         }
                     }
+                }
+                // Имя самого корня не проверяется: он может называться `build`.
+                if e.depth() == 0 {
+                    return true;
                 }
                 if let Some(name) = e.file_name().to_str() {
                     return !config_for_filter.is_excluded_dir(name);
@@ -2791,6 +2796,32 @@ class App:
             r.files_indexed, 1,
             "только main.py должен быть проиндексирован"
         );
+    }
+
+    /// Репозиторий может сам называться как исключённый каталог. Такие же
+    /// каталоги внутри него по-прежнему пропускаются.
+    #[test]
+    fn repository_named_like_excluded_dir_is_indexed() {
+        for name in ["build", "vendor"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join(name);
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join("main.py"), "y = 2\n").unwrap();
+            fs::write(root.join(name).join("debug.py"), "x = 1\n").unwrap();
+            let config = IndexConfig {
+                exclude_dirs: vec!["vendor".to_string()],
+                ..Default::default()
+            };
+
+            assert_eq!(estimate_source_bytes(&root, &config), 6, "{name}");
+            let mut storage = Storage::open_in_memory().unwrap();
+            Indexer::with_config(&mut storage, config)
+                .full_reindex(&root, false)
+                .unwrap();
+            let files = storage.get_all_files().unwrap();
+            let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(paths, ["main.py"], "{name}");
+        }
     }
 
     #[test]
