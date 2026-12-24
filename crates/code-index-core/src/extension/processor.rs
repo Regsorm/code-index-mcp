@@ -169,6 +169,17 @@ pub trait LanguageProcessor: Send + Sync {
         Vec::new()
     }
 
+    /// Все процедуры `(файл, имя)`, у которых граф вызовов этого языка привязал
+    /// вызов к определению с именем `name`. Для [`Storage::find_call_path_with`]:
+    /// список обязан быть полным.
+    fn addressed_callers(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     /// Читает ли процессор файл с таким путём, хотя в индекс файлов он не входит.
     /// Удаление неизвестного индексу пути демон отбрасывает; удаление такого файла
     /// обязано дойти до [`Self::index_extras_for_files`].

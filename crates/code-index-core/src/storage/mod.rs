@@ -624,8 +624,75 @@ impl PrefetchedFile {
 /// Адрес вызова в дереве: имя процедуры и путь файла её определения.
 pub type CallTarget = (String, String);
 
+/// Узел обхода графа вызовов: имя и файл определения. Без файла — все функции с
+/// этим именем.
+pub type CallNode = (String, Option<i64>);
+
+/// Вызов, от которого [`Storage::find_call_path_with`] идёт дальше.
+pub struct CallSite<'a> {
+    pub file_id: i64,
+    pub caller: &'a str,
+    /// Вызов как записан, у 1С — с приёмником.
+    pub callee: &'a str,
+    pub line: i64,
+}
+
+/// Кто вызывает цель пути напрямую. Обход без этого списка раскрывал последний
+/// уровень — десятки тысяч функций — только ради проверки, не вызывают ли они цель.
+#[derive(Default)]
+pub struct DirectCallers {
+    nodes: std::collections::HashSet<CallNode>,
+    names: std::collections::HashSet<String>,
+}
+
+impl DirectCallers {
+    pub fn add(&mut self, name: String, file_id: i64) {
+        if !self.names.contains(&name) {
+            self.names.insert(name.clone());
+        }
+        self.nodes.insert((name, Some(file_id)));
+    }
+
+    fn contains(&self, node: &CallNode) -> bool {
+        match node.1 {
+            Some(_) => self.nodes.contains(node),
+            None => self.names.contains(&node.0),
+        }
+    }
+}
+
+/// Куда ведёт вызов (#177).
+pub enum CallStep {
+    /// Определение: имя, файл. `false` — вызвана могла быть и другая функция с этим
+    /// именем, поэтому «пути нет» надо перепроверить вторым проходом.
+    Definition(String, i64, bool),
+    /// Функций с этим именем несколько, и какая вызвана — неизвестно.
+    Namesakes,
+    /// Определений с этим именем нет, спутать не с чем: дальше идём по имени.
+    Name,
+    /// Вызов не привязан к определению, дальше пути нет.
+    Leaf,
+}
+
 /// Место определения функции: `(file_id, строка, qualified_name)`.
 pub type DefinitionPlace = (i64, i64, Option<String>);
+
+/// Все ли упоминания `name` в строке `line` (с единицы) стоят без приёмника: `save()`,
+/// а не `db.save()`. Имени в строке нет (вызов разнесён по строкам) или нет самого
+/// текста — `false`: утверждать нечего.
+fn called_without_receiver(source: Option<&str>, line: i64, name: &str) -> bool {
+    let Some(text) = source.and_then(|s| s.lines().nth(usize::try_from(line - 1).ok()?)) else {
+        return false;
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut calls = text.match_indices(name).filter_map(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + name.len()..]);
+        let whole = !before.ends_with(word) && !after.starts_with(word);
+        whole.then(|| before.trim_end())
+    });
+    let bare = |before: &str| ![".", "->", "::"].iter().any(|r| before.ends_with(r));
+    calls.next().is_some_and(bare) && calls.all(bare)
+}
 
 fn normalize_grep_line_endings(text: String) -> String {
     text.replace("\r\n", "\n")
@@ -3124,113 +3191,178 @@ impl Storage {
     }
 
     /// См. [`CallPathOutcome`]: кроме самого пути возвращает признаки обрыва
-    /// обхода, иначе «пути нет» неотличимо от «не досмотрели». Языко-нейтральный
-    /// вариант без привязки вызовов с приёмником — [`Self::find_call_path_with`].
+    /// обхода, иначе «пути нет» неотличимо от «не досмотрели». Вариант для языков,
+    /// где вызов записан без приёмника: определение ищется по имени.
     pub fn find_call_path(
         &self,
-        from: &str,
-        to: &str,
+        from: &CallNode,
+        to: &CallNode,
         max_depth: i64,
         language: Option<&str>,
     ) -> Result<CallPathOutcome> {
-        self.find_call_path_with(from, to, max_depth, language, &|_, _, _| None)
+        let step = self.steps_by_name(language);
+        let callers = || self.callers_as_written(&to.0, language);
+        self.find_call_path_with(from, to, max_depth, language, &step, &callers)
     }
 
-    /// То же, что [`Self::find_call_path`], но вызов, записанный с приёмником
-    /// (`ОбработкаОбъект.Метод`), продолжается процедурой, которую вернул `bind`
-    /// по `(file_id источника, процедура-узел, вызов как записан)`. `bind` вернул
-    /// `None` — узел-продолжение остаётся вызовом как записан (прежнее поведение).
+    /// Прямые вызыватели по имени, как оно записано в вызове.
+    pub fn callers_as_written(&self, name: &str, language: Option<&str>) -> Result<DirectCallers> {
+        let mut out = DirectCallers::default();
+        for call in self.get_callers(name, language)? {
+            out.add(call.caller, call.file_id);
+        }
+        Ok(out)
+    }
+
+    /// Кратчайший путь `from → to`. Узел — функция вместе с файлом определения:
+    /// одно имя носят функции многих файлов, и обход по одному имени склеивал их в
+    /// цепочку, которой в коде нет (#177). Куда ведёт вызов, решает `step`.
+    ///
+    /// Первый проход идёт только по однозначным переходам (`step` с `false`). Пути
+    /// нет, но выбор был, — второй проход берёт и функции-тёзки: такой путь надо
+    /// проверить, см. [`Self::call_is_certain`].
+    ///
+    /// `callers` перечисляет ВСЕХ, кто вызывает цель напрямую: список спрашивается,
+    /// когда путь не нашёлся сразу, и пропущенный вызыватель спрятал бы путь.
     pub fn find_call_path_with(
         &self,
-        from: &str,
-        to: &str,
+        from: &CallNode,
+        to: &CallNode,
         max_depth: i64,
         language: Option<&str>,
-        bind: &dyn Fn(i64, &str, &str) -> Option<String>,
+        step: &dyn Fn(&CallSite<'_>, bool) -> Result<CallStep>,
+        callers: &dyn Fn() -> Result<DirectCallers>,
     ) -> Result<CallPathOutcome> {
-        use std::collections::{HashMap, HashSet, VecDeque};
-        let depth_limit = max_depth.clamp(1, 10);
         // Путь к самому себе — пустая цепочка рёбер, но только если символ
         // репозиторию известен. Без этой проверки find_path("X","X") отвечал
         // found=true для любой выдумки, то есть утверждал наличие пути между
         // символами, которых в репозитории нет.
-        if from == to {
+        if from.0 == to.0 && (to.1.is_none() || from.1 == to.1) {
             return Ok(CallPathOutcome {
-                path: self.symbol_known(from, language)?.then(Vec::new),
+                path: self.call_node_known(from, language)?.then(Vec::new),
                 nodes_capped: false,
                 depth_exhausted: false,
             });
         }
-        // Итеративный BFS по УНИКАЛЬНЫМ узлам графа `calls`: каждый узел
-        // разворачивается ровно один раз (HashSet `visited`), поэтому циклы и
-        // кратные рёбра (один и тот же caller→callee на разных строках кода)
-        // не дают экспоненциального взрыва, как в рекурсивном CTE с UNION ALL,
-        // который хранил каждый частичный путь отдельной строкой. NODE_CAP —
-        // жёсткий предохранитель против обхода патологически больших подграфов.
-        const NODE_CAP: usize = 200_000;
-        let sql = if language.is_some() {
-            "SELECT c.callee, c.line, c.file_id FROM calls c \
-             JOIN files fi ON fi.id = c.file_id \
-             WHERE c.caller = ?1 AND fi.language = ?2"
-        } else {
-            "SELECT c.callee, c.line, c.file_id FROM calls c WHERE c.caller = ?1"
+        let depth = max_depth.clamp(1, 10);
+        let mut near: Option<DirectCallers> = None;
+        let mut walk = |namesakes| {
+            self.walk_call_path(
+                from, to, depth, language, step, namesakes, callers, &mut near,
+            )
         };
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(from.to_string());
-        // parent: узел → (предшественник, номер строки ребра, file_id источника,
-        // вызов как записан) — последнее нужно, чтобы `CallEdge.callee` остался
-        // исходной записью с приёмником, а узел обхода был именем процедуры.
-        let mut parent: HashMap<String, (String, i64, i64, String)> = HashMap::new();
-        let mut queue: VecDeque<(String, i64)> = VecDeque::new();
-        queue.push_back((from.to_string(), 0));
-        let mut found = false;
-        // Узел, на котором нашли цель: при `callee == to` он отличается от `to`
-        // (вызов с приёмником продолжился именем процедуры), и путь собираем от него.
-        let mut hit: Option<String> = None;
-        // Признаки обрыва обхода. Без них «пути нет» неотличимо от «не
-        // досмотрели»: обход мог упереться в потолок узлов или в глубину.
-        let mut nodes_capped = false;
-        let mut depth_exhausted = false;
-        'bfs: while let Some((node, d)) = queue.pop_front() {
+        let (outcome, uncertain) = walk(false)?;
+        if outcome.path.is_some() || !uncertain {
+            return Ok(outcome);
+        }
+        Ok(walk(true)?.0)
+    }
+
+    /// Известен ли узел: по имени — [`Self::symbol_known`], с файлом — функция
+    /// определена в нём либо из неё есть вызовы.
+    pub(crate) fn call_node_known(&self, node: &CallNode, language: Option<&str>) -> Result<bool> {
+        match node.1 {
+            None => self.symbol_known(&node.0, language),
+            Some(file) => Ok(!self.functions_in_file(file, &node.0)?.is_empty()
+                || !self.calls_in_file(file, "caller", &node.0)?.is_empty()),
+        }
+    }
+
+    /// Один проход в ширину. Второе значение — встретился ли неоднозначный переход.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_call_path(
+        &self,
+        from: &CallNode,
+        to: &CallNode,
+        depth_limit: i64,
+        language: Option<&str>,
+        step: &dyn Fn(&CallSite<'_>, bool) -> Result<CallStep>,
+        namesakes: bool,
+        callers: &dyn Fn() -> Result<DirectCallers>,
+        near: &mut Option<DirectCallers>,
+    ) -> Result<(CallPathOutcome, bool)> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        // Каждый узел разворачивается ровно один раз, поэтому циклы и кратные рёбра
+        // (один и тот же вызов на разных строках) не дают экспоненциального взрыва.
+        // NODE_CAP — предохранитель против патологически больших подграфов.
+        const NODE_CAP: usize = 200_000;
+        // После стольких раскрытых узлов спрашиваем, кто вызывает цель: близкий путь
+        // находится раньше, а у популярной цели вызывателей десятки тысяч.
+        const ASK_CALLERS_AFTER: usize = 200;
+        // Как пришли в узел: предшественник, файл и строка вызова, вызов как записан.
+        type Came = (CallNode, i64, i64, String);
+        let mut visited: HashSet<CallNode> = HashSet::from([from.clone()]);
+        let mut parent: HashMap<CallNode, Came> = HashMap::new();
+        let mut queue: VecDeque<(CallNode, i64)> = VecDeque::from([(from.clone(), 0)]);
+        // Узлы, которые вызывают цель сами, раскрываются вне очереди: первый такой
+        // узел и даёт кратчайший путь.
+        let mut ready: VecDeque<(CallNode, i64)> = VecDeque::new();
+        let mut expanded = 0usize;
+        let mut hit: Option<CallNode> = None;
+        let (mut nodes_capped, mut depth_exhausted, mut uncertain) = (false, false, false);
+        'bfs: while let Some((node, d)) = ready.pop_front().or_else(|| queue.pop_front()) {
             if d >= depth_limit {
                 depth_exhausted = true;
                 continue;
             }
-            let rows: Vec<(String, i64, i64)> = if let Some(lang) = language {
-                stmt.query_map(params![node, lang], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                stmt.query_map(params![node], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            if near.is_none() && expanded >= ASK_CALLERS_AFTER {
+                let list = near.insert(callers()?);
+                if list.nodes.is_empty() {
+                    // Цель никто не вызывает: пути нет ни при какой глубине.
+                    (depth_exhausted, uncertain) = (false, false);
+                    break;
+                }
+                queue.push_front((node, d));
+                let (first, rest) = queue.drain(..).partition(|(n, _)| list.contains(n));
+                (ready, queue) = (first, rest);
+                continue;
+            }
+            // С последнего уровня можно попасть только в саму цель.
+            if d + 1 == depth_limit && near.as_ref().is_some_and(|n| !n.contains(&node)) {
+                depth_exhausted = true;
+                continue;
+            }
+            expanded += 1;
+            let calls = match node.1 {
+                Some(file) => self.calls_in_file(file, "caller", &node.0)?,
+                None => self.get_callees(&node.0, language)?,
             };
-            for (callee, line, file_id) in rows {
-                // Вызов с приёмником и `ПродолжитьВызов` не равны имени процедуры:
-                // продолжаем обход тем, к чему привязал их граф.
-                let next = if callee.contains('.') || crate::parser::bsl::is_proceed_call(&callee) {
-                    bind(file_id, &node, &callee).unwrap_or_else(|| callee.clone())
-                } else {
-                    callee.clone()
+            for call in calls {
+                let site = CallSite {
+                    file_id: call.file_id,
+                    caller: &node.0,
+                    callee: &call.callee,
+                    line: call.line as i64,
                 };
-                if visited.contains(&next) {
+                let (next, onward) = match step(&site, namesakes)? {
+                    CallStep::Definition(name, file, certain) => {
+                        uncertain |= !certain;
+                        ((name, Some(file)), true)
+                    }
+                    CallStep::Name => ((call.callee.clone(), None), true),
+                    CallStep::Leaf => ((call.callee.clone(), None), false),
+                    CallStep::Namesakes => {
+                        uncertain = true;
+                        ((call.callee.clone(), None), namesakes)
+                    }
+                };
+                // Корень без файла уже раскрыт по всем своим определениям.
+                if (next.0 == from.0 && from.1.is_none()) || visited.contains(&next) {
+                    continue;
+                }
+                let found = match to.1 {
+                    None => next.0 == to.0 || call.callee == to.0,
+                    Some(file) => next.0 == to.0 && next.1.map_or(onward, |f| f == file),
+                };
+                if !found && !onward {
                     continue;
                 }
                 visited.insert(next.clone());
-                parent.insert(next.clone(), (node.clone(), line, file_id, callee.clone()));
-                if next == to || callee == to {
-                    found = true;
+                parent.insert(
+                    next.clone(),
+                    (node.clone(), call.file_id, call.line as i64, call.callee),
+                );
+                if found {
                     hit = Some(next);
                     break 'bfs;
                 }
@@ -3238,38 +3370,118 @@ impl Storage {
                     nodes_capped = true;
                     break 'bfs;
                 }
-                queue.push_back((next, d + 1));
+                if near.as_ref().is_some_and(|n| n.contains(&next)) {
+                    ready.push_back((next, d + 1));
+                } else {
+                    queue.push_back((next, d + 1));
+                }
             }
         }
-        if !found {
-            return Ok(CallPathOutcome {
-                path: None,
-                nodes_capped,
-                depth_exhausted,
-            });
-        }
-        // Реконструкция пути from→to по parent-указателям (обратный проход).
-        let mut chain: Vec<CallEdge> = Vec::new();
-        let mut cur = hit.unwrap_or_else(|| to.to_string());
-        while let Some((prev, line, file_id, written)) = parent.get(&cur) {
-            let path = self.get_path_by_file_id(*file_id).ok().flatten();
-            chain.push(CallEdge {
-                caller: prev.clone(),
-                callee: written.clone(),
-                line: *line,
-                path,
-            });
-            if prev.as_str() == from {
-                break;
+        // Путь собирается от цели назад.
+        let path = hit.map(|mut cur| {
+            let mut chain: Vec<CallEdge> = Vec::new();
+            while let Some((prev, file_id, line, written)) = parent.get(&cur) {
+                let file_path = |id: i64| self.get_path_by_file_id(id).ok().flatten();
+                chain.push(CallEdge {
+                    caller: prev.0.clone(),
+                    callee: written.clone(),
+                    line: *line,
+                    path: file_path(*file_id),
+                    callee_path: cur.1.filter(|def| def != file_id).and_then(file_path),
+                });
+                cur = prev.clone();
             }
-            cur = prev.clone();
-        }
-        chain.reverse();
-        Ok(CallPathOutcome {
-            path: Some(chain),
+            chain.reverse();
+            chain
+        });
+        let outcome = CallPathOutcome {
+            path,
             nodes_capped,
             depth_exhausted,
-        })
+        };
+        Ok((outcome, uncertain))
+    }
+
+    /// Переходы по имени — для языков, где приёмник вызова не записан. Своя функция
+    /// файла вероятнее чужой, а единственная в репозитории сомнений не оставляет.
+    pub fn steps_by_name<'a>(
+        &'a self,
+        language: Option<&'a str>,
+    ) -> impl Fn(&CallSite<'_>, bool) -> Result<CallStep> + 'a {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        let places: RefCell<HashMap<String, Vec<i64>>> = Default::default();
+        let sources: RefCell<HashMap<i64, Option<String>>> = Default::default();
+        move |site, namesakes| {
+            let known = places.borrow().get(site.callee).cloned();
+            let files = match known {
+                Some(files) => files,
+                None => {
+                    let files = self.definition_files(site.callee, language)?;
+                    let mut places = places.borrow_mut();
+                    places.insert(site.callee.to_string(), files.clone());
+                    files
+                }
+            };
+            let own = files.contains(&site.file_id)
+                || files.len() > 1
+                    && !self
+                        .functions_in_file(site.file_id, site.callee)?
+                        .is_empty();
+            let name = || site.callee.to_string();
+            Ok(match files[..] {
+                [] => CallStep::Name,
+                [file] => CallStep::Definition(name(), file, true),
+                _ if !own => CallStep::Namesakes,
+                _ if !namesakes => CallStep::Definition(name(), site.file_id, false),
+                _ => {
+                    let mut sources = sources.borrow_mut();
+                    let source = match sources.entry(site.file_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                            self.read_file_content(site.file_id)?
+                                .and_then(|(text, _)| text),
+                        ),
+                    };
+                    if called_without_receiver(source.as_deref(), site.line, site.callee) {
+                        CallStep::Definition(name(), site.file_id, true)
+                    } else {
+                        CallStep::Namesakes
+                    }
+                }
+            })
+        }
+    }
+
+    /// До двух файлов, где определена функция с этим именем: одного хватает, чтобы
+    /// продолжить путь, двух — чтобы узнать о неоднозначности.
+    fn definition_files(&self, name: &str, language: Option<&str>) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT fn.file_id FROM functions fn JOIN files f ON f.id = fn.file_id \
+             WHERE fn.name = ?1 AND (?2 IS NULL OR f.language = ?2) LIMIT 2",
+        )?;
+        let rows = stmt.query_map(params![name, language], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Точно ли вызов `name` со строки `line` файла `file_id` ведёт в `target`
+    /// (`None` — определение не выбрано). Для языков без записанного приёмника:
+    /// имя единственное либо это вызов без приёмника единственной функции своего файла.
+    pub(crate) fn call_is_certain(
+        &self,
+        file_id: i64,
+        line: i64,
+        name: &str,
+        target: Option<i64>,
+    ) -> Result<bool> {
+        if self.definition_places(name, 1)?.0 < 2 {
+            return Ok(true);
+        }
+        if target != Some(file_id) || self.functions_in_file(file_id, name)?.len() > 1 {
+            return Ok(false);
+        }
+        let source = self.read_file_content(file_id)?.and_then(|(text, _)| text);
+        Ok(called_without_receiver(source.as_deref(), line, name))
     }
 
     /// Дерево вызовов от корня `root` на глубину `max_depth` (recursive CTE по
@@ -7177,6 +7389,11 @@ mod tests {
     // ── find_call_path / get_call_tree (универсальный граф вызовов) ──────────
 
     /// Вставить рёбра графа вызовов в один файл.
+    /// Узел обхода «любая функция с этим именем».
+    fn any(name: &str) -> CallNode {
+        (name.to_string(), None)
+    }
+
     fn seed_calls(storage: &Storage, file_id: i64, edges: &[(&str, &str)]) {
         let calls: Vec<CallRecord> = edges
             .iter()
@@ -7256,7 +7473,7 @@ mod tests {
 
         // Прямое ребро A→B.
         let direct = storage
-            .find_call_path("A", "B", 3, None)
+            .find_call_path(&any("A"), &any("B"), 3, None)
             .unwrap()
             .path
             .expect("путь A→B");
@@ -7266,7 +7483,7 @@ mod tests {
 
         // Два прыжка A→B→C.
         let two = storage
-            .find_call_path("A", "C", 3, None)
+            .find_call_path(&any("A"), &any("C"), 3, None)
             .unwrap()
             .path
             .expect("путь A→C");
@@ -7283,7 +7500,9 @@ mod tests {
         let fid = storage.upsert_file(&make_file("/g.py")).unwrap();
         seed_calls(&storage, fid, &[("A", "B"), ("B", "C")]);
 
-        let shallow = storage.find_call_path("A", "C", 1, None).unwrap();
+        let shallow = storage
+            .find_call_path(&any("A"), &any("C"), 1, None)
+            .unwrap();
         assert!(shallow.path.is_none());
         assert!(
             shallow.depth_exhausted,
@@ -7292,12 +7511,16 @@ mod tests {
         assert!(!shallow.nodes_capped);
 
         // Глубины хватило — путь найден, признака нехватки нет.
-        let deep = storage.find_call_path("A", "C", 3, None).unwrap();
+        let deep = storage
+            .find_call_path(&any("A"), &any("C"), 3, None)
+            .unwrap();
         assert!(deep.path.is_some());
         assert!(!deep.depth_exhausted);
 
         // Достижимый подграф исчерпан целиком: цели нет и обход не обрывался.
-        let absent = storage.find_call_path("A", "НетТакого", 5, None).unwrap();
+        let absent = storage
+            .find_call_path(&any("A"), &any("НетТакого"), 5, None)
+            .unwrap();
         assert!(absent.path.is_none());
         assert!(
             !absent.depth_exhausted,
@@ -7311,7 +7534,7 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         // Пустая база — пути нет.
         assert!(storage
-            .find_call_path("A", "B", 5, None)
+            .find_call_path(&any("A"), &any("B"), 5, None)
             .unwrap()
             .path
             .is_none());
@@ -7321,14 +7544,14 @@ mod tests {
 
         // A→D длиной 3: при max_depth=2 не должен найтись.
         assert!(storage
-            .find_call_path("A", "D", 2, None)
+            .find_call_path(&any("A"), &any("D"), 2, None)
             .unwrap()
             .path
             .is_none());
         // При max_depth=3 — путь из 3 рёбер.
         assert_eq!(
             storage
-                .find_call_path("A", "D", 3, None)
+                .find_call_path(&any("A"), &any("D"), 3, None)
                 .unwrap()
                 .path
                 .unwrap()
@@ -7344,14 +7567,17 @@ mod tests {
         seed_calls(&storage, fid, &[("A", "B")]);
 
         // Символ есть в графе — путь к самому себе пустой, но найден
-        let a = storage.find_call_path("A", "A", 5, None).unwrap().path;
+        let a = storage
+            .find_call_path(&any("A"), &any("A"), 5, None)
+            .unwrap()
+            .path;
         assert!(
             a.as_ref().is_some_and(|chain| chain.is_empty()),
             "A вызывает B, путь A→A — найден и пуст"
         );
         // Вызываемый символ тоже считается известным
         assert!(storage
-            .find_call_path("B", "B", 5, None)
+            .find_call_path(&any("B"), &any("B"), 5, None)
             .unwrap()
             .path
             .is_some());
@@ -7359,7 +7585,7 @@ mod tests {
         // Выдуманного символа в репозитории нет — пути быть не может
         assert!(
             storage
-                .find_call_path("НетТакого", "НетТакого", 5, None)
+                .find_call_path(&any("НетТакого"), &any("НетТакого"), 5, None)
                 .unwrap()
                 .path
                 .is_none(),
@@ -7374,13 +7600,13 @@ mod tests {
         seed_calls(&storage, py, &[("A", "B")]);
 
         assert!(storage
-            .find_call_path("A", "A", 5, Some("python"))
+            .find_call_path(&any("A"), &any("A"), 5, Some("python"))
             .unwrap()
             .path
             .is_some());
         // Того же символа в rust-файлах нет — путь к самому себе не подтверждаем
         assert!(storage
-            .find_call_path("A", "A", 5, Some("rust"))
+            .find_call_path(&any("A"), &any("A"), 5, Some("rust"))
             .unwrap()
             .path
             .is_none());
@@ -7398,17 +7624,17 @@ mod tests {
 
         // Python-ребро A→B отфильтровано при language=rust.
         assert!(storage
-            .find_call_path("A", "B", 3, Some("rust"))
+            .find_call_path(&any("A"), &any("B"), 3, Some("rust"))
             .unwrap()
             .path
             .is_none());
         assert!(storage
-            .find_call_path("A", "B", 3, Some("python"))
+            .find_call_path(&any("A"), &any("B"), 3, Some("python"))
             .unwrap()
             .path
             .is_some());
         assert!(storage
-            .find_call_path("X", "Y", 3, Some("rust"))
+            .find_call_path(&any("X"), &any("Y"), 3, Some("rust"))
             .unwrap()
             .path
             .is_some());
@@ -7423,35 +7649,81 @@ mod tests {
         let fb = storage.upsert_file(&make_file("/b.bsl")).unwrap();
         seed_calls(&storage, fa, &[("А", "Объект.Б")]);
         seed_calls(&storage, fb, &[("Б", "В")]);
-        let bind = |_: i64, caller: &str, callee: &str| {
-            (caller == "А" && callee == "Объект.Б").then(|| "Б".to_string())
+        let bind = |site: &CallSite<'_>, _: bool| {
+            Ok(match (site.caller, site.callee) {
+                ("А", "Объект.Б") => CallStep::Definition("Б".into(), fb, true),
+                (_, callee) if callee.contains('.') => CallStep::Leaf,
+                _ => CallStep::Name,
+            })
         };
+
+        let callers = || -> Result<DirectCallers> { unreachable!("путь короткий") };
 
         // `Объект.Б` ≠ `Б` — без привязки пути нет.
         assert!(storage
-            .find_call_path("А", "Б", 3, None)
+            .find_call_path(&any("А"), &any("Б"), 3, None)
             .unwrap()
             .path
             .is_none());
 
         let one = storage
-            .find_call_path_with("А", "Б", 3, None, &bind)
+            .find_call_path_with(&any("А"), &any("Б"), 3, None, &bind, &callers)
             .unwrap()
             .path
             .expect("путь А→Б по привязке");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].caller, "А");
         assert_eq!(one[0].callee, "Объект.Б", "в ответе — вызов как записан");
+        assert_eq!(one[0].callee_path.as_deref(), Some("/b.bsl"));
 
         // Дальше от привязанного `Б` обход идёт обычным ребром.
         let two = storage
-            .find_call_path_with("А", "В", 3, None, &bind)
+            .find_call_path_with(&any("А"), &any("В"), 3, None, &bind, &callers)
             .unwrap()
             .path
             .expect("путь А→В через привязанного Б");
         assert_eq!(two.len(), 2);
         assert_eq!(two[1].caller, "Б");
         assert_eq!(two[1].callee, "В");
+    }
+
+    /// Длинный обход со списком вызывателей цели отвечает то же, что и без него.
+    #[test]
+    fn find_call_path_uses_direct_callers_of_the_goal() {
+        let storage = Storage::open_in_memory().unwrap();
+        let fid = storage.upsert_file(&make_file("/g.py")).unwrap();
+        // Широкий веер: цель — за двумя последними узлами, `Дальняя` ещё глубже.
+        let names: Vec<String> = (0..600).map(|i| format!("Узел{i}")).collect();
+        let mut edges: Vec<(&str, &str)> = names.iter().map(|n| ("Корень", n.as_str())).collect();
+        edges.extend(names.iter().map(|n| (n.as_str(), "Лист")));
+        edges.extend([("Узел598", "Мост"), ("Узел599", "Цель"), ("Мост", "Цель")]);
+        edges.extend([("Цель", "Дальняя"), ("Никто", "Сирота")]);
+        seed_calls(&storage, fid, &edges);
+        let run = |to: &str, depth| {
+            let found = storage.find_call_path(&any("Корень"), &any(to), depth, None);
+            let found = found.unwrap();
+            (found.path.map(|p| p.len()), found.depth_exhausted)
+        };
+        assert_eq!(run("Цель", 5), (Some(2), false));
+        assert_eq!(run("Дальняя", 5).0, Some(3));
+        assert_eq!(run("Дальняя", 3).0, Some(3));
+        assert_eq!(run("Дальняя", 2), (None, true));
+        assert_eq!(run("Сирота", 5).0, None);
+        // Корня никто не вызывает — глубина ни при чём.
+        let up = storage.find_call_path(&any("Корень"), &any("Никто"), 2, None);
+        let up = up.unwrap();
+        assert!(up.path.is_none() && !up.depth_exhausted);
+    }
+
+    #[test]
+    fn receiver_is_looked_up_in_the_source_line() {
+        let source = "save()\ndb.save()\nx = save(db . save())\nautosave()\nA::save(p->save())\n";
+        for (line, bare) in [(1, true), (2, false), (3, false), (4, false), (5, false)] {
+            assert_eq!(called_without_receiver(Some(source), line, "save"), bare);
+        }
+        for (source, line) in [(Some(source), 6), (Some(source), 0), (None, 1)] {
+            assert!(!called_without_receiver(source, line, "save"));
+        }
     }
 
     #[test]

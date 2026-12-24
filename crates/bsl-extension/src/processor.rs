@@ -223,6 +223,14 @@ impl LanguageProcessor for BslLanguageProcessor {
         })
     }
 
+    fn addressed_callers(
+        &self,
+        storage: &Storage,
+        name: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        crate::qualified_callers::addressed_callers(storage, name)
+    }
+
     /// Опись выгрузки в индекс файлов не входит, но задаёт версии модулей.
     fn reads_unindexed_file(&self, path: &std::path::Path) -> bool {
         path.file_name().and_then(|s| s.to_str()) == Some("ConfigDumpInfo.xml")

@@ -477,6 +477,25 @@ pub fn bound_callees(
     out
 }
 
+/// Процедуры `(файл, имя)`, вызовы которых граф привязал к определениям `name`, —
+/// те же рёбра, что отдаёт [`bound_callees`], только с другого конца.
+pub fn addressed_callers(storage: &Storage, name: &str) -> Result<Vec<(String, String)>> {
+    let mut st = storage.conn().prepare_cached(
+        "SELECT DISTINCT caller_proc_key FROM proc_call_graph \
+         WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IN \
+             (SELECT f.path || '::' || fn.name FROM functions fn \
+              JOIN files f ON f.id = fn.file_id WHERE fn.name = ?2)",
+    )?;
+    let keys = st.query_map(params![REPO_DEFAULT, name], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some((path, caller)) = key?.rsplit_once("::") {
+            out.push((path.to_string(), caller.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// Прочитать строку `calls` в `CallRecord` (`line` в БД — `INTEGER`).
 fn read_call(r: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
     Ok(CallRecord {

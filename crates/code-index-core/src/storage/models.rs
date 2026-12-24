@@ -89,6 +89,9 @@ pub struct CallEdge {
     /// при выдаче — различает одноимённые функции из разных файлов.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Файл определения `callee`, если он известен и отличается от `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_path: Option<String>,
 }
 
 /// Ребро дерева вызовов с глубиной от корня (`get_call_tree`).

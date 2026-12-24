@@ -1632,40 +1632,63 @@ fn ambiguous_name_note(
     }))
 }
 
-/// Имена внутри найденной цепочки, где переход не подтверждён: у имени несколько
-/// определений, и вызвана могла быть не та функция, что продолжает путь (#177).
-/// Подтверждают переход вызов без приёмника внутри одного файла и адрес из графа.
+/// Имена внутри найденной цепочки, где вызвана могла быть и другая функция с тем же
+/// именем (#177). Для языков без записанного приёмника: у 1С адрес вызова даёт граф.
 fn unconfirmed_joints(
-    entry: &RepoEntry,
     storage: &crate::storage::Storage,
     path: &[crate::storage::models::CallEdge],
-    bsl: bool,
+    to_file: Option<i64>,
 ) -> Vec<serde_json::Value> {
+    let id = |path: &Option<String>| {
+        let path = path.as_deref()?;
+        storage.get_file_id_by_path(path).ok().flatten()
+    };
     let mut out: Vec<serde_json::Value> = Vec::new();
-    for pair in path.windows(2) {
-        let (call, next) = (&pair[0], &pair[1]);
-        let (Some(from), Some(target)) = (&call.path, &next.path) else {
-            continue;
+    for (i, edge) in path.iter().enumerate() {
+        // Цель задана именем — подходит любая функция с ним.
+        let target = match path.get(i + 1) {
+            Some(next) => id(&next.path),
+            None if to_file.is_none() => break,
+            None => to_file,
         };
-        let confirmed = (from == target && !call.callee.contains('.'))
-            || bound_callees_of(entry, storage, from, &call.caller)
-                .get(&call.callee)
-                .is_some_and(|(bound, _)| bound == target);
-        if confirmed {
+        let certain = id(&edge.path)
+            .filter(|file| !is_bsl_file(storage, *file))
+            .and_then(|file| {
+                storage
+                    .call_is_certain(file, edge.line, &edge.callee, target)
+                    .ok()
+            })
+            .unwrap_or(true);
+        if certain {
             continue;
         }
-        if let Some(mut note) = ambiguous_name_note(storage, &next.caller, false) {
-            note["note"] = serde_json::json!(if bsl {
-                "Цепочка проходит через имя с несколькими определениями, и вызвана могла быть не та \
-                 процедура, что продолжает путь. Одноимённые процедуры различает find_path_bsl."
-            } else {
+        if let Some(mut note) = ambiguous_name_note(storage, &edge.callee, false) {
+            note["note"] = serde_json::json!(
                 "Цепочка проходит через имя с несколькими определениями, и вызвана могла быть не та \
                  функция, что продолжает путь. Сверьте файлы соседних звеньев в path."
-            });
+            );
             out.push(note);
         }
     }
     out
+}
+
+fn is_bsl_file(storage: &crate::storage::Storage, file_id: i64) -> bool {
+    storage
+        .conn()
+        .prepare_cached("SELECT 1 FROM files WHERE id = ?1 AND language = 'bsl'")
+        .and_then(|mut stmt| stmt.exists([file_id]))
+        .unwrap_or(false)
+}
+
+/// Конец пути `find_path`: имя либо `путь::имя` — функция этого файла.
+fn call_node(storage: &crate::storage::Storage, text: &str) -> crate::storage::CallNode {
+    let exact = text.rsplit_once("::").and_then(|(path, name)| {
+        let path = storage.resolve_user_path(path).ok().flatten()?;
+        let file = storage.get_file_id_by_path(&path).ok().flatten()?;
+        Some((name.to_string(), Some(file)))
+    });
+    exact.unwrap_or_else(|| (text.to_string(), None))
 }
 
 /// Пропускает ли фильтр по пути ребро с этим файлом-источником.
@@ -2174,6 +2197,89 @@ pub async fn find_path(
     find_path_ready(entry, from, to, max_depth, language).await
 }
 
+/// Обход [`Storage::find_call_path_with`] для 1С. Правила те же, что у
+/// `call_tree_walk`: адрес вызова берётся из графа, вызов без адреса ведёт в
+/// процедуру своего модуля, а если её там нет — путь на нём кончается.
+fn find_bsl_path(
+    entry: &RepoEntry,
+    storage: &crate::storage::Storage,
+    from: &crate::storage::CallNode,
+    to: &crate::storage::CallNode,
+    max_depth: i64,
+    language: Option<&str>,
+) -> anyhow::Result<crate::storage::CallPathOutcome> {
+    use crate::storage::CallStep;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    // Привязки берём ЦЕЛИКОМ на процедуру и файл — один запрос на узел обхода
+    // вместо запроса на каждый вызов. Узлы раскрываются по одному, поэтому помнить
+    // достаточно последний.
+    // Файлы других языков в той же папке граф 1С не знает: там переходы по имени.
+    type Bound = HashMap<String, (String, String)>;
+    let bound: RefCell<(i64, String, bool, Bound)> = Default::default();
+    let by_name = storage.steps_by_name(language);
+    let file_ids: RefCell<HashMap<String, Option<i64>>> = Default::default();
+    let own: RefCell<HashMap<(i64, String), bool>> = Default::default();
+    let callers = || {
+        let mut out = storage.callers_as_written(&to.0, language)?;
+        let Some(processor) = entry.processor.as_ref() else {
+            return Ok(out);
+        };
+        for (path, caller) in processor.addressed_callers(storage, &to.0)? {
+            let id = *file_ids
+                .borrow_mut()
+                .entry(path)
+                .or_insert_with_key(|p| storage.get_file_id_by_path(p).ok().flatten());
+            if let Some(id) = id {
+                out.add(caller, id);
+            }
+        }
+        Ok(out)
+    };
+    let step = |site: &crate::storage::CallSite<'_>, namesakes: bool| {
+        let mut bound = bound.borrow_mut();
+        if bound.0 != site.file_id || bound.1 != site.caller {
+            let path = lookup_path(storage, site.file_id);
+            let calls = bound_callees_of(entry, storage, &path, site.caller);
+            let bsl = is_bsl_file(storage, site.file_id);
+            *bound = (site.file_id, site.caller.to_string(), bsl, calls);
+        }
+        if !bound.2 {
+            return by_name(site, namesakes);
+        }
+        if let Some((path, name)) = bound.3.get(site.callee) {
+            let id = *file_ids
+                .borrow_mut()
+                .entry(path.clone())
+                .or_insert_with_key(|p| storage.get_file_id_by_path(p).ok().flatten());
+            if let Some(id) = id {
+                return Ok(CallStep::Definition(name.clone(), id, true));
+            }
+        }
+        if site.callee.contains('.') {
+            return Ok(CallStep::Leaf);
+        }
+        let key = (site.file_id, site.callee.to_string());
+        let known = own.borrow().get(&key).copied();
+        let here = match known {
+            Some(here) => here,
+            None => {
+                let here = !storage
+                    .functions_in_file(site.file_id, site.callee)?
+                    .is_empty();
+                own.borrow_mut().insert(key, here);
+                here
+            }
+        };
+        Ok(if here {
+            CallStep::Definition(site.callee.to_string(), site.file_id, true)
+        } else {
+            CallStep::Leaf
+        })
+    };
+    storage.find_call_path_with(from, to, max_depth, language, &step, &callers)
+}
+
 /// Тело [`find_path`] после проверки готовности репозитория.
 async fn find_path_ready(
     entry: &RepoEntry,
@@ -2188,11 +2294,12 @@ async fn find_path_ready(
     // Концы пути до обхода: символ объявлен функцией либо есть в графе вызовов
     // (внешнее имя без объявления). Неизвестный конец — опечатка, и совет
     // увеличить max_depth здесь вреден: обход не запускаем.
+    let (start, goal) = (call_node(&storage, &from), call_node(&storage, &to));
     let ends = storage
-        .symbol_known(&from, language.as_deref())
+        .call_node_known(&start, language.as_deref())
         .and_then(|f| {
             storage
-                .symbol_known(&to, language.as_deref())
+                .call_node_known(&goal, language.as_deref())
                 .map(|t| (f, t))
         });
     let (from_found, to_found) = match ends {
@@ -2226,37 +2333,15 @@ async fn find_path_ready(
         );
         return wrap_with_meta_hint(&storage, &result, Vec::new(), Some(&hint));
     }
-    // Для 1С вызов с приёмником (`ОбработкаОбъект.Метод`) разворачиваем тем, к
-    // чему его привязал граф, — иначе BFS обрывается на точном сравнении имён.
-    // Проверяем именно язык: процессор есть и у других языков.
+    // Для 1С куда ведёт вызов, знает граф: по нему одноимённые процедуры разных
+    // модулей различаются, как в get_call_tree и find_path_bsl. Проверяем именно
+    // язык: процессор есть и у других языков.
     let bsl_bound = entry.language.as_deref() == Some("bsl")
         && matches!(language.as_deref(), None | Some("bsl"));
     let outcome = if bsl_bound {
-        // Привязки берём ЦЕЛИКОМ на процедуру и файл — один запрос на узел
-        // обхода вместо запроса на каждый вызов с точкой.
-        let bound: std::cell::RefCell<
-            std::collections::HashMap<(i64, String), std::collections::HashMap<String, String>>,
-        > = Default::default();
-        storage.find_call_path_with(
-            &from,
-            &to,
-            depth,
-            language.as_deref(),
-            &|file_id, caller, callee| {
-                let mut cache = bound.borrow_mut();
-                let map = cache
-                    .entry((file_id, caller.to_string()))
-                    .or_insert_with(|| {
-                        bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
-                            .into_iter()
-                            .map(|(written, (_, name))| (written, name))
-                            .collect()
-                    });
-                map.get(callee).cloned()
-            },
-        )
+        find_bsl_path(entry, &storage, &start, &goal, depth, language.as_deref())
     } else {
-        storage.find_call_path(&from, &to, depth, language.as_deref())
+        storage.find_call_path(&start, &goal, depth, language.as_deref())
     };
     match outcome {
         Ok(outcome) => {
@@ -2266,7 +2351,7 @@ async fn find_path_ready(
             // ответ не попадал в обратный индекс и точечной инвалидацией не
             // вытеснялся: после правки кода обход графа отдавал старую картину.
             let deps: Vec<String> = path.iter().filter_map(|e| e.path.clone()).collect();
-            let joints = unconfirmed_joints(entry, &storage, &path, bsl_bound);
+            let joints = unconfirmed_joints(&storage, &path, goal.1);
             let mut result = serde_json::json!({
                 "from": from,
                 "to": to,
@@ -6275,43 +6360,87 @@ mod tests {
         entry
     }
 
-    /// #177: цепочка, склеенная из разных функций с одним именем, помечается, а
-    /// переход внутри одного файла и однозначное имя — нет.
+    /// Ответ `find_path` без обёртки.
+    async fn path_between(
+        entry: &crate::mcp::RepoEntry,
+        from: &str,
+        to: &str,
+    ) -> serde_json::Value {
+        let raw = find_path_ready(entry, from.into(), to.into(), Some(8), None).await;
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["result"].clone()
+    }
+
+    /// #177: функции разных файлов с одним именем не склеиваются в цепочку. Где
+    /// получатель вызова не известен, путь через тёзку находится, но помечается.
     #[tokio::test]
-    async fn find_path_marks_joints_through_ambiguous_names() {
+    async fn find_path_keeps_namesakes_apart() {
         let sql = "INSERT INTO files (id, path, content_hash, language) VALUES
                 (1, 'orders', '', 'python'), (2, 'reports', '', 'python');
              INSERT INTO functions (file_id, name) VALUES
-                (1, 'start'), (1, 'save'), (1, 'log'), (2, 'save'), (2, 'send'), (2, 'only');
+                (1, 'start'), (1, 'save'), (1, 'log'), (1, 'store'), (1, 'elsewhere'),
+                (2, 'save'), (2, 'send'), (2, 'only'), (2, 'twin'), (2, 'twin'), (2, 'local');
              INSERT INTO calls (file_id, caller, callee, line) VALUES
-                (1, 'start', 'save', 1), (2, 'save', 'send', 2),
-                (1, 'log', 'only', 3), (2, 'only', 'send', 4),
-                (2, 'send', 'save', 5), (2, 'save', 'tail', 6);";
-        for language in ["python", "bsl"] {
-            let entry = call_graph_repo(&sql.replace("python", language), language);
-            let run = |from: &str, to: &str| {
-                let (from, to) = (from.to_string(), to.to_string());
-                let entry = &entry;
-                async move {
-                    let raw = find_path_ready(entry, from, to, Some(5), None).await;
-                    serde_json::from_str::<serde_json::Value>(&raw).unwrap()["result"].clone()
-                }
-            };
-            let glued = run("start", "send").await;
-            assert_eq!(glued["found"], true, "{glued}");
-            let marks = glued["ambiguous_names"].as_array().unwrap();
-            assert_eq!(marks.len(), 1, "{glued}");
-            assert_eq!(marks[0]["name"], "save");
-            assert_eq!(marks[0]["definitions_total"], 2);
-            let bsl_tool = marks[0]["note"].as_str().unwrap().contains("find_path_bsl");
-            assert_eq!(bsl_tool, language == "bsl", "{glued}");
-
-            for (from, to) in [("log", "send"), ("send", "tail")] {
-                let sure = run(from, to).await;
-                assert_eq!(sure["found"], true, "{sure}");
-                assert!(sure.get("ambiguous_names").is_none(), "{sure}");
-            }
+                (1, 'start', 'save', 1), (1, 'store', 'save', 2), (1, 'log', 'only', 3),
+                (1, 'elsewhere', 'save', 9),
+                (2, 'save', 'send', 1), (2, 'only', 'send', 2), (2, 'send', 'save', 3),
+                (2, 'save', 'tail', 4), (2, 'local', 'twin', 5), (2, 'twin', 'end', 6);";
+        let entry = call_graph_repo(sql, "python");
+        let storage = entry.storage_pool().get().await.unwrap();
+        for (file, text) in [
+            (1, "save()\ndb.save()\nonly()\n"),
+            (2, "send()\nsend()\nsave()\ntail()\ntwin()\nend()\n"),
+        ] {
+            storage.upsert_file_content(file, text, 1000).unwrap();
         }
+        drop(storage);
+        for (from, to, found, marks) in [
+            // Своя `save` ничего не вызывает, `send` вызывает чужая.
+            ("start", "send", false, &[][..]),
+            ("start", "tail", false, &[]),
+            // `db.save()`: чья это `save`, не известно.
+            ("store", "send", true, &["save"]),
+            // Имени нет в строке вызова — утверждать нечего.
+            ("elsewhere", "send", true, &["save"]),
+            // Имя единственное; вызов без получателя в своём файле.
+            ("log", "send", true, &[]),
+            ("send", "tail", true, &[]),
+            // Две функции с одним именем в одном файле.
+            ("local", "end", true, &["twin"]),
+            // Одна из одноимённых задана файлом.
+            ("orders::save", "send", false, &[]),
+            ("reports::save", "send", true, &[]),
+            ("start", "orders::save", true, &[]),
+            ("start", "reports::save", false, &[]),
+            ("store", "reports::save", true, &["save"]),
+        ] {
+            let answer = path_between(&entry, from, to).await;
+            assert_eq!(answer["found"], found, "{from} -> {to}: {answer}");
+            let named: Vec<&str> = answer["ambiguous_names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|m| m["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(named, marks, "{from} -> {to}: {answer}");
+        }
+        let unknown = path_between(&entry, "orders::send", "save").await;
+        assert_eq!(unknown["from_found"], false, "{unknown}");
+    }
+
+    /// Найденный однозначный путь важнее более короткого через тёзку.
+    #[tokio::test]
+    async fn find_path_prefers_certain_calls() {
+        let sql = "INSERT INTO files (id, path, content_hash, language) VALUES
+                (1, 'a', '', 'python'), (2, 'b', '', 'python'), (3, 'c', '', 'python');
+             INSERT INTO functions (file_id, name) VALUES
+                (1, 'start'), (1, 'step'), (1, 'more'), (2, 'run'), (3, 'run'), (3, 'goal');
+             INSERT INTO calls (file_id, caller, callee, line) VALUES
+                (1, 'start', 'run', 1), (3, 'run', 'goal', 1),
+                (1, 'start', 'step', 2), (1, 'step', 'more', 3), (1, 'more', 'goal', 4);";
+        let answer = path_between(&call_graph_repo(sql, "python"), "start", "goal").await;
+        assert_eq!(answer["path"].as_array().unwrap().len(), 3, "{answer}");
+        assert_eq!(answer["path"][2]["callee_path"], "c", "{answer}");
+        assert!(answer.get("ambiguous_names").is_none(), "{answer}");
     }
 
     /// #179: пока граф вызовов достраивается, инструменты графа отвечают
@@ -6638,11 +6767,7 @@ mod tests {
         }
     }
 
-    /// #151: одноимённые процедуры разных модулей — разные узлы дерева. Чужие
-    /// вызовы в него не попадают, законный вызов тёзки остаётся, вызов без адреса
-    /// остаётся листом, рекурсия не разворачивается.
-    #[tokio::test]
-    async fn get_call_tree_keeps_namesakes_apart() {
+    fn namesake_repo() -> crate::mcp::RepoEntry {
         let storage = Storage::open_in_memory().unwrap();
         for (path, caller, callee, target) in &NAMESAKE_CALLS {
             let conn = storage.conn();
@@ -6660,11 +6785,19 @@ mod tests {
             )
             .unwrap();
         }
-        let entry = crate::mcp::RepoEntry {
+        crate::mcp::RepoEntry {
             processor: Some(std::sync::Arc::new(NamesakeGraph)),
             storage: Some(StoragePool::single(storage)),
             ..variables_repo(&[])
-        };
+        }
+    }
+
+    /// #151: одноимённые процедуры разных модулей — разные узлы дерева. Чужие
+    /// вызовы в него не попадают, законный вызов тёзки остаётся, вызов без адреса
+    /// остаётся листом, рекурсия не разворачивается.
+    #[tokio::test]
+    async fn get_call_tree_keeps_namesakes_apart() {
+        let entry = namesake_repo();
         let run = |root: &str, direction: &str, depth: i64| {
             let options = CallTreeOptions {
                 root: root.to_string(),
@@ -6774,6 +6907,57 @@ mod tests {
             ],
             "{answer}"
         );
+    }
+
+    /// #177: у 1С путь есть ровно тогда, когда цель встречается в дереве вызовов.
+    #[tokio::test]
+    async fn find_path_agrees_with_call_tree() {
+        let entry = namesake_repo();
+        let storage = entry.storage_pool().get().await.unwrap();
+        let defined: std::collections::BTreeSet<(&str, &str)> = NAMESAKE_CALLS
+            .iter()
+            .flat_map(|call| {
+                [
+                    (call.0, call.1),
+                    (call.3, call.2.rsplit('.').next().unwrap()),
+                ]
+            })
+            .filter(|(path, _)| !path.is_empty())
+            .collect();
+        for (path, name) in defined {
+            let sql =
+                "INSERT INTO functions (file_id, name) SELECT id, ?2 FROM files WHERE path = ?1";
+            storage.conn().execute(sql, [path, name]).unwrap();
+        }
+        drop(storage);
+        let names: std::collections::BTreeSet<&str> = NAMESAKE_CALLS
+            .iter()
+            .flat_map(|call| [call.1, call.2.rsplit('.').next().unwrap()])
+            .collect();
+        let mut found = 0;
+        for from in &names {
+            let options = CallTreeOptions {
+                root: from.to_string(),
+                direction: None,
+                max_depth: Some(8),
+                max_nodes: None,
+                language: None,
+                max_response_bytes: None,
+            };
+            let raw = get_call_tree_ready(&entry, options, "default").await;
+            let tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let edges = tree["result"]["edges"].as_array().unwrap();
+            for to in names.iter().filter(|to| *to != from) {
+                let answer = path_between(&entry, from, to).await;
+                let expected = edges.iter().any(|e| e["callee"] == **to);
+                assert_eq!(answer["found"], expected, "{from} -> {to}: {answer}");
+                found += usize::from(expected);
+            }
+        }
+        assert!(found > 20, "{found}");
+        // Main вызывает Fill из Goods, а Wrong — Fill из Namesake.
+        let glued = path_between(&entry, "Main", "Wrong").await;
+        assert_eq!(glued["found"], false, "{glued}");
     }
 
     #[tokio::test]
