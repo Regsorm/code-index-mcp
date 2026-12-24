@@ -462,6 +462,15 @@ pub fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA wal_autocheckpoint=500;")?;
     // Предельный размер WAL — после checkpoint файл truncate'ится до 64 МБ
     conn.execute_batch("PRAGMA journal_size_limit=67108864;")?;
+    create_objects(conn)
+}
+
+/// Создаёт в базе всё, чего в ней нет: таблицы, миграции, триггеры, индексы.
+///
+/// Нужна каждому открытию на запись, и файла, и снимка в память. Схема создаётся
+/// не одной транзакцией, поэтому открыть можно и файл, который другой процесс
+/// ещё не досоздал: в нём может не быть любой её части.
+pub fn create_objects(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     // Применяем DDL-схему: таблицы и FTS-виртуальные таблицы
     conn.execute_batch(SQL_SCHEMA)?;
     apply_all_migrations(conn)?;

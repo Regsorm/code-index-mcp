@@ -885,18 +885,13 @@ impl Storage {
                     memory_conn
                         .execute_batch("PRAGMA cache_size=-64000;")
                         .context("Ошибка настройки cache_size (in-memory)")?;
-                    // H-1: вся цепочка миграций, а не только v2 и v3. Прежний
-                    // список отставал от `schema::initialize`, и база, поднятая
-                    // этим путём, оставалась без таблиц содержимого — первая же
-                    // запись падала с «no such table: file_contents».
+                    // Вся схема, как в `schema::initialize`, а не только миграции
+                    // и индексы: файл мог создать `serve` и ещё не закончить. Без
+                    // таблицы открытие падает, а без триггеров или таблиц FTS
+                    // папка индексируется, но поиск по ней остаётся пустым.
                     register_sql_functions(&memory_conn)?;
-                    schema::apply_all_migrations(&memory_conn)
-                        .context("Ошибка применения миграций (in-memory)")?;
-                    if !schema::bulk_load_in_progress(&memory_conn) {
-                        memory_conn
-                            .execute_batch(schema::INDEXES_SQL)
-                            .context("Ошибка создания индексов (in-memory)")?;
-                    }
+                    schema::create_objects(&memory_conn)
+                        .context("Ошибка создания схемы (in-memory)")?;
                     Ok(Self {
                         code_trigrams_enabled: code_trigrams::ready_for_writes(&memory_conn),
                         conn: memory_conn,
@@ -8294,6 +8289,68 @@ mod tests {
             fk, 1,
             "внешние ключи включены явно, а не по умолчанию сборки"
         );
+    }
+
+    /// `serve` создаёт недостающую базу, и демон может открыть её раньше, чем схема
+    /// готова. На каком бы шаге создание ни застали, база в памяти должна получить
+    /// всю схему, а поиск - находить записанное. Шаги берутся из самой схемы.
+    #[test]
+    fn test_open_auto_completes_schema_cut_at_any_step() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Служебные таблицы SQLite и FTS создаются сами, вместе с основными.
+        let own = |name: &str, sql: &str| {
+            name != "sqlite_sequence"
+                && !(name.starts_with("fts_") && sql.starts_with("CREATE TABLE"))
+        };
+        let schema_of = |conn: &Connection| -> Vec<(String, String)> {
+            let mut steps: Vec<(String, String)> = conn
+                .prepare("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            steps.retain(|(name, sql)| own(name, sql));
+            steps
+        };
+        let names = |steps: &[(String, String)]| {
+            let mut names: Vec<String> = steps.iter().map(|(name, _)| name.clone()).collect();
+            names.sort();
+            names
+        };
+        let steps = schema_of(&Storage::open_in_memory().unwrap().conn);
+        assert!(steps.len() > 30, "шагов схемы: {}", steps.len());
+        let config = memory::StorageConfig {
+            mode: "memory".to_string(),
+            memory_max_percent: 25,
+            expected_bytes: 0,
+        };
+
+        for done in 0..=steps.len() {
+            let db_path = tmp.path().join(format!("{done}.db"));
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                register_sql_functions(&conn).unwrap();
+                for (_, sql) in &steps[..done] {
+                    conn.execute_batch(sql).unwrap();
+                }
+            }
+
+            let storage = Storage::open_auto(&db_path, &config)
+                .unwrap_or_else(|e| panic!("создано шагов {done}: {e:#}"));
+            assert_eq!(
+                names(&schema_of(&storage.conn)),
+                names(&steps),
+                "создано шагов {done}"
+            );
+
+            let file_id = storage.upsert_file(&make_file("/new.py")).unwrap();
+            storage
+                .insert_functions(&[make_function(file_id, "needle")])
+                .unwrap();
+            let found = storage.search_functions("needle", 5, None).unwrap();
+            assert_eq!(found.len(), 1, "создано шагов {done}: поиск");
+        }
     }
 
     // ── Phase 1 (v0.7.0) тесты ─────────────────────────────────────────────
