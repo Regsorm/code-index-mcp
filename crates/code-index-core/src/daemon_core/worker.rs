@@ -1888,8 +1888,12 @@ pub(crate) fn run_worker(
             // процесса и т. п.), отсеиваются до строки журнала: наблюдатель
             // пропускает любой исчезнувший путь (issue #116).
             Ok(Some(mut b)) => {
-                b.events
-                    .retain(|event| !is_noop_deletion(&storage, &path, event));
+                b.events.retain(|event| {
+                    !is_noop_deletion(&storage, &path, event)
+                        || resolved_processor
+                            .as_ref()
+                            .is_some_and(|p| p.reads_unindexed_file(event_path(event)))
+                });
                 if b.events.is_empty() {
                     Vec::new()
                 } else {

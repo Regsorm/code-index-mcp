@@ -258,7 +258,11 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
                 Some(n) => n,
                 None => continue,
             };
-            // Верхнеуровневые уже вставлены из Configuration.xml — IGNORE вернёт 0.
+            // Верхние подсистемы ведёт состав в Configuration.xml, как и остальные
+            // объекты: файл убранной из состава объекта не заводит (#176).
+            if !full_name.contains(".Subsystem.") {
+                continue;
+            }
             // Владелец — как у прочих объектов: собственный узел расширения
             // получает путь области, база/заимствованный — ''. Копия основы
             // вставлена раньше (области идут base-first).
@@ -1634,18 +1638,53 @@ fn template_content_kind(rel: &str) -> TemplateContentKind {
 /// документ и схема компоновки лежат в `.xml`, в выгрузке 1C:EDT — в `.mxlx`
 /// и `.dcs`, текстовый документ — в `.txt`, двоичные данные и внешние
 /// компоненты — в своих форматах. Поэтому смотрим, что реально лежит в папке.
-pub(crate) fn template_content_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    entries
+///
+/// Файлов может оказаться несколько, например остался от прежнего вида макета.
+/// Берётся подходящий виду `template_type`, а если такого нет — первый по имени:
+/// порядок чтения папки у файловых систем разный (#176).
+pub(crate) fn template_content_in_dir(
+    dir: &Path,
+    template_type: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some("Template"))
+        .filter(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some("Template"))
+        .collect();
+    files.sort();
+    let expected = template_extensions(template_type);
+    let fits = |p: &std::path::PathBuf| {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        expected.iter().any(|e| e.eq_ignore_ascii_case(ext))
+    };
+    let at = files.iter().position(fits).unwrap_or(0);
+    (at < files.len()).then(|| files.swap_remove(at))
+}
+
+/// Расширения файла содержимого по виду макета: первое — у выгрузки Конфигуратора,
+/// остальные — у EDT.
+fn template_extensions(template_type: Option<&str>) -> &'static [&'static str] {
+    match template_type {
+        Some("DataCompositionSchema") => &["xml", "dcs"],
+        Some("DataCompositionAppearanceTemplate") => &["xml", "dcsat"],
+        Some("SpreadsheetDocument") => &["xml", "mxlx"],
+        Some("HTMLDocument") => &["xml", "htmldoc"],
+        Some("GraphicalSchema") => &["xml", "scheme"],
+        Some("TextDocument") => &["txt"],
+        Some("BinaryData" | "ActiveDocument") => &["bin"],
+        Some("AddIn") => &["bin", "addin"],
+        _ => &[],
+    }
 }
 
 /// Файл с содержимым макета формата Конфигуратора:
 /// `Templates/<Имя>/Ext/Template.<чем-то>`.
-fn template_content_path(descriptor: &Path) -> Option<std::path::PathBuf> {
-    template_content_in_dir(&descriptor.with_extension("").join("Ext"))
+fn template_content_path(
+    descriptor: &Path,
+    template_type: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    template_content_in_dir(&descriptor.with_extension("").join("Ext"), template_type)
 }
 
 /// Собрать паспорт макета по пути его описания. `None` — файл не читается,
@@ -1658,7 +1697,7 @@ pub(crate) fn template_row_from_path(repo_root: &Path, path: &Path) -> Option<Te
         return None;
     }
     let template_type = parse_template_type(&content);
-    let content_path = template_content_path(path);
+    let content_path = template_content_path(path, template_type.as_deref());
     let content_size = content_path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -1686,7 +1725,10 @@ pub(crate) fn template_row_from_edt(
     obj_dir: &Path,
     t: &MdoTemplate,
 ) -> TemplateRow {
-    let content_path = template_content_in_dir(&obj_dir.join("Templates").join(&t.name));
+    let content_path = template_content_in_dir(
+        &obj_dir.join("Templates").join(&t.name),
+        Some(&t.template_type),
+    );
     let content_size = content_path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())

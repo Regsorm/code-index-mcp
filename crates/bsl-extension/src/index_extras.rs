@@ -132,7 +132,6 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
     // Один обход дерева на весь слой и отпечаток входа для возобновления:
     // прерванный проход продолжается с последней собранной фазы.
     let scan = RepoScan::build(repo_root);
-    let resume = ExtrasResume::load(conn, scan_fingerprint(conn, &scan));
 
     // Раскладка 1C:EDT определяется один раз на проход (обход в глубину до 4;
     // ниже результат прокидывается в metadata-слой и фазу СКД). Отпечаток
@@ -142,14 +141,24 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
     // (metadata-слой и так работает без возобновления).
     // Все проекты EDT репозитория (#137): основа первой, затем расширения.
     let edt_srcs = edt_srcs_for_full(repo_root, &scan, conn);
-    let layer_resume = if !edt_srcs.is_empty() {
+    if edt_srcs.is_empty() {
+        store_roots(
+            conn,
+            CONFIG_ROOTS_KEY,
+            &config_roots_text(repo_root, &scan.sub_roots),
+        );
+    }
+    if !edt_srcs.is_empty() || scan.sub_roots.is_empty() {
         // Проход EDT переписывает те же таблицы. Отметки прежней выгрузки
         // Конфигуратора после него неверны: вернись она, фазы были бы пропущены.
+        // То же, когда описания конфигурации не осталось и слой очищается.
         ExtrasResume::forget(conn)?;
-        None
-    } else {
-        Some(&resume)
-    };
+    }
+    if edt_srcs.is_empty() && scan.sub_roots.is_empty() {
+        clear_metadata_layer(conn)?;
+    }
+    let resume = ExtrasResume::load(conn, scan_fingerprint(conn, &scan));
+    let layer_resume = edt_srcs.is_empty().then_some(&resume);
     if let Some(resume) = layer_resume {
         if resume.done() > 0 && resume.done() < EXTRAS_PHASE_COUNT {
             tracing::info!(
@@ -694,6 +703,8 @@ fn run_edt_metadata_layer(
 
 /// Ключ списка корней проектов EDT последнего полного прохода в `index_state`.
 const EDT_ROOTS_KEY: &str = "edt_src_roots";
+/// Ключ списка областей выгрузки Конфигуратора последнего полного прохода.
+const CONFIG_ROOTS_KEY: &str = "config_roots";
 
 /// Корни проектов EDT для полного прохода (#137). Признак формата прежний —
 /// маркер `Configuration.mdo` на небольшой глубине; при нём учитываются все
@@ -712,13 +723,17 @@ fn edt_srcs_for_full(
         all.extend(shallow);
         crate::xml::edt_mdo::order_edt_srcs(repo_root, all)
     };
+    store_roots(conn, EDT_ROOTS_KEY, &edt_roots_text(repo_root, &roots));
+    roots
+}
+
+fn store_roots(conn: &rusqlite::Connection, key: &str, roots: &str) {
     if let Err(e) = conn.execute(
         "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
-        params![EDT_ROOTS_KEY, edt_roots_text(repo_root, &roots)],
+        params![key, roots],
     ) {
-        tracing::debug!("edt: список проектов не сохранён: {}", e);
+        tracing::debug!("{}: список не сохранён: {}", key, e);
     }
-    roots
 }
 
 /// Проект, лежащий в самом корне репозитория, записывается точкой: пустая строка
@@ -734,13 +749,54 @@ fn edt_roots_text(repo_root: &Path, roots: &[std::path::PathBuf]) -> String {
         .join("\n")
 }
 
-fn stored_edt_roots(conn: &rusqlite::Connection) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM index_state WHERE key = ?1",
-        [EDT_ROOTS_KEY],
-        |r| r.get(0),
-    )
+fn stored_roots(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM index_state WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
     .ok()
+}
+
+/// Области выгрузки Конфигуратора (каталоги с `Configuration.xml`) одной строкой.
+fn config_roots_text(repo_root: &Path, roots: &[std::path::PathBuf]) -> String {
+    let mut roots = roots.to_vec();
+    roots.sort();
+    edt_roots_text(repo_root, &roots)
+}
+
+/// Состав областей не тот, по которому собран последний полный проход:
+/// `Configuration.xml` появился или исчез. От области зависят связи, модули, формы и
+/// права, поэтому слой пересобирается целиком.
+pub(crate) fn config_roots_changed(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    roots: &[std::path::PathBuf],
+) -> bool {
+    stored_roots(conn, CONFIG_ROOTS_KEY)
+        .is_none_or(|stored| stored != config_roots_text(repo_root, roots))
+}
+
+/// Описания конфигурации в папке не осталось: фазы слоя без него пропускаются, и
+/// прежние строки остались бы навсегда.
+fn clear_metadata_layer(conn: &rusqlite::Connection) -> Result<()> {
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute_batch(
+        "BEGIN;
+         DELETE FROM metadata_objects;
+         DELETE FROM data_links;
+         DELETE FROM metadata_forms;
+         DELETE FROM metadata_modules;
+         DELETE FROM metadata_parse_issues;
+         DELETE FROM event_subscriptions;
+         DELETE FROM subscription_defined_types;
+         DELETE FROM role_rights;
+         DELETE FROM role_rights_details;
+         DELETE FROM role_rights_flags;
+         DELETE FROM dcs_schemas;
+         DELETE FROM dcs_datasets;
+         DELETE FROM config_manifest;
+         COMMIT;",
+    )?;
+    Ok(())
 }
 
 /// Набор проектов EDT не тот, по которому собран последний полный проход.
@@ -749,7 +805,8 @@ pub(crate) fn edt_roots_changed(
     conn: &rusqlite::Connection,
     roots: &[std::path::PathBuf],
 ) -> bool {
-    stored_edt_roots(conn).is_none_or(|stored| stored != edt_roots_text(repo_root, roots))
+    stored_roots(conn, EDT_ROOTS_KEY)
+        .is_none_or(|stored| stored != edt_roots_text(repo_root, roots))
 }
 
 /// Корни проектов EDT для инкремента: быстрый поиск маркера плюс проекты,
@@ -762,7 +819,7 @@ pub(crate) fn edt_srcs_known(
     if shallow.is_empty() {
         return shallow;
     }
-    let stored = stored_edt_roots(conn);
+    let stored = stored_roots(conn, EDT_ROOTS_KEY);
     let mut all = shallow;
     for rel in stored
         .iter()

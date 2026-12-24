@@ -247,21 +247,14 @@ fn template_copy(roots: &[std::path::PathBuf], descriptor: &Path) -> std::path::
 }
 
 /// Паспорт макета после правки его содержимого: в нём путь и размер файла.
-fn refresh_template_passport(
-    repo_root: &Path,
-    conn: &rusqlite::Connection,
-    descriptor: &Path,
-) -> Result<()> {
-    let Some(row) = template_row_from_path(repo_root, descriptor) else {
-        return Ok(());
-    };
+fn refresh_template_passport(conn: &rusqlite::Connection, row: &TemplateRow) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     conn.execute(
         "DELETE FROM metadata_objects WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
         params![REPO_DEFAULT, &row.full_name],
     )?;
-    insert_template_row(conn, &row)?;
+    insert_template_row(conn, row)?;
     conn.execute("COMMIT", [])?;
     Ok(())
 }
@@ -342,18 +335,25 @@ fn update_config_template_content(
     let Some(owner) = template_owner_from_path(&descriptor) else {
         return Ok(());
     };
-    refresh_template_passport(repo_root, conn, &descriptor)?;
-    let content = template_content_in_dir(&descriptor.with_extension("").join("Ext"))
-        .unwrap_or_else(|| path.to_path_buf());
-    update_dcs_content(
-        conn,
-        &DcsTarget {
-            template_full_name: format!("{owner}.Template.{name}"),
-            owner_full_name: owner,
-            content_rel: rel_path(repo_root, &content),
-            content_abs: content,
-        },
-    )
+    let row = template_row_from_path(repo_root, &descriptor);
+    if let Some(row) = &row {
+        refresh_template_passport(conn, row)?;
+    }
+    let template_full_name = format!("{owner}.Template.{name}");
+    // Вид макета — только из описания, как в полном проходе: описание оборвано или
+    // макет другого вида — схемы нет (#176).
+    match row.as_ref().and_then(|row| row.schema_content()) {
+        Some(rel) => update_dcs_content(
+            conn,
+            &DcsTarget {
+                template_full_name,
+                owner_full_name: owner,
+                content_rel: rel.to_string(),
+                content_abs: repo_root.join(rel),
+            },
+        ),
+        None => delete_dcs_for_template(conn, &template_full_name),
+    }
 }
 
 /// Per-file обновление строки `event_subscriptions` по её XML. Слой
@@ -706,6 +706,10 @@ pub fn run_incremental_extras(
     } else {
         Vec::new()
     };
+    if listing_dirty && super::config_roots_changed(repo_root, conn, &roots) {
+        tracing::info!("состав областей выгрузки изменился — надстройка пересобирается целиком");
+        return super::run_index_extras(repo_root, storage);
+    }
     // Фаза 3: сверка затронутых областей по свежей описи вместо квадратичного
     // полного пересбора метаданного слоя. Каждая область → точечный diff реестра
     // config_manifest; индексные действия — ТОЛЬКО на удалении объектов.
@@ -1391,7 +1395,15 @@ fn upsert_edt_object(
     };
     let (meta_type, synonym, synonyms) = match edt_mdo::parse_mdo_header_labels(&content) {
         Some((mt, _name, syn, labels)) => (mt, syn, synonyms_json(&labels)),
-        None => return Ok(()),
+        // Описание оборвано: полный проход такого объекта не заводит (#176).
+        None => {
+            return match edt_object_from_mdo(mdo_path) {
+                Some((folder, _)) => {
+                    delete_edt_object(repo_root, conn, primary, mdo_path, &folder, obj_name)
+                }
+                None => Ok(()),
+            }
+        }
     };
     let Some(full_name) = edt_full_name(primary, mdo_path, &meta_type, obj_name) else {
         return Ok(());
@@ -1505,7 +1517,7 @@ fn upsert_edt_object(
                 continue;
             }
             let dir = obj_dir.join("Templates").join(&t.name);
-            let Some(abs) = template_content_in_dir(&dir) else {
+            let Some(abs) = template_content_in_dir(&dir, Some(&t.template_type)) else {
                 continue;
             };
             if !abs.is_file() {
@@ -1613,9 +1625,8 @@ fn delete_edt_object(
             params![REPO_DEFAULT, obj_name],
         )?;
     }
-    if meta_type == "Role" {
-        clear_role_rights(conn, Some(obj_name))?;
-    }
+    // Права роли лежат в своём файле, и ведёт их событие `Rights.rights`: полный
+    // проход читает его и без описания роли (#176).
     conn.execute("COMMIT", [])?;
     Ok(())
 }

@@ -71,6 +71,10 @@ pub(crate) fn split_template_full_name(full: &str) -> (String, String) {
     }
 }
 
+/// Вид макета, содержимое которого ищет этот модуль. У общих макетов вида под рукой
+/// нет, поэтому найденный файл ещё опознаётся по корню (`is_dcs_content`).
+const SCHEMA: Option<&str> = Some("DataCompositionSchema");
+
 /// Пересобрать `dcs_*` общего макета `name` формата Конфигуратора после правки его
 /// описания или содержимого (#164). Копия выбирается как в [`dcs_targets`]: первая
 /// область, где у макета есть содержимое. Схемы больше нет — строки снимаются.
@@ -103,7 +107,7 @@ pub(crate) fn update_dcs_for_common_template_in(
         .exists(params![REPO_DEFAULT, &full_name])?;
     let content = dirs
         .iter()
-        .find_map(|dir| template_content_in_dir(dir))
+        .find_map(|dir| template_content_in_dir(dir, SCHEMA))
         .filter(|_| known);
     let Some(abs) = content else {
         return with_dcs_savepoint(conn, || delete_dcs_for_template(conn, &full_name));
@@ -213,7 +217,7 @@ pub(crate) fn dcs_targets(
             let Some(abs) = candidates
                 .iter()
                 .map(|dir| dir.as_path())
-                .find_map(template_content_in_dir)
+                .find_map(|dir| template_content_in_dir(dir, SCHEMA))
             else {
                 continue;
             };
@@ -738,7 +742,7 @@ pub(crate) fn rebuild_dcs_for_config_descriptor(
     ) else {
         return Ok(());
     };
-    let Some(abs) = template_content_in_dir(&dir.join(stem).join("Ext")) else {
+    let Some(abs) = template_content_in_dir(&dir.join(stem).join("Ext"), SCHEMA) else {
         return Ok(());
     };
     let (owner, _name) = split_template_full_name(template_full_name);

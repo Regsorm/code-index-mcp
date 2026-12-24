@@ -223,6 +223,11 @@ impl LanguageProcessor for BslLanguageProcessor {
         })
     }
 
+    /// Опись выгрузки в индекс файлов не входит, но задаёт версии модулей.
+    fn reads_unindexed_file(&self, path: &std::path::Path) -> bool {
+        path.file_name().and_then(|s| s.to_str()) == Some("ConfigDumpInfo.xml")
+    }
+
     fn extras_present(&self, storage: &Storage) -> bool {
         let conn = storage.conn();
         let meta: i64 = conn

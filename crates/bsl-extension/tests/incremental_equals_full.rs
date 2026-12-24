@@ -344,8 +344,7 @@ fn edt_project_descriptor_removed_and_returned() {
         let files = edt_project(src);
         let edits = as_edits(&files);
         let mut p = Project::new(&edits);
-        // Без единого описания прежние строки пока остаются, поэтому здесь не сравниваем.
-        p.update(&[(edits[0].0, None)]);
+        p.edit("описания нет", &[(edits[0].0, None)]);
         p.edit("описание возвращено", &edits[..1]);
         assert_eq!(p.count("SELECT COUNT(*) FROM event_subscriptions"), 1);
     }
@@ -826,4 +825,148 @@ fn edt_template_content_replaced_by_another_kind() {
         ],
     );
     p.edit("правка вне описания", &[(SCHEMA, Some(&edited))]);
+}
+
+/// #176, случай 1: описи нет в индексе файлов, но её удаление убирает версии модулей.
+#[test]
+fn dump_info_removed() {
+    let info = "ConfigDumpInfo.xml";
+    let mut p = Project::new(&[
+        (
+            "Configuration.xml",
+            Some(&configuration("<Catalog>Товары</Catalog>")),
+        ),
+        (info, Some(&dump_info(&["Catalog.Товары"], "a1"))),
+        (CATALOG, Some(&catalog("Catalog.Товары", "Номенклатура"))),
+        (CATALOG_MODULE, Some(SHARED_BODY)),
+    ]);
+    p.edit("опись удалена", &[(info, None)]);
+    let reads = |path: &str| BslLanguageProcessor::new().reads_unindexed_file(Path::new(path));
+    assert!(reads("base/ConfigDumpInfo.xml"));
+    assert!(!reads("base/.code-index/index.db-wal"));
+}
+
+/// #176, случай 2: `Configuration.xml` области исчез и вернулся. Единственное описание
+/// тоже: без него от слоя метаданных ничего не остаётся.
+#[test]
+fn configuration_descriptor_removed_and_returned() {
+    const MAIN: &str = "base/Configuration.xml";
+    const EXTENSION: &str = "extensions/Доработка/Configuration.xml";
+    let goods = configuration("<Catalog>Товары</Catalog>");
+    let prices = configuration("<Catalog>Цены</Catalog>");
+    let link = "<Attribute uuid=\"a\"><Properties><Name>Товар</Name><Type>\
+         <v8:Type>cfg:CatalogRef.Товары</v8:Type></Type></Properties></Attribute>";
+    let module = "extensions/Доработка/Catalogs/Цены/Ext/ObjectModule.bsl";
+    let mut p = Project::new(&[
+        (MAIN, Some(&goods)),
+        (
+            "base/Catalogs/Товары.xml",
+            Some(&catalog("1", "Номенклатура")),
+        ),
+        (EXTENSION, Some(&prices)),
+        (
+            "extensions/Доработка/Catalogs/Цены.xml",
+            Some(&object("Catalog", "Цены", "2", "", link)),
+        ),
+        (module, Some(SHARED_BODY)),
+    ]);
+    let rows = "SELECT (SELECT COUNT(*) FROM data_links) + (SELECT COUNT(*) FROM metadata_modules)";
+    assert_eq!(p.count(rows), 2);
+    p.edit("описания расширения нет", &[(EXTENSION, None)]);
+    assert_eq!(p.count(rows), 0);
+    p.edit(
+        "описание расширения вернулось",
+        &[(EXTENSION, Some(&prices))],
+    );
+    assert_eq!(p.count(rows), 2);
+    p.edit("описаний не осталось", &[(EXTENSION, None), (MAIN, None)]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM metadata_objects"), 0);
+    p.edit(
+        "описания вернулись",
+        &[(EXTENSION, Some(&prices)), (MAIN, Some(&goods))],
+    );
+    assert_eq!(p.count(rows), 2);
+}
+
+/// #176, случай 3: верхнюю подсистему ведёт состав, вложенные — папка.
+#[test]
+fn unlisted_subsystem_is_not_an_object() {
+    let conf = "Configuration.xml";
+    let mut p = Project::new(&[
+        (conf, Some(&configuration("<Subsystem>Склад</Subsystem>"))),
+        (
+            "Subsystems/Склад.xml",
+            Some(&object("Subsystem", "Склад", "1", "", "")),
+        ),
+        (NESTED, Some(&object("Subsystem", "Виды", "2", "", ""))),
+    ]);
+    let top = "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'Subsystem.Склад'";
+    assert_eq!(p.count(top), 1);
+    p.edit("убрана из состава", &[(conf, Some(&configuration("")))]);
+    assert_eq!(p.count(top), 0);
+    assert_eq!(p.count("SELECT COUNT(*) FROM metadata_objects"), 1);
+}
+
+/// #176, случаи 4 и 5: права роли EDT переживают удаление её описания, а от объекта с
+/// оборванным описанием ничего не остаётся.
+#[test]
+fn edt_role_rights_and_broken_descriptor() {
+    const ROLE: &str = "src/Roles/Кладовщик/Кладовщик.mdo";
+    const RIGHTS: &str = "src/Roles/Кладовщик/Rights.rights";
+    const STOCK: &str = "src/CommonModules/Склад/Склад.mdo";
+    let role = "<mdclass:Role xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"r\">\
+         <name>Кладовщик</name></mdclass:Role>";
+    let rights = "<Rights xmlns=\"http://v8.1c.ru/8.2/roles\"><object><name>Catalog.Товары</name>\
+         <right><name>Read</name><value>true</value></right></object></Rights>";
+    let files = edt_project("src/");
+    let mut edits = as_edits(&files);
+    edits.extend([(ROLE, Some(role)), (RIGHTS, Some(rights))]);
+    let whole = edits.iter().find(|(path, _)| *path == STOCK).unwrap().1;
+    let mut p = Project::new(&edits);
+    p.edit("описание роли удалено", &[(ROLE, None)]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM role_rights"), 1);
+    p.edit("описание роли вернулось", &[(ROLE, Some(role))]);
+    p.edit("права удалены", &[(RIGHTS, None)]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM role_rights"), 0);
+
+    p.edit(
+        "описание модуля оборвано",
+        &[(STOCK, Some("<mdclass:CommonModule"))],
+    );
+    let known = "SELECT COUNT(*) FROM metadata_objects WHERE full_name = 'CommonModule.Склад'";
+    assert_eq!(p.count(known), 0);
+    p.edit("описание модуля дописано", &[(STOCK, whole)]);
+    assert_eq!(p.count(known), 1);
+}
+
+/// #176, случаи 5 и 6: вид макета берётся из описания. Оборвано описание — схемы нет;
+/// лишний файл содержимого другого вида схему не закрывает.
+#[test]
+fn template_content_follows_descriptor() {
+    let conf = configuration("<Report>Отчет</Report>");
+    let whole = template("Template", "Схема");
+    let descriptor = "Reports/Отчет/Templates/Схема.xml";
+    let content = "Reports/Отчет/Templates/Схема/Ext/Template.xml";
+    let extra = "Reports/Отчет/Templates/Схема/Ext/Template.txt";
+    let mut p = Project::new(&[
+        ("Configuration.xml", Some(&conf)),
+        (REPORT, Some(&object("Report", "Отчет", "1", "", ""))),
+        (descriptor, Some(&whole)),
+        (content, Some(&schema("Справочник.Товары"))),
+        (extra, Some("Текст")),
+    ]);
+    let schemas = "SELECT COUNT(*) FROM dcs_schemas";
+    assert_eq!(p.count(schemas), 1);
+    p.edit(
+        "описание оборвано вместе с правкой схемы",
+        &[
+            (descriptor, Some("<MetaDataObject><Template")),
+            (content, Some(&schema("Справочник.Цены"))),
+        ],
+    );
+    assert_eq!(p.count(schemas), 0);
+    p.edit("описание целое", &[(descriptor, Some(&whole))]);
+    assert_eq!(p.count(schemas), 1);
+    p.edit("схемы нет, остался текст", &[(content, None)]);
+    assert_eq!(p.count(schemas), 0);
 }
