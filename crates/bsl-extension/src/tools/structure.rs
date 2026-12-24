@@ -285,7 +285,12 @@ impl IndexTool for QueryCallSitesTool {
             }
             let want_loop = args.get("in_loop").and_then(|v| v.as_bool());
             let want_exc = args.get("in_exception").and_then(|v| v.as_bool());
-            let min_depth = args.get("min_depth").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            // Глубина в разборе упирается в 255, большее значение значит то же.
+            let min_depth = args
+                .get("min_depth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(u64::from(u8::MAX)) as u8;
             let limit = limit_of(&args);
 
             let storage = match ctx.storage.get().await {

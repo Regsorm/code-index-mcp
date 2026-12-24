@@ -2988,6 +2988,21 @@ async fn query_call_sites_finds_calls_in_modules_missing_from_partial_graph() {
     assert_eq!(res["calls"][1]["path"], second, "{res}");
 }
 
+/// Глубина больше 255 не превращается в маленькую.
+#[tokio::test]
+async fn query_call_sites_does_not_wrap_min_depth() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 1).await;
+    for (min_depth, count) in [(0, 1), (1, 1), (255, 0), (256, 0), (257, 0)] {
+        let res = run_query_call_sites(
+            &storage,
+            serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "min_depth": min_depth}),
+        )
+        .await;
+        assert_eq!(res["count"], count, "min_depth={min_depth}: {res}");
+    }
+}
+
 /// Кандидатов больше потолка разбора — ответ обязан это сказать.
 #[tokio::test]
 async fn query_call_sites_reports_candidates_over_limit() {
