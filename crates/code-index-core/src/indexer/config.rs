@@ -317,13 +317,28 @@ impl Default for IndexConfig {
     }
 }
 
+/// Прочитать файл настроек проекта. Он лежит внутри репозитория, поэтому на его
+/// месте может оказаться что угодно: чтение именованного канала ждало бы вечно и
+/// остановило бы весь демон.
+pub(crate) fn read_config_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "это не обычный файл",
+        ));
+    }
+    std::fs::read(path)
+}
+
 impl IndexConfig {
     /// Загрузить конфигурацию из .code-index/config.json.
     /// Если файл не существует — вернуть конфиг по умолчанию.
     pub fn load(project_root: &Path) -> Result<Self> {
         let config_path = project_root.join(".code-index").join("config.json");
-        let content = match std::fs::read_to_string(&config_path) {
-            Ok(content) => content,
+        let content = match read_config_file(&config_path) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).with_context(|| config_path.display().to_string())?
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
