@@ -30,7 +30,7 @@ use super::server::{build_router, AppState};
 use super::state::{utc_rfc3339, DaemonState, PathPulse};
 use super::worker;
 use crate::extension::ProcessorRegistry;
-use crate::indexer::config::IndexConfig;
+use crate::indexer::config::{read_config_file, IndexConfig};
 use crate::watcher::is_config_change;
 
 struct WorkerTask {
@@ -61,7 +61,7 @@ impl WorkerSettings {
 }
 
 fn read_project_config(root: &Path) -> Option<Vec<u8>> {
-    std::fs::read(root.join(".code-index").join("config.json")).ok()
+    read_config_file(&root.join(".code-index").join("config.json")).ok()
 }
 
 type WorkerMap = HashMap<PathBuf, WorkerTask>;
@@ -1634,5 +1634,34 @@ mod migrate_tests {
 
         // language остался None — ждём от оператора ручного указания.
         assert_eq!(cfg.paths[0].language, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod project_config_tests {
+    use super::*;
+
+    /// Именованный канал на месте настроек - ошибка этой папки, а не вечное ожидание.
+    #[test]
+    fn pipe_instead_of_project_config_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".code-index").join("config.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+
+        // В отдельном потоке: зависшее чтение должно ронять тест, а не держать его.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let project = root.path().to_path_buf();
+        std::thread::spawn(move || {
+            let remembered = read_project_config(&project);
+            let _ = sender.send((remembered, IndexConfig::load(&project)));
+        });
+        let (remembered, loaded) = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("чтение настроек не завершилось");
+        assert!(remembered.is_none());
+        let error = format!("{:#}", loaded.unwrap_err());
+        assert!(error.contains("не обычный файл"), "{error}");
     }
 }
