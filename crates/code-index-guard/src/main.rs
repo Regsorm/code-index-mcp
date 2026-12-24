@@ -1421,14 +1421,103 @@ fn ls_targets_are_files(link: &str, base: &str) -> bool {
 }
 
 /// true → команда содержит явный путь-аргумент: Windows-диск (':/'), home ('~/')
-/// или Unix-absolute токен ('/...'). Гейт cwd-fallback в decide_bash: если путь
+/// или Unix-absolute токен ('/...'), в том числе в кавычках. Гейт cwd-fallback в decide_bash: если путь
 /// задан явно, подменять его на индексированный cwd сессии нельзя (иначе
 /// 'ls ~/.claude/...' и 'ls /tmp' из repo-cwd ложно блокировались).
 fn has_explicit_path(lower: &str) -> bool {
     if lower.contains(":/") || lower.contains("~/") {
         return true;
     }
-    lower.split_whitespace().any(|tok| tok.starts_with('/'))
+    lower.split_whitespace().any(|tok| tok.starts_with('/')) || has_quoted_absolute_path(lower)
+}
+
+/// Утилиты, у которых первым идёт образец поиска, а пути — после него.
+const PATTERN_FIRST_UTILS: &[&str] = &["grep", "rg", "select-string", "sls", "findstr"];
+
+/// true → среди слов в кавычках есть абсолютный путь: `ls "/srv/other"`.
+///
+/// ⚠️ Образец поиска путём не считается: `grep -rn "//TODO" .` ищет в текущей папке, и приняв
+/// `//TODO` за путь, хук пропустил бы её мимо запрета. Когда неясно, образец это, значение ключа
+/// или путь, слово не считаем путём: лишний отказ безопаснее лишнего пропуска.
+fn has_quoted_absolute_path(link: &str) -> bool {
+    let mut words = words_with_quotes(link).into_iter();
+    let Some((_, util)) = words.next() else {
+        return false;
+    };
+    let util = util.to_lowercase();
+    let searches = PATTERN_FIRST_UTILS.contains(&util.as_str());
+    let mut pattern_seen = !searches;
+    let mut flag = String::new();
+    for (quoted, word) in words {
+        if word.starts_with('-') {
+            if util == "find" {
+                return false; // дальше условия: `-path "/src/*"`
+            }
+            flag = word.to_lowercase();
+            continue;
+        }
+        if word.starts_with(',') || word.ends_with(',') {
+            return false; // список PowerShell: `sls "a", "//b"`
+        }
+        let flag = std::mem::take(&mut flag);
+        let is_path = quoted && word.starts_with('/');
+        if matches!(flag.as_str(), "-path" | "-literalpath") {
+            if is_path {
+                return true;
+            }
+        } else if may_take_value(&util, searches, &flag) {
+            // значение ключа либо первое слово после незнакомого ключа
+        } else if !pattern_seen {
+            pattern_seen = true;
+        } else if is_path {
+            return true;
+        }
+    }
+    false
+}
+
+/// Может ли слово после ключа `flag` быть его значением (`-A 3`, `-e "//TODO"`). `flag` в нижнем
+/// регистре: команда на Windows уже свёрнута, и `-A` от `-a` там не отличить.
+fn may_take_value(util: &str, searches: bool, flag: &str) -> bool {
+    if flag.is_empty() || flag.contains('=') {
+        return false;
+    }
+    if !searches {
+        return matches!(flag, "-filter" | "-include" | "-exclude");
+    }
+    // `-r` у rg — замена со значением, у grep — обход папок.
+    !flag[1..]
+        .chars()
+        .all(|c| "nilowhsvqxzup".contains(c) || (c == 'r' && util == "grep"))
+}
+
+/// Слова звена и признак «начинается с кавычки». Незакрытая кавычка → пусто.
+fn words_with_quotes(link: &str) -> Vec<(bool, String)> {
+    let mut words: Vec<(bool, String)> = Vec::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in link.chars() {
+        if quote.is_none() && c.is_whitespace() {
+            in_word = false;
+            continue;
+        }
+        let opens = quote.is_none() && (c == '"' || c == '\'');
+        if !in_word {
+            words.push((opens, String::new()));
+            in_word = true;
+        }
+        if opens {
+            quote = Some(c);
+        } else if quote == Some(c) {
+            quote = None;
+        } else if let Some((_, word)) = words.last_mut() {
+            word.push(c);
+        }
+    }
+    if quote.is_some() {
+        return Vec::new();
+    }
+    words
 }
 
 /// true → `prefix` встречается в команде на границе пути (после него '/' либо
@@ -1904,6 +1993,60 @@ mod msys_tests {
         assert_eq!(normalize_msys_drives("/tmp/foo"), "/tmp/foo");
         assert_eq!(normalize_msys_drives("/home/user"), "/home/user");
         assert_eq!(normalize_msys_drives("abc/c/def"), "abc/c/def");
+    }
+}
+
+#[cfg(test)]
+mod explicit_path_tests {
+    use super::has_explicit_path;
+
+    #[test]
+    fn absolute_path_is_seen_with_and_without_quotes() {
+        for cmd in [
+            "ls -la /srv/other",
+            "ls -la \"/srv/other\"",
+            "ls -la '/srv/other dir'",
+            "ls \"/другая/папка\"",
+            "ls ~/x",
+            "ls \"c:/other\"",
+            "find \"/srv/other dir\" -name x",
+            "get-childitem -path \"/srv/other\"",
+        ] {
+            assert!(has_explicit_path(cmd), "{cmd}");
+        }
+        for cmd in ["ls", "ls src/a", "ls \"src/a\"", "grep -rn \"a/b\" ."] {
+            assert!(!has_explicit_path(cmd), "{cmd}");
+        }
+    }
+
+    /// Образец поиска, похожий на путь, запрет не снимает; настоящий путь рядом
+    /// с ним виден.
+    #[test]
+    fn search_pattern_is_not_a_path() {
+        for cmd in [
+            "grep -rn \"//TODO\" .",
+            "grep -rn \"/api/orders\" src",
+            "grep -A 3 '//TODO' .",
+            "grep -e \"//TODO\" -e \"//FIXME\" .",
+            "rg \"//*\"",
+            "rg -g \"*.rs\" \"//TODO\"",
+            "rg -r \"x\" \"//TODO\"",
+            "select-string -pattern \"//TODO\" -path *.bsl",
+            "sls \"//TODO\" *.bsl",
+            "sls \"todo\", \"//TODO\" *.bsl",
+            "findstr \"//TODO\" *.bsl",
+            "find . -path \"/src/*\"",
+        ] {
+            assert!(!has_explicit_path(cmd), "{cmd}");
+        }
+        for cmd in [
+            "grep -rn \"//TODO\" /другая/папка",
+            "grep -rn \"//TODO\" \"/другая/папка\"",
+            "rg 'todo' '/srv/other'",
+            "select-string -pattern \"//TODO\" -path \"/srv/other\"",
+        ] {
+            assert!(has_explicit_path(cmd), "{cmd}");
+        }
     }
 }
 
