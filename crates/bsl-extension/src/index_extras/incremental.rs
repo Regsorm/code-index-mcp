@@ -1950,16 +1950,19 @@ fn run_edt_batch(
             }
         }
     }
-    let form_rows_changed = if let Some(src) = primary {
+    // Формы, у которых пересчитываются рёбра обработчиков, или весь слой.
+    let mut touched_forms: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut all_forms = false;
+    if let Some(src) = primary {
         if changed
             .iter()
             .chain(deleted)
             .any(|p| super::edt_forms::marker_root(p).is_some())
         {
             super::edt_forms::index(&RepoScan::build(repo_root), src, conn)?;
-            true
+            all_forms = true;
         } else if !forms.is_empty() || !objects.is_empty() || !removed_objects.is_empty() {
-            super::edt_forms::update(
+            touched_forms = super::edt_forms::update(
                 repo_root,
                 src,
                 conn,
@@ -1968,13 +1971,9 @@ fn run_edt_batch(
                     .iter()
                     .chain(&removed_objects)
                     .map(|(p, folder, name)| (p.as_path(), folder.as_str(), name.as_str())),
-            )?
-        } else {
-            false
+            )?;
         }
-    } else {
-        false
-    };
+    }
     for p in &roles {
         if let Err(e) = update_edt_role_rights(repo_root, conn, p) {
             tracing::warn!("edt rights {}: {}", p.display(), e);
@@ -2058,12 +2057,17 @@ fn run_edt_batch(
         refresh_batch_call_graph(conn, &modules, &before)?;
         rebuild_call_graph_extension_override(conn)?;
     }
-    if form_rows_changed
-        || procs_changed
-            .iter()
-            .any(|m| form_of_module(Path::new(m)).is_some())
-    {
+    // Весь слой большой конфигурации — больше ста тысяч рёбер и минута работы, поэтому
+    // пересчитываются только затронутые формы, как и у выгрузки Конфигуратора.
+    if all_forms {
         rebuild_call_graph_form_event(conn)?;
+    } else {
+        touched_forms.extend(
+            procs_changed
+                .iter()
+                .filter_map(|m| super::edt_forms::form_of_module(Path::new(m))),
+        );
+        refresh_form_event_edges(conn, &touched_forms)?;
     }
     if !objects.is_empty()
         || !removed_objects.is_empty()

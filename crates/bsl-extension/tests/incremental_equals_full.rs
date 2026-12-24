@@ -726,6 +726,39 @@ fn edt_form_handler_defined_twice() {
     p.edit("снова один", &[(MODULE, Some(once))]);
 }
 
+/// Имя формы EDT записано на диске в NFD: правка её модуля обновляет те же рёбра.
+#[test]
+fn edt_form_name_in_nfd() {
+    const NAME: &str = "Мои\u{306}";
+    let mdo = |kind: &str, name: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name></mdclass:{kind}>"
+        )
+    };
+    let form = "<form:Form xmlns:form=\"http://g5.1c.ru/v8/dt/form\"><handlers>\
+                <event>OnOpen</event><name>ПриОткрытии</name></handlers></form:Form>";
+    let dir = format!("src/CommonForms/{NAME}");
+    let module = format!("{dir}/Module.bsl");
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф")),
+        ),
+        (&format!("{dir}/{NAME}.mdo"), Some(&mdo("CommonForm", NAME))),
+        (&format!("{dir}/Form.form"), Some(form)),
+        (&module, Some("Процедура Прочая()\nКонецПроцедуры\n")),
+    ]);
+    let resolved = "SELECT count(*) FROM proc_call_graph \
+         WHERE call_type = 'form_event' AND callee_proc_key IS NOT NULL";
+    assert_eq!(p.count(resolved), 0);
+    p.edit(
+        "обработчик появился",
+        &[(&module, Some("Процедура ПриОткрытии()\nКонецПроцедуры\n"))],
+    );
+    assert_eq!(p.count(resolved), 1);
+}
+
 /// Опись выгрузки в индекс файлов не входит, поэтому её правку при остановленном
 /// демоне находит отдельная проверка, а не проход по файлам.
 #[test]
@@ -969,4 +1002,61 @@ fn template_content_follows_descriptor() {
     assert_eq!(p.count(schemas), 1);
     p.edit("схемы нет, остался текст", &[(content, None)]);
     assert_eq!(p.count(schemas), 0);
+}
+
+/// Правка объекта EDT пересчитывает обработчики только его форм: рёбра остальных не
+/// трогаются (на большой конфигурации пересчёт всех форм занимал минуту).
+#[test]
+fn edt_object_edit_keeps_edges_of_other_forms() {
+    let form = |handler: &str| {
+        format!(
+            "<form:Form xmlns:form=\"http://g5.1c.ru/v8/dt/form\"><handlers>\
+             <event>OnOpen</event><name>{handler}</name></handlers></form:Form>"
+        )
+    };
+    let body = "Процедура ПриОткрытии()\nКонецПроцедуры\nПроцедура Иначе()\nКонецПроцедуры\n";
+    const GOODS: &str = "src/Catalogs/Товары/Товары.mdo";
+    const FORM: &str = "src/Catalogs/Товары/Forms/Форма/Form.form";
+    const MODULE: &str = "src/Catalogs/Товары/Forms/Форма/Module.bsl";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let goods = |comment: &str| {
+        let forms = "<forms uuid=\"f\"><name>Форма</name></forms>";
+        mdo("Catalog", "Товары", &format!("{comment}{forms}"))
+    };
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф", "")),
+        ),
+        (GOODS, Some(&goods(""))),
+        (FORM, Some(&form("ПриОткрытии"))),
+        (MODULE, Some(body)),
+        (
+            "src/CommonForms/Общая/Общая.mdo",
+            Some(&mdo("CommonForm", "Общая", "")),
+        ),
+        (
+            "src/CommonForms/Общая/Form.form",
+            Some(&form("ПриОткрытии")),
+        ),
+        ("src/CommonForms/Общая/Module.bsl", Some(body)),
+    ]);
+    let other = "SELECT id FROM proc_call_graph WHERE call_type = 'form_event' \
+         AND caller_proc_key LIKE 'form::CommonForms.Общая::%'";
+    let before = p.count(other);
+    p.edit(
+        "описание справочника",
+        &[(GOODS, Some(&goods("<comment>правка</comment>")))],
+    );
+    p.edit("другой обработчик", &[(FORM, Some(&form("Иначе")))]);
+    p.edit("процедуры не стало", &[(MODULE, Some(""))]);
+    p.edit("процедура вернулась", &[(MODULE, Some(body))]);
+    p.edit("формы не стало", &[(FORM, None), (MODULE, None)]);
+    p.edit("справочника не стало", &[(GOODS, None)]);
+    assert_eq!(p.count(other), before);
 }

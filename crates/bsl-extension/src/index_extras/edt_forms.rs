@@ -43,6 +43,13 @@ fn location(path: &Path) -> Option<(FormKey, &Path, &Path)> {
     Some(((owner, name.to_owned()), object, src))
 }
 
+/// Форма, которой принадлежит модуль `<папка формы>/Module.bsl`. Имя — как на диске,
+/// без приведения к NFC: так же его пишет в `metadata_forms` [`location`].
+pub(super) fn form_of_module(path: &Path) -> Option<FormKey> {
+    let (owner, name) = form_owner_from_dir(path.parent()?)?;
+    Some((owner, name.to_owned()))
+}
+
 fn object_descriptor(object: &Path) -> Option<PathBuf> {
     let name = object.file_name()?.to_str()?;
     Some(object.join(format!("{name}.mdo")))
@@ -107,15 +114,16 @@ pub(super) fn index(scan: &RepoScan, primary: &Path, conn: &Connection) -> Resul
     Ok(())
 }
 
-/// Обновляет только затронутые формы. Старый .mdo может исчезнуть раньше
-/// файлов форм, поэтому при удалении владельца сверяем и записанные пути.
+/// Обновляет только затронутые формы и возвращает их: рёбра обработчиков
+/// пересчитываются только у них. Старый .mdo может исчезнуть раньше файлов форм,
+/// поэтому при удалении владельца сверяем и записанные пути.
 pub(super) fn update<'a>(
     repo: &Path,
     primary: &Path,
     conn: &Connection,
     forms: &[&PathBuf],
     objects: impl IntoIterator<Item = (&'a Path, &'a str, &'a str)>,
-) -> Result<bool> {
+) -> Result<BTreeSet<FormKey>> {
     let filter = DirFilter::load(repo);
     let in_project = |path: &Path, src: &Path| {
         src.join("Configuration/Configuration.mdo").is_file() && filter.allows_file_path(repo, path)
@@ -166,8 +174,9 @@ pub(super) fn update<'a>(
                 .insert(path);
         }
     }
-    if affected.is_empty() {
-        return Ok(false);
+    let keys: BTreeSet<FormKey> = affected.keys().cloned().collect();
+    if keys.is_empty() {
+        return Ok(keys);
     }
 
     let tx = conn.unchecked_transaction()?;
@@ -211,5 +220,5 @@ pub(super) fn update<'a>(
         }
     }
     tx.commit()?;
-    Ok(true)
+    Ok(keys)
 }
