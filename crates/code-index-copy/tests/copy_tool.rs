@@ -162,6 +162,33 @@ fn worktree_keeps_index_and_skips_hook() {
     fixture.assert_unchanged();
 }
 
+/// Относительный приёмник отсчитывается от текущего каталога, а не от исходника.
+#[test]
+fn worktree_accepts_relative_destination() {
+    let fixture = Fixture::new();
+    fixture.old_mtime();
+    fixture.index();
+    let output = clean_command(env!("CARGO_BIN_EXE_code-index-copy"))
+        .current_dir(fixture.src.parent().unwrap())
+        .args([
+            "source",
+            "destination",
+            "--worktree",
+            "--branch",
+            "copy-test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.src.join("destination").exists());
+    fixture.assert_unchanged();
+}
+
 /// Запущенный из git-хука или `git rebase -x` процесс наследует `GIT_DIR`,
 /// `GIT_WORK_TREE` или `GIT_INDEX_FILE` чужого репозитория. Копия всё равно
 /// строится из источника, а тот репозиторий не меняется. Каждая переменная

@@ -394,7 +394,7 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
 
 fn main() {
     let started = Instant::now();
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error)
             if error.kind() == ErrorKind::DisplayHelp
@@ -426,6 +426,11 @@ fn main() {
             .as_ref()
             .map(|path| path.display().to_string()),
     );
+    // Часть команд git запускается из папки исходника: относительный приёмник
+    // там указывал бы на другое место.
+    if let Ok(dest) = std::path::absolute(&cli.dest) {
+        cli.dest = dest;
+    }
     let invalid = cli
         .alias
         .as_deref()
