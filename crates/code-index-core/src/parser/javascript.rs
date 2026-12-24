@@ -114,10 +114,6 @@ fn visit_node(
             // Анонимная функция — только если это выражение-значение переменной
             // (обрабатывается в visit_variable_declarator)
         }
-        "arrow_function" => {
-            // Стрелочные функции обрабатываются в visit_variable_declarator
-            // если они на уровне модуля — здесь только вложенные
-        }
         "method_definition" => {
             visit_method_definition(node, ctx, class_name, current_func, depth);
         }
@@ -272,10 +268,9 @@ fn visit_method_definition(
     let line_start = node.start_position().row + 1;
     let line_end = node.end_position().row + 1;
 
-    // Параметры из поля value (function)
+    // Параметры — поле самого method_definition
     let args = node
-        .child_by_field_name("value")
-        .and_then(|func_node| func_node.child_by_field_name("parameters"))
+        .child_by_field_name("parameters")
         .map(|n| node_text(n, source).to_string());
 
     let is_async = is_async_node(node, source);
@@ -299,19 +294,17 @@ fn visit_method_definition(
     });
 
     // Рекурсивно обходим тело метода
-    if let Some(func_val) = node.child_by_field_name("value") {
-        if let Some(body_node) = func_val.child_by_field_name("body") {
-            let mut cursor = body_node.walk();
-            for child in body_node.children(&mut cursor) {
-                visit_node(
-                    child,
-                    ctx,
-                    class_name,
-                    Some(&name),
-                    body_node.kind(),
-                    depth + 1,
-                );
-            }
+    if let Some(body_node) = node.child_by_field_name("body") {
+        let mut cursor = body_node.walk();
+        for child in body_node.children(&mut cursor) {
+            visit_node(
+                child,
+                ctx,
+                class_name,
+                Some(&name),
+                body_node.kind(),
+                depth + 1,
+            );
         }
     }
 }
@@ -360,7 +353,7 @@ fn visit_variable_declarator(
 
     if let Some(val) = value_node {
         match val.kind() {
-            "arrow_function" | "function" => {
+            "arrow_function" | "function_expression" => {
                 // Стрелочная функция или function expression — трактуем как функцию
                 let line_start = node.start_position().row + 1;
                 let line_end = node.end_position().row + 1;
@@ -397,17 +390,16 @@ fn visit_variable_declarator(
 
                 // Рекурсивно обходим тело
                 if let Some(body_node) = val.child_by_field_name("body") {
-                    let mut cursor = body_node.walk();
-                    for child in body_node.children(&mut cursor) {
-                        visit_node(
-                            child,
-                            ctx,
-                            class_name,
-                            Some(&var_name),
-                            body_node.kind(),
-                            depth + 1,
-                        );
-                    }
+                    // Обходим сам узел, а не его детей: телом бывает и
+                    // выражение, `x => g(x)`.
+                    visit_node(
+                        body_node,
+                        ctx,
+                        class_name,
+                        Some(&var_name),
+                        val.kind(),
+                        depth + 1,
+                    );
                 }
             }
             _ => {
@@ -444,37 +436,34 @@ fn visit_class(
 ) {
     let source = ctx.source;
 
-    // Имя класса
+    // Имя класса; у `export default class {…}` и `const A = class {…}` его нет
     let name = node
         .child_by_field_name("name")
-        .map(|n| node_text(n, source).to_string())
-        .unwrap_or_default();
+        .map(|n| node_text(n, source).to_string());
 
-    if name.is_empty() {
-        return;
+    if let Some(name) = &name {
+        let line_start = node.start_position().row + 1;
+        let line_end = node.end_position().row + 1;
+
+        // Базовые классы: узел class_heritage (extends X)
+        // В tree-sitter-javascript это не поле, а дочерний узел типа "class_heritage"
+        let bases =
+            find_child_by_kind(node, "class_heritage").map(|n| node_text(n, source).to_string());
+
+        let docstring = extract_jsdoc(node, source);
+        let body = node_text(node, source).to_string();
+        let node_hash = sha256_hex(&body);
+
+        ctx.classes.push(ParsedClass {
+            name: name.clone(),
+            line_start,
+            line_end,
+            bases,
+            docstring,
+            body,
+            node_hash,
+        });
     }
-
-    let line_start = node.start_position().row + 1;
-    let line_end = node.end_position().row + 1;
-
-    // Базовые классы: узел class_heritage (extends X)
-    // В tree-sitter-javascript это не поле, а дочерний узел типа "class_heritage"
-    let bases =
-        find_child_by_kind(node, "class_heritage").map(|n| node_text(n, source).to_string());
-
-    let docstring = extract_jsdoc(node, source);
-    let body = node_text(node, source).to_string();
-    let node_hash = sha256_hex(&body);
-
-    ctx.classes.push(ParsedClass {
-        name: name.clone(),
-        line_start,
-        line_end,
-        bases,
-        docstring,
-        body,
-        node_hash,
-    });
 
     // Рекурсивно обходим тело класса
     if let Some(class_body) = node.child_by_field_name("body") {
@@ -483,7 +472,7 @@ fn visit_class(
             visit_node(
                 child,
                 ctx,
-                Some(&name),
+                name.as_deref(),
                 current_func,
                 class_body.kind(),
                 depth + 1,
@@ -731,5 +720,67 @@ mod tests {
         let source = "function process() {\n  fetch('url');\n  console.log('done');\n}\n";
         let result = parser.parse(source, "test.js").unwrap();
         assert!(!result.calls.is_empty(), "ожидаем вызовы функций");
+    }
+
+    /// Вызовы из метода класса, вложенной стрелочной функции, стрелочной
+    /// функции с выражением вместо тела и `function () {…}`.
+    #[test]
+    fn test_parse_js_calls_in_methods_and_arrows() {
+        let parser = JavaScriptParser::new();
+        let source = "class A { run(x) { return inMethod(x); } }\n\
+function f(list) { return list.map(x => inArrow(x)); }\n\
+const g = x => inShort(x);\n\
+const h = function () { return inExpr(1); };\n\
+const b = (x) => { const local = inBlock(x); return local; };\n";
+        let result = parser.parse(source, "test.js").unwrap();
+        let calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("run", "inMethod"),
+                ("f", "map"),
+                ("f", "inArrow"),
+                ("g", "inShort"),
+                ("h", "inExpr"),
+                ("b", "inBlock"),
+            ]
+        );
+
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["run", "f", "g", "h", "b"]);
+        assert_eq!(result.functions[0].args.as_deref(), Some("(x)"));
+        // Функция записана функцией, а не ещё и переменной; `local` — локальная.
+        assert!(result.variables.is_empty(), "{:?}", result.variables);
+    }
+
+    /// Класс без имени в индекс не пишется, но его методы и вызовы из них видны.
+    #[test]
+    fn test_parse_js_calls_in_anonymous_classes() {
+        let parser = JavaScriptParser::new();
+        let source =
+            "export default class extends Component { render() { return inDefault(); } }\n\
+const A = class { run() { inExpression(); } };\n\
+module.exports = class { stop() { inExports(); } };\n";
+        let result = parser.parse(source, "test.js").unwrap();
+        let calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("render", "inDefault"),
+                ("run", "inExpression"),
+                ("stop", "inExports"),
+            ]
+        );
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["render", "run", "stop"]);
+        assert!(result.classes.is_empty(), "{:?}", result.classes);
     }
 }
