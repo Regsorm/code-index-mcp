@@ -3660,12 +3660,23 @@ impl ServerHandler for CodeIndexServer {
                 .map(Into::into);
         }
         let storage = entry.storage_pool();
+        // Репозиторий другого языка — отказ сразу, ждать ему нечего.
+        //
         // Тяжёлый слой надстройки ещё строится: extension-tools не должны
         // отдавать неполные данные. При прогрессивной готовности папка уже
         // Ready, поэтому одной проверки статуса демона мало — спрашиваем флаг
         // в самой базе репо. Отсутствие флага = слой завершён: база прежней
         // версии или репозиторий без надстройки.
-        if let Some(value) = crate::mcp::tools::extras_building_response(storage).await {
+        let refusal = match tools::language_mismatch_response(
+            tool_name,
+            ext.applicable_languages(),
+            &repo,
+            &entry,
+        ) {
+            Some(value) => Some(value),
+            None => tools::extras_building_response(storage).await,
+        };
+        if let Some(value) = refusal {
             let value =
                 tools::annotate_stale_index(value, storage, entry.root_path.as_deref()).await;
             return self

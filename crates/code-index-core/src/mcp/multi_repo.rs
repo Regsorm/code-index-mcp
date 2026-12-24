@@ -475,6 +475,14 @@ impl CodeIndexServer {
                 if let Some(body) = tools::check_path_status(entry).await {
                     return decode(body);
                 }
+                // Раньше поиска самого инструмента: без репозиториев 1С он на
+                // сервере не зарегистрирован.
+                let repo = args.get("repo").and_then(Value::as_str).unwrap_or("");
+                if let Some(value) =
+                    tools::language_mismatch_response(tool, Some(&["bsl"]), repo, entry)
+                {
+                    return value;
+                }
                 if let Some(value) = tools::extras_building_response(entry.storage_pool()).await {
                     return value;
                 }
