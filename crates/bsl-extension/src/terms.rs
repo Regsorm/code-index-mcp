@@ -147,7 +147,10 @@ pub fn extract_leading_comment<S: AsRef<str>>(lines: &[S], line_start: usize) ->
     // line_start 1-based → индекс строки процедуры = line_start-1; выше неё — line_start-2.
     let mut i = line_start - 2;
     loop {
-        let t = lines.get(i)?.as_ref().trim();
+        // Метка порядка байтов стоит в начале каждого модуля Конфигуратора, и `trim`
+        // её не убирает (#184).
+        let line = lines.get(i)?.as_ref();
+        let t = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
         if t.starts_with("//") {
             let body = t.trim_start_matches('/').trim();
             // Декоративный разделитель («////////», «//====») — пропустить.
@@ -302,6 +305,20 @@ mod tests {
         let lines = vec!["КонецПроцедуры", "", "Процедура Другая()"];
         // Пустая строка над процедурой → комментария нет.
         assert_eq!(extract_leading_comment(&lines, 3), None);
+    }
+
+    /// #184: метка порядка байтов в начале файла не прячет первую строку комментария.
+    #[test]
+    fn leading_comment_after_byte_order_mark() {
+        let lines = [
+            "\u{feff}// Отправляет уведомление.",
+            "// Есть вложения.",
+            "Процедура А()",
+        ];
+        assert_eq!(
+            extract_leading_comment(&lines, 3).as_deref(),
+            Some("Отправляет уведомление. Есть вложения.")
+        );
     }
 
     #[test]
