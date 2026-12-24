@@ -7628,6 +7628,52 @@ fn возврат_файла_после_точечного_обновления_
     assert_eq!(count(&storage), 1, "файл вернулся — вернулись и права");
 }
 
+/// Выгрузку Конфигуратора на время сменил проект EDT (переключили ветку), потом
+/// она вернулась нетронутой: слой обязан быть от неё, а не от проекта EDT.
+#[test]
+fn возврат_выгрузки_после_проекта_edt_пересобирает_слой() {
+    let rows = |st: &Storage| -> Vec<String> {
+        let conn = st.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT full_name FROM metadata_objects
+                 UNION ALL SELECT role_name || ' ' || object_name || ' ' || right_name FROM role_rights
+                 ORDER BY 1",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    for pointwise in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        write_config_level_fixture(&repo);
+        let mut storage = fresh_storage(&tmp);
+        run_index_extras(&repo, &mut storage).unwrap();
+        let expected = rows(&storage);
+        assert!(!expected.is_empty(), "исходный вид");
+
+        edt_stand(&repo);
+        let marker = repo.join("src/Configuration/Configuration.mdo");
+        let object = repo.join("src/Catalogs/Товары/Товары.mdo");
+        if pointwise {
+            run_incremental_extras(&repo, &mut storage, &[marker.clone(), object], &[]).unwrap();
+        } else {
+            run_index_extras(&repo, &mut storage).unwrap();
+        }
+        assert_ne!(rows(&storage), expected, "слой собран по проекту EDT");
+
+        std::fs::remove_dir_all(repo.join("src")).unwrap();
+        if pointwise {
+            run_incremental_extras(&repo, &mut storage, &[], &[marker]).unwrap();
+        } else {
+            run_index_extras(&repo, &mut storage).unwrap();
+        }
+        assert_eq!(rows(&storage), expected, "точечно: {pointwise}");
+    }
+}
+
 /// Файл, которого слой не читает, отметок не касается: иначе каждая правка
 /// README оборачивалась бы полным пересбором на следующем запуске.
 #[test]

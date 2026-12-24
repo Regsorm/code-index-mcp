@@ -553,6 +553,7 @@ pub fn run_incremental_extras(
     // до полной переиндексации (E-4).
     let edt_srcs = super::edt_srcs_known(repo_root, storage.conn());
     if !edt_srcs.is_empty() {
+        ExtrasResume::forget(storage.conn())?;
         return run_edt_incremental(repo_root, &edt_srcs, storage, changed, deleted);
     }
     if deleted
