@@ -341,4 +341,124 @@ mod tests {
         assert!(get_parser_for_extension("swift").is_some());
         assert!(get_parser_for_extension("cob").is_none());
     }
+
+    /// Стек потока для глубокой вложенности. Файлы разбирают потоки rayon и
+    /// `spawn_blocking`, у них 2 МБ: в сборке с оптимизацией проверяется этот стек.
+    /// В отладочной кадры в разы крупнее, там проверяется сам предел глубины.
+    const STACK: usize = if cfg!(debug_assertions) {
+        16 << 20
+    } else {
+        2 << 20
+    };
+
+    /// Число уровней, при котором предел глубины уже виден.
+    const DEEP: usize = types::MAX_VISIT_DEPTH + 100;
+
+    /// Переполнение стека - не паника, а конец процесса. Что разбиралось, видно
+    /// только по имени потока.
+    fn on_parse_stack(name: &str, check: impl FnOnce() + Send) {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new()
+                .name(name.to_string())
+                .stack_size(STACK)
+                .spawn_scoped(scope, check)
+                .unwrap();
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    /// `n` вложенных объявлений на языке с расширением `ext`.
+    fn nested_declarations(ext: &str, n: usize) -> String {
+        let nested = |open: &str, close: &str| format!("{}{}", open.repeat(n), close.repeat(n));
+        match ext {
+            "c" => nested("void f(){", "}"),
+            "cpp" => nested("struct A{", "};"),
+            "cs" | "swift" => nested("class A{", "}"),
+            "php" => format!("<?php {}", nested("function f(){", "}")),
+            "rb" => nested("class A\n", "end\n"),
+            "java" => nested("class A{void f(){", "}}"),
+            "rs" => nested("fn f(){", "}"),
+            // `if` добавляет глубину без лишних отступов: число отступов, которое
+            // помнит грамматика Python, само ограничено.
+            "py" => (0..n)
+                .map(|i| format!("{0}if 1:\n{0} def f():\n", "  ".repeat(i)))
+                .chain([format!("{}pass\n", "  ".repeat(n))])
+                .collect(),
+            _ => nested("function f(){", "}"),
+        }
+    }
+
+    /// Вложенные объявления раньше начинали счёт глубины заново, и файл в
+    /// десятки килобайт переполнял стек потока вместе со всем процессом.
+    #[test]
+    fn deeply_nested_declarations_do_not_overflow_the_stack() {
+        for ext in [
+            "c", "cpp", "cs", "php", "rb", "swift", "java", "js", "ts", "rs", "py",
+        ] {
+            on_parse_stack(&format!("nested .{ext}"), || {
+                let parser = get_parser_for_extension(ext).unwrap();
+                let declared = |n: usize| {
+                    let source = nested_declarations(ext, n);
+                    let result = parser.parse(&source, "deep").unwrap();
+                    result.functions.len().max(result.classes.len())
+                };
+                assert_eq!(declared(50), 50, ".{ext}: обычная вложенность");
+                // У Python на объявление три уровня дерева: `if`, блок, `def`.
+                let n = if ext == "py" { 240 } else { DEEP };
+                let deep = declared(n);
+                assert!((50..n).contains(&deep), ".{ext}: {deep} из {n}");
+            });
+        }
+    }
+
+    /// Имя функции C ищется в деклараторе своей рекурсией.
+    #[test]
+    fn deeply_nested_c_declarator_does_not_overflow_the_stack() {
+        let parser = get_parser_for_extension("c").unwrap();
+        for (open, close) in [("(", ")"), ("*", "")] {
+            let source = |n: usize| {
+                format!(
+                    "int {}f{}(void) {{ g(); }}\nint ok(void) {{ return 0; }}\n",
+                    open.repeat(n),
+                    close.repeat(n)
+                )
+            };
+            let shallow = parser.parse(&source(50), "a.c").unwrap();
+            let names: Vec<_> = shallow.functions.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["f", "ok"], "{open}");
+            let deep = parser.parse(&source(20_000), "a.c").unwrap();
+            assert!(deep.functions.iter().all(|f| f.name != "f"), "{open}");
+        }
+    }
+
+    /// Методы, стрелочные функции и макросы обходятся своими ветками, счёт
+    /// глубины продолжается и в них.
+    #[test]
+    fn deeply_nested_methods_arrows_and_macros_do_not_overflow_the_stack() {
+        for (ext, before, open, close, after) in [
+            ("js", "", "class A{f(){", "}}", ""),
+            ("ts", "", "class A{f(){", "}}", ""),
+            ("js", "", "const f=()=>{", "}", ""),
+            ("ts", "", "const f=()=>{", "}", ""),
+            ("rs", "fn m(){ call!(", "g(", ")", "); }"),
+        ] {
+            on_parse_stack(&format!("nested .{ext} {open}"), || {
+                let parser = get_parser_for_extension(ext).unwrap();
+                let found = |n: usize| {
+                    let source = format!("{before}{}{}{after}", open.repeat(n), close.repeat(n));
+                    let result = parser.parse(&source, "deep").unwrap();
+                    if ext == "rs" {
+                        result.calls.len()
+                    } else {
+                        result.functions.len()
+                    }
+                };
+                assert_eq!(found(50), 50, ".{ext} {open}: обычная вложенность");
+                let deep = found(DEEP);
+                assert!((50..DEEP).contains(&deep), ".{ext} {open}: {deep}");
+            });
+        }
+    }
 }
