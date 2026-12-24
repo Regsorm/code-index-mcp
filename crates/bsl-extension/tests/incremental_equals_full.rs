@@ -483,6 +483,37 @@ fn call_graph_follows_other_modules() {
     p.edit("обработчик формы есть", &[(FORM_MODULE, Some(FORM_BODY))]);
 }
 
+/// Модуль появился на диске, когда ядро уже закончило проход, а надстройка ещё строится:
+/// перечень модулей его видит, граф — нет. Следующая пачка обязана вернуть вызов его
+/// несуществующего метода, отброшенный вместе с вызовами неизвестных имён.
+#[test]
+fn module_appeared_during_full_build() {
+    let conf = configuration("<CommonModule>Общий</CommonModule><CommonModule>Цены</CommonModule>");
+    let mut p = Project::new(&[
+        ("Configuration.xml", Some(&conf)),
+        (
+            "CommonModules/Общий.xml",
+            Some(&object("CommonModule", "Общий", "1", "", "")),
+        ),
+        (
+            "CommonModules/Цены.xml",
+            Some(&object("CommonModule", "Цены", "2", "", "")),
+        ),
+        (
+            "CommonModules/Цены/Ext/Module.bsl",
+            Some("Процедура Начать()\n\tОбщий.НетТакого();\nКонецПроцедуры\n"),
+        ),
+    ]);
+    let kept = "SELECT COUNT(*) FROM proc_call_graph WHERE callee_proc_name = 'Общий.НетТакого'";
+    assert_eq!(p.count(kept), 0);
+    apply(p.dir.path(), &[(SHARED, Some(SHARED_BODY))]);
+    BslLanguageProcessor::new()
+        .index_extras(p.dir.path(), &mut p.storage)
+        .unwrap();
+    p.edit("событие о модуле", &[(SHARED, Some(SHARED_BODY))]);
+    assert_eq!(p.count(kept), 1);
+}
+
 /// `_` в имени — не подстановочный знак: удаление `Склад_А` не трогает модуль формы
 /// объекта `Склад1А`.
 #[test]

@@ -185,10 +185,9 @@ fn module_presence_dependents(
         let Some(owner) = common_module_name(path) else {
             continue;
         };
-        let known = before.procs_of(path).is_some_and(|p| !p.is_empty())
-            || before
-                .names
-                .contains(&format!("CommonModules.{owner}.Module"));
+        // Перечню модулей верить нельзя: полный проход снимает его с диска и видит
+        // файл, которого ядро ещё не записало, а граф строится по базе.
+        let known = before.procs_of(path).is_some_and(|p| !p.is_empty());
         if known && exists.exists([path])? {
             continue;
         }
