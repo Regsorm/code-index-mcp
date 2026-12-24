@@ -126,11 +126,13 @@ fn visit_node(
         "import_declaration" => {
             visit_import_decl(node, ctx);
         }
-        "var_declaration" if top_level => {
+        "var_declaration" | "const_declaration" if top_level => {
             visit_var_or_const_decl(node, ctx);
-        }
-        "const_declaration" if top_level => {
-            visit_var_or_const_decl(node, ctx);
+            // Значение переменной пакета тоже вызывает: `var cfg = load()`.
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, current_func, false, depth + 1);
+            }
         }
         "call_expression" => {
             visit_call_expr(node, ctx, current_func);
@@ -140,11 +142,6 @@ fn visit_node(
             for child in node.children(&mut cur) {
                 visit_node(child, ctx, current_func, false, depth + 1);
             }
-        }
-        "short_var_declaration" => {
-            // short_var_declaration на уровне пакета не бывает в Go,
-            // но на всякий случай: только если top_level — индексируем.
-            // По заданию — игнорировать.
         }
         _ => {
             // Для остальных узлов — рекурсивный обход дочерних
@@ -709,5 +706,39 @@ type Handler interface {\n\tHandle()\n}\n";
         // Селектор пакета в имя не идёт: ищем `Println`, а не `fmt.Println`.
         assert!(names.contains(&"Println"), "callee: {names:?}");
         assert!(names.contains(&"process"), "callee: {names:?}");
+    }
+
+    /// Вызовы справа от `:=`, в условии `if`, в теле функции-значения и в
+    /// значении переменной пакета попадают в граф, а сами локальные
+    /// переменные — нет.
+    #[test]
+    fn test_parse_go_calls_in_declarations() {
+        let parser = GoParser::new();
+        let source = "package main\n\nvar top = inVar()\n\nvar (\n\tgrouped = inGroup()\n)\n\nfunc main() {\n\tx := inShort()\n\tif err := inIf(); err != nil {\n\t\t_ = x\n\t}\n\tf := func() {\n\t\tvar inner = inClosure()\n\t\t_ = inner\n\t}\n\tf()\n}\n";
+        let result = parser.parse(source, "test.go").unwrap();
+        let calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        // Равенство, а не вхождение: ни один вызов не записан дважды.
+        assert_eq!(
+            calls,
+            [
+                ("<module>", "inVar"),
+                ("<module>", "inGroup"),
+                ("main", "inShort"),
+                ("main", "inIf"),
+                ("main", "inClosure"),
+                ("main", "f"),
+            ]
+        );
+        for local in ["x", "err", "f", "inner"] {
+            assert!(
+                !result.variables.iter().any(|v| v.name == local),
+                "локальная переменная {local} попала в индекс: {:?}",
+                result.variables
+            );
+        }
     }
 }
