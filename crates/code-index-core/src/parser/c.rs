@@ -95,11 +95,26 @@ fn find_descendant_by_kind<'a>(
 /// до identifier / field_identifier.
 fn declarator_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     match node.kind() {
-        "identifier" | "field_identifier" | "type_identifier" => {
+        "identifier" | "field_identifier" | "type_identifier" | "operator_name" => {
             Some(node_text(node, source).to_string())
         }
+        // C++: `operator bool()`. Имя — всё до скобок с параметрами, вместе с
+        // `const` и `*`: `operator const char*`.
+        "operator_cast" => {
+            let params = node
+                .child_by_field_name("declarator")
+                .and_then(|d| find_descendant_by_kind(d, "parameter_list"))?;
+            let name = std::str::from_utf8(&source[node.start_byte()..params.start_byte()]).ok()?;
+            Some(name.trim_end().to_string())
+        }
         _ => {
-            if let Some(d) = node.child_by_field_name("declarator") {
+            // `Vec<T>::operator=`: имя лежит в поле `name`, а левее - имя класса.
+            let field = if node.kind() == "qualified_identifier" {
+                "name"
+            } else {
+                "declarator"
+            };
+            if let Some(d) = node.child_by_field_name(field) {
                 if let Some(name) = declarator_name(d, source) {
                     return Some(name);
                 }
