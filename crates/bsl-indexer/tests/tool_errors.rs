@@ -186,3 +186,15 @@ fn invalid_patterns_are_reported_as_valid_json() {
     let error = search["error"].as_str().unwrap_or_default();
     assert!(error.contains("path_glob"), "{search}");
 }
+
+/// Дробное число доходит до клиента до последнего знака.
+#[test]
+fn floats_are_not_changed_on_the_way_to_the_client() {
+    let ws = Workspace::new("floats");
+    let text = call(
+        &ws,
+        "bsl_sql",
+        json!({"repo": "ut", "sql": "SELECT 92.69364161849711 AS x"}),
+    );
+    assert!(text.contains("92.69364161849711"), "{text}");
+}
