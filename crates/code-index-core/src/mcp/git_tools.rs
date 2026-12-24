@@ -267,7 +267,8 @@ async fn run_git(cwd: Option<PathBuf>, args: Vec<String>) -> Result<GitOutput, S
 
 /// Проверка набора аргументов: пользовательский ввод не должен попадать в
 /// позицию опции команды. Разрешённые команды — только чтение; `rev-list`
-/// допускается исключительно в форме `-1 --before=<момент> <верхняя-граница>`.
+/// допускается исключительно в форме `-1 --before=<момент> <верхняя-граница>`,
+/// `cat-file` - в форме `-s <объект>`.
 fn validate_git_args(args: &[String]) -> Result<(), String> {
     let command = args
         .iter()
@@ -288,6 +289,8 @@ fn validate_git_args(args: &[String]) -> Result<(), String> {
                 Err("rev-list разрешён только как -1 --before=<момент> <верхняя-граница>".into())
             }
         }
+        "cat-file" if args.len() == 3 && args[1] == "-s" && !args[2].starts_with('-') => Ok(()),
+        "cat-file" => Err("cat-file разрешён только как -s <объект>".into()),
         other => Err(format!("команда git '{other}' не разрешена")),
     }
 }
@@ -1656,13 +1659,45 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
 
 // ── git_show_file ──────────────────────────────────────────────────────────
 
+/// Файл больше этого `git_show_file` не читает. Содержимое целиком лежит в памяти,
+/// а в репозитории такой файл бывает сжат до мегабайтов, и заранее его не видно.
+const MAX_SHOWN_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Строки с `start` по `end` (1-based inclusive): сколько их в файле, сколько
+/// выбрано и сам текст без последнего перевода строки. Список строк не строится:
+/// у файла из одних переводов строк он в 16 раз больше самого файла.
+fn select_lines(content: &str, start: usize, end: Option<usize>) -> (usize, usize, &str) {
+    let total = content.lines().count();
+    if start > total {
+        return (total, 0, "");
+    }
+    let end = end.unwrap_or(total).min(total);
+    let mut starts = std::iter::once(0).chain(content.match_indices('\n').map(|(at, _)| at + 1));
+    let from = starts.nth(start - 1).unwrap_or(content.len());
+    let to = if end == total {
+        content.strip_suffix('\n').unwrap_or(content).len()
+    } else {
+        // Начало строки после `end`, минус перевод строки перед ним.
+        starts.nth(end - start).map_or(content.len(), |at| at - 1)
+    };
+    (total, end + 1 - start, &content[from..to])
+}
+
 /// Историческое содержимое файла (`show <rev>:<path>`).
 ///
 /// Диапазон строк — 1-based inclusive. `lines_total` считается по файлу до
 /// диапазона и обрезки: начало за концом файла даёт пустое содержимое, но не
-/// теряет счётчик. Каталог, отсутствующий путь и бинарное содержимое —
-/// структурированные ошибки.
+/// теряет счётчик. Каталог, отсутствующий путь, бинарное содержимое и файл больше
+/// `MAX_SHOWN_FILE_BYTES` — структурированные ошибки.
 pub async fn git_show_file(entry: &RepoEntry, params: super::GitShowFileParams) -> String {
+    show_file_up_to(entry, params, MAX_SHOWN_FILE_BYTES).await
+}
+
+async fn show_file_up_to(
+    entry: &RepoEntry,
+    params: super::GitShowFileParams,
+    max_bytes: u64,
+) -> String {
     let ctx = match GitContext::discover(&params.repo, entry).await {
         Ok(ctx) => ctx,
         Err(e) => return e.to_json(),
@@ -1745,6 +1780,26 @@ pub async fn git_show_file(entry: &RepoEntry, params: super::GitShowFileParams) 
         .to_json();
     }
 
+    let size = match ctx
+        .git(vec!["cat-file".into(), "-s".into(), spec.clone()])
+        .await
+    {
+        Ok(out) => out.trimmed(),
+        Err(e) => return e.to_json(),
+    };
+    // Размер, который не разобрался, не повод читать файл без предела.
+    if !size.parse::<u64>().is_ok_and(|bytes| bytes <= max_bytes) {
+        return GitError::new(
+            &ctx.alias,
+            format!(
+                "'{}' слишком велик: {size} байт при пределе {max_bytes}",
+                params.path
+            ),
+        )
+        .with_path(&params.path)
+        .to_json();
+    }
+
     let out = match ctx
         .git(vec!["show".into(), "--no-textconv".into(), spec])
         .await
@@ -1775,20 +1830,8 @@ pub async fn git_show_file(entry: &RepoEntry, params: super::GitShowFileParams) 
             .to_json()
         }
     };
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    let lines_total = lines.len();
-    let selected: Vec<&str> = if line_start > lines_total {
-        Vec::new()
-    } else {
-        let end = line_end.unwrap_or(lines_total).min(lines_total);
-        lines[(line_start - 1)..end].to_vec()
-    };
-    let joined = selected.join("\n");
-    let lines_returned = selected.len();
-    let (text, truncated) = truncate_chars(&joined, max_chars);
+    let (lines_total, lines_returned, selected) = select_lines(&content, line_start, line_end);
+    let (text, truncated) = truncate_chars(selected, max_chars);
     let mut response = serde_json::json!({
         "repo": ctx.alias,
         "rev": rev,
@@ -2358,6 +2401,55 @@ mod tests {
         assert_eq!(out["files"].as_array().map(|a| a.len()), Some(1), "{out}");
         assert_eq!(out["files_changed"].as_u64(), Some(3), "{out}");
         assert_eq!(out["truncated"].as_bool(), Some(true), "{out}");
+    }
+
+    /// Выбор строк совпадает с разбиением на список, в том числе на пустых строках,
+    /// CRLF и файле без последнего перевода строки.
+    #[test]
+    fn select_lines_counts_like_split() {
+        for content in ["", "\n", "\n\n", "a", "a\n", "a\r\nб\n\nв", "\na\n\n"] {
+            let mut lines: Vec<&str> = content.split('\n').collect();
+            if lines.last() == Some(&"") {
+                lines.pop();
+            }
+            for start in 1..6 {
+                for end in (start..7).map(Some).chain([None]) {
+                    let to = end.unwrap_or(lines.len()).min(lines.len());
+                    let picked = lines.get(start - 1..to).unwrap_or_default();
+                    let expected = (lines.len(), picked.len(), picked.join("\n"));
+                    let (total, returned, text) = select_lines(content, start, end);
+                    let got = (total, returned, text.to_string());
+                    assert_eq!(got, expected, "{content:?} {start}..{end:?}");
+                }
+            }
+        }
+    }
+
+    /// Размер узнаётся до чтения: файл больше предела - ошибка, а не чтение целиком.
+    #[tokio::test]
+    async fn git_show_file_refuses_file_over_the_limit() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        write_file(&dir.path().join("a.txt"), "a\nb\nc\n");
+        commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
+        let entry = entry(dir.path(), true);
+        let params = || GitShowFileParams {
+            repo: "demo".to_string(),
+            path: "a.txt".to_string(),
+            rev: None,
+            line_start: None,
+            line_end: Some(1),
+            max_chars: None,
+            tz: None,
+        };
+
+        let fits = parse(&show_file_up_to(&entry, params(), 6).await);
+        assert_eq!(fits["content"].as_str(), Some("a"), "{fits}");
+        let refused = parse(&show_file_up_to(&entry, params(), 5).await);
+        let error = refused["error"].as_str().unwrap_or_default();
+        assert!(error.contains("слишком велик: 6 байт"), "{refused}");
     }
 
     #[tokio::test]
