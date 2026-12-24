@@ -186,9 +186,9 @@ fn visit_class(
     let bases = {
         let mut parts = Vec::new();
 
-        // extends SuperClass
+        // extends SuperClass — слово `extends` входит в сам узел
         if let Some(superclass) = node.child_by_field_name("superclass") {
-            parts.push(format!("extends {}", node_text(superclass, source)));
+            parts.push(node_text(superclass, source).to_string());
         }
 
         // implements Interface1, Interface2
@@ -196,8 +196,8 @@ fn visit_class(
             parts.push(node_text(interfaces, source).to_string());
         }
 
-        // extends SuperInterface (для interface declaration)
-        if let Some(ext_interfaces) = node.child_by_field_name("extends_interfaces") {
+        // extends SuperInterface (для interface declaration) — узел-потомок, не поле
+        if let Some(ext_interfaces) = find_child_by_kind(node, "extends_interfaces") {
             parts.push(node_text(ext_interfaces, source).to_string());
         }
 
@@ -603,5 +603,25 @@ mod tests {
         let source = "public class App {\n  public void run() {\n    System.out.println(\"start\");\n    doWork();\n  }\n  private void doWork() {}\n}\n";
         let result = parser.parse(source, "App.java").unwrap();
         assert!(!result.calls.is_empty());
+    }
+
+    /// Слово `extends` в `bases` стоит один раз.
+    #[test]
+    fn test_parse_java_bases() {
+        let parser = JavaParser::new();
+        let source = "class A { }\nclass B extends Base { }\nclass C extends Base implements One, Two { }\nclass D implements One { }\ninterface I { }\ninterface J extends One, Two { }\n";
+        let result = parser.parse(source, "B.java").unwrap();
+        let bases: Vec<Option<&str>> = result.classes.iter().map(|c| c.bases.as_deref()).collect();
+        assert_eq!(
+            bases,
+            [
+                None,
+                Some("extends Base"),
+                Some("extends Base implements One, Two"),
+                Some("implements One"),
+                Some("interface"),
+                Some("interface extends One, Two"),
+            ]
+        );
     }
 }
