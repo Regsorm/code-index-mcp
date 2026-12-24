@@ -92,6 +92,7 @@ async fn path_status(
                 status: rt.status,
                 progress: rt.progress,
                 error: rt.error,
+                unread_files: rt.unread_files,
             };
             (StatusCode::OK, Json(resp)).into_response()
         }
@@ -104,6 +105,7 @@ async fn path_status(
                     "Путь не отслеживается демоном — добавьте его в daemon.toml и вызовите reload"
                         .into(),
                 ),
+                unread_files: None,
             };
             (StatusCode::OK, Json(resp)).into_response()
         }

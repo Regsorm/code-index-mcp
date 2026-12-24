@@ -11,7 +11,7 @@ use std::time::Instant;
 use jiff::{tz::Offset, Timestamp};
 use tokio::sync::RwLock;
 
-use super::ipc::{PathHealth, PathStatus, Progress};
+use super::ipc::{PathHealth, PathStatus, Progress, UnreadFiles};
 
 pub(super) fn utc_rfc3339(timestamp: Timestamp) -> String {
     let nanos = timestamp.subsec_nanosecond();
@@ -62,6 +62,8 @@ pub struct PathRuntime {
     /// сам поток занят долгой синхронной работой и состояние обновлять не
     /// может, поэтому этап читается из общего реестра `logging`.
     pub worker_thread: Option<std::thread::ThreadId>,
+    /// Непрочитанные файлы. От статуса не зависят: папка бывает готова и с ними.
+    pub unread_files: Option<UnreadFiles>,
 }
 
 impl Default for PathRuntime {
@@ -73,6 +75,7 @@ impl Default for PathRuntime {
             last_ready_at: None,
             changed_at: Instant::now(),
             worker_thread: None,
+            unread_files: None,
         }
     }
 }
@@ -165,6 +168,13 @@ impl DaemonState {
         }
     }
 
+    /// Записать, какие файлы папки не прочитаны (`None` — все прочитаны).
+    pub async fn set_unread_files(&self, path: &Path, unread: Option<UnreadFiles>) {
+        let mut guard = self.inner.write().await;
+        let entry = guard.paths.entry(path.to_path_buf()).or_default();
+        entry.unread_files = unread;
+    }
+
     /// Обновить прогресс индексации папки. Статус должен быть `InitialIndexing`
     /// или `ReindexingBatch`, иначе вызов игнорируется.
     pub async fn set_progress(&self, path: &PathBuf, progress: Progress) {
@@ -239,6 +249,7 @@ impl DaemonState {
                 progress: rt.progress.clone(),
                 error: rt.error.clone(),
                 last_ready_at: rt.last_ready_at.clone(),
+                unread_files: rt.unread_files.clone(),
             })
             .collect()
     }
@@ -283,6 +294,26 @@ mod tests {
         assert_eq!(added, vec![PathBuf::from("/c")]);
         assert_eq!(removed, vec![PathBuf::from("/a")]);
         assert_eq!(unchanged, vec![PathBuf::from("/b")]);
+    }
+
+    /// Список непрочитанных файлов живёт отдельно от статуса, а ответ демона
+    /// прежней версии, где поля ещё нет, разбирается (issue #195).
+    #[tokio::test]
+    async fn unread_files_outlive_status_changes() {
+        let st = DaemonState::new();
+        let path = PathBuf::from("/a");
+        let unread = UnreadFiles {
+            count: 1,
+            paths: vec!["x.py".into()],
+        };
+        st.set_unread_files(&path, Some(unread.clone())).await;
+        st.set_error(&path, "ошибка").await;
+        st.set_status(&path, PathStatus::Ready).await;
+        assert_eq!(st.to_health_paths().await[0].unread_files, Some(unread));
+
+        let old: crate::daemon_core::ipc::PathStatusResponse =
+            serde_json::from_str(r#"{"path":"/a","status":"ready"}"#).unwrap();
+        assert!(old.unread_files.is_none());
     }
 
     #[tokio::test]

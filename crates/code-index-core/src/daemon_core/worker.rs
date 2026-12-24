@@ -25,7 +25,7 @@ use crate::watcher::{create_watcher, event_path, poll_batch, FileEvent, WatcherC
 
 use super::cache_client::CacheClient;
 use super::config::{IndexerSection, PathEntry};
-use super::ipc::{PathStatus, Progress};
+use super::ipc::{PathStatus, Progress, UnreadFiles, UNREAD_NAMES_MAX};
 use super::lock;
 use super::state::DaemonState;
 
@@ -114,9 +114,13 @@ pub(crate) struct WorkerOptions {
 }
 
 /// Паузы перед повторной попыткой прочитать занятый файл, в секундах. Длина
-/// массива — и есть предел числа повторов: в сумме они покрывают выгрузку
-/// примерно на две минуты, дальше файл отпускается с записью в журнал.
+/// массива — и есть число частых повторов: в сумме они покрывают выгрузку
+/// примерно на две минуты. Всё это время папка в `error`.
 const BUSY_RETRY_DELAYS_SEC: [u64; 5] = [2, 5, 15, 30, 60];
+
+/// Как часто перечитывать файл, когда частые повторы исчерпаны. Папка к этому
+/// времени снова отвечает, а файл назван в списке непрочитанных (issue #195).
+const UNREAD_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Сколько имён не применённых файлов называть в сводке по пакету. На сломанной
 /// выгрузке их тысячи, и полный список утопил бы журнал; точное их число
@@ -131,7 +135,14 @@ struct BusyRetry {
     attempts: usize,
     /// Когда пробовать снова.
     due: std::time::Instant,
+    /// Папка этот файл больше не ждёт: она отвечает, а файл назван в списке
+    /// непрочитанных. Снимается только вместе с записью, когда файл прочитан.
+    released: bool,
 }
+
+/// Непрочитанные файлы папки: путь → отложенный повтор. По всей очереди, а не по
+/// последней пачке, решается, готова ли папка.
+type RetryQueue = std::collections::HashMap<PathBuf, BusyRetry>;
 
 /// Обработать один пакет событий файловой системы: пометить пути «грязными» в
 /// кэше выдачи, применить каждое событие, зафиксировать транзакцию, пересобрать
@@ -141,15 +152,13 @@ struct BusyRetry {
 /// «взять пакет → обработать → решить, продолжать ли», а сама обработка стала
 /// самостоятельной единицей.
 ///
-/// В `busy_out` складываются события, которые не применились из-за занятого
-/// файла: вызывающий откладывает их на повтор. Полный проход (пачка больше
-/// порога) занятые файлы не различает и `busy_out` не трогает — там устаревшее
-/// подберёт следующая сверка по времени изменения.
+/// События, которые не применились из-за занятого файла, ложатся в `queue` на
+/// повтор; итоговый статус учитывает всю очередь.
 fn process_batch(
     ctx: &BatchContext<'_>,
     storage: &mut Storage,
     batch: &[FileEvent],
-    busy_out: &mut Vec<FileEvent>,
+    queue: &mut RetryQueue,
 ) -> BatchStep {
     // Ранний mark-dirty (#1471): сообщаем cache-ci об изменённых путях с
     // observed-mtime ДО переразбора/commit. Это даёт прокси сразу пометить
@@ -199,7 +208,7 @@ fn process_batch(
             ctx,
             storage,
             batch,
-            busy_out,
+            queue,
             batch_started,
             batch_started_local,
         );
@@ -225,7 +234,7 @@ fn process_batch(
             ctx,
             storage,
             &files,
-            busy_out,
+            queue,
             batch_started,
             batch_started_local,
         );
@@ -285,7 +294,7 @@ fn process_batch(
     // неполный срез: часть файлов осталась в индексе прежней версии.
     let mut failed = 0usize;
     // Из них — не прочитанных из-за занятого файла: их вызывающий повторит.
-    let mut busy = 0usize;
+    let mut busy: Vec<FileEvent> = Vec::new();
     // Имена не применённых файлов для сводки: без них в журнале видно только
     // «сбоев N», и выяснять, какие это файлы, приходится с включённой отладкой.
     let mut stuck_names: Vec<String> = Vec::new();
@@ -316,8 +325,7 @@ fn process_batch(
             }
             ApplyOutcome::Busy => {
                 failed += 1;
-                busy += 1;
-                busy_out.push(event.clone());
+                busy.push(event.clone());
                 remember_stuck(&mut stuck_names, ctx.path, event, "занят");
             }
         }
@@ -442,7 +450,7 @@ fn process_batch(
     //     свои BEGIN/COMMIT внутри, поэтому вызывается после commit_batch.
     if commit_ok {
         if let Some(proc) = ctx.resolved_processor {
-            if failed == 0 && done == batch_len {
+            if failed == 0 && done == batch_len && waiting_files(queue) == 0 {
                 // COMMIT уже открыл читателям ядро, но граф пока ещё не пересчитан.
                 tokio_block_on(async {
                     ctx.state
@@ -502,6 +510,7 @@ fn process_batch(
         ctx,
         storage,
         processed_batch,
+        queue,
         BatchResult {
             commit_ok,
             failed,
@@ -654,7 +663,7 @@ fn process_batch_full_pass(
     ctx: &BatchContext<'_>,
     storage: &mut Storage,
     batch: &[FileEvent],
-    busy_out: &mut Vec<FileEvent>,
+    queue: &mut RetryQueue,
     batch_started: std::time::Instant,
     batch_started_local: String,
 ) -> BatchStep {
@@ -674,6 +683,7 @@ fn process_batch_full_pass(
     let parse_collector = ctx
         .resolved_processor
         .and_then(|proc| proc.parse_collector());
+    let mut busy: Vec<FileEvent> = Vec::new();
     let core_ok = {
         // Откладывать полнотекст здесь незачем: папка закрыта до конца прохода,
         // а отложенная сборка переписывает указатель по всем текстовым файлам
@@ -698,7 +708,10 @@ fn process_batch_full_pass(
                     result.files_not_indexable,
                     result.files_deleted
                 );
-                busy_out.extend(report_pass_errors(ctx.path, &result));
+                busy = report_pass_errors(ctx.path, &result);
+                // Проход прочитал всё дерево: ждать осталось только его список.
+                let unread: std::collections::HashSet<_> = busy.iter().map(event_path).collect();
+                queue.retain(|p, _| unread.contains(p));
                 true
             }
             Err(e) => {
@@ -763,13 +776,13 @@ fn process_batch_full_pass(
         ctx,
         storage,
         batch,
+        queue,
         BatchResult {
             commit_ok: core_ok,
-            // Полный проход не считает сбои по отдельным файлам: он либо
-            // прошёл целиком, либо вернул ошибку. Занятых файлов он поэтому
-            // тоже не различает — устаревшее подберёт следующая сверка.
-            failed: 0,
-            busy: 0,
+            // Из сбоев по отдельным файлам полный проход различает только
+            // непрочитанные.
+            failed: busy.len(),
+            busy,
             batch_len,
             extras_ok,
             extras_ms,
@@ -783,9 +796,9 @@ fn process_batch_full_pass(
 struct BatchResult {
     commit_ok: bool,
     failed: usize,
-    /// Сколько из `failed` — не прочитанные из-за занятого файла: они
-    /// поставлены на повтор, и в сводке это сказано отдельно.
-    busy: usize,
+    /// Те из `failed`, что не прочитаны из-за занятого файла: они уходят в
+    /// очередь повторов.
+    busy: Vec<FileEvent>,
     batch_len: usize,
     extras_ok: bool,
     extras_ms: u128,
@@ -806,18 +819,20 @@ fn finish_batch(
     ctx: &BatchContext<'_>,
     storage: &mut Storage,
     batch: &[FileEvent],
+    queue: &mut RetryQueue,
     res: BatchResult,
 ) -> BatchStep {
     let BatchResult {
         commit_ok,
         failed,
-        busy,
+        mut busy,
         batch_len,
         extras_ok,
         extras_ms,
         started: batch_started,
         started_local: batch_started_local,
     } = res;
+    let not_applied = failed - busy.len();
 
     // Event-based cache invalidation (v0.9.1+): после успешного commit
     // отправляем cache-ci список затронутых относительных путей. Если
@@ -858,14 +873,36 @@ fn finish_batch(
     // применение каждого события, фиксация транзакции и пересборка extras.
     // Провал любого из них означает неполный срез, а Ready на нём — ложное
     // «готово»: сервер выдачи начал бы отдавать устаревшее как актуальное.
-    let outcome = batch_outcome(commit_ok, failed, busy, batch_len, extras_ok);
+    //
+    // Непрочитанные файлы считаются по всей очереди: удачная правка другого
+    // файла не делает готовой папку, где ещё ждут прежнего (issue #195).
+    if !commit_ok {
+        // Ничего не применено: кто ждал повтора, ждёт дальше.
+        let waiting: Vec<FileEvent> = batch
+            .iter()
+            .filter(|e| queue.contains_key(event_path(e)))
+            .filter(|e| !busy.iter().any(|b| event_path(b) == event_path(e)))
+            .cloned()
+            .collect();
+        busy.extend(waiting);
+    }
+    note_busy_retries(queue, batch, busy, std::time::Instant::now(), ctx.path);
+    let outcome = batch_outcome(
+        commit_ok,
+        not_applied,
+        waiting_files(queue),
+        batch_len,
+        extras_ok,
+    );
 
     // Статус — ДО схлопывания журнала. Данные читателям видны сразу после
     // COMMIT, а схлопывание чужого чтения может и не дождаться: держать на
     // нём клиента, который до этого видел «применяется батч изменений», не за
     // что. `outcome` разбираем по ссылке — для сводки он нужен и ниже, а текст
     // ошибки уходит в состояние копией.
+    let unread = unread_files(queue, ctx.path);
     tokio_block_on(async {
+        ctx.state.set_unread_files(ctx.path, unread).await;
         match &outcome {
             Ok(()) => ctx.state.set_status(ctx.path, PathStatus::Ready).await,
             Err(msg) => ctx.state.set_error(ctx.path, msg.clone()).await,
@@ -1165,6 +1202,7 @@ pub(crate) fn run_worker(
     // папки-кандидаты показываются как активно индексируются, хотя на самом
     // деле ждут своей очереди.
     tokio_block_on(async {
+        state.set_unread_files(&path, None).await;
         state.set_status(&path, PathStatus::InitialIndexing).await;
         state.set_progress(&path, Progress::new(0, 0)).await;
         // Отметить свой поток: пока он занят долгой синхронной работой,
@@ -1396,9 +1434,12 @@ pub(crate) fn run_worker(
     // (#159). Не прочитали отметку — считаем, что она есть.
     let incomplete_before_reindex =
         storage.bulk_in_progress() || storage.extras_stale().unwrap_or(true);
-    // Пути, не прочитанные стартовым проходом: уходят в ту же очередь
-    // ограниченных повторов, что и занятые файлы цикла слежения.
-    let startup_retries: Vec<FileEvent>;
+    // Непрочитанные файлы: сюда попадают пути, не прочитанные стартовым проходом,
+    // и занятые файлы цикла слежения. Живёт в памяти этого потока, то есть своя у
+    // каждой папки. Потерять её при перезапуске демона не страшно: по не
+    // применённому файлу в базе осталось прежнее время изменения, и стартовая
+    // сверка возьмёт его заново.
+    let mut retries = RetryQueue::new();
     let indexer_result = {
         let mut indexer = Indexer::with_config(&mut storage, index_config.clone());
         indexer.full_reindex_with_collector_and_stop(
@@ -1427,7 +1468,13 @@ pub(crate) fn run_worker(
                 result.files_not_indexable,
                 result.files_deleted
             );
-            startup_retries = report_pass_errors(&path, &result);
+            note_busy_retries(
+                &mut retries,
+                &[],
+                report_pass_errors(&path, &result),
+                std::time::Instant::now(),
+                &path,
+            );
             result
         }
         Err(e) => {
@@ -1453,8 +1500,10 @@ pub(crate) fn run_worker(
     //    закрыты флагом `fts_build_pending`. Для базы в памяти раннее Ready
     //    бессмысленно (на диске её ещё нет), но собрать FTS нужно ДО
     //    flush_to_disk — позже он в снимок не попадёт.
+    //    Есть непрочитанные файлы — раньше времени не открываем: сборка недолгая, а
+    //    папка всё равно должна их подождать (issue #195).
     if storage.fts_build_pending() {
-        if !worked_in_memory && !stop.load(Ordering::Acquire) {
+        if !worked_in_memory && !stop.load(Ordering::Acquire) && retries.is_empty() {
             tokio_block_on(async {
                 state.set_status(&path, PathStatus::Ready).await;
             });
@@ -1587,16 +1636,19 @@ pub(crate) fn run_worker(
                     e
                 );
             }
-            tokio_block_on(async {
-                state.set_status(&path, PathStatus::Ready).await;
-            });
-            tracing::info!(
-                "[{}] базовая индексация готова — папка объявлена доступной; \
-                 надстройка процессора «{}» досчитывается в фоне, \
-                 инструменты расширения включатся по её завершении",
-                path.display(),
-                proc.name()
-            );
+            // Процессор без своих таблиц надстройку не строит, «пересбор» у него
+            // мгновенный. Открывать ради него папку, которая ждёт непрочитанные
+            // файлы, незачем (issue #195).
+            if retries.is_empty() || !proc.schema_extensions().is_empty() {
+                announce_early(&state, &path, &mut retries);
+                tracing::info!(
+                    "[{}] базовая индексация готова — папка объявлена доступной; \
+                     надстройка процессора «{}» досчитывается в фоне, \
+                     инструменты расширения включатся по её завершении",
+                    path.display(),
+                    proc.name()
+                );
+            }
         }
 
         if need_full && !stop.load(Ordering::Acquire) {
@@ -1813,10 +1865,17 @@ pub(crate) fn run_worker(
     // 9. Отпустить permit — следующий worker может начинать initial reindex.
     drop(_permit);
 
-    // 10. Перевести в Ready и запустить watcher
+    // 10. Перевести в Ready и запустить watcher. Пока ждём непрочитанные файлы —
+    //     `error`, снимет его цикл слежения.
     crate::logging::stage_idle();
+    let outcome = batch_outcome(true, 0, waiting_files(&retries), 0, true);
+    let unread = unread_files(&retries, &path);
     tokio_block_on(async {
-        state.set_status(&path, PathStatus::Ready).await;
+        state.set_unread_files(&path, unread).await;
+        match outcome {
+            Ok(()) => state.set_status(&path, PathStatus::Ready).await,
+            Err(msg) => state.set_error(&path, msg).await,
+        }
     });
 
     // 8. Watcher-цикл. Наблюдатель создан до стартового обхода (шаг 6):
@@ -1893,21 +1952,6 @@ pub(crate) fn run_worker(
         stop: &stop,
     };
 
-    // Отложенные повторы по занятым файлам: путь → событие, счётчик попыток и
-    // срок следующей. Живут в памяти этого потока, то есть свои у каждой папки.
-    // Потерять их при перезапуске демона не страшно: по не применённому файлу в
-    // базе осталось прежнее время изменения, и стартовая сверка возьмёт его
-    // заново.
-    let mut retries: std::collections::HashMap<PathBuf, BusyRetry> =
-        std::collections::HashMap::new();
-    note_busy_retries(
-        &mut retries,
-        &[],
-        startup_retries,
-        std::time::Instant::now(),
-        &path,
-    );
-
     loop {
         if shutdown_received(&mut shutdown_rx, &stop) {
             break;
@@ -1920,6 +1964,7 @@ pub(crate) fn run_worker(
             Ok(Some(mut b)) => {
                 b.events.retain(|event| {
                     !is_noop_deletion(&storage, &path, event)
+                        || retries.keys().any(|p| p.starts_with(event_path(event)))
                         || resolved_processor
                             .as_ref()
                             .is_some_and(|p| p.reads_unindexed_file(event_path(event)))
@@ -1968,6 +2013,7 @@ pub(crate) fn run_worker(
 
         let from_watcher = collected.len();
         let now = std::time::Instant::now();
+        postpone_unreadable(&mut retries, now);
         let (batch, retried) = with_due_retries(collected, &retries, now);
         if batch.is_empty() {
             continue;
@@ -1992,10 +2038,7 @@ pub(crate) fn run_worker(
             }
         }
 
-        let mut busy: Vec<FileEvent> = Vec::new();
-        let step = process_batch(&ctx, &mut storage, &batch, &mut busy);
-        note_busy_retries(&mut retries, &batch, busy, std::time::Instant::now(), &path);
-        match step {
+        match process_batch(&ctx, &mut storage, &batch, &mut retries) {
             BatchStep::Continue => {}
             BatchStep::Stop => break,
         }
@@ -2064,12 +2107,15 @@ async fn acquire_initial_slot(
 /// нём был бы ложным «готово»: сервер выдачи начал бы отдавать устаревшее как
 /// актуальное, и признака этого в ответе нет.
 ///
+/// `failed` — события, которые применить не удалось, `waiting` — непрочитанные
+/// файлы, которых папка ещё ждёт, по всей очереди повторов.
+///
 /// `Ok(())` — можно выставлять Ready. `Err(текст)` — причина, по которой папка
 /// помечается сбойной; текст уходит в поле `error` состояния демона.
 fn batch_outcome(
     commit_ok: bool,
     failed: usize,
-    busy: usize,
+    waiting: usize,
     batch_len: usize,
     extras_ok: bool,
 ) -> Result<(), String> {
@@ -2079,18 +2125,18 @@ fn batch_outcome(
         );
     }
     if failed > 0 {
-        // Занятый файл упоминаем отдельно: он поставлен в очередь на повтор, и
-        // без этой оговорки строка про «прежнюю версию» читается как потеря,
-        // хотя на обычной выгрузке конфигурации файл доедет через секунды.
-        let busy_note = if busy > 0 {
-            format!(" (занятых файлов {} — поставлены на повтор)", busy)
-        } else {
-            String::new()
-        };
         return Err(format!(
-            "батч применён частично: {} из {} событий не удалось{} — эти файлы \
+            "батч применён частично: {} из {} событий не удалось — эти файлы \
              остались в индексе прежней версии, см. журнал демона",
-            failed, batch_len, busy_note
+            failed, batch_len
+        ));
+    }
+    if waiting > 0 {
+        return Err(format!(
+            "не прочитано файлов: {} — заняты другим процессом или закрыты правами, \
+             в индексе их прежняя версия. Идут повторы; через две-три минуты папка \
+             ответит и без этих файлов, их список — в get_stats, поле unread_files",
+            waiting
         ));
     }
     if !extras_ok {
@@ -2155,7 +2201,7 @@ fn remember_stuck(names: &mut Vec<String>, root: &PathBuf, event: &FileEvent, wh
 /// `note_busy_retries` по её итогам.
 fn with_due_retries(
     mut batch: Vec<FileEvent>,
-    retries: &std::collections::HashMap<PathBuf, BusyRetry>,
+    retries: &RetryQueue,
     now: std::time::Instant,
 ) -> (Vec<FileEvent>, usize) {
     let in_batch: std::collections::HashSet<PathBuf> =
@@ -2207,11 +2253,12 @@ fn report_pass_errors(root: &Path, result: &crate::indexer::IndexResult) -> Vec<
 /// Обновить очередь повторов по итогам пачки.
 ///
 /// Файл, который снова оказался занят, получает +1 к счётчику попыток и новый
-/// срок; исчерпав их, уходит из очереди с записью в журнал. Всё остальное из
-/// пачки из очереди снимается: событие либо применено, либо провалилось
-/// насовсем — повторять нечего.
+/// срок. Исчерпав частые повторы, он остаётся в очереди на редкие, а папка его
+/// больше не ждёт. Всё остальное из пачки из очереди снимается вместе с
+/// вложенными путями: событие либо применено, либо провалилось насовсем —
+/// повторять нечего.
 fn note_busy_retries(
-    retries: &mut std::collections::HashMap<PathBuf, BusyRetry>,
+    retries: &mut RetryQueue,
     batch: &[FileEvent],
     busy: Vec<FileEvent>,
     now: std::time::Instant,
@@ -2221,35 +2268,105 @@ fn note_busy_retries(
         busy.iter().map(|e| event_path(e).clone()).collect();
     for event in batch {
         let p = event_path(event);
-        if !busy_paths.contains(p) {
-            retries.remove(p);
+        if !retries.is_empty() && !busy_paths.contains(p) {
+            retries.retain(|queued, _| busy_paths.contains(queued) || !queued.starts_with(p));
         }
     }
     for event in busy {
         let p = event_path(&event).clone();
-        let attempts = retries.get(&p).map(|r| r.attempts).unwrap_or(0) + 1;
-        match BUSY_RETRY_DELAYS_SEC.get(attempts - 1) {
-            Some(&delay) => {
-                retries.insert(
-                    p,
-                    BusyRetry {
-                        event,
-                        attempts,
-                        due: now + std::time::Duration::from_secs(delay),
-                    },
-                );
+        let (attempts, released) = match retries.get(&p) {
+            // Файл, который папка уже не ждёт, снова изменили: частые повторы
+            // начинаются заново, но папка остаётся открытой — иначе постоянно
+            // занятый журнал держал бы её в `error`.
+            Some(r) if r.released && r.due > now => (1, true),
+            Some(r) => (r.attempts + 1, r.released),
+            None => (1, false),
+        };
+        let delay = BUSY_RETRY_DELAYS_SEC
+            .get(attempts - 1)
+            .map(|&sec| std::time::Duration::from_secs(sec));
+        if delay.is_none() && !released {
+            tracing::warn!(
+                "[{}] файл {} не прочитан после {} попыток: занят другим процессом или закрыт \
+                 правами. В индексе осталась прежняя версия, папка отвечает без него; повтор — \
+                 раз в {} мин",
+                root.display(),
+                p.display(),
+                attempts,
+                UNREAD_RETRY_EVERY.as_secs() / 60
+            );
+        }
+        retries.insert(
+            p,
+            BusyRetry {
+                event,
+                attempts,
+                due: now + delay.unwrap_or(UNREAD_RETRY_EVERY),
+                released: released || delay.is_none(),
+            },
+        );
+    }
+}
+
+/// Сколько непрочитанных файлов папка ещё ждёт. Не ноль — она не готова.
+fn waiting_files(queue: &RetryQueue) -> usize {
+    queue.values().filter(|r| !r.released).count()
+}
+
+/// Непрочитанные файлы для состояния демона: и те, которых папка ждёт, и те,
+/// без которых она отвечает.
+fn unread_files(queue: &RetryQueue, root: &Path) -> Option<UnreadFiles> {
+    if queue.is_empty() {
+        return None;
+    }
+    let mut paths: Vec<String> = queue
+        .keys()
+        .map(|p| {
+            let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy();
+            if rel.is_empty() {
+                ".".to_string()
+            } else {
+                rel.replace('\\', "/")
             }
-            None => {
-                retries.remove(&p);
-                tracing::warn!(
-                    "[{}] файл {} занят другим процессом: после {} попыток прочитать не удалось. \
-                     В индексе осталась прежняя версия — она обновится при следующем изменении \
-                     файла или при перезапуске демона",
-                    root.display(),
-                    p.display(),
-                    attempts
-                );
-            }
+        })
+        .collect();
+    paths.sort();
+    paths.truncate(UNREAD_NAMES_MAX);
+    Some(UnreadFiles {
+        count: queue.len(),
+        paths,
+    })
+}
+
+/// Открыть папку на время полного пересбора надстройки: он идёт минутами.
+/// Непрочитанные файлы сразу попадают в список, и папка их не ждёт: закрывать её
+/// снова после пересбора было бы хуже.
+fn announce_early(state: &DaemonState, path: &Path, queue: &mut RetryQueue) {
+    for retry in queue.values_mut() {
+        retry.released = true;
+    }
+    let unread = unread_files(queue, path);
+    tokio_block_on(async {
+        state.set_unread_files(path, unread).await;
+        state.set_status(path, PathStatus::Ready).await;
+    });
+}
+
+/// Отодвинуть редкий повтор, если файл по-прежнему не открывается: ради пробы
+/// незачем выводить папку из `ready` и трогать надстройку.
+fn postpone_unreadable(queue: &mut RetryQueue, now: std::time::Instant) {
+    for retry in queue.values_mut() {
+        if retry.due > now || retry.attempts <= BUSY_RETRY_DELAYS_SEC.len() {
+            continue;
+        }
+        let path = event_path(&retry.event);
+        let probe = if path.is_dir() {
+            std::fs::read_dir(path).map(drop)
+        } else {
+            std::fs::File::open(path).map(drop)
+        };
+        if probe.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            retry.due = now + UNREAD_RETRY_EVERY;
         }
     }
 }
@@ -2412,7 +2529,7 @@ mod tests {
             FileEvent::Deleted(gone),
         ];
         assert!(matches!(
-            process_batch(&ctx, &mut storage, &batch, &mut Vec::new()),
+            process_batch(&ctx, &mut storage, &batch, &mut RetryQueue::new()),
             BatchStep::Continue
         ));
         let count = |name: &str| storage.get_function_by_name(name).unwrap().len();
@@ -2488,12 +2605,15 @@ mod tests {
         let batch = [FileEvent::Rescan(root.clone(), "тест".into())];
         assert_eq!(rescan_reason(&batch), Some("тест"));
         assert!(collect_invalidate_paths(&root, &batch).is_empty());
-        let mut busy = Vec::new();
+        // Проход прочитал дерево целиком: прежняя запись о непрочитанном снята.
+        let mut queue = RetryQueue::new();
+        let ждал = vec![FileEvent::Modified(file.clone())];
+        note_busy_retries(&mut queue, &[], ждал, std::time::Instant::now(), &root);
         assert!(matches!(
-            process_batch(&ctx, &mut storage, &batch, &mut busy),
+            process_batch(&ctx, &mut storage, &batch, &mut queue),
             BatchStep::Continue
         ));
-        assert!(busy.is_empty());
+        assert!(queue.is_empty());
         assert_eq!(
             storage
                 .get_function_by_name("lost_event_function")
@@ -2722,7 +2842,7 @@ mod tests {
                 FileEvent::Modified(file.clone()),
                 FileEvent::Modified(text.clone()),
             ],
-            &mut Vec::new(),
+            &mut RetryQueue::new(),
             std::time::Instant::now(),
             String::new(),
         );
@@ -2820,7 +2940,7 @@ mod tests {
         let mut left_stale = Vec::new();
         for broken in [true, false, false] {
             counter.broken.store(broken, Ordering::Release);
-            process_batch(&ctx, &mut storage, &batch, &mut Vec::new());
+            process_batch(&ctx, &mut storage, &batch, &mut RetryQueue::new());
             left_stale.push(storage.extras_stale().unwrap());
         }
         assert_eq!(left_stale, [true, false, false]);
@@ -2893,7 +3013,7 @@ mod tests {
             stop: &stop,
         };
         let mut seen = |batch: &[FileEvent]| {
-            process_batch(&ctx, &mut storage, batch, &mut Vec::new());
+            process_batch(&ctx, &mut storage, batch, &mut RetryQueue::new());
             recorder.0.lock().unwrap().pop().unwrap()
         };
         let (x, y) = (root.join("a/Ext/x.bsl"), root.join("a/Ext/y.bsl"));
@@ -2934,7 +3054,7 @@ mod tests {
         // #193: место файла заняла папка с тем же именем, а потом наоборот.
         // Удаление в пачку не попало: его заменило создание.
         let mut seen = |batch: &[FileEvent]| {
-            process_batch(&ctx, &mut storage, batch, &mut Vec::new());
+            process_batch(&ctx, &mut storage, batch, &mut RetryQueue::new());
             recorder.0.lock().unwrap().pop().unwrap()
         };
         let path = root.join("b/Ext/x.bsl");
@@ -3158,8 +3278,8 @@ mod tests {
     /// иначе «остались в индексе прежней версии» читается как потеря.
     #[test]
     fn занятые_файлы_названы_отдельно() {
-        let err = batch_outcome(true, 1, 1, 7, true).unwrap_err();
-        assert!(err.contains("занятых файлов 1"), "текст: {err}");
+        let err = batch_outcome(true, 0, 1, 7, true).unwrap_err();
+        assert!(err.contains("не прочитано файлов: 1"), "текст: {err}");
         assert!(err.contains("повтор"), "текст: {err}");
     }
 
@@ -3235,24 +3355,164 @@ mod tests {
         assert!(retries.is_empty());
     }
 
-    /// Устойчиво занятый файл не должен крутиться в очереди вечно: попытки
-    /// кончаются, запись снимается, имя уходит в журнал.
+    /// Частые повторы кончаются: папка файл больше не ждёт, но запись остаётся в
+    /// очереди на редкие повторы и видна в списке (issue #195).
     #[test]
-    fn попытки_ограничены_и_очередь_не_растёт() {
+    fn после_частых_повторов_файл_остаётся_в_списке() {
         let now = std::time::Instant::now();
-        let mut retries = std::collections::HashMap::new();
+        let root = Path::new("C:/repo");
         let событие = занятый("C:/repo/Configuration.xml");
-        // Первая неудача плюс все повторы — на последнем файл отпускается.
-        for _ in 0..=BUSY_RETRY_DELAYS_SEC.len() {
-            note_busy_retries(
-                &mut retries,
-                &[],
-                vec![событие.clone()],
-                now,
-                Path::new("C:/repo"),
-            );
+        let mut retries = RetryQueue::new();
+        for _ in 0..BUSY_RETRY_DELAYS_SEC.len() {
+            note_busy_retries(&mut retries, &[], vec![событие.clone()], now, root);
+            assert_eq!(waiting_files(&retries), 1);
         }
-        assert!(retries.is_empty(), "очередь: {}", retries.len());
+        note_busy_retries(&mut retries, &[], vec![событие.clone()], now, root);
+        assert_eq!(waiting_files(&retries), 0);
+        let список = unread_files(&retries, root).unwrap();
+        assert_eq!(
+            (список.count, список.paths),
+            (1, vec!["Configuration.xml".into()])
+        );
+        let запись = retries.values().next().unwrap();
+        assert_eq!(запись.due, now + UNREAD_RETRY_EVERY);
+
+        // Новое событие по этому файлу: повторы снова частые, папка открыта.
+        note_busy_retries(&mut retries, &[], vec![событие], now, root);
+        assert_eq!(retries.values().next().unwrap().attempts, 1);
+        assert_eq!(waiting_files(&retries), 0);
+
+        // Папку с файлом удалили — ждать нечего.
+        let удаление = [FileEvent::Deleted(root.to_path_buf())];
+        note_busy_retries(&mut retries, &удаление, Vec::new(), now, root);
+        assert!(unread_files(&retries, root).is_none());
+    }
+
+    /// Закрыть файл для чтения. На Windows — монопольный захват, пока жив
+    /// возвращённый файл; на Unix — права, возвращаемые `открыть`.
+    fn закрыть(path: &Path) -> Option<std::fs::File> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let файл = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path);
+            Some(файл.unwrap())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+            None
+        }
+    }
+
+    fn открыть(path: &Path, захват: Option<std::fs::File>) {
+        drop(захват);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = path;
+    }
+
+    /// Issue #195: удачная правка другого файла не объявляет готовой папку, где
+    /// ждут непрочитанный. Когда частые повторы кончились, папка готова, а файл
+    /// назван в состоянии; прочитан — из состояния исчезает.
+    #[test]
+    fn непрочитанный_файл_держит_папку_и_остаётся_в_состоянии() {
+        for full_pass in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            std::fs::create_dir_all(&root).unwrap();
+            let (a, b) = (root.join("a.py"), root.join("b.py"));
+            std::fs::write(&a, "def old_a(): pass\n").unwrap();
+            std::fs::write(&b, "def old_b(): pass\n").unwrap();
+            let mut storage = Storage::open_in_memory().unwrap();
+            Indexer::with_config(&mut storage, IndexConfig::default())
+                .full_reindex(&root, true)
+                .unwrap();
+            let entry = crate::daemon_core::config::parse_str(&format!(
+                "[[paths]]\npath = '{}'\n",
+                root.display()
+            ))
+            .unwrap()
+            .paths
+            .remove(0);
+            let state = DaemonState::new();
+            let registry = ParserRegistry::new_all();
+            let index_config = IndexConfig {
+                bulk_batch_threshold: if full_pass { 0 } else { 2000 },
+                ..IndexConfig::default()
+            };
+            let wal_warned_at = std::cell::Cell::new(None);
+            let stop = AtomicBool::new(false);
+            let ctx = BatchContext {
+                path: &root,
+                entry: &entry,
+                state: &state,
+                registry: &registry,
+                max_code_file_size: 5 * 1024 * 1024,
+                repo_language: None,
+                extra_text_extensions: &[],
+                resolved_processor: None,
+                cache_client: None,
+                index_config: &index_config,
+                wal_warned_at: &wal_warned_at,
+                stop: &stop,
+            };
+            let mut queue = RetryQueue::new();
+            let mut step = |storage: &mut Storage, path: &Path| {
+                let batch = [FileEvent::Modified(path.to_path_buf())];
+                process_batch(&ctx, storage, &batch, &mut queue);
+                let rt = tokio_block_on_value(state.get(&root)).unwrap();
+                (rt.status, rt.unread_files.map_or(0, |u| u.count))
+            };
+
+            std::fs::write(&a, "def edited_a_longer(): pass\n").unwrap();
+            let захват = закрыть(&a);
+            if std::fs::File::open(&a).is_ok() {
+                return; // Под root права чтение не закрывают.
+            }
+            assert_eq!(step(&mut storage, &a), (PathStatus::Error, 1));
+            std::fs::write(&b, "def edited_b_longer(): pass\n").unwrap();
+            assert_eq!(step(&mut storage, &b), (PathStatus::Error, 1));
+            for _ in 0..=BUSY_RETRY_DELAYS_SEC.len() {
+                step(&mut storage, &a);
+            }
+            assert_eq!(step(&mut storage, &b), (PathStatus::Ready, 1));
+
+            открыть(&a, захват);
+            assert_eq!(step(&mut storage, &a), (PathStatus::Ready, 0));
+            let found = |name| !storage.get_function_by_name(name).unwrap().is_empty();
+            assert!(found("edited_a_longer") && found("edited_b_longer") && !found("old_a"));
+        }
+    }
+
+    /// Редкий повтор не выводит папку из `ready`, пока файл не открывается.
+    #[test]
+    fn редкий_повтор_сначала_проверяет_что_файл_открывается() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("a.py");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        let now = std::time::Instant::now();
+        let mut queue = RetryQueue::new();
+        for _ in 0..=BUSY_RETRY_DELAYS_SEC.len() {
+            let событие = vec![FileEvent::Modified(path.clone())];
+            note_busy_retries(&mut queue, &[], событие, now, tmp.path());
+        }
+        let срок = now + UNREAD_RETRY_EVERY;
+        let захват = закрыть(&path);
+        if std::fs::File::open(&path).is_err() {
+            postpone_unreadable(&mut queue, срок);
+            assert_eq!(queue[&path].due, срок + UNREAD_RETRY_EVERY);
+        }
+        открыть(&path, захват);
+        let позже = срок + UNREAD_RETRY_EVERY;
+        postpone_unreadable(&mut queue, позже);
+        assert_eq!(with_due_retries(Vec::new(), &queue, позже).1, 1);
     }
 
     /// Пустая база, созданная сервером выдачи заранее, не должна считаться

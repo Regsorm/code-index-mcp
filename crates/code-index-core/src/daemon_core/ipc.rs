@@ -70,7 +70,24 @@ pub struct PathHealth {
     /// Когда папка последний раз приходила в статус `Ready` (RFC 3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_ready_at: Option<String>,
+    /// Файлы, прочитать которые не удалось: в индексе их прежняя версия.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_files: Option<UnreadFiles>,
 }
+
+/// Непрочитанные файлы папки: заняты другим процессом или закрыты правами
+/// (issue #195). Демон продолжает их перечитывать.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadFiles {
+    /// Сколько их всего.
+    pub count: usize,
+    /// Первые `UNREAD_NAMES_MAX` путей относительно корня папки, по алфавиту.
+    pub paths: Vec<String>,
+}
+
+/// Сколько непрочитанных файлов называть поимённо: статус папки запрашивается
+/// на каждый вызов инструмента.
+pub const UNREAD_NAMES_MAX: usize = 20;
 
 /// Жизненный цикл отдельной папки, зафиксированный в брифе.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +145,9 @@ pub struct PathStatusResponse {
     pub progress: Option<Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Файлы, прочитать которые не удалось: в индексе их прежняя версия.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_files: Option<UnreadFiles>,
 }
 
 // ── POST /reload ─────────────────────────────────────────────────────────────

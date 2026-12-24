@@ -2083,12 +2083,18 @@ fn print_status_text(h: &crate::daemon_core::ipc::HealthResponse) {
             .as_ref()
             .map(|e| format!(" err: {}", e))
             .unwrap_or_default();
+        let unread_s = p
+            .unread_files
+            .as_ref()
+            .map(|u| format!(" не прочитано файлов {}: {}", u.count, u.paths.join(", ")))
+            .unwrap_or_default();
         println!(
-            "    - [{}] {}{}{}",
+            "    - [{}] {}{}{}{}",
             status_s,
             p.path.display(),
             progress_s,
-            err_s
+            err_s,
+            unread_s
         );
     }
 }
