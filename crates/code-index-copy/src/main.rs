@@ -109,22 +109,27 @@ fn rollback(
 ) -> Rollback {
     let mut result = Rollback::default();
     if cli.worktree {
-        if let Err(error) = git::run(
-            src,
-            &["worktree", "remove", "--force", &cli.dest.to_string_lossy()],
-        ) {
-            eprintln!("Ошибка отката рабочего дерева: {error:#}");
-            if cli.dest.exists() {
-                match fs::remove_dir_all(&cli.dest) {
-                    Ok(()) => result.files_removed = true,
-                    Err(error) => eprintln!("Ошибка удаления каталога копии: {error}"),
-                }
+        // git запускается из исходника, от него же считает и относительный приёмник.
+        let tree = src.join(&cli.dest);
+        // Перед копированием приёмник был пуст. Нет `.git` - значит, git дерево не
+        // создал, и запись о дереве на этом месте, если она есть, чужая. По той же
+        // причине здесь нет `worktree prune`: он стёр бы записи всех деревьев, чьи
+        // папки сейчас недоступны, вместе с правками, подготовленными в них к коммиту.
+        if tree.join(".git").exists() {
+            let dest = cli.dest.to_string_lossy();
+            let remove = || git::run(src, &["worktree", "remove", "--force", &dest]).map(|_| ());
+            let mut removed = remove();
+            if let Err(error) = &removed {
+                eprintln!("Ошибка отката рабочего дерева: {error:#}");
+                // Папку удаляем сами, git остаётся убрать запись о ней.
+                removed = fs::remove_dir_all(&tree)
+                    .map_err(Into::into)
+                    .and_then(|()| remove());
             }
-        } else {
-            result.files_removed = true;
-        }
-        if let Err(error) = git::run(src, &["worktree", "prune"]) {
-            eprintln!("Ошибка очистки списка рабочих деревьев: {error:#}");
+            match removed {
+                Ok(()) => result.files_removed = true,
+                Err(error) => eprintln!("Ошибка удаления рабочего дерева: {error:#}"),
+            }
         }
     } else if cli.dest.exists() {
         if let Err(error) = fs::remove_dir_all(&cli.dest) {
