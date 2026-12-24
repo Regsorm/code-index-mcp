@@ -1342,6 +1342,51 @@ mod serve_sections_tests {
     }
 }
 
+/// Удалить базу перед `--force`. Не удалилась — ошибка: индексация пошла бы поверх
+/// прежней базы, а команда выглядела бы успешной (#180). В Windows файл держит
+/// открытым работающий `serve`.
+fn remove_index_files(db_path: &Path) -> anyhow::Result<()> {
+    for p in [
+        db_path.to_path_buf(),
+        db_path.with_extension("db-wal"),
+        db_path.with_extension("db-shm"),
+    ] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!(
+                "--force не выполнен: не удалось удалить {}: {e}. Файл держит открытым другой \
+                 процесс, обычно `serve`: остановите его и повторите команду. Индекс прежний.",
+                p.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod remove_index_files_tests {
+    use super::remove_index_files;
+
+    #[test]
+    fn locked_index_stops_force_and_missing_one_does_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("index.db");
+        remove_index_files(&db).unwrap();
+        std::fs::write(&db, "").unwrap();
+        std::fs::write(db.with_extension("db-wal"), "").unwrap();
+        remove_index_files(&db).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // Каталог на месте базы удалить как файл нельзя ни в одной ОС.
+        std::fs::create_dir(&db).unwrap();
+        std::fs::write(db.with_extension("db-wal"), "").unwrap();
+        let error = remove_index_files(&db).unwrap_err().to_string();
+        assert!(error.contains("serve"), "{error}");
+        assert!(db.with_extension("db-wal").exists(), "{error}");
+    }
+}
+
 /// Ветка `index`: однократная индексация каталога.
 fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> anyhow::Result<()> {
     tracing::info!("Индексация: path={}, force={}", path, force);
@@ -1394,17 +1439,7 @@ fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> 
     // БД в RAM + upsert каждого файла). Удаление превращает force в
     // быстрый fresh-путь — тот же итог (полная переиндексация) без деградации.
     if force {
-        for p in [
-            db_path.clone(),
-            db_path.with_extension("db-wal"),
-            db_path.with_extension("db-shm"),
-        ] {
-            if p.exists() {
-                if let Err(e) = std::fs::remove_file(&p) {
-                    tracing::warn!("A1: не удалось удалить {:?}: {}", p, e);
-                }
-            }
-        }
+        remove_index_files(&db_path)?;
     }
 
     // 4. Открыть Storage с автоопределением режима. Папку взвешиваем тем же
