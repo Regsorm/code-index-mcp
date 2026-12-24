@@ -15,7 +15,7 @@
 // наборы (с полями), связи наборов, вычисляемые поля, итоги, параметры и
 // варианты настроек. Незнакомые теги молча пропускаем — их в схеме много
 // (оформление варианта, пользовательские поля, отборы), и падать на них
-// нельзя. `Err` возвращаем только на непарсимом XML.
+// нельзя. `Err` возвращаем на непарсимом XML и на вложенности больше предела.
 
 use anyhow::Result;
 use quick_xml::events::{BytesStart, Event};
@@ -244,8 +244,13 @@ fn attach(node: Node, stack: &mut [Node], root: &mut Option<Node>) {
     }
 }
 
+/// Предел вложенности тегов. Дерево обходится и освобождается рекурсивно, поэтому
+/// файл с десятками тысяч вложенных тегов переполнил бы стек и уронил весь процесс.
+const MAX_DCS_DEPTH: usize = 500;
+
 /// Собрать дерево элементов. Незнакомые теги остаются в дереве как есть —
-/// интерпретация их просто не находит. `Err` — только непарсимый XML.
+/// интерпретация их просто не находит. `Err` - непарсимый XML или вложенность
+/// больше `MAX_DCS_DEPTH`.
 fn build_tree(content: &str) -> Result<Node> {
     let mut reader = Reader::from_str(content);
     // Обрезку пробелов читателю не доверяем: с quick-xml 0.38 текст с
@@ -258,7 +263,15 @@ fn build_tree(content: &str) -> Result<Node> {
     let mut root: Option<Node> = None;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => stack.push(node_from_start(&e)),
+            Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_DCS_DEPTH {
+                    return Err(anyhow::anyhow!(
+                        "DCS XML: вложенность тегов больше {MAX_DCS_DEPTH} на позиции {}",
+                        reader.buffer_position()
+                    ));
+                }
+                stack.push(node_from_start(&e));
+            }
             Ok(Event::Empty(e)) => {
                 let node = node_from_start(&e);
                 attach(node, &mut stack, &mut root);
@@ -533,8 +546,8 @@ fn parse_variant(node: &Node) -> DcsVariant {
     }
 }
 
-/// Разобрать схему компоновки данных. `Err` — только непарсимый XML;
-/// на постороннем корне возвращается пустая схема.
+/// Разобрать схему компоновки данных. `Err` - непарсимый XML или слишком
+/// глубокая вложенность; на постороннем корне возвращается пустая схема.
 pub fn parse_dcs(content: &str) -> Result<DcsSchema> {
     let root = build_tree(content)?;
     if root.name != "DataCompositionSchema" {
@@ -942,6 +955,22 @@ mod tests {
     #[test]
     fn битый_xml_даёт_ошибку() {
         assert!(parse_dcs("<DataCompositionSchema><dataSets>").is_err());
+    }
+
+    /// Слишком глубокая вложенность - ошибка этого файла, а не падение процесса.
+    #[test]
+    fn вложенность_тегов_ограничена() {
+        let nested = |depth: usize| {
+            let (open, close) = ("<a>".repeat(depth), "</a>".repeat(depth));
+            let sets = "<dataSets><name>Н</name></dataSets>";
+            parse_dcs(&format!(
+                "<DataCompositionSchema>{sets}{open}{close}</DataCompositionSchema>"
+            ))
+        };
+        // Корень схемы - тоже уровень.
+        assert_eq!(nested(MAX_DCS_DEPTH - 1).unwrap().data_sets.len(), 1);
+        let error = nested(MAX_DCS_DEPTH).unwrap_err().to_string();
+        assert!(error.contains("вложенность"), "{error}");
     }
 
     #[test]
