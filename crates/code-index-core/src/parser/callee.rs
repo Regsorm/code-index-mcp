@@ -36,6 +36,9 @@ const NAME_FIELD_BY_KIND: &[(&str, &str)] = &[
     ("qualified_name", "name"),           // Java, PHP: Ns\func
     ("navigation_expression", "suffix"),  // Swift: obj.method
     ("navigation_suffix", "suffix"),      // Swift: хвост navigation_expression
+    ("qualified_identifier", "name"),     // C++: ns::func
+    ("template_function", "name"),        // C++: func<T>
+    ("template_method", "name"),          // C++: obj.func<T>
 ];
 
 /// Узлы-обёртки, у которых имя лежит глубже и берётся без выбора поля.
