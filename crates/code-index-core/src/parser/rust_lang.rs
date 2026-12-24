@@ -173,11 +173,17 @@ fn visit_node(
                 visit_node(child, ctx, impl_type, current_func, node.kind(), depth + 1);
             }
         }
-        "static_item" => {
-            visit_static_const(node, ctx);
+        "token_tree" => {
+            // Аргументы атрибута (`#[cfg(any(..))]`) — не код
+            if parent_kind != "attribute" {
+                visit_macro_tokens(node, ctx, impl_type, current_func, depth);
+            }
         }
-        "const_item" => {
+        "static_item" | "const_item" => {
             visit_static_const(node, ctx);
+            if let Some(value) = node.child_by_field_name("value") {
+                visit_node(value, ctx, impl_type, current_func, node.kind(), depth + 1);
+            }
         }
         _ => {
             // На верхнем уровне модуля обходим let_declaration
@@ -667,6 +673,72 @@ fn visit_method_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_fu
     });
 }
 
+/// Слова языка, которые внутри макроса грамматика отдаёт обычным именем:
+/// `for x in (0..3)`, `move (..)`. Остальные приходят своими узлами.
+const MACRO_KEYWORDS: &[&str] = &["dyn", "else", "extern", "in", "move", "ref", "yield"];
+
+/// Обойти токены макроса: `assert_eq!(f(), 1)`, `vec![f()]`.
+///
+/// Дерева выражений внутри макроса нет, поэтому вызов узнаём по записи: имя, за
+/// которым сразу идут круглые скобки. Похожее на вызов, но не вызов:
+/// - `matches!(v, Some(x))` — образец неотличим от конструктора, поэтому имена с
+///   заглавной буквы пропускаем;
+/// - `fn name(..)` и `macro_rules! name (..)` — объявления;
+/// - `#[cfg(any(..))]` — атрибут.
+fn visit_macro_tokens(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    impl_type: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    let source = ctx.source;
+    let mut cursor = node.walk();
+    let tokens: Vec<_> = node.children(&mut cursor).collect();
+    // `default`, `union` и `gen` — слова языка только в объявлениях и блоках, а
+    // `T::default()`, `a.union(b)` и `rng.gen()` — вызовы.
+    let is_name = |n: tree_sitter::Node| {
+        matches!(n.kind(), "default" | "union" | "gen")
+            || (n.kind() == "identifier" && !MACRO_KEYWORDS.contains(&node_text(n, source)))
+    };
+    let kind_before = |i: usize, back: usize| i.checked_sub(back).map(|j| tokens[j].kind());
+
+    for (i, &token) in tokens.iter().enumerate() {
+        if token.kind() == "token_tree" {
+            let is_attribute = node_text(token, source).starts_with('[')
+                && (kind_before(i, 1) == Some("#")
+                    || (kind_before(i, 1) == Some("!") && kind_before(i, 2) == Some("#")));
+            if !is_attribute {
+                visit_node(token, ctx, impl_type, current_func, node.kind(), depth + 1);
+            }
+            continue;
+        }
+        // Повторение в теле `macro_rules!`: `$( f($x); )*`
+        if token.kind() == "token_repetition" {
+            visit_macro_tokens(token, ctx, impl_type, current_func, depth + 1);
+            continue;
+        }
+
+        let has_args = tokens
+            .get(i + 1)
+            .is_some_and(|n| n.kind() == "token_tree" && node_text(*n, source).starts_with('('));
+        let text = node_text(token, source);
+        if !has_args || !is_name(token) || text.starts_with(char::is_uppercase) {
+            continue;
+        }
+        let is_declaration = kind_before(i, 1) == Some("fn")
+            || (kind_before(i, 1) == Some("!") && i >= 2 && is_name(tokens[i - 2]));
+        if is_declaration {
+            continue;
+        }
+        ctx.calls.push(ParsedCall {
+            caller: current_func.unwrap_or("<module>").to_string(),
+            callee: text.to_string(),
+            line: token.start_position().row + 1,
+        });
+    }
+}
+
 /// Обработать static_item и const_item → variables
 fn visit_static_const(node: tree_sitter::Node, ctx: &mut VisitContext) {
     let source = ctx.source;
@@ -945,5 +1017,64 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
         let result = parser.parse(source, "test.rs").unwrap();
         assert!(result.variables.len() >= 2);
         assert!(result.variables.iter().any(|v| v.name == "MAX_SIZE"));
+    }
+
+    /// Вызовы внутри макросов, `static` и `const` попадают в граф.
+    #[test]
+    fn test_parse_rust_calls_in_macros_and_statics() {
+        let parser = RustParser::new();
+        let source = r#"
+static A: L = L::new(|| inStatic());
+const B: usize = inConst();
+fn m() {
+    assert_eq!(inAssert(), 1);
+    println!("{}", self.obj.inPrint(vec![inNested(1)]));
+    assert!(!inNegated(x) && Config::default() == y);
+    assert!(a.union(b) == rng.gen());
+}
+"#;
+        let result = parser.parse(source, "test.rs").unwrap();
+        let calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("<module>", "new"),
+                ("<module>", "inStatic"),
+                ("<module>", "inConst"),
+                ("m", "inAssert"),
+                ("m", "inPrint"),
+                ("m", "inNested"),
+                ("m", "inNegated"),
+                ("m", "default"),
+                ("m", "union"),
+                ("m", "gen"),
+            ]
+        );
+    }
+
+    /// Внутри макроса имя перед скобками — не всегда вызов: образцы, слова
+    /// языка, объявления, вложенные макросы и атрибуты в граф не идут.
+    #[test]
+    fn test_parse_rust_macro_tokens_that_are_not_calls() {
+        let parser = RustParser::new();
+        let source = r#"
+#[cfg(any(all(test), not(unix)))]
+fn m() {
+    matches!(v, Some(x) | Kind::Other(y));
+    outer!(inner!(1), nested![2]);
+    each! { for x in (0..3) { if (x) { return (x); } } match (x) { _ => {} } }
+    define! {
+        #[cfg(any(feature))]
+        fn declared(x: u8) {}
+        macro_rules! generated (() => {});
+    }
+}
+"#;
+        let result = parser.parse(source, "test.rs").unwrap();
+        assert!(result.calls.is_empty(), "лишние вызовы: {:?}", result.calls);
     }
 }
