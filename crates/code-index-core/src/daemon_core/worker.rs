@@ -1675,22 +1675,24 @@ pub(crate) fn run_worker(
                     proc.name(),
                     e
                 );
-                // Не держим инструменты расширения закрытыми навсегда: слой
-                // не собрался, но данные — ровно те, что есть. Ближайший
-                // полный проход (или рестарт демона) повторит его.
-                if let Err(e) = storage.set_extras_build_complete(true) {
-                    tracing::warn!(
-                        "[{}] не выставлена отметка завершённости надстройки: {}",
-                        path.display(),
-                        e
-                    );
-                }
             } else {
                 tracing::info!(
                     "[{}] полный пересбор надстройки процессора «{}» выполнен за {} мс",
                     path.display(),
                     proc.name(),
                     extras_ms
+                );
+            }
+            // Отметку снял этот проход — он её и возвращает: процессор без своей
+            // надстройки (`StandardLanguageProcessor`) сам этого не делает. После
+            // падения тоже: иначе инструменты расширения закрыты навсегда, а
+            // данные — ровно те, что есть. Ближайший полный проход (или рестарт
+            // демона) повторит сборку.
+            if let Err(e) = storage.set_extras_build_complete(true) {
+                tracing::warn!(
+                    "[{}] не выставлена отметка завершённости надстройки: {}",
+                    path.display(),
+                    e
                 );
             }
         }
@@ -4290,5 +4292,80 @@ mod index_lock_tests {
         let _la = lock::acquire_at(a.path().join("index.lock"), "Индексация пути").unwrap();
         let lb = lock::acquire_at(b.path().join("index.lock"), "Индексация пути");
         assert!(lb.is_ok());
+    }
+
+    /// У языка без своей надстройки отметка завершённости возвращается после
+    /// прохода: иначе `get_callers`, `find_path`, `get_call_tree` и инструменты
+    /// расширения вечно отвечали бы `indexing`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn язык_без_надстройки_не_оставляет_слой_незавершённым() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.py"), "def f(): pass\n").unwrap();
+        // В памяти: у базы на диске `Ready` ставится до надстройки, и остановка
+        // ниже могла бы её опередить.
+        std::fs::create_dir(tmp.path().join(".code-index")).unwrap();
+        std::fs::write(
+            tmp.path().join(".code-index/config.json"),
+            r#"{"storage_mode":"memory"}"#,
+        )
+        .unwrap();
+        let mut entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            tmp.path().display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        entry.language = Some("python".to_string());
+        let mut registry = ProcessorRegistry::new();
+        registry.register(Arc::new(
+            crate::extension::StandardLanguageProcessor::python(),
+        ));
+        let cfg = crate::daemon_core::config::DaemonFileConfig::default();
+        let state = DaemonState::new();
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let handle = {
+            let (state, stop) = (state.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || {
+                run_worker(
+                    entry,
+                    state,
+                    shutdown_tx.subscribe(),
+                    stop,
+                    WorkerOptions {
+                        initial_limiter: None,
+                        indexer_section: cfg.indexer,
+                        processor_registry: Some(Arc::new(registry)),
+                        cache_client: None,
+                    },
+                );
+            })
+        };
+        let root = tmp.path().canonicalize().unwrap();
+        for _ in 0..600 {
+            if state
+                .get(&root)
+                .await
+                .is_some_and(|runtime| runtime.status == PathStatus::Ready)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        stop.store(true, Ordering::Release);
+        tokio::time::timeout(std::time::Duration::from_secs(30), handle)
+            .await
+            .expect("воркер не остановился")
+            .unwrap();
+
+        let storage = Storage::open_file(&root.join(".code-index/index.db")).unwrap();
+        assert!(storage.get_file_by_path("a.py").unwrap().is_some());
+        assert_eq!(
+            storage.extras_build_complete_state().unwrap(),
+            Some(true),
+            "слой надстройки остался незавершённым"
+        );
     }
 }

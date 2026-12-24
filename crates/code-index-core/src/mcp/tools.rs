@@ -392,7 +392,7 @@ macro_rules! bail_if_not_ready {
 }
 
 /// Папка уже `Ready`, но граф вызовов ещё строит надстройка: пустой ответ читался бы
-/// как «никто не вызывает» (#179). У репозитория без надстройки отметки нет.
+/// как «никто не вызывает» (#179). У языка без своей надстройки отметку возвращает демон.
 macro_rules! bail_if_extras_building {
     ($entry:expr) => {{
         if let Some(value) = extras_building_response($entry.storage_pool()).await {
