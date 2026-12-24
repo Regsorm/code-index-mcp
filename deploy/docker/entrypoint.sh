@@ -46,7 +46,8 @@ bsl-indexer serve --transport http --host "$MCP_HTTP_HOST" --port "${MCP_HTTP_PO
 SERVE_PID=$!
 
 # Если любой из процессов упадёт — гасим контейнер, restart policy перезапустит.
-wait -n "$DAEMON_PID" "$SERVE_PID"
+# `|| true`: при `set -e` код упавшего процесса оборвал бы сценарий до `kill`.
+wait -n "$DAEMON_PID" "$SERVE_PID" || true
 echo "[bsl-indexer] процесс завершился — останавливаю контейнер" >&2
 kill "$DAEMON_PID" "$SERVE_PID" 2>/dev/null || true
 exit 1
