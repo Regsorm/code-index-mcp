@@ -719,8 +719,17 @@ async fn handle_extension_tool(
     // Тот же гейт, что и в штатном `call_tool`: пока надстройка репо
     // досчитывается, extension-tool отдаёт структурированное «слой в работе»,
     // а не неполные метаданные/термы/граф. Без него федеративный вход обходил
-    // прогрессивную готовность.
-    if let Some(value) = crate::mcp::tools::extras_building_response(storage).await {
+    // прогрессивную готовность. Репозиторий другого языка — отказ сразу.
+    let refusal = match tools::language_mismatch_response(
+        &p.tool_name,
+        ext.applicable_languages(),
+        &repo,
+        &entry,
+    ) {
+        Some(value) => Some(value),
+        None => tools::extras_building_response(storage).await,
+    };
+    if let Some(value) = refusal {
         let value = tools::annotate_stale_index(value, storage, None).await;
         let body = serde_json::to_string(&value).unwrap_or_else(|e| {
             federation_error(&p.tool_name, &server.own_ip, format!("serialize: {}", e))

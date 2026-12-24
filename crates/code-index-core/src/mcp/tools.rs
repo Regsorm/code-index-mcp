@@ -200,6 +200,29 @@ pub fn format_unavailable(value: ToolUnavailable) -> String {
     }
 }
 
+/// Инструмент расширения вызван для репозитория другого языка: данных для него
+/// нет и не появится, поэтому отвечаем ошибкой, а не «слой досчитывается» и не
+/// отсутствием таблиц. Язык берём у процессора — по нему же надстройку собирал
+/// демон; репозиторий без процессора не отклоняем.
+pub(crate) fn language_mismatch_response(
+    tool: &str,
+    applicable: Option<&[&str]>,
+    repo: &str,
+    entry: &RepoEntry,
+) -> Option<serde_json::Value> {
+    let applicable = applicable?;
+    let language = entry.processor.as_ref()?.name();
+    if applicable.contains(&language) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "error": format!(
+            "{tool} работает только с репозиториями на языке {}, а язык репозитория '{repo}' — {language}",
+            applicable.join(", ")
+        ),
+    }))
+}
+
 /// Тяжёлый слой надстройки репо ещё строится? Тогда extension-tools отдают
 /// структурированное «слой в работе» вместо неполных метаданных/термов/графа.
 ///
