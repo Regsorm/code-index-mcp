@@ -31,6 +31,20 @@ use quick_xml::Reader;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Счёт открытых тегов. Обрыв между тегами `quick_xml` ошибкой не считает:
+/// файл просто кончается раньше закрывающих.
+fn track_open_tags(event: &quick_xml::Result<Event>, open_tags: &mut usize) {
+    match event {
+        Ok(Event::Start(_)) => *open_tags += 1,
+        Ok(Event::End(_)) => *open_tags = open_tags.saturating_sub(1),
+        _ => {}
+    }
+}
+
+fn truncated(open_tags: usize) -> anyhow::Error {
+    anyhow::anyhow!("ConfigDumpInfo.xml: файл оборван, не закрыто тегов: {open_tags}")
+}
+
 /// Прочитать `ConfigDumpInfo.xml` и вернуть карту UUID → configVersion
 /// для всех объектов и форм. Записи с suffix-id (`uuid.Module`) пропускаются.
 ///
@@ -57,8 +71,11 @@ pub fn parse_config_dump_info_str(xml: &str) -> Result<HashMap<String, String>> 
     reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
+    let mut open_tags = 0usize;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        track_open_tags(&event, &mut open_tags);
+        match event {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 // Тег может быть с namespace — ловим по local-name.
                 let name = e.name();
@@ -96,6 +113,7 @@ pub fn parse_config_dump_info_str(xml: &str) -> Result<HashMap<String, String>> 
                     }
                 }
             }
+            Ok(Event::Eof) if open_tags > 0 => return Err(truncated(open_tags)),
             Ok(Event::Eof) => break,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -144,8 +162,11 @@ pub fn parse_config_dump_info_rows_str(xml: &str) -> Result<Vec<(String, String)
     reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
+    let mut open_tags = 0usize;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        track_open_tags(&event, &mut open_tags);
+        match event {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let name = e.name();
                 let raw = name.as_ref();
@@ -179,6 +200,7 @@ pub fn parse_config_dump_info_rows_str(xml: &str) -> Result<Vec<(String, String)
                     result.push((full_name, config_version.unwrap_or_default()));
                 }
             }
+            Ok(Event::Eof) if open_tags > 0 => return Err(truncated(open_tags)),
             Ok(Event::Eof) => break,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -214,8 +236,11 @@ pub fn parse_config_dump_info_id_map_str(xml: &str) -> Result<HashMap<String, St
     reader.config_mut().trim_text(true);
 
     let mut buf = Vec::new();
+    let mut open_tags = 0usize;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        track_open_tags(&event, &mut open_tags);
+        match event {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let name = e.name();
                 let raw = name.as_ref();
@@ -251,6 +276,7 @@ pub fn parse_config_dump_info_id_map_str(xml: &str) -> Result<HashMap<String, St
                     }
                 }
             }
+            Ok(Event::Eof) if open_tags > 0 => return Err(truncated(open_tags)),
             Ok(Event::Eof) => break,
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -352,6 +378,43 @@ mod tests {
         );
         assert!(parse_config_dump_info_str(cut).is_err());
         assert!(parse_config_dump_info_id_map_str(cut).is_err());
+    }
+
+    /// Обрыв на любой границе строки: теги целы, но файл не дописан.
+    #[test]
+    fn dump_info_cut_between_tags_is_error() {
+        let full = r#"<?xml version="1.0"?>
+<ConfigDumpInfo>
+<ConfigVersions>
+<Metadata name="Catalog.X" id="aaaaaaaa-1111-2222-3333-444444444444" configVersion="v1">
+<Metadata name="Catalog.X.Attribute.Y" id="a1"/>
+</Metadata>
+<Metadata name="Catalog.Z" id="bbbbbbbb-1111-2222-3333-444444444444" configVersion="v1"/>
+</ConfigVersions>
+</ConfigDumpInfo>"#;
+        let lines: Vec<&str> = full.lines().collect();
+        for kept in 2..=lines.len() {
+            let xml = lines[..kept].join("\n");
+            let whole = kept == lines.len();
+            assert_eq!(
+                parse_config_dump_info_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+            assert_eq!(
+                parse_config_dump_info_rows_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+            assert_eq!(
+                parse_config_dump_info_id_map_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+        }
+        assert_eq!(parse_config_dump_info_rows_str(full).unwrap().len(), 3);
+        // Перевод строки в конце файла обрывом не считается.
+        assert!(parse_config_dump_info_rows_str(&format!("{full}\n")).is_ok());
     }
 
     #[test]
