@@ -212,9 +212,10 @@ impl LanguageProcessor for BslLanguageProcessor {
 
     /// Extras считаются наполненными, когда непусты ОБЕ ключевые таблицы,
     /// которые гарантированно есть у нормального BSL-репо: `metadata_objects`
-    /// (из Configuration.xml) и механические термы в `procedure_enrichment`
-    /// (из .bsl). Любая отсутствует/пуста (старая схема, прерванный прогон) →
-    /// `false` → демон сделает полный `index_extras`. Прочие extras
+    /// (из Configuration.xml) и слова процедур в `procedure_enrichment`
+    /// (из .bsl). Подпись слов не важна: после `enrich` посчитанных при индексации
+    /// (`mech:%`) может не остаться вовсе. Любая отсутствует/пуста (старая
+    /// схема, прерванный прогон) → `false` → демон сделает полный `index_extras`. Прочие extras
     /// (event_subscriptions/forms) не проверяем — они легитимно бывают пусты.
     fn changed_side_files(&self, repo_root: &Path, storage: &Storage) -> Vec<PathBuf> {
         crate::index_extras::changed_dump_infos(repo_root, storage.conn()).unwrap_or_else(|e| {
@@ -245,11 +246,9 @@ impl LanguageProcessor for BslLanguageProcessor {
             return false;
         }
         let terms: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM procedure_enrichment WHERE signature LIKE 'mech:%'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM procedure_enrichment", [], |r| {
+                r.get(0)
+            })
             .unwrap_or(0);
         terms > 0
     }

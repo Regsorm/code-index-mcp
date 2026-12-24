@@ -212,12 +212,14 @@ fn collect_candidates(
         ""
     } else {
         // LEFT JOIN на procedure_enrichment по proc_key — оставляем только
-        // те, у кого записи нет либо terms IS NULL.
+        // те, у кого записи нет, terms IS NULL либо слова посчитаны при
+        // индексации (`mech:%`): они есть у каждой процедуры.
         " AND NOT EXISTS (\
               SELECT 1 FROM procedure_enrichment pe \
               WHERE pe.repo = ? \
                 AND pe.proc_key = files.path || '::' || functions.name \
-                AND pe.terms IS NOT NULL\
+                AND pe.terms IS NOT NULL \
+                AND COALESCE(pe.signature, '') NOT LIKE 'mech:%'\
             )"
     };
     let limit_sql = match limit {
@@ -479,6 +481,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(terms, "старое");
+    }
+
+    /// Слова, посчитанные при индексации, обогащению не мешают; повторный
+    /// запуск берёт только процедуры, до которых модель ещё не дошла.
+    #[tokio::test]
+    async fn run_enriches_procedures_with_mechanical_terms() {
+        let tmp = TempDir::new().unwrap();
+        let mut storage = open_storage_with_bsl_function(&tmp, "X.bsl", "P", "// b");
+        storage
+            .conn()
+            .execute(
+                "INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) \
+                 VALUES ('default', 'X.bsl::P', 'посчитанное', ?1, 0)",
+                params![crate::terms::MECH_SIGNATURE],
+            )
+            .unwrap();
+        let opts = RunOptions {
+            prompt_template: "sys".to_string(),
+            signature: "sig".to_string(),
+            limit: None,
+            reenrich: false,
+            batch_size: 4,
+        };
+
+        let failing = Arc::new(MockChatClient::with_responses([Err(anyhow::anyhow!(
+            "boom"
+        ))]));
+        let stats = run(&mut storage, failing, &opts).await.unwrap();
+        assert_eq!((stats.attempted, stats.failed), (1, 1));
+
+        let client = Arc::new(MockChatClient::with_responses([
+            Ok("от модели".to_string()),
+        ]));
+        let stats = run(&mut storage, client, &opts).await.unwrap();
+        assert_eq!((stats.attempted, stats.written), (1, 1));
+        let terms: String = storage
+            .conn()
+            .query_row(
+                "SELECT terms FROM procedure_enrichment WHERE proc_key = 'X.bsl::P'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(terms, "от модели");
+
+        let idle = Arc::new(MockChatClient::with_responses([Ok("ещё раз".to_string())]));
+        let stats = run(&mut storage, idle, &opts).await.unwrap();
+        assert_eq!(stats.attempted, 0);
     }
 
     #[tokio::test]
