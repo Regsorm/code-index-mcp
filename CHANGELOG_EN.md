@@ -7,6 +7,43 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.27.0] - 2026-12-24
+
+### Added
+
+- `get_function` accepts the full names other tools return: `Object.Method`, `Справочники.Object.Method`, `path::Method`, and `Type::method` or `Class.method` for other languages (#181, #186).
+- Either end of `find_path` can be given as `path::name` to pick one of several functions with the same name (#177).
+
+### Changed
+
+- `search_terms` ranks higher the procedures that match more query words and have them in the name. A procedure with a detailed comment no longer ranks below those with fewer query words, or extra words, in the name (#182).
+- Hints in empty `grep_code`, `grep_body`, `search_function` and `find_symbol` answers are shorter and mention only what concerns the query (#183).
+- The `search_terms` description no longer promises word forms: a word is matched as a substring, so pass its stem (`отправ`, not `отправка`) (#178).
+- Editing an object in an EDT export recalculates the handlers of its own forms only. On an export with 7903 forms this took 71 s and now takes 0.7 s.
+
+### Fixed
+
+- `find_path` tells apart functions with the same name in different files and no longer joins them into a chain that does not exist in the code. For 1C the call graph supplies the target. In languages where the receiver of a call is not recorded (`db.save()` and `save()` are one name), a path through unambiguous calls is searched first, and a path through an ambiguous name is marked in `ambiguous_names` (#177).
+- A file replaced by a folder with the same name, and the files of a folder replaced by a file, leave the index at once instead of after a daemon restart (#193).
+- A call to a missing method of a common module no longer disappears from the call graph when the module file appears while the 1C layer is being fully built. Previously only a full rebuild restored it.
+- `find_references` finds `ОбщийМодуль("Name")` when the name is on the next line (#192).
+- Navigation links `e1cib/…` and type names such as `{namespace}Справочник.Товары` are no longer reported by `find_references` as `query`, their kind is `full_name_via_literal` (#192).
+- `get_callers`, `find_path` and `get_call_tree` answer `indexing` while the 1C layer is being built instead of reporting no calls (#179).
+- When files return to their earlier state, the 1C layer is rebuilt and the call graph does not stay incomplete (#180, #185).
+- `index --force` fails when the database file cannot be deleted and does not continue on top of the old data (#180).
+- Incremental updates match a full pass when `ConfigDumpInfo.xml` is deleted, the descriptor of a dump area disappears or returns, a subsystem is removed from the configuration contents, an EDT role descriptor is deleted or an object descriptor is truncated. The template content file is chosen by the template type, not by directory read order (#176).
+- A returned `Configuration.mdo` restores the data of the EDT project (#173).
+- The data composition schema of an EDT common template follows its content (#189), and an object template keeps its schema when the kind of content changes (#191).
+- A repeated handler procedure in an EDT form module no longer leaves the handler without an address (#190).
+- A late deletion event with the old path does not remove a live file from the index (#174).
+- Deleting an object does not remove form modules of a similarly named neighbour (`Склад_А` and `Склад1А`), and `get_object_profile` does not attribute that neighbour's usages to the object (#175, #187).
+- A call from a form module to a common module without exported methods does not lead to the object module (#188).
+- `search_terms` finds a procedure by the first comment line when the file starts with that comment after a byte order mark (#184).
+
+### Index update
+
+Data version is now 25: a full pass corrects the words of the first comment line (#184), subsystems and template files (#176), `ОбщийМодуль(` calls split between lines and the kind of navigation links (#192). It also removes differences accumulated by earlier incremental updates. Older indexes remain readable but are marked stale until then (`data_version.stale` in `get_stats`). Release the path from the daemon before running `index --force` manually.
+
 ## [1.26.0] - 2026-12-23
 
 ### Added

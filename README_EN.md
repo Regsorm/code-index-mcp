@@ -123,15 +123,15 @@ Template engines (Jinja/Django/EJS): `{{ … }}` and `{% … %}` are tolerated a
 
 ## Quick Start
 
-### Upgrading to 1.26.0
+### Upgrading to 1.27.0
 
-Data version is 24. A full pass is required for 1C dumps: it adds manager access by a name in brackets (`Документы["Name"]`), and in indexes at version 22 or below earlier incremental updates could diverge from the files, which the index itself does not show. Older indexes remain readable but are marked stale until a full pass, including indexes without 1C code: check `data_version.stale` in `get_stats` after upgrading. In 1C dumps a full pass attributes an extension's own objects to the extension, drops usages from commented-out parts of queries, adds task addressing attributes, large data composition schemas and `ОбщегоНазначения.ОбщийМодуль("Name")` calls, and makes the order of dump areas independent of the file system. Calls through a variable holding a common module get an address even when an extension has code in that module. So do calls from an extension module to the same module of the main configuration and `ПродолжитьВызов` (`ProceedWithCall`), and task addressing attributes yield data links. Field descriptors from extensions in `include_xml` and similar name suggestions work without reindexing. A full pass also fills in the information of earlier data versions, so indexes at version 23 or below need no separate steps.
+Data version is 25. A full pass is required for 1C dumps: earlier incremental updates could diverge from the files, which the index itself does not show. It also adds to `search_terms` the words of the first comment line at the start of a module, and manager access by a name in brackets (`Документы["Name"]`). Older indexes remain readable but are marked stale until a full pass, including indexes without 1C code: check `data_version.stale` in `get_stats` after upgrading. In 1C dumps a full pass attributes an extension's own objects to the extension, drops usages from commented-out parts of queries, adds task addressing attributes, large data composition schemas and `ОбщегоНазначения.ОбщийМодуль("Name")` calls, and makes the order of dump areas independent of the file system. Calls through a variable holding a common module get an address even when an extension has code in that module. So do calls from an extension module to the same module of the main configuration and `ПродолжитьВызов` (`ProceedWithCall`), and task addressing attributes yield data links. Field descriptors from extensions in `include_xml` and similar name suggestions work without reindexing. A full pass also fills in the information of earlier data versions, so indexes at version 24 or below need no separate steps.
 
 Full reindex:
 
 1. Stop the daemon (`bsl-indexer daemon stop`) or remove the path from its configuration and wait for the database to be released. Write commands and the daemon share an OS lock: while the path is held, `index --force` exits without modifying the database.
 2. Run `bsl-indexer index <path> --force` for each dump in turn.
-3. Restore the path in the configuration or start the daemon, wait for `ready` and check `get_stats`: `data_version.built` and `data_version.current` equal 24, `stale=false`.
+3. Restore the path in the configuration or start the daemon, wait for `ready` and check `get_stats`: `data_version.built` and `data_version.current` equal 25, `stale=false`.
 
 If `get_line_context` returns `line_found=false`, check the number against `lines_total`. For an empty `get_callers` result with `callee_path_glob`, inspect `callee_path_found` and `definitions`. In `get_event_subscriptions`, `ОбщийМодуль.Обмен_Сервер` matches literally. The `handler_module_found` field distinguishes a typo from a module with no subscriptions.
 
