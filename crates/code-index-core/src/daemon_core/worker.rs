@@ -2548,6 +2548,38 @@ mod tests {
         ));
     }
 
+    /// Файл стал двоичным под демоном: прежний текст уходит (issue #195).
+    #[test]
+    fn watcher_drops_text_of_file_turned_binary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let file = root.join("n.txt");
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 102400,
+            max_file_size: 102400,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        std::fs::write(&file, "oldmarker").unwrap();
+        apply_event(&mut storage, &FileEvent::Created(file.clone()), &ctx);
+        assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+        std::fs::write(&file, b"\0\x01\x02").unwrap();
+        assert_eq!(
+            apply_event(&mut storage, &FileEvent::Modified(file), &ctx),
+            ApplyOutcome::Applied
+        );
+        assert!(storage.get_file_by_path("n.txt").unwrap().is_none());
+        assert!(storage
+            .search_text("oldmarker", 10, None)
+            .unwrap()
+            .is_empty());
+    }
+
     /// Регресс: слежение за файлами писало в индекс текстовый файл любого
     /// размера, хотя обход дерева такие файлы отбрасывает по `max_file_size`.
     /// Так в базу попали два файла по 354 МБ, и папка целиком ушла в статус
@@ -3501,6 +3533,30 @@ fn dir_path_excluded(root: &Path, dir: &Path, exclude_dirs: &[String]) -> bool {
     })
 }
 
+/// Убрать из индекса запись файла, который остался на диске, но индексироваться
+/// больше не может: вырос сверх лимита или стал двоичным.
+fn drop_indexed_text(storage: &Storage, root: &Path, rel_path: &str, why: &str) -> ApplyOutcome {
+    let result = storage.get_file_by_path(rel_path).and_then(|file| {
+        if let Some(id) = file.and_then(|file| file.id) {
+            crate::indexer::with_file_savepoint(storage, || storage.delete_file(id))?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => ApplyOutcome::Applied,
+        Err(error) => {
+            tracing::warn!(
+                "[{}] удаление из индекса файла {} {}: {}",
+                root.display(),
+                why,
+                rel_path,
+                error
+            );
+            ApplyOutcome::Failed
+        }
+    }
+}
+
 /// Обработать одно событие файловой системы: пересчитать хеш, записать/удалить в БД.
 ///
 /// И `Failed`, и `Busy` означают, что индекс в этом месте остался на прежнем
@@ -3565,26 +3621,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                         .replace('\\', "/");
                     // Убираем старый текст вместе с его токенами FTS.
                     // Исходный файл остаётся доступен надстройке.
-                    let result = storage.get_file_by_path(&rel_path).and_then(|file| {
-                        if let Some(id) = file.and_then(|file| file.id) {
-                            crate::indexer::with_file_savepoint(storage, || {
-                                storage.delete_file(id)
-                            })?;
-                        }
-                        Ok(())
-                    });
-                    return match result {
-                        Ok(()) => ApplyOutcome::Applied,
-                        Err(error) => {
-                            tracing::warn!(
-                                "[{}] удаление из индекса файла сверх лимита {}: {}",
-                                root.display(),
-                                rel_path,
-                                error
-                            );
-                            ApplyOutcome::Failed
-                        }
-                    };
+                    return drop_indexed_text(storage, root, &rel_path, "сверх лимита");
                 }
             }
 
@@ -3761,7 +3798,11 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                     }
                     crate::logging::stage_add("запись в базу", text_started.elapsed());
                 }
-                FileCategory::Binary => {}
+                // Файл был текстовым, а стал двоичным: прежний текст не должен
+                // оставаться в поиске (issue #195).
+                FileCategory::Binary => {
+                    return drop_indexed_text(storage, root, &rel_path, "с двоичным содержимым");
+                }
             }
             if ok {
                 ApplyOutcome::Applied

@@ -395,8 +395,8 @@ impl<'a> Indexer<'a> {
         let candidates_start = std::time::Instant::now();
         let FileWalk {
             entries,
-            seen_paths,
-            oversized_paths,
+            mut seen_paths,
+            mut oversized_paths,
             unreadable_dirs,
             cancelled,
         } = self.collect_entries(root, &mut result, stop)?;
@@ -424,6 +424,8 @@ impl<'a> Indexer<'a> {
         // переиндексировать нечего — обновляются одни сведения о файле. Копятся
         // по всем порциям, применяются одним проходом в конце.
         let mut metadata_updates: Vec<(String, i64, i64)> = Vec::new();
+        // Файлы с записью в базе, ставшие двоичными: их прежний текст убирается.
+        let mut became_binary: Vec<String> = Vec::new();
 
         // Порционный разбор нужен там, где в работу идёт всё дерево: первичная
         // индексация, принудительный полный разбор и продолжение прерванной
@@ -447,6 +449,7 @@ impl<'a> Indexer<'a> {
                 &existing_files,
                 &mut result,
                 &mut metadata_updates,
+                &mut became_binary,
                 stop,
             ))
         };
@@ -463,7 +466,7 @@ impl<'a> Indexer<'a> {
             Some(candidates) => candidates.is_empty(),
             None => entries_to_read.is_empty(),
         };
-        if nothing_to_do && metadata_updates.is_empty() && !resume {
+        if nothing_to_do && metadata_updates.is_empty() && became_binary.is_empty() && !resume {
             let ничего_не_исчезло = !existing_files.keys().any(|p| !seen_paths.contains(p));
             if ничего_не_исчезло {
                 // Проход ничего не разбирал и не удалял; прерывать его было нечем,
@@ -686,6 +689,7 @@ impl<'a> Indexer<'a> {
                                 &existing_files,
                                 &mut result,
                                 &mut metadata_updates,
+                                &mut became_binary,
                                 stop,
                             );
                             let candidate_chunk_size = if stop.is_some() {
@@ -842,7 +846,12 @@ impl<'a> Indexer<'a> {
         // seen_paths уже собран в Этапе 1 — повторный обход дерева не нужен
         let cleanup_start = std::time::Instant::now();
 
-        // Удаляем записи пропавших файлов и текста, превысившего лимит.
+        // Удаляем записи пропавших файлов, текста, превысившего лимит, и файлов,
+        // ставших двоичными (issue #195): для надстройки последние существуют.
+        for path in became_binary {
+            seen_paths.remove(&path);
+            oversized_paths.insert(path);
+        }
         self.storage.begin_batch()?;
         let mut kept_unreadable = 0usize;
         for (path, (id, _, _, _)) in &existing_files {
@@ -1546,6 +1555,7 @@ impl<'a> Indexer<'a> {
         existing_files: &ExistingFiles,
         result: &mut IndexResult,
         metadata_updates: &mut Vec<(String, i64, i64)>,
+        became_binary: &mut Vec<String>,
         stop: Option<&AtomicBool>,
     ) -> Vec<Candidate> {
         let read_results: Vec<_> = entries
@@ -1586,6 +1596,9 @@ impl<'a> Indexer<'a> {
                     // в индекс не идут — ни парсинга, ни записи.
                     if matches!(category, FileCategory::Binary) {
                         result.files_not_indexable += 1;
+                        if existing_files.contains_key(&rel_path) {
+                            became_binary.push(rel_path);
+                        }
                         continue;
                     }
                     if !force {
@@ -2963,6 +2976,32 @@ class App:
             .search_text("oldmarker", 10, None)
             .unwrap()
             .is_empty());
+    }
+
+    /// Файл стал двоичным: прежний текст уходит из индекса и тогда, когда других
+    /// изменений в проходе нет (issue #195).
+    #[test]
+    fn binary_content_removes_previous_text() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("n.txt"), "oldmarker").unwrap();
+        fs::write(tmp.path().join("other.txt"), "stays").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut pass = || {
+            Indexer::new(&mut storage)
+                .full_reindex(tmp.path(), false)
+                .unwrap()
+        };
+        pass();
+        fs::write(tmp.path().join("n.txt"), b"\0\x01\x02").unwrap();
+        let result = pass();
+        assert_eq!(result.changed_paths, ["n.txt"]);
+        assert_eq!(pass().files_deleted, 0, "второй проход ничего не меняет");
+        assert!(storage.get_file_by_path("n.txt").unwrap().is_none());
+        assert!(storage
+            .search_text("oldmarker", 10, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(storage.search_text("stays", 10, None).unwrap().len(), 1);
     }
 
     /// Файлы выгрузки 1С, по которым реально ищут (оглавление конфигурации,
