@@ -64,6 +64,20 @@ pub(super) fn check_schema(schema: &Value, args: &Map<String, Value>) -> Result<
     Ok(())
 }
 
+/// Отрицательных значений нет ни у одного параметра: это пределы, глубины, смещения
+/// и номера. Без проверки такое число молча заменялось умолчанием или нижней
+/// границей. Ключи не из схемы (`unknown`) называет `unknown_params`.
+pub(super) fn check_negative(args: &Map<String, Value>, unknown: &[String]) -> Result<(), String> {
+    for (name, value) in args {
+        if value.as_i64().is_some_and(|number| number < 0) && !unknown.contains(name) {
+            return Err(format!(
+                "параметр '{name}' не может быть отрицательным, передано {value}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Привести аргументы к виду, в котором их сравнивает индекс: язык — в нижнем
 /// регистре.
 pub(super) fn normalize(args: &mut Map<String, Value>) {
@@ -157,6 +171,23 @@ mod tests {
                 .count()
                 < 130
         );
+    }
+
+    #[test]
+    fn отрицательное_число_называется_если_ключ_есть_в_схеме() {
+        let check = |value| check_negative(&args(value), &["чужой".to_string()]);
+        assert_eq!(
+            check(json!({"root": "f", "depth": -5})),
+            Err("параметр 'depth' не может быть отрицательным, передано -5".to_string())
+        );
+        for ok in [
+            json!({"depth": 0, "limit": 5, "file_id": null, "query": "-5"}),
+            json!({"чужой": -5}),
+            // Значения для `?1` в `bsl_sql` - данные, а не параметр инструмента.
+            json!({"params": [-5]}),
+        ] {
+            assert_eq!(check(ok.clone()), Ok(()), "{ok}");
+        }
     }
 
     #[test]
