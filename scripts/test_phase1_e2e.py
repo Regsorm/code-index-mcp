@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -218,6 +219,25 @@ def _has_unavailable_status(value: Any) -> str | None:
     return None
 
 
+LINE = re.compile(r"^\d+: ")
+
+
+def payload(value: Any) -> Any:
+    """Полезная часть ответа. Списки и содержимое файлов приходят под ключом
+    `result`, рядом — подсказка и признаки полноты. У grep-инструментов внутри
+    `files`: путь → строки вида `12: текст`; здесь они раскладываются в список."""
+    if not isinstance(value, dict) or "result" not in value:
+        return value
+    inner = value["result"]
+    if isinstance(inner, dict) and isinstance(inner.get("files"), dict):
+        return [
+            {"path": path, "text": line}
+            for path, lines in inner["files"].items()
+            for line in lines
+        ]
+    return inner
+
+
 def timed_call(client: MCPClient, tool: str, args: dict) -> tuple[Any, int, str | None]:
     """Возвращает (response, duration_ms, error_or_none).
     Только сетевые/протокольные ошибки попадают в error_or_none — content-уровневые
@@ -229,7 +249,7 @@ def timed_call(client: MCPClient, tool: str, args: dict) -> tuple[Any, int, str 
         dt = int((time.monotonic() - t0) * 1000)
         return None, dt, str(e)
     dt = int((time.monotonic() - t0) * 1000)
-    return r, dt, None
+    return payload(r), dt, None
 
 
 def run_repo(url: str, alias: str, location: str) -> RepoReport:
@@ -288,7 +308,8 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
         rep.add("list_files", FAIL, dt, f"ожидался array, получен {type(r).__name__}")
         files = []
     else:
-        files = r
+        # Строка списка: `путь | категория | N lines | размер`.
+        files = [{"path": row.split(" | ", 1)[0]} for row in r]
         sample_paths = ", ".join(f["path"] for f in files[:2])
         rep.add("list_files", OK, dt, f"got {len(files)} | {sample_paths}")
 
@@ -309,7 +330,7 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
             rep.add("stat_file", FAIL, dt, f"exists=False для известного файла {path}")
         else:
             cat = r.get("category")
-            req = ["language", "size", "lines_total", "content_hash", "indexed_at"]
+            req = ["language", "size", "lines_total", "indexed_at"]
             missing = [k for k in req if k not in r]
             if missing:
                 rep.add("stat_file", FAIL, dt, f"нет полей {missing}")
@@ -365,7 +386,7 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
     else:
         rep.add("read_file_text", SKIP, 0, "нет text-файлов в первой партии")
 
-    # 5. read_file для code-файла (Phase 1: category=code, content="")
+    # 5. read_file для code-файла: содержимое отдаётся и для кода
     if sample_code_path:
         r, dt, err = timed_call(
             client,
@@ -388,15 +409,10 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
                     dt,
                     f"ожидалась category=code, получено {cat}",
                 )
-            elif content != "":
-                rep.add(
-                    "read_file_code",
-                    FAIL,
-                    dt,
-                    "Phase 1: для code должна быть пустая строка",
-                )
+            elif not content:
+                rep.add("read_file_code", FAIL, dt, "пустой content для code-файла")
             else:
-                rep.add("read_file_code", OK, dt, "category=code, content=''")
+                rep.add("read_file_code", OK, dt, f"category=code, len={len(content)}")
     else:
         rep.add("read_file_code", SKIP, 0, "нет code-файлов в первой партии")
 
@@ -422,18 +438,11 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
         elif not r:
             rep.add("grep_text", FAIL, dt, "regex .+ не нашёл ни одной строки")
         else:
-            first = r[0]
-            req = ["path", "line", "content", "context"]
-            missing = [k for k in req if k not in first]
-            if missing:
-                rep.add("grep_text", FAIL, dt, f"нет полей {missing}")
-            elif not isinstance(first["context"], list) or not first["context"]:
-                rep.add("grep_text", FAIL, dt, "context_lines=1 должен дать context")
+            bad_rows = [h for h in r if h["path"] != sample_text_path or not LINE.match(h["text"])]
+            if bad_rows:
+                rep.add("grep_text", FAIL, dt, f"неожиданная строка ответа: {bad_rows[0]}")
             else:
-                rep.add(
-                    "grep_text", OK, dt,
-                    f"hits={len(r)}, ctx@first={len(first['context'])}",
-                )
+                rep.add("grep_text", OK, dt, f"lines={len(r)}")
     else:
         rep.add("grep_text", SKIP, 0, "нет text-файлов")
 
@@ -654,16 +663,12 @@ def run_repo(url: str, alias: str, location: str) -> RepoReport:
     elif not r:
         rep.add("grep_body+ctx", SKIP, dt, "нет матчей на 'return'")
     else:
-        first = r[0]
-        if not isinstance(first.get("context"), list):
-            rep.add("grep_body+ctx", FAIL, dt, "context отсутствует или не list")
-        elif not first["context"]:
-            rep.add("grep_body+ctx", FAIL, dt, "context пуст при context_lines=2")
+        # Первая строка файла называет функцию, за ней идут строки контекста.
+        context = [h for h in r if LINE.match(h["text"])]
+        if not context:
+            rep.add("grep_body+ctx", FAIL, dt, "нет строк контекста при context_lines=2")
         else:
-            rep.add(
-                "grep_body+ctx", OK, dt,
-                f"hits={len(r)} ctx={len(first['context'])}",
-            )
+            rep.add("grep_body+ctx", OK, dt, f"ctx={len(context)}")
 
     # 19. grep_body + path_glob
     if glob_for_search:

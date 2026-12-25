@@ -44,6 +44,12 @@ CORE_TOOLS = {
     "get_function",
     "get_imports",
     "get_stats",
+    "git_changed_files",
+    "git_changed_functions",
+    "git_changes_by_object",
+    "git_diff",
+    "git_log",
+    "git_show_file",
     "grep_body",
     "grep_code",
     "grep_text",
@@ -62,12 +68,17 @@ BSL_TOOLS = {
     "find_path_bsl",
     "find_references",
     "get_data_links",
+    "get_dcs_schema",
     "get_event_subscriptions",
     "get_form_handlers",
+    "get_line_context",
+    "get_node_structure",
     "get_object_profile",
     "get_object_structure",
     "get_register_writers",
     "get_role_rights",
+    "posting_map",
+    "query_call_sites",
     "search_terms",
 }
 
@@ -200,6 +211,7 @@ FIXTURE_FILES = {
   <Catalog>Customer</Catalog>
   <Catalog>Product</Catalog>
   <Document>SalesOrder</Document>
+  <Report>SalesReport</Report>
   <AccumulationRegister>Stock</AccumulationRegister>
   <EventSubscription>OrderWriteSubscription</EventSubscription>
 </ChildObjects></Configuration></MetaDataObject>
@@ -252,6 +264,15 @@ FIXTURE_FILES = {
     </ChildObjects>
   </AccumulationRegister>
 </MetaDataObject>
+""",
+    "Reports/SalesReport.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Report uuid="66666666-6666-6666-6666-666666666666"><Properties><Name>SalesReport</Name></Properties><ChildObjects><Template>MainSchema</Template></ChildObjects></Report></MetaDataObject>
+""",
+    "Reports/SalesReport/Templates/MainSchema.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Template uuid="77777777-7777-7777-7777-777777777777"><Properties><Name>MainSchema</Name><TemplateType>DataCompositionSchema</TemplateType></Properties></Template></MetaDataObject>
+""",
+    "Reports/SalesReport/Templates/MainSchema/Ext/Template.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dataSource><name>Source</name><dataSourceType>Local</dataSourceType></dataSource><dataSet xsi:type="DataSetQuery"><name>Sales</name><dataSource>Source</dataSource><query>SELECT T.Ref FROM Catalog.Customer AS T</query></dataSet></DataCompositionSchema>
 """,
     "EventSubscriptions/OrderWriteSubscription.xml": """<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns:v8="http://v8.1c.ru/8.3/data/core">
@@ -312,6 +333,24 @@ def write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def commit_history(repo: Path) -> None:
+    """Two commits for the git_* tools: the fixture without and with the last line of CODE_FILE."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    identity = ["-c", "user.name=acceptance", "-c", "user.email=acceptance@example.invalid"]
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *identity, *args], env=env, check=True, capture_output=True)
+
+    module = repo / CODE_FILE
+    final = module.read_text(encoding="utf-8")
+    git("init", "--quiet")
+    module.write_text(final.replace("Acceptance order", "Draft order"), encoding="utf-8", newline="\n")
+    git("add", "--all")
+    git("commit", "--quiet", "--message", "first")
+    module.write_text(final, encoding="utf-8", newline="\n")
+    git("commit", "--quiet", "--all", "--message", "second")
+
+
 def prepare_fixture(workspace: Path, config_repo_path: str | None = None) -> tuple[Path, Path]:
     repo = workspace / "repo"
     home = workspace / "home"
@@ -319,6 +358,7 @@ def prepare_fixture(workspace: Path, config_repo_path: str | None = None) -> tup
     home.mkdir(parents=True, exist_ok=True)
     for relative, content in FIXTURE_FILES.items():
         write_text(repo / relative, content)
+    commit_history(repo)
 
     configured = config_repo_path or str(repo.resolve())
     daemon_toml = (
@@ -330,6 +370,7 @@ def prepare_fixture(workspace: Path, config_repo_path: str | None = None) -> tup
         f"path = {json.dumps(configured)}\n"
         f"alias = \"{REPO_ALIAS}\"\n"
         "language = \"bsl\"\n"
+        "git = true\n"
     )
     write_text(home / "daemon.toml", daemon_toml)
     return repo, home
@@ -502,6 +543,17 @@ def tool_arguments() -> dict[str, dict[str, Any]]:
         "bsl_sql": {"repo": repo, "sql": "SELECT COUNT(*) AS count FROM metadata_objects"},
         "get_object_profile": {"repo": repo, "full_name": "Document.SalesOrder"},
         "find_references": {"repo": repo, "object": "Catalog.Customer", "limit": 10},
+        "get_dcs_schema": {"repo": repo, "full_name": "Report.SalesReport"},
+        "get_line_context": {"repo": repo, "path": CODE_FILE, "line": 2},
+        "get_node_structure": {"repo": repo, "name": "ProcessOrder"},
+        "posting_map": {"repo": repo, "object": "Document.SalesOrder"},
+        "query_call_sites": {"repo": repo, "callee": "CalculateTotal"},
+        "git_log": {"repo": repo, "path": CODE_FILE},
+        "git_show_file": {"repo": repo, "path": CODE_FILE},
+        "git_diff": {"repo": repo, "path": CODE_FILE, "from": "HEAD~1"},
+        "git_changed_files": {"repo": repo, "from": "HEAD~1"},
+        "git_changed_functions": {"repo": repo, "from": "HEAD~1"},
+        "git_changes_by_object": {"repo": repo, "from": "HEAD~1"},
     }
 
 
@@ -529,8 +581,16 @@ def validate_anchor(tool: str, payload: Any) -> str | None:
             return "expected metadata anchor is missing"
     if tool == "get_form_handlers" and "OnOpen" not in json.dumps(payload, ensure_ascii=False):
         return "form handler anchor is missing"
+    if tool == "get_dcs_schema" and "Catalog.Customer" not in json.dumps(payload, ensure_ascii=False):
+        return "schema anchor is missing"
     if tool == "get_event_subscriptions" and "OrderWriteSubscription" not in json.dumps(payload, ensure_ascii=False):
         return "event subscription anchor is missing"
+    if tool in {"git_show_file", "git_diff", "get_node_structure", "query_call_sites"}:
+        if not any(anchor in json.dumps(payload, ensure_ascii=False) for anchor in ("ProcessOrder", "CalculateTotal", "Acceptance order")):
+            return "expected function anchor is missing"
+    if tool in {"git_log", "git_changed_files", "git_changed_functions", "git_changes_by_object"}:
+        if not any(anchor in json.dumps(payload, ensure_ascii=False) for anchor in ("second", "OrderService")):
+            return "expected commit anchor is missing"
     if tool in {"list_files", "get_stats", "search_text", "grep_text", "bsl_sql"} and not nonempty(payload):
         return "expected a non-empty response"
     return None
@@ -691,6 +751,9 @@ def main() -> int:
             raise
         write_report(report_path, report)
         print(f"PASS: {report['passed']}/{report['tool_count']} advertised MCP tools")
+        smoke = [sys.executable, str(repo_root / "scripts" / "test_phase1_e2e.py"), "--url", url]
+        if subprocess.run(smoke, check=False).returncode != 0:
+            raise RuntimeError("scripts/test_phase1_e2e.py failed")
         return 0
     finally:
         stop_process(serve)

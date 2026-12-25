@@ -109,3 +109,6 @@ jobs:
 
       - name: Build bsl-indexer
         run: cargo build --release -p bsl-indexer --features enrichment
+
+      - name: Call every MCP tool of the built server
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/mcp_full_acceptance.py --binary target/release/bsl-indexer${{ runner.os == 'Windows' && '.exe' || '' }}
