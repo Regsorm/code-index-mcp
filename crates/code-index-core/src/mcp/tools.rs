@@ -3821,6 +3821,16 @@ pub async fn search_text(
     path_glob: Option<String>,
 ) -> String {
     bail_if_text_not_ready!(entry);
+    search_text_ready(entry, query, limit, language, path_glob).await
+}
+
+async fn search_text_ready(
+    entry: &RepoEntry,
+    query: String,
+    limit: Option<usize>,
+    language: Option<String>,
+    path_glob: Option<String>,
+) -> String {
     let storage = acquire_storage!(entry);
     bail_if_fts_building!(storage);
     let want = limit.unwrap_or(20);
@@ -3829,8 +3839,8 @@ pub async fn search_text(
     } else {
         want
     };
-    match storage.search_text(&query, sql_limit, language.as_deref()) {
-        Ok(mut results) => {
+    match storage.search_text_page(&query, sql_limit, language.as_deref()) {
+        Ok((mut results, mut truncated)) => {
             // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
             let prefetched = results.len();
             if let Some(ref g) = path_glob {
@@ -3839,6 +3849,7 @@ pub async fn search_text(
                     Err(e) => return error_json(format_args!("path_glob: {e}")),
                 };
                 results.retain(|(p, _)| matches_with(&matcher, p));
+                truncated = results.len() > want;
                 results.truncate(want);
             }
             let deps: Vec<String> = results.iter().map(|(p, _)| p.clone()).collect();
@@ -3854,6 +3865,7 @@ pub async fn search_text(
                 sql_limit,
                 items.len(),
             );
+            extra = with_truncated(extra, truncated, want);
             // #35: пометки производных файлов по исходным путям находок.
             extra = collect_derived_annotations(
                 &storage,
@@ -6435,6 +6447,60 @@ mod tests {
             language: Some("bsl".to_string()),
             processor: None,
             git_config: Default::default(),
+        }
+    }
+
+    /// `search_text` отмечает обрезку, только когда совпадений больше `limit`.
+    #[tokio::test]
+    async fn search_text_reports_truncation() {
+        let storage = Storage::open_in_memory().unwrap();
+        for name in ["docs/a.md", "docs/b.md", "other.md"] {
+            let file_id = storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: name.to_string(),
+                    content_hash: name.to_string(),
+                    language: "markdown".into(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(6),
+                })
+                .unwrap();
+            storage
+                .insert_text_file(&crate::storage::models::TextFileRecord {
+                    id: None,
+                    file_id,
+                    content: "needle".into(),
+                })
+                .unwrap();
+        }
+        let entry = crate::mcp::RepoEntry {
+            storage: Some(StoragePool::single(storage)),
+            ..variables_repo(&[])
+        };
+        for (limit, glob, shown, truncated) in [
+            (2, None, 2, true),
+            (3, None, 3, false),
+            (1, Some("docs/**"), 1, true),
+            (2, Some("docs/**"), 2, false),
+        ] {
+            let raw = search_text_ready(
+                &entry,
+                "needle".into(),
+                Some(limit),
+                None,
+                glob.map(str::to_string),
+            )
+            .await;
+            let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                answer["result"].as_array().unwrap().len(),
+                shown,
+                "{answer}"
+            );
+            assert_eq!(answer["truncated"] == true, truncated, "{answer}");
+            assert_eq!(answer["limit"] == limit, truncated, "{answer}");
         }
     }
 
