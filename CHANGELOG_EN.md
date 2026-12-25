@@ -7,6 +7,58 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-12-25
+
+### Added
+
+- External data processors and reports next to a configuration are part of the object list, data links, data composition schemas, forms and modules, under the names `ExternalDataProcessor.<Name>` and `ExternalReport.<Name>`. Both the Designer dump and unpacked `.epf` and `.erf` files with `ExternalDataProcessor.json` or `ExternalReport.json` are supported. A repeated name gets its folder appended. The former names `Report.<Name>` and `DataProcessor.<Name>` still find the external object when the configuration has no object with that name, including in `bsl_sql` queries and in form keys for `find_path_bsl`. When several objects share a name, the most complete one answers first and `namesakes` lists the exact names (#202).
+- C++ base classes, TypeScript and Java enums, records and function fields are indexed, and `require` in JavaScript is recorded as an import (#212).
+- `get_stats` reports the number of files that are not UTF-8 (`files_not_utf8`), and `read_file` warns about such a file (#211).
+- `query_call_sites` hints at calls of the same method through the module name (#211).
+- `get_stats`, `health` and `daemon status` name the files the daemon could not read because another process holds them or permissions deny access. The `unread_files` field gives their number and the first 20 paths (#195).
+
+### Changed
+
+- A full build of a 1C index is faster: 240 s instead of 374 on a configuration with a million call graph edges. With an on-disk database and four cores it takes 306 s instead of 441, and peak memory there grew from 1.9 to 2.3 GB.
+- Tool arguments are checked before the call. A wrong type, a value outside the list, a broken path mask or a `limit` below 1 is an error, not an empty answer. Paths and masks may start with `./`, and `unknown_language` reports a language the repository does not have (#210).
+- The derived file mark is computed during indexing and is present for every file of an answer, not just the first few dozen (#196).
+- `bsl-indexer enrich` sends procedure texts to the model only with `--confirm`. Without it the command reports the number of procedures and the model and sends nothing. `--reenrich` works as before (#195).
+- A file that could not be read in five retries, about two minutes, is read again every 10 minutes until it succeeds. Previously the daemon forgot it until the next edit or restart (#195).
+
+### Fixed
+
+- `get_callers`, `find_path` and `get_call_tree` work under the daemon on projects other than 1C. Since 1.27.0 they kept answering that the layer was still being built (#203).
+- The call graph no longer loses calls in class methods and arrow functions of JavaScript and TypeScript, to the right of `:=` in Go, `ns::f()` and `f<T>()` in C++, inside Rust macros and in Swift expressions. Smaller inaccuracies are fixed in Java, C#, C, C++, Swift and PHP. A file whose calls below the depth limit are not recorded is marked (#194).
+- `get_imports` finds a module by the name used in code in Go, Java, Rust, C and C++ (#212).
+- 1C tools do not take the object name from an unrelated parameter, `language` works in `get_function` and `get_class`, and `get_form_handlers` warns that `element` was not applied (#210).
+- Hints of empty answers take the filter, a missing path and a misspelled event into account. `get_node_structure`, `search_function` and `search_class` report truncation, and `get_call_tree` does not return line 0 (#211).
+- `search_terms` reports a query error, 1C tools name the language of a folder they do not apply to, `git_show_file` rejects a directory, error texts stay valid JSON, floats keep their last digits, and `min_depth` above 255 does not turn into 0 (#196).
+- A long `list_files` answer fits the limit, so a neighbouring machine does not disappear from a repository set (#196).
+- `get_callers` sees common form handlers when the configuration is in the repository root (#196).
+- An EDT object present in both the main configuration and an extension is assembled from both descriptors after an edit (#201).
+- In an EDT project `get_event_subscriptions` returns the subscription path and sources in the same notation as for a Designer dump, and `get_object_structure` returns the synonym of a tabular section (#213).
+- A repository in a folder named `build`, `out`, `dist` or another excluded name is indexed (#197).
+- Over HTTP on Linux a tool call no longer waits an extra 40 ms (#197).
+- `daemon.toml` is not truncated when the disk is full, and the log of several `serve` processes is not rotated one time too many (#197).
+- `code-index-guard` allows commands with a quoted path outside the index, `code-index-copy --worktree` accepts a relative destination, and the container stops the second process when the first one fails (#197).
+- A `.code-index` folder deleted under a running daemon is rebuilt. Previously the folder stayed `ready` with an empty index (#214).
+- `code-index-copy` does not erase the records of other worktrees when a copy fails, and removes an unfinished copy when stopped by a signal (#214).
+- `git_show_file` refuses to read a file over 256 MB, and a pipe in place of `.code-index/config.json` does not stop the daemon (#214).
+- A daemon and `serve` started together on a new folder no longer leave the search empty (#216).
+- A repeated `index` after `Configuration.xml` is deleted removes the 1C data, and the daemon does not rebuild the 1C layer at every start once the model has processed all procedures (#195).
+- A folder does not become `ready` after a successful edit of one file while another is still waiting to be read. It stays in `error` during the frequent retries, then answers, and the file is listed in `unread_files` (#195).
+- A file that has become binary leaves the index together with its previous text (#195).
+- `ConfigDumpInfo.xml` cut off between tags is treated as an error, not as a complete list (#195).
+- Model terms of deleted procedures and files leave `search_terms` (#195).
+- `enrich` without `--reenrich` sees the procedures the model has not processed yet. It used to take the terms computed during indexing for the model's work and found none (#195).
+- A file with thousands of nested declarations, or a data composition schema with thousands of nested data sets, no longer crashes the daemon with a stack overflow. Declarations nested deeper than 500 levels are not indexed (#198).
+- An edit in a folder with EDT descriptors but without `Configuration.mdo`, such as an old copy of the project, no longer replaces or removes the role rights, data composition schemas and modules of the project itself (#200).
+- `code-index-guard` no longer spends seconds on a command whose variables repeatedly double each other, and does not substitute `$v1` inside `$v15` (#198).
+
+### Index update
+
+The data version is 26 and a full reindex is required. Older indexes remain readable and are marked stale. Until a full pass they lack the new calls, classes and external data processors.
+
 ## [1.27.0] - 2026-12-24
 
 ### Added
