@@ -40,6 +40,9 @@ jobs:
       - name: Run documentation tests
         run: cargo test --workspace --all-features --doc
 
+      - name: Test the release scanner
+        run: python3 -m unittest discover tests/release_scan
+
   dependencies:
     name: Dependencies and licenses
     runs-on: ubuntu-latest

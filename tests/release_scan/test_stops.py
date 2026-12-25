@@ -1,0 +1,377 @@
+"""Что останавливает выпуск, а что нет. Без сервера и сети: python -m unittest discover tests/release_scan"""
+
+from __future__ import annotations
+
+import copy
+import http.client
+import http.server
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import scan
+from cimap import index_checks, release, report
+from cimap.lab import Lab, fields
+from cimap.server import Down, McpClient, Stand, free_port, run_cli
+
+
+def check(cid: str, status: str = "pass", **kw) -> dict:
+    return {"id": cid, "title": cid, "status": status, "tool": None, "param": None, "area": "answer", "sev": "major", "cause": cid, "actual": "", **kw}
+
+
+def rep(version: str, *checks: dict) -> dict:
+    schema = {"t": {"description": "", "required": ["q"], "params": {p: {"type": "string", "description": "", "enum": []} for p in ("q", "tz")}}}
+    answer = {"tool": "t", "args": {}, "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
+    return {"version": version, "calls": 1, "seconds": 1, "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}, "index": {}}
+
+
+CRASH = dict(status="fail", cause="scanner-crash", actual="AttributeError")
+
+
+class Stops(unittest.TestCase):
+    def setUp(self) -> None:
+        self.old = rep("1.0.0", check("a"), check("b"), check("t.tz.type", tool="t", param="tz"))
+        self.new = copy.deepcopy(self.old)
+        self.new["version"] = "1.1.0-local"
+
+    def why(self, accept: tuple = ()) -> dict:
+        return scan.stops(self.new, self.old, report.compare(self.new, self.old), list(accept))[1]
+
+    def drop(self, cid: str) -> None:
+        self.new["checks"] = [c for c in self.new["checks"] if c["id"] != cid]
+
+    def test_same(self) -> None:
+        self.assertEqual(self.why(), {})
+
+    def test_regressed(self) -> None:
+        self.new["checks"][1]["status"] = "fail"
+        self.assertEqual(set(self.why()), {"a"})
+
+    def test_old_failure_does_not_stop(self) -> None:
+        for r in (self.old, self.new):
+            r["checks"][1]["status"] = "fail"
+        self.assertEqual(self.why(), {})
+
+    def test_vanished(self) -> None:
+        self.drop("b")
+        self.assertEqual(set(self.why()), {"b"})
+
+    def test_param_gone_is_named_once(self) -> None:
+        del self.new["schema"]["t"]["params"]["tz"]
+        self.drop("t.tz.type")
+        self.assertEqual(set(self.why()), {"schema.t.tz"})
+
+    def test_type_and_required(self) -> None:
+        self.new["schema"]["t"]["params"]["tz"]["type"] = "integer"
+        self.new["schema"]["t"]["required"].append("tz")
+        self.assertEqual(self.why(), {"schema.t.tz": "изменилось: тип; стал обязательным"})
+
+    def test_requirement_lifted_does_not_stop(self) -> None:
+        self.old["checks"].append(check("t.q.required", tool="t", param="q"))
+        self.new["schema"]["t"]["required"] = []
+        self.assertEqual(self.why(), {})
+
+    def test_enum(self) -> None:
+        was, now = (r["schema"]["t"]["params"]["tz"] for r in (self.old, self.new))
+        was["enum"], now["enum"] = ["a", "b"], ["a", "b", "c"]
+        self.assertEqual(self.why(), {}, "новое значение никому не мешает")
+        now["enum"] = ["a"]
+        self.assertEqual(self.why(), {"schema.t.tz": "больше не принимает: b"})
+
+    def test_enum_lifted_does_not_stop(self) -> None:
+        self.old["schema"]["t"]["params"]["tz"]["enum"] = ["a", "b"]
+        self.old["checks"].append(check("t.tz.enum", tool="t", param="tz"))
+        self.assertEqual(self.why(), {})
+
+    def test_new_requirement_explains_lost_checks(self) -> None:
+        self.new["schema"]["t"]["required"].append("tz")
+        self.old["checks"].append(check("t.q.type", tool="t", param="q"))
+        self.assertEqual(set(self.why()), {"schema.t.tz"})
+
+    def test_tool_gone(self) -> None:
+        self.new["schema"] = {}
+        self.drop("t.tz.type")
+        self.assertEqual(set(self.why()), {"schema.t"})
+
+    def test_new_optional_param_does_not_stop(self) -> None:
+        self.new["schema"]["t"]["params"]["extra"] = {"type": "string", "description": "", "enum": []}
+        self.assertEqual(self.why(), {})
+
+    def test_field_gone(self) -> None:
+        self.new["answers"]["t {}"]["fields"] = ["rows", "rows[].path"]
+        self.assertEqual(set(self.why()), {"field.t.rows[].line"})
+        self.new["answers"]["t {}"]["fields"] = ["items"]
+        self.assertEqual(set(self.why()), {"field.t.rows"})
+
+    def test_all_fields_gone(self) -> None:
+        self.new["answers"]["t {}"]["fields"] = []
+        self.assertEqual(set(self.why()), {"field.t.rows"})
+
+    def test_failed_answer_has_no_fields(self) -> None:
+        self.new["answers"]["t {}"]["fields"] = None
+        self.assertEqual(self.why(), {})
+
+    def test_check_broken_by_answer(self) -> None:
+        self.new["checks"].append(check("scanner.crash.f.1", **CRASH))
+        self.assertEqual(set(self.why()), {"scanner.crash.f.1"})
+        self.old["checks"].append(check("scanner.crash.f.1", **CRASH))
+        self.assertEqual(self.why(), {}, "сломана и на прошлой версии: дело в сканере")
+
+    def test_source_parser_does_not_stop(self) -> None:
+        self.new["checks"].append(check("scanner.crash.f.1", **CRASH, area="source"))
+        self.assertEqual(self.why(), {})
+
+    def test_accepted(self) -> None:
+        del self.new["schema"]["t"]["params"]["tz"]
+        self.drop("t.tz.type")
+        entry = {"id": "schema.t.tz", "baseline": "1.0.0", "reason": "не нужен"}
+        self.assertEqual(self.why((entry,)), {})
+        self.assertEqual(self.new["verdict"]["accepted"], {"schema.t.tz": "не нужен"})
+        self.assertEqual(set(self.why(({**entry, "baseline": "0.9.0"},))), {"schema.t.tz"}, "запись для другой версии")
+
+
+class TwoRuns(unittest.TestCase):
+    def test_flaky_is_marked_and_not_fixed(self) -> None:
+        old = rep("1.0.0", check("a"), check("b", "fail"))
+        one, two = rep("1.1.0", check("a", "fail"), check("b", "fail")), rep("1.1.0", check("a"), check("b"))
+        report.confirm(one, two)
+        self.assertEqual({c["id"] for c in one["checks"] if c.get("flaky")}, {"a", "b"})
+        diff = report.compare(one, old)
+        self.assertEqual((diff["regressed"], diff["fixed"]), ([], []))
+
+    def test_skip_does_not_excuse(self) -> None:
+        one, two = rep("1.1.0", check("a", "fail")), rep("1.1.0", check("a", "skip"))
+        report.confirm(one, two)
+        self.assertEqual(one["checks"][0]["status"], "fail")
+
+    def test_answer_failed_once_takes_fields_from_second_run(self) -> None:
+        for first, second, want in ((None, ["a"], ["a"]), (["a"], ["b"], ["a", "b"]), (None, None, None)):
+            one, two = rep("1.1.0"), rep("1.1.0")
+            one["answers"]["t {}"]["fields"], two["answers"]["t {}"]["fields"] = first, second
+            report.confirm(one, two)
+            self.assertEqual(one["answers"]["t {}"]["fields"], want)
+
+    def test_broken_once_takes_checks_from_second_run(self) -> None:
+        old = rep("1.0.0", check("a"), check("b"))
+        one, two = rep("1.1.0", check("scanner.crash.f.1", **CRASH)), rep("1.1.0", check("a"), check("b"))
+        report.confirm(one, two)
+        self.assertEqual(scan.stops(one, old, report.compare(one, old), [])[1], {})
+
+    def test_broken_twice_at_different_lines(self) -> None:
+        old = rep("1.0.0", check("a"))
+        one, two = (rep("1.1.0", check("a"), check(f"scanner.crash.f.{n}", **CRASH)) for n in (1, 2))
+        report.confirm(one, two)
+        self.assertEqual(set(scan.stops(one, old, report.compare(one, old), [])[1]), {"scanner.crash.f.1"})
+
+    def test_skipped_then_failed(self) -> None:
+        """После сбоя шага следующие пропускаются. Шаг, который не прошёл ни в одном прогоне, - сбой."""
+        old = rep("1.0.0", check("a"), check("b"))
+        one, two = rep("1.1.0", check("a", "fail"), check("b", "skip")), rep("1.1.0", check("a"), check("b", "fail"))
+        report.confirm(one, two)
+        self.assertEqual(set(scan.stops(one, old, report.compare(one, old), [])[1]), {"b"})
+
+    def test_single_crash_of_own_daemon_stays(self) -> None:
+        old = rep("1.0.0", check("a"), check("b"))
+        for first, second in ((check("a", "fail", crash=True), check("a")), (check("a"), check("a", "fail", crash=True))):
+            one, two = rep("1.1.0", first, check("b", "fail")), rep("1.1.0", second, check("b"))
+            report.confirm(one, two)
+            self.assertEqual(set(scan.stops(one, old, report.compare(one, old), [])[1]), {"a"})
+        known, new = rep("1.0.0", check("a", "fail", crash=True)), rep("1.1.0", check("a", "fail", crash=True))
+        self.assertEqual(scan.stops(new, known, report.compare(new, known), []), ([], {}), "падало и раньше")
+
+    def test_failed_only_in_second_run_is_unstable(self) -> None:
+        one, two = rep("1.1.0", check("a", "fail"), check("b")), rep("1.1.0", check("a"), check("b", "fail"))
+        report.confirm(one, two)
+        self.assertEqual([c["id"] for c in one["checks"] if c.get("flaky")], ["a", "b"])
+
+    def test_server_crash_stays(self) -> None:
+        old, full, cut = rep("1.0.0", check("a")), rep("1.1.0", check("a")), rep("1.1.0")
+        cut["checks"][0]["status"] = "fail"
+        report.crashed(full, cut)
+        down, why = scan.stops(full, old, report.compare(full, old), [])
+        self.assertEqual((down, why), (["server.alive"], {}))
+
+    def test_crash_while_editing_stays(self) -> None:
+        old, full, cut = (rep(v, check("server.edits")) for v in ("1.0.0", "1.1.0", "1.1.0"))
+        cut["checks"][1]["status"] = "fail"
+        report.crashed(full, cut)
+        self.assertEqual(scan.stops(full, old, report.compare(full, old), [])[0], ["server.edits"])
+
+
+    def test_both_versions_crashed(self) -> None:
+        """Прошлая версия упала так же: сборка всё равно не проверена, публиковать её нельзя."""
+        for cid in report.SERVER:
+            old, new = (rep(v, check(cid, "fail")) for v in ("1.0.0", "1.1.0"))
+            with self.subTest(cid):
+                self.assertIn(cid, scan.stops(new, old, report.compare(new, old), [])[0])
+
+    def test_cut_report_is_noticed(self) -> None:
+        self.assertEqual(report.cut(rep("1.0.0", check("a", "fail"), check("scanner.crash.f.1", **CRASH, area="source"))), [])
+        for c in (check("server.start", "fail"), check("scanner.crash.f.1", **CRASH)):
+            self.assertEqual(report.cut(rep("1.0.0", c)), [c["title"]])
+
+
+class PreviousRelease(unittest.TestCase):
+    def test_failed_start_is_repeated(self) -> None:
+        """Прошлая версия один раз не запустилась: без повтора сравнивать было бы не с чем."""
+        cut, full = rep("1.0.0", check("server.start", "fail")), rep("1.0.0", check("a"))
+        for runs, seconds, want in (([cut, full], 1, full), ([full], 1, full), ([cut], scan.LIMIT, cut)):
+            with self.subTest(len(runs)), tempfile.TemporaryDirectory() as tmp, mock.patch.object(scan, "scan", side_effect=runs), \
+                    mock.patch.object(scan, "save"), mock.patch.object(release, "get", return_value=(None, None)), \
+                    mock.patch("time.monotonic", side_effect=[0, seconds]):
+                self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), want)
+
+
+class Hung(unittest.TestCase):
+    def serve(self, *answers: bytes) -> str:
+        """Сервер, который на запрос шлёт эти куски по очереди, последний - без конца."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for a in answers:
+                        self.wfile.write(a)
+                    while answers[-1] == b":\n\n":
+                        time.sleep(0.05)
+                        self.wfile.write(answers[-1])
+                except OSError:
+                    pass
+
+            def log_message(self, *a) -> None:
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.daemon_threads = True
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{srv.server_address[1]}/"
+
+    def test_keep_alive_is_not_an_answer(self) -> None:
+        raw = McpClient(self.serve(b":\n\n"), 0.5).call("t", {})
+        self.assertEqual(raw["kind"], "transport")
+        self.assertIn("timed out", raw["text"])
+
+    def test_answer_after_keep_alive(self) -> None:
+        self.assertEqual(McpClient(self.serve(b":\n\n", b'data: {"id": 1, "result": {"content": [{"text": "{}"}]}}\n\n')).call("t", {})["kind"], "json")
+
+    def test_only_silent_server_is_stopped(self) -> None:
+        """Вызовы идут параллельно, поэтому два таймаута подряд бывают и от одной паузы машины."""
+        for url, over, killed in ((self.serve(b'{"id": 1, "result": {}}'), False, False), (f"http://127.0.0.1:{free_port()}/", False, True), (self.serve(b'{"id": 1, "result": {}}'), True, True)):
+            stand, proc, log = Stand(Path(sys.executable), Path("."), []), mock.Mock(), mock.Mock()
+            stand.client, stand.procs = McpClient(url), [(mock.Mock(), mock.Mock()), (proc, log)]
+            with self.subTest(url=url, over=over), mock.patch.object(McpClient, "until", 0 if over else float("inf")):
+                stand.kill()
+                self.assertEqual(proc.kill.called, killed)
+
+    def test_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = lambda code, t=30: run_cli(Path(sys.executable), ["-c", code], Path(tmp), t)  # noqa: E731
+            self.assertEqual(run("raise SystemExit(1)").returncode, 1)
+            self.assertRaisesRegex(Down, "зависла", run, "import time; time.sleep(30)", 0.5)
+            self.assertRaisesRegex(Down, "упала", run, "import os; os._exit(101)")
+            with mock.patch.object(McpClient, "until", 0):
+                self.assertRaisesRegex(Down, "время прогона вышло", run, "")
+
+    def test_temporary_server_did_not_start(self) -> None:
+        lab = Lab("", [], [])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Stand, "start", side_effect=RuntimeError("код 1")):
+            index_checks.incremental(lab, Path(sys.executable), Path(tmp) / "incr_poly", "poly")
+        self.assertEqual(lab.fallen, ["incr_poly, запуск: RuntimeError: код 1"])
+
+    def test_wrong_key_is_not_a_crash(self) -> None:
+        self.assertEqual(subprocess.run([sys.executable, scan.__file__, "--binary", "нет такого"], capture_output=True, timeout=60).returncode, 4)
+
+    def test_dead_server_is_not_called(self) -> None:
+        """В Windows каждый отказ в соединении занимает 2 с: после падения прогон шёл бы больше 15 минут."""
+        lab = Lab("", [], [])
+        lab.dead = lambda: ["serve"]
+        with mock.patch.object(McpClient, "connect") as connect:
+            self.assertEqual(lab.call("t", {}).kind, "transport")
+        connect.assert_not_called()
+
+    def test_slow_answers_do_not_outlive_the_run(self) -> None:
+        """Каждый ответ быстрее секунды, но прогон уже вышел за предел: сервер останавливаем, а не ждём дальше."""
+        lab, killed = Lab("", [], []), []
+        lab.hung, lab.dead = lambda: killed.append("serve"), lambda: killed
+        with mock.patch.object(McpClient, "until", 0), mock.patch.object(McpClient, "connect") as connect:
+            kinds = [lab.call("t", {"n": n}).kind for n in range(3)]
+        self.assertEqual((kinds, killed), (["transport"] * 3, ["serve"]))
+        connect.assert_not_called()
+
+    def test_two_timeouts_in_a_row(self) -> None:
+        good = {"ok": True, "kind": "json", "data": {}, "text": "{}"}
+        for replies, want in (([TimeoutError("timed out"), good, TimeoutError("timed out")], 0), ([TimeoutError("timed out")] * 3, 1), ([ConnectionRefusedError()] * 3, 0)):
+            lab = Lab("", [], [])
+            lab.hung = mock.Mock()
+            with self.subTest(replies), mock.patch("cimap.lab.McpClient", until=float("inf")) as client:
+                client.return_value.call.side_effect = replies
+                for n in range(3):
+                    lab.call("t", {"n": n})
+                self.assertEqual(lab.hung.call_count, want)
+
+
+class Reason(unittest.TestCase):
+    def test_end_of_log_is_kept(self) -> None:
+        lab = Lab("", [], [])
+        lab.add("server.alive", "Сервер жив", False, cause="server-down", actual="упали: ['serve']\n" + "INFO\n" * 900 + "stack overflow")
+        text = lab.checks[0]["actual"]
+        self.assertTrue(text.startswith("упали: ['serve']") and text.endswith("stack overflow") and len(text) <= 1800)
+
+
+class Summary(unittest.TestCase):
+    def test_names_every_reason(self) -> None:
+        old, new = rep("1.0.0", check("a", tool="t"), check("b"), check("c")), rep("1.1.0", check("a", "fail", tool="t"), check("c", flaky=True))
+        diff = report.compare(new, old)
+        scan.stops(new, old, diff, [{"id": "b", "baseline": "1.0.0", "reason": "убрана"}])
+        text = report.summary(new, diff)
+        for part in ("отвалилось  t: 1", "Принято намеренно  b: убрана", "Нестабильно, прошли только в одном прогоне из двух: 1. c"):
+            self.assertIn(part, text)
+        scan.stops(new, old, diff, [])
+        self.assertIn("  b: проверка раньше проходила", report.summary(new, diff))
+
+
+class Helpers(unittest.TestCase):
+    def test_fields(self) -> None:
+        self.assertEqual(fields({"files": {"src/a.py": ["1: x"]}, "rows": [{"a": 1}, {"b": {"c": None}}]}),
+                         {"files", "files.*", "rows", "rows[].a", "rows[].b", "rows[].b.c"})
+
+    def test_network_failure_is_unavailable(self) -> None:
+        for exc in (OSError("нет сети"), http.client.IncompleteRead(b"")):
+            with self.subTest(exc), mock.patch("urllib.request.urlopen", side_effect=exc), mock.patch("time.sleep"):
+                self.assertRaises(release.Unavailable, release.fetch, "https://example.invalid/")
+
+    def test_taken_port_is_replaced(self) -> None:
+        """Порт заняли между выбором и запуском serve: это не сбой сервера, нужен другой порт."""
+        serve = ("import socket, sys, time\ntry:\n    s = socket.create_server(('127.0.0.1', int(sys.argv[1])))\n"
+                 "except OSError as e:\n    sys.exit(f'os error {getattr(e, \"winerror\", None) or e.errno}')\ntime.sleep(60)")
+
+        def spawn(stand: Stand, args: list, log: str) -> subprocess.Popen:
+            if args[0] == "daemon":
+                (stand.home / "daemon.json").write_text("{}", encoding="utf-8")
+            port = args[args.index("--port") + 1] if "--port" in args else "0"
+            handle = (stand.ws / log).open("ab")
+            stand.procs.append((subprocess.Popen([sys.executable, "-c", serve, port], stdout=handle, stderr=handle), handle))
+            return stand.procs[-1][0]
+
+        with tempfile.TemporaryDirectory() as tmp, socket.create_server(("127.0.0.1", 0)) as other:
+            taken, free = other.getsockname()[1], free_port()
+            stand = Stand(Path(sys.executable), Path(tmp), [{"alias": "a", "path": Path(tmp), "language": "python"}])
+            with mock.patch.object(Stand, "_spawn", spawn), mock.patch("cimap.server.McpClient"), \
+                    mock.patch("cimap.server.free_port", side_effect=[taken, free]), \
+                    mock.patch.object(Stand, "states", lambda s: {"a": "ready"} if s.port == free else {}):
+                try:
+                    self.assertEqual(stand.start(20).port, free)
+                finally:
+                    stand.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
