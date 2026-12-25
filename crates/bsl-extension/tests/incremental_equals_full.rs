@@ -276,6 +276,18 @@ fn project() -> Project {
     ])
 }
 
+/// Модуль подменили двоичным образом, а потом вернули текст.
+#[test]
+fn module_turned_binary_and_back() {
+    let mut p = project();
+    let functions = "SELECT COUNT(*) FROM functions WHERE name = 'Прочая'";
+    assert_eq!(p.count(functions), 1);
+    p.edit("модуль стал двоичным", &[(SHARED, Some("\0\u{1}\u{2}"))]);
+    assert_eq!(p.count(functions), 0);
+    p.edit("текст вернулся", &[(SHARED, Some(SHARED_BODY))]);
+    assert_eq!(p.count(functions), 1);
+}
+
 /// #158: описание удалили и вернули — формы, модули, макеты и ссылки на месте.
 #[test]
 fn object_descriptor_removed_and_returned() {

@@ -330,6 +330,43 @@ mod tests {
         assert!(parse_config_dump_info_id_map_str(cut).is_err());
     }
 
+    /// Обрыв на любой границе строки: теги целы, но файл не дописан.
+    #[test]
+    fn dump_info_cut_between_tags_is_error() {
+        let full = r#"<?xml version="1.0"?>
+<ConfigDumpInfo>
+<ConfigVersions>
+<Metadata name="Catalog.X" id="aaaaaaaa-1111-2222-3333-444444444444" configVersion="v1">
+<Metadata name="Catalog.X.Attribute.Y" id="a1"/>
+</Metadata>
+<Metadata name="Catalog.Z" id="bbbbbbbb-1111-2222-3333-444444444444" configVersion="v1"/>
+</ConfigVersions>
+</ConfigDumpInfo>"#;
+        let lines: Vec<&str> = full.lines().collect();
+        for kept in 2..=lines.len() {
+            let xml = lines[..kept].join("\n");
+            let whole = kept == lines.len();
+            assert_eq!(
+                parse_config_dump_info_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+            assert_eq!(
+                parse_config_dump_info_rows_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+            assert_eq!(
+                parse_config_dump_info_id_map_str(&xml).is_ok(),
+                whole,
+                "строк {kept}"
+            );
+        }
+        assert_eq!(parse_config_dump_info_rows_str(full).unwrap().len(), 3);
+        // Перевод строки в конце файла обрывом не считается.
+        assert!(parse_config_dump_info_rows_str(&format!("{full}\n")).is_ok());
+    }
+
     #[test]
     fn id_map_binds_identifier_to_full_name() {
         let xml = r#"<ConfigDumpInfo>

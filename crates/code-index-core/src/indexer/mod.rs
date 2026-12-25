@@ -2761,6 +2761,57 @@ class App:
         );
     }
 
+    /// Файл стал двоичным: прежний текст из индекса уходит при любом виде
+    /// прохода, соседний файл остаётся, а вернувшийся текст индексируется.
+    #[test]
+    fn file_turned_binary_leaves_the_index() {
+        for (force, bulk_threshold) in [(false, 10), (false, 0), (true, 10)] {
+            let tmp = TempDir::new().unwrap();
+            let note = tmp.path().join("n.txt");
+            fs::write(&note, "прежний текст\n").unwrap();
+            fs::write(tmp.path().join("a.py"), "def a():\n    pass\n").unwrap();
+            let mut storage = Storage::open_in_memory().unwrap();
+            let pass = |storage: &mut Storage, force: bool| {
+                let config = IndexConfig {
+                    bulk_threshold,
+                    ..IndexConfig::default()
+                };
+                Indexer::with_config(storage, config)
+                    .full_reindex(tmp.path(), force)
+                    .unwrap()
+            };
+            let paths = |storage: &Storage| {
+                let mut paths: Vec<_> = storage
+                    .get_all_files()
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.path)
+                    .collect();
+                paths.sort();
+                paths
+            };
+            pass(&mut storage, false);
+            assert_eq!(paths(&storage), ["a.py", "n.txt"]);
+
+            fs::write(&note, b"\0\x01\x02").unwrap();
+            let result = pass(&mut storage, force);
+            let step = format!("force={force}, порог {bulk_threshold}");
+            assert_eq!(paths(&storage), ["a.py"], "{step}");
+            assert_eq!(result.files_deleted, 1, "{step}");
+            // Для надстройки файл изменился, а не исчез: на диске он есть.
+            assert!(
+                result.changed_paths.contains(&"n.txt".to_string()),
+                "{step}"
+            );
+            assert!(result.deleted_paths.is_empty(), "{step}");
+
+            assert_eq!(pass(&mut storage, false).files_deleted, 0, "{step}");
+            fs::write(&note, "новый текст\n").unwrap();
+            pass(&mut storage, false);
+            assert_eq!(paths(&storage), ["a.py", "n.txt"], "{step}");
+        }
+    }
+
     #[test]
     fn test_excludes_binary_files() {
         let tmp = TempDir::new().unwrap();
