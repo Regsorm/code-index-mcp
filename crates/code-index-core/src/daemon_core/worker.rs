@@ -1013,6 +1013,16 @@ fn fail_worker(state: &DaemonState, path: &Path, reason: String) {
     });
 }
 
+/// Сбросить собранную в памяти базу на диск и открыть её там.
+///
+/// Без удачного сброса открывать файл нельзя: в нём нет собранного, и папка стала бы
+/// готовой с пустым индексом.
+fn move_to_disk(storage: Storage, db_path: &Path) -> anyhow::Result<Storage> {
+    storage.flush_to_disk(db_path)?;
+    drop(storage);
+    Storage::open_file(db_path)
+}
+
 /// Пауза между попытками занять базу, которую держит другой писатель.
 const INDEX_LOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1725,21 +1735,13 @@ pub(crate) fn run_worker(
     let extras_stages = crate::logging::stages_take();
     let flush_started = std::time::Instant::now();
     if worked_in_memory {
-        if let Err(e) = storage.flush_to_disk(&db_path) {
-            tracing::warn!(
-                "[{}] сброс базы из памяти на диск не удался: {}",
-                path.display(),
-                e
-            );
-        }
-        drop(storage);
-        storage = match Storage::open_file(&db_path) {
+        storage = match move_to_disk(storage, &db_path) {
             Ok(s) => s,
             Err(e) => {
                 fail_worker(
                     &state,
                     &path,
-                    format!("Storage::open_file (disk reopen): {}", e),
+                    format!("Сброс базы из памяти на диск: {:#}", e),
                 );
                 return;
             }
@@ -2682,6 +2684,67 @@ mod tests {
         ));
     }
 
+    /// Правка, которую не удалось записать, оставляет прежнюю запись целиком:
+    /// с новым хешем и без функций файл не перечитал бы и перезапуск.
+    #[test]
+    fn failed_write_keeps_the_previous_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 102400,
+            max_file_size: 102400,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        let (code, text) = (root.join("a.py"), root.join("n.txt"));
+        std::fs::write(&code, "def before():\n    pass\n").unwrap();
+        std::fs::write(&text, "oldmarker").unwrap();
+        for file in [&code, &text] {
+            let event = FileEvent::Created(file.clone());
+            assert_eq!(
+                apply_event(&mut storage, &event, &ctx),
+                ApplyOutcome::Applied
+            );
+        }
+        let hashes = |storage: &Storage| {
+            ["a.py", "n.txt"].map(|path| {
+                let file = storage.get_file_by_path(path).unwrap().unwrap();
+                file.content_hash
+            })
+        };
+        let previous = hashes(&storage);
+        storage
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER no_functions BEFORE INSERT ON functions
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;
+                 CREATE TRIGGER no_texts BEFORE INSERT ON text_contents
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+            )
+            .unwrap();
+
+        std::fs::write(&code, "def after():\n    pass\n").unwrap();
+        std::fs::write(&text, "newmarker").unwrap();
+        storage.begin_batch().unwrap();
+        for file in [&code, &text] {
+            let event = FileEvent::Modified(file.clone());
+            assert_eq!(
+                apply_event(&mut storage, &event, &ctx),
+                ApplyOutcome::Failed
+            );
+        }
+        storage.commit_batch().unwrap();
+
+        assert_eq!(hashes(&storage), previous);
+        assert_eq!(storage.get_function_by_name("before").unwrap().len(), 1);
+        assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+    }
+
     /// Файл стал двоичным под демоном: прежний текст уходит (issue #195).
     #[test]
     fn watcher_drops_text_of_file_turned_binary() {
@@ -3527,6 +3590,38 @@ mod tests {
         let позже = срок + UNREAD_RETRY_EVERY;
         postpone_unreadable(&mut queue, позже);
         assert_eq!(with_due_retries(Vec::new(), &queue, позже).1, 1);
+    }
+
+    /// Сброс не удался - пустой файл на диске не заменяет собранную базу.
+    #[test]
+    fn failed_flush_does_not_open_the_empty_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let built = || {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .conn()
+                .execute(
+                    "INSERT INTO files (path, content_hash, language) VALUES ('a.rs', 'h', 'rust')",
+                    [],
+                )
+                .unwrap();
+            storage
+        };
+        // Копия поверх базы с WAL и другим размером страницы невозможна, а
+        // открывается такой файл как обычно.
+        let refused = tmp.path().join("refused.db");
+        rusqlite::Connection::open(&refused)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA page_size = 1024; PRAGMA journal_mode = WAL; CREATE TABLE other (a);",
+            )
+            .unwrap();
+        drop(Storage::open_file(&refused).unwrap());
+        assert!(move_to_disk(built(), &refused).is_err());
+
+        let db = tmp.path().join("index.db");
+        drop(move_to_disk(built(), &db).unwrap());
+        assert!(db_has_data(&db));
     }
 
     /// Пустая база, созданная сервером выдачи заранее, не должна считаться

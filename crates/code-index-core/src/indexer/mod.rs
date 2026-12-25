@@ -1044,9 +1044,11 @@ impl<'a> Indexer<'a> {
         &self,
         params: CodeWriteParams<'_, impl Into<ParseResult>>,
     ) -> Result<()> {
-        let mut accum = crate::storage::WriteAccum::default();
-        self.write_code_to_db_accum(params, &mut accum)?;
-        accum.flush(self.storage)
+        with_file_savepoint(self.storage, || {
+            let mut accum = crate::storage::WriteAccum::default();
+            self.write_code_to_db_accum(params, &mut accum)?;
+            accum.flush(self.storage)
+        })
     }
 
     /// То же, что [`Self::write_code_to_db`], но строки символов (функции,
@@ -1261,15 +1263,15 @@ impl<'a> Indexer<'a> {
             mtime,
             file_size,
         };
-        let file_id = self.storage.upsert_file(&file_record)?;
-        self.storage
-            .set_file_marks(file_id, &FileMarks::of(content, "text"), skip_delete)?;
+        with_file_savepoint(self.storage, || {
+            let file_id = self.storage.upsert_file(&file_record)?;
+            self.storage
+                .set_file_marks(file_id, &FileMarks::of(content, "text"), skip_delete)?;
 
-        self.clear_before_text(file_id, skip_delete)?;
+            self.clear_before_text(file_id, skip_delete)?;
 
-        self.storage.insert_text_content(file_id, content)?;
-
-        Ok(())
+            self.storage.insert_text_content(file_id, content)
+        })
     }
 
     /// Убрать прежние строки файла перед записью его как текста. Раньше он мог
