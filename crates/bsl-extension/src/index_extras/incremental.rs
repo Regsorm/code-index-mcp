@@ -621,7 +621,9 @@ pub fn run_incremental_extras(
                     dump_info_areas.push(ar);
                 }
             }
-        } else if fname == "Configuration.xml" {
+        } else if fname == "Configuration.xml" || is_marker_file(fname) {
+            // Признак внешней обработки решает, область ли папка со своим
+            // `Configuration.xml`: появился или исчез — состав областей другой.
             listing_dirty = true;
         } else if is_form_content_xml(p) {
             form_xmls.push(p);
@@ -828,6 +830,16 @@ pub fn run_incremental_extras(
         update_event_subscription_for_file(repo_root, conn, p)?;
         code_index_core::logging::stage_add("подписки", t.elapsed());
     }
+    // Внешние обработки собираются целыми папками, вместе с тёзками (#202).
+    let external_areas = externals_touched(repo_root, conn, changed, deleted)?;
+    if !external_areas.is_empty() {
+        let t = std::time::Instant::now();
+        let change = refresh_externals(repo_root, conn, external_areas)?;
+        touched_forms.extend(change.forms);
+        rows_changed.extend(change.modules);
+        before.names.extend(change.module_names);
+        code_index_core::logging::stage_add("внешние обработки", t.elapsed());
+    }
     for (имя, сколько) in [
         ("объекты", all_object_xmls.len()),
         ("связи данных", object_xmls.len()),
@@ -973,11 +985,10 @@ pub fn run_incremental_extras(
         // процедура — меняется адрес ребра, даже если описание не трогали (#163).
         let mut procs_changed = modules_with_changed_procs(conn, &modules, &before)?;
         procs_changed.extend(rows_changed);
-        touched_forms.extend(
-            procs_changed
-                .iter()
-                .filter_map(|m| form_of_module(Path::new(m))),
-        );
+        for module in &procs_changed {
+            touched_forms.extend(form_of_module(Path::new(module)));
+            touched_forms.extend(external_form_of_module(conn, module)?);
+        }
         refresh_form_event_edges(conn, &touched_forms)?;
         if !sub_xmls.is_empty()
             || procs_changed

@@ -266,6 +266,285 @@ async fn get_dcs_schema_by_template_and_owner() {
     assert!(res["hint"].is_string());
 }
 
+/// Формы и схемы внешнего отчёта отвечают и по имени `Report.X`, под которым лежали до
+/// 1.28.0. У обработок с общим именем ответ перечисляет точные имена.
+#[tokio::test]
+async fn external_objects_answer_to_their_former_names() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        for (name, kind) in [
+            ("ExternalReport.Отчет", "ExternalReport"),
+            ("ExternalReport.Отчет.Template.Схема", "Template"),
+            (
+                "ExternalDataProcessor.Чистка (epf/1)",
+                "ExternalDataProcessor",
+            ),
+            (
+                "ExternalDataProcessor.Чистка (epf/2)",
+                "ExternalDataProcessor",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+                 VALUES ('default', ?1, ?2, 'x')",
+                params![name, kind],
+            )
+            .unwrap();
+        }
+        bsl_extension::schema::backfill_metadata_object_keys(conn).unwrap();
+        // Вторая обработка полнее, но форма `Старая` есть только у первой.
+        for (owner, form, path) in [
+            ("ExternalReports.Отчет", "Форма", "Отчет.xml"),
+            (
+                "ExternalDataProcessors.Чистка (epf/1)",
+                "Старая",
+                "epf/1.xml",
+            ),
+            (
+                "ExternalDataProcessors.Чистка (epf/1)",
+                "Форма",
+                "epf/1.xml",
+            ),
+            (
+                "ExternalDataProcessors.Чистка (epf/2)",
+                "Форма",
+                "epf/2.xml",
+            ),
+            (
+                "ExternalDataProcessors.Чистка (epf/2)",
+                "Список",
+                "epf/2.xml",
+            ),
+            (
+                "ExternalDataProcessors.Чистка (epf/2)",
+                "Выбор",
+                "epf/2.xml",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO metadata_forms \
+                 (repo, owner_full_name, form_name, handlers_json, source_paths_json) \
+                 VALUES ('default', ?1, ?2, '[{\"event\":\"ПриОткрытии\",\"handler\":\"О\"}]', ?3)",
+                params![owner, form, serde_json::json!([path]).to_string()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO dcs_schemas (repo, template_full_name, owner_full_name, title, \
+             content_file, links_json, calculated_fields_json, totals_json, parameters_json, \
+             variants_json, templates_count, data_sets_count, fields_count, links_count, \
+             calculated_fields_count, totals_count, parameters_count, variants_count) \
+             VALUES ('default', 'ExternalReport.Отчет.Template.Схема', 'ExternalReport.Отчет', \
+             'Схема', 'x.xml', '[]', '[]', '[]', '[]', '[]', 0, 0, 0, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    seed_links(
+        &storage,
+        &[(
+            "ExternalReport.Отчет".to_string(),
+            "Схема.Набор1".to_string(),
+            "Catalog.Товары".to_string(),
+        )],
+    )
+    .await;
+    let forms = |args: Value| run_tool(&GetFormHandlersTool, &storage, args);
+    for owner in ["Reports.Отчет", "Report.отчет", "ExternalReport.Отчет"] {
+        for args in [
+            serde_json::json!({"repo": REPO, "owner_full_name": owner}),
+            serde_json::json!({"repo": REPO, "owner_full_name": owner, "form_name": "Форма"}),
+        ] {
+            let res = forms(args).await;
+            assert_eq!(
+                res["canonical_owner_full_name"], "ExternalReport.Отчет",
+                "{owner}: {res}"
+            );
+        }
+    }
+    for name in ["Report.Отчет", "Report.Отчет.Template.Схема"] {
+        let args = serde_json::json!({"repo": REPO, "full_name": name});
+        let res = run_tool(&GetDcsSchemaTool, &storage, args).await;
+        assert_eq!(
+            res["schemas"][0]["template_full_name"], "ExternalReport.Отчет.Template.Схема",
+            "{name}: {res}"
+        );
+    }
+    // Имя у двух: отвечает самая полная, недостающая форма берётся у другой.
+    let both = serde_json::json!([
+        "ExternalDataProcessor.Чистка (epf/2)",
+        "ExternalDataProcessor.Чистка (epf/1)"
+    ]);
+    let res =
+        forms(serde_json::json!({"repo": REPO, "owner_full_name": "DataProcessor.Чистка"})).await;
+    assert_eq!(res["namesakes"], both, "{res}");
+    assert_eq!(res["canonical_owner_full_name"], both[0], "{res}");
+    assert_eq!(res["forms_total"], 4, "{res}");
+    let form = res["forms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["form_name"] == "Форма")
+        .unwrap();
+    let paths = form["handlers"].as_array().unwrap().iter();
+    let paths: Vec<_> = paths.map(|h| h["source_path"].as_str().unwrap()).collect();
+    assert_eq!(
+        (&form["form_name"], paths),
+        (&serde_json::json!("Форма"), vec!["epf/2.xml", "epf/1.xml"])
+    );
+    let args = serde_json::json!({"repo": REPO, "owner_full_name": "DataProcessors.Чистка", "form_name": "Старая"});
+    assert_eq!(forms(args).await["canonical_owner_full_name"], both[1]);
+    let args = serde_json::json!({"repo": REPO, "full_name": "DataProcessor.Чистка"});
+    let res = run_tool(&GetObjectProfileTool, &storage, args).await;
+    assert_eq!(
+        (&res["forms_total"], &res["forms_handlers_total"]),
+        (&serde_json::json!(4), &serde_json::json!(5)),
+        "{res}"
+    );
+    let exact = serde_json::json!({"repo": REPO, "owner_full_name": both[1]});
+    let res = forms(exact).await;
+    assert_eq!(res["forms_total"], 2);
+    assert!(res["namesakes"].is_null(), "{res}");
+    seed_links(
+        &storage,
+        &[
+            (
+                both[0].as_str().unwrap().into(),
+                "С.Н".into(),
+                "Catalog.Общий".into(),
+            ),
+            (
+                both[1].as_str().unwrap().into(),
+                "С.Н".into(),
+                "Catalog.Старый".into(),
+            ),
+        ],
+    )
+    .await;
+    let args =
+        serde_json::json!({"repo": REPO, "object": "DataProcessor.Чистка", "direction": "out"});
+    let res = run_tool(&GetDataLinksTool, &storage, args).await;
+    assert_eq!(res["out"].as_array().map(Vec::len), Some(2), "{res}");
+    let args =
+        serde_json::json!({"repo": REPO, "from": "DataProcessor.Чистка", "to": "Catalog.Старый"});
+    let res = run_tool(&FindDataPathTool, &storage, args).await;
+    assert_eq!(
+        (&res["found"], &res["from"]),
+        (&serde_json::json!(true), &both[1]),
+        "{res}"
+    );
+
+    let args = serde_json::json!({"repo": REPO, "object": "Report.Отчет", "direction": "out"});
+    let res = run_tool(&GetDataLinksTool, &storage, args).await;
+    assert!(res.to_string().contains("Catalog.Товары"), "{res}");
+    let args = serde_json::json!({"repo": REPO, "from": "Report.Отчет", "to": "Catalog.Товары"});
+    let res = run_tool(&FindDataPathTool, &storage, args).await;
+    assert_eq!(res["found"], true, "{res}");
+
+    // Запрос SQL с прежним именем находит те же строки, замена видна в ответе.
+    let sql = |text: &str, params: Value| {
+        let args = serde_json::json!({"repo": REPO, "sql": text, "params": params});
+        run_tool(&BslSqlTool, &storage, args)
+    };
+    for (text, params) in [
+        (
+            "SELECT form_name FROM metadata_forms WHERE owner_full_name = 'Reports.Отчет'",
+            vec![],
+        ),
+        (
+            "SELECT form_name FROM metadata_forms WHERE owner_full_name = ?1",
+            vec!["Reports.Отчет"],
+        ),
+        (
+            "SELECT title FROM dcs_schemas WHERE template_full_name LIKE 'Report.Отчет.Template.%'",
+            vec![],
+        ),
+        (
+            "SELECT to_object FROM data_links WHERE from_object = 'Отчет.Отчет'",
+            vec![],
+        ),
+    ] {
+        let res = sql(text, serde_json::json!(params)).await;
+        assert_eq!(res["row_count"], 1, "{text}: {res}");
+        assert!(
+            res["normalized_literals"].to_string().contains("External"),
+            "{res}"
+        );
+    }
+    for (text, params) in [
+        ("SELECT form_name FROM metadata_forms WHERE owner_full_name = 'DataProcessors.Чистка'", vec![]),
+        ("SELECT form_name FROM metadata_forms WHERE owner_full_name = ?", vec!["DataProcessors.Чистка"]),
+        ("SELECT form_name FROM metadata_forms WHERE owner_full_name LIKE 'DataProcessors.Чистка%'", vec![]),
+        ("SELECT form_name FROM metadata_forms WHERE owner_full_name IN ('Catalogs.Нет', 'DataProcessors.Чистка')", vec![]),
+        ("SELECT form_name FROM metadata_forms WHERE owner_full_name IN (?1)", vec!["DataProcessors.Чистка"]),
+    ] {
+        let res = sql(text, serde_json::json!(params)).await;
+        assert_eq!(res["row_count"], 5, "{text}: {res}");
+    }
+    let res = sql(
+        "SELECT form_name FROM metadata_forms WHERE 'DataProcessors.Чистка' = owner_full_name",
+        serde_json::json!([]),
+    )
+    .await;
+    assert_eq!(
+        res["did_you_mean"].as_array().map(Vec::len),
+        Some(2),
+        "{res}"
+    );
+    // Ключ формы в графе вызовов: прежний ключ находит те же рёбра.
+    {
+        let s = storage.get().await.unwrap();
+        for (caller, callee) in [
+            ("form::ExternalReports.Отчет::Форма::Соб", "Отчет.bsl::О"),
+            (
+                "form::ExternalDataProcessors.Чистка (epf/1)::Форма::Соб",
+                "epf/1.bsl::О",
+            ),
+            (
+                "form::ExternalDataProcessors.Чистка (epf/2)::Форма::Соб",
+                "epf/2.bsl::О",
+            ),
+        ] {
+            s.conn()
+                .execute(
+                    "INSERT INTO proc_call_graph \
+                     (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
+                     VALUES ('default', ?1, 'О', ?2, 'form_event')",
+                    params![caller, callee],
+                )
+                .unwrap();
+        }
+    }
+    for (from, to) in [
+        ("form::Reports.Отчет::Форма::Соб", "Отчет.bsl::О"),
+        ("form::DataProcessors.Чистка::Форма::Соб", "epf/1.bsl::О"),
+        (
+            "form::DataProcessors.Чистка::Форма::Соб::source=epf/2.xml",
+            "epf/2.bsl::О",
+        ),
+    ] {
+        let args = serde_json::json!({"repo": REPO, "from": from, "to": to});
+        let res = run_tool(&FindPathBslTool, &storage, args).await;
+        assert_eq!(res["found"], true, "{from}: {res}");
+    }
+    for (text, count) in [
+        ("SELECT 1 FROM proc_call_graph WHERE caller_proc_key = 'form::Reports.Отчет::Форма::Соб'", 1),
+        ("SELECT 1 FROM proc_call_graph WHERE caller_proc_key LIKE 'form::DataProcessors.Чистка::%'", 2),
+    ] {
+        let res = sql(text, serde_json::json!([])).await;
+        assert_eq!(res["row_count"], count, "{text}: {res}");
+    }
+    // Ссылки из кода хранятся под именем из кода: такой запрос не переписывается.
+    let res = sql(
+        "SELECT file_path FROM metadata_code_usages WHERE object_ref = 'Report.Отчет'",
+        serde_json::json!([]),
+    )
+    .await;
+    assert!(res["normalized_literals"].is_null(), "{res}");
+}
+
 #[tokio::test]
 async fn get_dcs_schema_truncates_under_budget() {
     let (_tmp, storage) = fresh_storage();

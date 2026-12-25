@@ -751,6 +751,8 @@ fn resolve_metadata(
             if !broken.is_empty() {
                 value["parse_incomplete"] = crate::index_extras::parse_issues_json(&broken, None);
             }
+            let namesakes = crate::tools::external_namesakes(conn, normalized.as_ref());
+            crate::tools::note_namesakes(&mut value, &namesakes);
             value
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {

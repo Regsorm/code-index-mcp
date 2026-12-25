@@ -47,6 +47,7 @@ pub(crate) fn form_bindings_of_module(
     module_path: &str,
 ) -> Vec<Value> {
     FormLocation::from_module_path(module_path)
+        .map(|form| form.stored(storage.conn()))
         .map(|form| bindings_of_form(storage.conn(), &form, function_name))
         .unwrap_or_default()
 }
@@ -75,6 +76,7 @@ fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocati
         let Some(form) = FormLocation::from_module_path(&path) else {
             continue;
         };
+        let form = form.stored(conn);
         let bindings = bindings_of_form(conn, &form, function_name);
         if bindings.is_empty() {
             continue;
@@ -151,6 +153,37 @@ impl FormLocation {
             form_name: form_name.to_string(),
             descriptor_path,
         })
+    }
+
+    /// Владелец, под которым форма записана в индексе. У внешних обработок и отчётов
+    /// имя своё, по пути модуля его не узнать, поэтому форма ищется по файлу описания.
+    fn stored(mut self, conn: &Connection) -> Self {
+        // Обычная форма записана под именем из пути: один поиск по ключу.
+        let listed = conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM metadata_forms \
+                 WHERE repo = 'default' AND owner_full_name = ?1 AND form_name = ?2 \
+                   AND (COALESCE(source_paths_json, '[]') = '[]' OR EXISTS \
+                       (SELECT 1 FROM json_each(source_paths_json) WHERE value = ?3)))",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![
+                        &self.owner_full_name,
+                        &self.form_name,
+                        &self.descriptor_path
+                    ],
+                    |r| r.get(0),
+                )
+            });
+        if listed.unwrap_or(true) {
+            return self;
+        }
+        let owner = crate::tools::external_form_owner(conn, &self.form_name, &self.descriptor_path);
+        if let Some(owner) = owner {
+            self.owner_full_name = owner;
+        }
+        self
     }
 }
 
@@ -315,6 +348,55 @@ mod tests {
             loc.descriptor_path,
             "base/Catalogs/Контрагенты/Forms/ФормаЭлемента/Ext/Form.xml"
         );
+    }
+
+    /// Форма внешней обработки записана под своим именем, а по пути модуля получается
+    /// имя папки. Одноимённая форма конфигурации остаётся за конфигурацией.
+    #[test]
+    fn external_form_is_found_by_its_descriptor() {
+        let conn = Connection::open_in_memory().unwrap();
+        for ddl in crate::schema::SCHEMA_EXTENSIONS {
+            conn.execute_batch(ddl).unwrap();
+        }
+        for (owner, path) in [
+            ("ExternalReports.Полив", "ext/Полив/Forms/Ф/Ext/Form.xml"),
+            (
+                "ExternalDataProcessors.Чистка (epf/2)",
+                "epf/2/DataProcessors/Чистка/Forms/Ф/Ext/Form.xml",
+            ),
+            (
+                "DataProcessors.Чистка",
+                "base/DataProcessors/Чистка/Forms/Ф/Ext/Form.xml",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO metadata_forms \
+                 (repo, owner_full_name, form_name, handlers_json, source_paths_json) \
+                 VALUES ('default', ?1, 'Ф', '[{\"event\":\"OnOpen\",\"handler\":\"Открыть\"}]', ?2)",
+                params![owner, json!([path]).to_string()],
+            )
+            .unwrap();
+        }
+        for (module, owner) in [
+            (
+                "ext/Полив/Forms/Ф/Ext/Form/Module.bsl",
+                "ExternalReports.Полив",
+            ),
+            (
+                "epf/2/DataProcessors/Чистка/Forms/Ф/Ext/Form/Module.bsl",
+                "ExternalDataProcessors.Чистка (epf/2)",
+            ),
+            (
+                "base/DataProcessors/Чистка/Forms/Ф/Ext/Form/Module.bsl",
+                "DataProcessors.Чистка",
+            ),
+        ] {
+            let form = FormLocation::from_module_path(module)
+                .unwrap()
+                .stored(&conn);
+            assert_eq!(form.owner_full_name, owner, "{module}");
+            assert_eq!(bindings_of_form(&conn, &form, "Открыть").len(), 1);
+        }
     }
 
     #[test]

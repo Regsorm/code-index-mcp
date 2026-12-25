@@ -425,6 +425,226 @@ fn object_removed_with_its_files() {
     );
 }
 
+/// Внешние обработки и отчёты в двух раскладках (#202): объект, ссылки, макеты,
+/// формы и модули записаны под своими именами, не смешиваются с одноимённым
+/// объектом конфигурации, а точечное обновление совпадает с полным проходом.
+#[test]
+fn external_reports_and_processors() {
+    let descriptor = |kind: &str, name: &str, reference: &str, children: &str| {
+        format!(
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" \
+             xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+             xmlns:v8=\"http://v8.1c.ru/8.1/data/core\"><{kind} uuid=\"id-{name}\"><Properties>\
+             <Name>{name}</Name></Properties><ChildObjects><Attribute uuid=\"a\"><Properties>\
+             <Name>Грядка</Name><Type><v8:Type>cfg:CatalogRef.{reference}</v8:Type></Type>\
+             </Properties></Attribute>{children}</ChildObjects></{kind}></MetaDataObject>"
+        )
+    };
+    let template = "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Template uuid=\"t\">\
+         <Properties><Name>Схема</Name><TemplateType>DataCompositionSchema</TemplateType>\
+         </Properties></Template></MetaDataObject>";
+    let form = "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Form uuid=\"f\">\
+         <Properties><Name>Форма</Name></Properties></Form></MetaDataObject>";
+    let form_xml = |event: &str| {
+        format!(
+            "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\"><Events>\
+             <Event name=\"{event}\">Открыть</Event></Events></Form>"
+        )
+    };
+    let module = "Процедура Открыть(Отказ)\nКонецПроцедуры\n";
+    let empty =
+        "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration uuid=\"c\">\
+         <Properties><Name>Чистка</Name></Properties></Configuration></MetaDataObject>";
+    let config = "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><Configuration uuid=\"b\">\
+         <Properties><Name>Конф</Name></Properties><ChildObjects><DataProcessor>Чистка</DataProcessor>\
+         <CommonModule>Общий</CommonModule></ChildObjects></Configuration></MetaDataObject>";
+    let common = "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\"><CommonModule uuid=\"m\">\
+         <Properties><Name>Общий</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>";
+    const REPORT: &str = "external/Влажность.xml";
+    const REPORT_MODULE: &str = "external/Влажность/Ext/ObjectModule.bsl";
+    const REPORT_FORM: &str = "external/Влажность/Forms/Форма/Ext/Form.xml";
+    const REPORT_FORM_MODULE: &str = "external/Влажность/Forms/Форма/Ext/Form/Module.bsl";
+    const REPORT_SCHEMA: &str = "external/Влажность/Templates/Схема/Ext/Template.xml";
+    const UNPACKED: &str = "epf/Чистка базы/DataProcessors/Чистка/Чистка.xml";
+    const UNPACKED_FORM: &str = "epf/Чистка базы/DataProcessors/Чистка/Forms/Форма/Ext/Form.xml";
+    let report = descriptor(
+        "ExternalReport",
+        "Влажность",
+        "Грядки",
+        "<Template>Схема</Template>",
+    );
+    let unpacked = descriptor("DataProcessor", "Чистка", "Склады", "<Form>Форма</Form>");
+    let mut p = Project::new(&[
+        ("base/Configuration.xml", Some(config)),
+        (
+            "base/DataProcessors/Чистка.xml",
+            Some(&descriptor("DataProcessor", "Чистка", "Цены", "")),
+        ),
+        ("base/CommonModules/Общий.xml", Some(common)),
+        (
+            "base/CommonModules/Общий/Ext/Module.bsl",
+            Some("Процедура Записать() Экспорт\nКонецПроцедуры\n"),
+        ),
+        (REPORT, Some(&report)),
+        (
+            REPORT_MODULE,
+            Some("Процедура Считать() Экспорт\n\tОбщий.Записать();\nКонецПроцедуры\n"),
+        ),
+        ("external/Влажность/Templates/Схема.xml", Some(template)),
+        (REPORT_SCHEMA, Some(&schema("Справочник.Грядки"))),
+        ("external/Влажность/Forms/Форма.xml", Some(form)),
+        (REPORT_FORM, Some(&form_xml("OnOpen"))),
+        (REPORT_FORM_MODULE, Some(module)),
+        ("epf/Чистка базы/Configuration.xml", Some(empty)),
+        ("epf/Чистка базы/ExternalDataProcessor.json", Some("{}")),
+        (
+            "epf/Чистка базы/ExternalDataProcessor.obj.bsl",
+            Some(module),
+        ),
+        (UNPACKED, Some(&unpacked)),
+        (UNPACKED_FORM, Some(&form_xml("OnOpen"))),
+    ]);
+    let object =
+        |name: &str| format!("SELECT COUNT(*) FROM metadata_objects WHERE full_name = '{name}'");
+    let links = |from: &str, kind: &str| {
+        format!(
+            "SELECT COUNT(*) FROM data_links WHERE from_object = '{from}' AND link_kind = '{kind}'"
+        )
+    };
+    for name in [
+        "ExternalReport.Влажность",
+        "ExternalReport.Влажность.Template.Схема",
+        "ExternalDataProcessor.Чистка",
+        "DataProcessor.Чистка",
+    ] {
+        assert_eq!(p.count(&object(name)), 1, "{name}");
+    }
+    assert_eq!(p.count(&links("ExternalReport.Влажность", "attr")), 1);
+    assert_eq!(p.count(&links("ExternalReport.Влажность", "dcs_query")), 1);
+    assert_eq!(p.count(&links("DataProcessor.Чистка", "attr")), 1);
+    assert_eq!(
+        p.count("SELECT COUNT(*) FROM metadata_modules WHERE full_name LIKE 'External%'"),
+        3
+    );
+    assert_eq!(
+        p.count("SELECT COUNT(*) FROM metadata_forms WHERE owner_full_name LIKE 'External%'"),
+        2
+    );
+    p.edit(
+        "состав основы",
+        &[(
+            "base/Configuration.xml",
+            Some(&config.replace("<DataProcessor>Чистка</DataProcessor>", "")),
+        )],
+    );
+    assert_eq!(p.count(&object("ExternalReport.Влажность")), 1);
+    assert_eq!(p.count(&object("ExternalDataProcessor.Чистка")), 1);
+    p.edit(
+        "состав возвращён",
+        &[("base/Configuration.xml", Some(config))],
+    );
+    // Под именем папки или одноимённого объекта конфигурации этих форм быть не должно.
+    let forms = "SELECT COUNT(*) FROM metadata_forms";
+    assert_eq!(p.count(forms), 2);
+
+    p.edit(
+        "описание отчёта",
+        &[(
+            REPORT,
+            Some(&descriptor("ExternalReport", "Влажность", "Теплицы", "")),
+        )],
+    );
+    p.edit(
+        "схема отчёта",
+        &[(REPORT_SCHEMA, Some(&schema("Документ.Полив")))],
+    );
+    p.edit(
+        "форма отчёта",
+        &[(REPORT_FORM, Some(&form_xml("OnCreateAtServer")))],
+    );
+    p.edit(
+        "процедура формы переименована",
+        &[(
+            REPORT_FORM_MODULE,
+            Some("Процедура Закрыть()\nКонецПроцедуры\n"),
+        )],
+    );
+    p.edit("модуль отчёта удалён", &[(REPORT_MODULE, None)]);
+    p.edit(
+        "форма обработки",
+        &[(UNPACKED_FORM, Some(&form_xml("OnClose")))],
+    );
+    p.edit(
+        "код обработки",
+        &[(
+            "epf/Чистка базы/ExternalDataProcessor.obj.bsl",
+            Some("// пусто\n"),
+        )],
+    );
+    // Второй объект с тем же именем: оба получают в имя папку.
+    p.edit(
+        "повтор имени",
+        &[
+            ("epf/Чистка 2/Configuration.xml", Some(empty)),
+            ("epf/Чистка 2/ExternalDataProcessor.json", Some("{}")),
+            (
+                "epf/Чистка 2/DataProcessors/Чистка/Чистка.xml",
+                Some(&unpacked),
+            ),
+        ],
+    );
+    assert_eq!(
+        p.count(&object("ExternalDataProcessor.Чистка (epf/Чистка 2)")),
+        1
+    );
+    // Правка одной обработки не трогает другие, а её тёзка сохраняет папку в имени.
+    p.edit(
+        "форма у обработки с тёзкой",
+        &[(UNPACKED_FORM, Some(&form_xml("OnOpen")))],
+    );
+    let renamed = descriptor("DataProcessor", "Уборка", "Склады", "");
+    p.edit(
+        "тёзка переименован",
+        &[(
+            "epf/Чистка 2/DataProcessors/Чистка/Чистка.xml",
+            Some(&renamed),
+        )],
+    );
+    assert_eq!(p.count(&object("ExternalDataProcessor.Чистка")), 1);
+    assert_eq!(p.count(&object("ExternalDataProcessor.Уборка")), 1);
+    p.edit(
+        "тёзка вернулся",
+        &[(
+            "epf/Чистка 2/DataProcessors/Чистка/Чистка.xml",
+            Some(&unpacked),
+        )],
+    );
+    p.edit(
+        "повтор убран",
+        &[
+            ("epf/Чистка 2/Configuration.xml", None),
+            ("epf/Чистка 2/ExternalDataProcessor.json", None),
+            ("epf/Чистка 2/DataProcessors/Чистка/Чистка.xml", None),
+        ],
+    );
+    assert_eq!(p.count(&object("ExternalDataProcessor.Чистка")), 1);
+    // Без признака папка — обычная область, и её форма принадлежит `DataProcessors.Чистка`.
+    const MARKER: &str = "epf/Чистка базы/ExternalDataProcessor.json";
+    let own_form =
+        "SELECT COUNT(*) FROM metadata_forms WHERE owner_full_name = 'DataProcessors.Чистка'";
+    p.edit("признак обработки удалён", &[(MARKER, None)]);
+    assert_eq!(p.count(own_form), 1);
+    p.edit("признак обработки вернулся", &[(MARKER, Some("{}"))]);
+    assert_eq!(p.count(own_form), 0);
+
+    // Форма и её модуль остались на диске, но описания у них больше нет.
+    p.edit("описание отчёта удалено", &[(REPORT, None)]);
+    assert_eq!(p.count(&object("ExternalReport.Влажность")), 0);
+    assert_eq!(p.count(forms), 1);
+    p.edit("описание отчёта вернулось", &[(REPORT, Some(&report))]);
+    assert_eq!(p.count(forms), 2);
+}
+
 /// Объект есть и в основе, и в проекте расширения EDT: правка описания в основе не
 /// стирает связи реквизитов расширения, а удаление оставляет объект расширения.
 #[test]

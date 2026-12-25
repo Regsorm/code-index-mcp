@@ -26,6 +26,7 @@ mod dcs;
 mod edge_rules;
 mod edt_forms;
 mod exported;
+mod externals;
 mod full_scan;
 mod graph_dependents;
 mod harvest;
@@ -42,6 +43,7 @@ pub(crate) use common::*;
 pub(crate) use dcs::*;
 pub(crate) use edge_rules::*;
 pub(crate) use exported::*;
+pub(crate) use externals::*;
 pub(crate) use full_scan::*;
 pub(crate) use graph_dependents::*;
 pub(crate) use harvest::*;
@@ -438,6 +440,16 @@ fn run_metadata_layer_configurator(
         "модули",
         "metadata_modules",
         || index_metadata_modules(scan, harvest_of(), conn),
+    );
+    // Внешние обработки и отчёты: объекты вне состава конфигурации. После всех
+    // фаз, чьи таблицы дополняют, и до схем компоновки.
+    resumable_phase(
+        resume,
+        conn,
+        PH_EXTERNALS,
+        "внешние обработки",
+        "externals",
+        || index_externals(scan, conn),
     );
     // Реестр строк ConfigDumpInfo.xml всех областей (base + расширения) —
     // плоский снимок состава для diff-сверки Фазы 2. Только текст описей,

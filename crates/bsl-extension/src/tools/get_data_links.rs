@@ -190,7 +190,13 @@ impl IndexTool for GetDataLinksTool {
             // точное сравнение промахивалось молча, и ответ «на объект никто не
             // ссылается» выглядел содержательным выводом. Дальше обход идёт по
             // каноническим значениям из самой базы, поэтому резолв нужен один раз.
-            let (object, found) = crate::tools::resolve_object(conn, &object);
+            let namesakes = crate::tools::external_namesakes(conn, &object);
+            let (object, found) = crate::tools::resolve_object_or_external(conn, &object);
+            let starts = if namesakes.is_empty() {
+                std::slice::from_ref(&object)
+            } else {
+                &namesakes[..]
+            };
 
             // Прерывание по времени: обход сам смотрит на часы между шагами, а
             // прерыватель страхует от одиночного долгого запроса внутри шага.
@@ -216,6 +222,7 @@ impl IndexTool for GetDataLinksTool {
                 "direction": direction,
                 "limit": limit,
             });
+            crate::tools::note_namesakes(&mut result, &namesakes);
             let mut hints: Vec<String> = Vec::new();
             let mut stopped_by_time = false;
             let mut edges_capped = false;
@@ -227,7 +234,7 @@ impl IndexTool for GetDataLinksTool {
                 if !(both || direction == key) {
                     continue;
                 }
-                let walk = match walk_links(conn, &object, depth, &dir, cap, deadline) {
+                let walk = match walk_links(conn, starts, depth, &dir, cap, deadline) {
                     Ok(w) => w,
                     Err(e) => {
                         timer.abort();
@@ -434,7 +441,7 @@ fn walk_cap(limit: i64, offset: usize, depth: i64) -> usize {
 /// [`walk_cap`]) или по исчерпании графа.
 fn walk_links(
     conn: &rusqlite::Connection,
-    object: &str,
+    starts: &[String],
     depth: i64,
     dir: &Direction,
     cap: usize,
@@ -448,8 +455,10 @@ fn walk_links(
     let mut stopped_by_time = false;
     let mut edges_capped = false;
 
-    visited.insert(object.to_string());
-    queue.push_back((object.to_string(), 0));
+    for object in starts {
+        visited.insert(object.clone());
+        queue.push_back((object.clone(), 0));
+    }
 
     let cap = cap.max(1);
 
@@ -526,14 +535,18 @@ fn walk_links(
         // это цена точных счётчиков, и платится она только здесь.
         let mut exact = 0usize;
         let mut st = conn.prepare(count_sql)?;
-        let rows = st.query_map(params!["default", object], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (link_kind, n) = row?;
-            let n = n.max(0) as usize;
-            exact += n;
-            by_kind.insert(link_kind, json!(n));
+        by_kind.clear();
+        for object in starts {
+            let rows = st.query_map(params!["default", object], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (link_kind, n) = row?;
+                let n = n.max(0) as usize;
+                exact += n;
+                let entry = by_kind.entry(link_kind).or_insert_with(|| json!(0));
+                *entry = json!(entry.as_u64().unwrap_or(0) as usize + n);
+            }
         }
         Some(exact)
     } else {
@@ -585,7 +598,15 @@ mod tests {
         link(&conn, "Catalog.B", "В", "Catalog.C", "attr", false);
         link(&conn, "Catalog.C", "А", "Catalog.A", "attr", false);
 
-        let w = walk_links(&conn, "Catalog.A", 4, &Direction::Out, 100, far_deadline()).unwrap();
+        let w = walk_links(
+            &conn,
+            &["Catalog.A".to_string()],
+            4,
+            &Direction::Out,
+            100,
+            far_deadline(),
+        )
+        .unwrap();
         assert_eq!(w.edges.len(), 3, "каждое ребро обойдено один раз");
         assert!(!w.stopped_by_time && !w.edges_capped);
         assert_eq!(w.by_kind["attr"], json!(3));
@@ -597,7 +618,15 @@ mod tests {
         link(&conn, "Document.X", "Партнёр", "*CatalogRef", "attr", true);
         link(&conn, "*CatalogRef", "Хвост", "Catalog.Z", "attr", false);
 
-        let w = walk_links(&conn, "Document.X", 3, &Direction::Out, 100, far_deadline()).unwrap();
+        let w = walk_links(
+            &conn,
+            &["Document.X".to_string()],
+            3,
+            &Direction::Out,
+            100,
+            far_deadline(),
+        )
+        .unwrap();
         assert_eq!(
             w.edges.len(),
             1,
@@ -611,9 +640,25 @@ mod tests {
         link(&conn, "Catalog.A", "Б", "Catalog.B", "attr", false);
         link(&conn, "Catalog.B", "В", "Catalog.C", "attr", false);
 
-        let one = walk_links(&conn, "Catalog.A", 1, &Direction::Out, 100, far_deadline()).unwrap();
+        let one = walk_links(
+            &conn,
+            &["Catalog.A".to_string()],
+            1,
+            &Direction::Out,
+            100,
+            far_deadline(),
+        )
+        .unwrap();
         assert_eq!(one.edges.len(), 1);
-        let two = walk_links(&conn, "Catalog.A", 2, &Direction::Out, 100, far_deadline()).unwrap();
+        let two = walk_links(
+            &conn,
+            &["Catalog.A".to_string()],
+            2,
+            &Direction::Out,
+            100,
+            far_deadline(),
+        )
+        .unwrap();
         assert_eq!(two.edges.len(), 2);
         assert_eq!(two.edges[1]["depth"], json!(2));
     }
@@ -640,7 +685,7 @@ mod tests {
 
         let w = walk_links(
             &conn,
-            "Catalog.Партнёры",
+            &["Catalog.Партнёры".to_string()],
             1,
             &Direction::In,
             100,
@@ -656,7 +701,15 @@ mod tests {
         link(&conn, "Catalog.A", "Б", "Catalog.B", "attr", false);
 
         let past = Instant::now() - Duration::from_secs(1);
-        let w = walk_links(&conn, "Catalog.A", 4, &Direction::Out, 100, past).unwrap();
+        let w = walk_links(
+            &conn,
+            &["Catalog.A".to_string()],
+            4,
+            &Direction::Out,
+            100,
+            past,
+        )
+        .unwrap();
         assert!(w.stopped_by_time, "истёкший срок прерывает обход");
         assert!(w.edges.is_empty());
     }
@@ -677,7 +730,7 @@ mod tests {
         // limit=1 → потолок обхода 10 рёбер (limit × 10).
         let w = walk_links(
             &conn,
-            "Catalog.Центр",
+            &["Catalog.Центр".to_string()],
             1,
             &Direction::Out,
             walk_cap(1, 0, 1),
@@ -709,7 +762,15 @@ mod tests {
             );
         }
         let past = Instant::now() - Duration::from_secs(1);
-        let w = walk_links(&conn, "Catalog.Центр", 1, &Direction::In, 100, past).unwrap();
+        let w = walk_links(
+            &conn,
+            &["Catalog.Центр".to_string()],
+            1,
+            &Direction::In,
+            100,
+            past,
+        )
+        .unwrap();
         assert!(w.stopped_by_time);
         assert!(w.edges.is_empty());
         assert_eq!(w.total(), 6);
@@ -739,7 +800,7 @@ mod tests {
         }
         let w = walk_links(
             &conn,
-            "Catalog.Центр",
+            &["Catalog.Центр".to_string()],
             1,
             &Direction::Out,
             walk_cap(1, 0, 1),
@@ -777,7 +838,7 @@ mod tests {
         }
         let w = walk_links(
             &conn,
-            "Catalog.Центр",
+            &["Catalog.Центр".to_string()],
             1,
             &Direction::Out,
             walk_cap(2, 40, 1),
@@ -817,7 +878,7 @@ mod tests {
         let walk = |offset| {
             walk_links(
                 &conn,
-                "Catalog.Root",
+                &["Catalog.Root".to_string()],
                 2,
                 &Direction::Out,
                 walk_cap(1, offset, 2),
@@ -863,7 +924,7 @@ mod tests {
         }
         let w = walk_links(
             &conn,
-            "Catalog.Корень",
+            &["Catalog.Корень".to_string()],
             2,
             &Direction::Out,
             2,

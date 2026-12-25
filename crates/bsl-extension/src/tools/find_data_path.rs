@@ -128,8 +128,9 @@ impl IndexTool for FindDataPathTool {
             // Оба конца приводим к записи из конфигурации: с иным регистром
             // кириллицы обход стартовал от несуществующего узла и отвечал
             // «пути нет» — неотличимо от честного отсутствия пути.
-            let (from, from_in_metadata) = crate::tools::resolve_object(conn, &from);
-            let (to, to_in_metadata) = crate::tools::resolve_object(conn, &to);
+            let namesakes = crate::tools::external_namesakes(conn, &from);
+            let (from, from_in_metadata) = crate::tools::resolve_object_or_external(conn, &from);
+            let (to, to_in_metadata) = crate::tools::resolve_object_or_external(conn, &to);
 
             // BFS с visited-set: каждый узел разворачивается ровно один
             // раз, поэтому обход ограничен достижимым подграфом (тысячи
@@ -230,6 +231,11 @@ impl IndexTool for FindDataPathTool {
             let mut queue: VecDeque<(String, i64)> = VecDeque::new();
             visited.insert(from_key.clone());
             queue.push_back((from_key.clone(), 0));
+            for name in &namesakes {
+                if visited.insert(name.clone()) {
+                    queue.push_back((name.clone(), 0));
+                }
+            }
             let mut reached = false;
             let mut db_err: Option<String> = None;
             // Были ли узлы, которые мы отказались разворачивать из-за max_depth.
@@ -375,7 +381,12 @@ impl IndexTool for FindDataPathTool {
                 }
                 edges.reverse();
                 let path_len = edges.len() as i64;
-                let mut value = json!({ "from": from, "to": to, "found": true, "path": edges });
+                // У тёзок путь может начаться не от самой полной.
+                let start = edges
+                    .first()
+                    .filter(|_| !namesakes.is_empty())
+                    .map_or_else(|| json!(from), |edge| edge["from_object"].clone());
+                let mut value = json!({ "from": start, "to": to, "found": true, "path": edges });
                 // Через встреченный тип путь точно короче найденного обходного.
                 if let Some((len, ty)) = shorter.filter(|(len, _)| *len < path_len) {
                     value["defined_types_skipped"] = json!(true);
@@ -446,6 +457,7 @@ impl IndexTool for FindDataPathTool {
                 value
             };
             let mut result_value = result_value;
+            crate::tools::note_namesakes(&mut result_value, &namesakes);
             result_value["from_found"] = json!(from_found);
             result_value["to_found"] = json!(to_found);
             if !from_found || !to_found {

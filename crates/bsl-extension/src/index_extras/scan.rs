@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use super::common::{sort_base_first, DirFilter};
+use super::common::{sort_base_first, DirFilter, ALL_OBJECT_FOLDERS};
 
 /// Результат одного обхода: пути файлов, разложенные по категориям.
 pub(crate) struct RepoScan {
@@ -62,6 +62,8 @@ pub(crate) struct RepoScan {
     /// отпечаток возобновления: иначе правка только содержимого макета или
     /// предопределённых не сдвинула бы отпечаток и фаза была бы пропущена.
     pub(crate) content_files: Vec<PathBuf>,
+    /// XML вне папок видов: среди них описания внешних обработок (`externals.rs`).
+    pub(crate) loose_xmls: Vec<PathBuf>,
     /// Все `ConfigDumpInfo.xml` (по одному на область выгрузки).
     pub(crate) dump_info_files: Vec<PathBuf>,
 }
@@ -90,6 +92,12 @@ pub(crate) fn is_layer_input(path: &Path) -> bool {
 impl RepoScan {
     /// Обойти репозиторий один раз и разложить найденные файлы по категориям.
     pub(crate) fn build(repo_root: &Path) -> Self {
+        Self::build_in(repo_root, &[repo_root.to_path_buf()])
+    }
+
+    /// То же, но обойти только папки `dirs`. Вложенные друг в друга не передавать:
+    /// их файлы попали бы в списки дважды.
+    pub(crate) fn build_in(repo_root: &Path, dirs: &[PathBuf]) -> Self {
         let filter = DirFilter::load(repo_root);
 
         // Конфигурации собираются тем же обходом, что остальные XML.
@@ -101,17 +109,22 @@ impl RepoScan {
         let mut xml_all: Vec<PathBuf> = Vec::new();
         let mut bsl_files: Vec<PathBuf> = Vec::new();
         let mut content_files: Vec<PathBuf> = Vec::new();
-        for entry in WalkDir::new(repo_root)
-            .into_iter()
-            .filter_entry(|e| filter.allows(e))
-            .filter_map(|e| e.ok())
-        {
+        for entry in dirs.iter().flat_map(|dir| {
+            WalkDir::new(dir)
+                .into_iter()
+                .filter_entry(|e| filter.allows(e))
+                .filter_map(|e| e.ok())
+        }) {
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
             match entry.file_name().to_str() {
-                Some("Configuration.xml") => config_paths.push(path.to_path_buf()),
+                Some("Configuration.xml")
+                    if !path.parent().is_some_and(super::is_unpacked_area) =>
+                {
+                    config_paths.push(path.to_path_buf())
+                }
                 Some("Configuration.mdo") => {
                     if let Some(src) = super::edt_forms::marker_root(path) {
                         edt_roots.insert(src.to_path_buf());
@@ -164,6 +177,7 @@ impl RepoScan {
             template_descriptors: Vec::new(),
             bsl_files,
             content_files,
+            loose_xmls: Vec::new(),
             dump_info_files: Vec::new(),
         };
 
@@ -209,7 +223,11 @@ impl RepoScan {
                 }
                 "DefinedTypes" if in_root_xml => scan.defined_types.push(path.clone()),
                 "FunctionalOptions" if in_root_xml => scan.functional_options.push(path.clone()),
-                _ => {}
+                "Ext" | "Commands" | "CommonForms" | "Form" => {}
+                _ if ALL_OBJECT_FOLDERS
+                    .iter()
+                    .any(|(name, _)| *name == parent_name) => {}
+                _ => scan.loose_xmls.push(path.clone()),
             }
         }
 

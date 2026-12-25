@@ -47,7 +47,9 @@ use super::RepoScan;
 /// первая строка комментария после метки порядка байтов (#184), `ОбщийМодуль(` с
 /// переносом строки и вид навигационных ссылок (#192).
 /// 12 — опись из `ConfigDumpInfo.xml`, оборванного между тегами, не принимается за
-/// полную, а слова модели уходят вместе с файлом (#195).
+/// полную, а слова модели уходят вместе с файлом (#195). Внешние обработки и отчёты
+/// записаны под своими именами (#202), путь и приставка источника у подписок EDT и
+/// подпись табличной части EDT (#213).
 pub(crate) const EXTRAS_PHASES_VERSION: u32 = 12;
 
 // Номера фаз строго по порядку выполнения. `mark` пишет «собрано фаз N»,
@@ -62,11 +64,12 @@ pub(crate) const PH_OBJECT_TEMPLATES: u32 = 6;
 pub(crate) const PH_METADATA_FORMS: u32 = 7;
 pub(crate) const PH_EVENT_SUBSCRIPTIONS: u32 = 8;
 pub(crate) const PH_METADATA_MODULES: u32 = 9;
-pub(crate) const PH_CONFIG_MANIFEST: u32 = 10;
-pub(crate) const PH_DCS: u32 = 11;
-pub(crate) const PH_CODE_USAGES: u32 = 12;
-pub(crate) const PH_PROC_TERMS: u32 = 13;
-pub(crate) const PH_CALL_GRAPH: u32 = 14;
+pub(crate) const PH_EXTERNALS: u32 = 10;
+pub(crate) const PH_CONFIG_MANIFEST: u32 = 11;
+pub(crate) const PH_DCS: u32 = 12;
+pub(crate) const PH_CODE_USAGES: u32 = 13;
+pub(crate) const PH_PROC_TERMS: u32 = 14;
+pub(crate) const PH_CALL_GRAPH: u32 = 15;
 
 /// Сколько фаз участвует в резюмируемой цепочке (для тестов и журнала).
 pub(crate) const EXTRAS_PHASE_COUNT: u32 = PH_CALL_GRAPH + 1;
@@ -192,6 +195,7 @@ pub(crate) fn scan_fingerprint(conn: &Connection, scan: &RepoScan) -> u64 {
     EXTRAS_PHASES_VERSION.hash(&mut hasher);
     for list in [
         &scan.config_paths,
+        &scan.loose_xmls,
         &scan.root_xmls,
         &scan.nested_subsystems,
         &scan.exchange_content,

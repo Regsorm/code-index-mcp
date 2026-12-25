@@ -123,6 +123,7 @@ impl IndexTool for GetFormHandlersTool {
                 }
             };
 
+            let namesakes = crate::tools::external_namesakes(conn, &owner);
             let owner = crate::tools::canonical_object_name(conn, &owner);
             let owner_keys = match form_owner_keys(conn, &owner) {
                 Ok(keys) => keys,
@@ -132,6 +133,30 @@ impl IndexTool for GetFormHandlersTool {
                     );
                 }
             };
+
+            if !namesakes.is_empty() {
+                let forms = match namesake_forms(conn, &namesakes, form_name.as_deref(), enrich) {
+                    Ok(forms) => forms,
+                    Err(e) => {
+                        return crate::tools::wrap_error(
+                            json!({"error": format!("database error: {e}")}),
+                        );
+                    }
+                };
+                // Нет ни у одной из тёзок — обычный ответ ниже назовёт имеющиеся формы.
+                if let Some(first) = forms.first().map(|form| form.owner.clone()) {
+                    let element = args.get("element").and_then(Value::as_str);
+                    let mut forms: Vec<_> = forms.into_iter().map(|f| (f.name, f.rows)).collect();
+                    let mut value = if form_name.is_some() && forms[0].1.is_array() {
+                        let (name, rows) = forms.remove(0);
+                        one_form_response(&first, &name, rows, element, budget.applied, ctx.repo)
+                    } else {
+                        all_forms_response(&first, forms, budget.applied, ctx.repo)
+                    };
+                    crate::tools::note_namesakes(&mut value, &namesakes);
+                    return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
+                }
+            }
 
             let Some(form_name) = form_name else {
                 // ── Все формы объекта одним вызовом ───────────────────────────
@@ -311,6 +336,67 @@ fn owner_not_found(owner: &str, repo: &str) -> Value {
     })
 }
 
+/// Форма, собранная по внешним обработкам с общим именем.
+pub(crate) struct NamesakeForm {
+    /// Первая обработка, у которой форма есть.
+    pub owner: String,
+    pub name: String,
+    pub rows: Value,
+}
+
+/// Формы обработок-тёзок, одноимённые вместе. У каждого обработчика назван файл его
+/// формы: по нему видно, чья она. `enrich` дополняет обработчики одной формы.
+pub(crate) fn namesake_forms(
+    conn: &rusqlite::Connection,
+    namesakes: &[String],
+    form_name: Option<&str>,
+    enrich: impl Fn(&str, &str, &mut Value),
+) -> rusqlite::Result<Vec<NamesakeForm>> {
+    let wanted = form_name.map(crate::tools::name_key);
+    let mut out: Vec<NamesakeForm> = Vec::new();
+    for namesake in namesakes {
+        let Some(key) = form_owner_keys(conn, namesake)?.pop() else {
+            continue;
+        };
+        for (name, mut rows) in query_all_forms(conn, &key)? {
+            let name_key = crate::tools::name_key(&name);
+            if wanted.as_ref().is_some_and(|wanted| *wanted != name_key) {
+                continue;
+            }
+            enrich(&key, &name, &mut rows);
+            let path: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(source_paths_json, '$[0]') FROM metadata_forms \
+                     WHERE repo = 'default' AND owner_full_name = ?1 AND form_name = ?2",
+                    params![key, name],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            for handler in rows.as_array_mut().into_iter().flatten() {
+                if handler["source_path"].is_null() {
+                    handler["source_path"] = json!(path);
+                }
+            }
+            let known = out
+                .iter_mut()
+                .find(|form| crate::tools::name_key(&form.name) == name_key);
+            match (known, rows) {
+                (Some(form), Value::Array(more)) => match form.rows.as_array_mut() {
+                    Some(rows) => rows.extend(more),
+                    None => form.rows = Value::Array(more),
+                },
+                (Some(_), _) => {}
+                (None, rows) => out.push(NamesakeForm {
+                    owner: key.clone(),
+                    name,
+                    rows,
+                }),
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Все формы владельца: (имя формы, разобранные обработчики).
 fn query_all_forms(
     conn: &rusqlite::Connection,
@@ -382,6 +468,9 @@ fn canonical_owner(owner: &str) -> String {
             .find(|(f, _)| *f == folder)
         {
             return format!("{kind}.{name}");
+        }
+        if matches!(folder, "ExternalDataProcessors" | "ExternalReports") {
+            return format!("{}.{name}", &folder[..folder.len() - 1]);
         }
     }
     owner.to_owned()

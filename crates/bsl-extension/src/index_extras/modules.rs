@@ -173,6 +173,29 @@ pub(crate) struct ModuleRow {
     extension_name: String,
 }
 
+impl ModuleRow {
+    /// Модуль внешней обработки: версии конфигурации у него нет.
+    pub(crate) fn external(
+        code_path: String,
+        object_name: String,
+        effective_type: &'static str,
+        object_id: String,
+        property_id: &'static str,
+        area: &str,
+    ) -> Self {
+        Self {
+            full_name: format!("{object_name}.{effective_type}"),
+            object_name,
+            effective_type,
+            object_id,
+            property_id,
+            config_version: None,
+            code_path,
+            extension_name: area.to_string(),
+        }
+    }
+}
+
 /// Собрать строку `metadata_modules` из одного `.bsl` (те же хелперы classify/
 /// owner/uuid, что у `index_metadata_modules` → полная эквивалентность). Не
 /// .bsl-модуль известного типа / без владельца / без UUID → `None` (no-op у
@@ -581,6 +604,9 @@ pub(crate) fn update_metadata_module_for_file(
     >,
 ) -> Result<()> {
     let rel = rel_path(repo_root, bsl_path);
+    if bsl_path.is_file() && has_module(conn, &rel)? {
+        return Ok(());
+    }
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
     // Сначала БЕЗУСЛОВНО снимаем прежнюю строку этого файла — как это делают
@@ -715,7 +741,7 @@ pub(crate) fn classify_module(
 /// Возвращает (путь к XML, owner_full_name).
 pub(crate) fn find_form_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, String)> {
     let dir = form_module_directory(bsl_path)?;
-    let (owner, form_name) = form_owner_from_dir(dir)?;
+    let (owner, form_name) = form_owner_from_dir(dir).filter(|_| is_config_form_dir(dir))?;
     let name = if dir.parent()?.file_name()?.to_str()? == "CommonForms" {
         owner
     } else {
@@ -771,6 +797,9 @@ pub(crate) fn find_object_command_owner(
         return None;
     }
     let dir = commands.parent()?;
+    if is_external_object_dir(dir) {
+        return None;
+    }
     let owner = dir.file_name()?.to_str()?;
     let meta_type = dir.parent()?.file_name()?.to_str()?;
     let name = cmd_dir.file_name()?.to_str()?;
@@ -796,6 +825,10 @@ pub(crate) fn find_object_owner(bsl_path: &Path) -> Option<(std::path::PathBuf, 
         let meta_type = dir.parent()?.file_name()?.to_str()?;
         let owner_xml = dir.with_extension("xml");
         if owner_xml.is_file() {
+            // Модули внешних обработок ведёт свой слой.
+            if is_external_object_dir(dir) {
+                return None;
+            }
             return Some((owner_xml, format!("{meta_type}.{owner_name}")));
         }
     }

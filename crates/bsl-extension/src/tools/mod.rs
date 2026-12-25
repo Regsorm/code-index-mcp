@@ -779,8 +779,178 @@ pub(crate) fn resolve_object(conn: &rusqlite::Connection, input: &str) -> (Strin
 /// Имя объекта для запроса: канон из перечня, а если объекта там нет — как
 /// передали. Обёртка над [`resolve_object`] для мест, где нужна строка,
 /// а не признак «нашёлся ли объект».
+///
+/// `Report.X` и `DataProcessor.X`, которых в конфигурации нет, находят внешний отчёт или
+/// обработку X: до 1.28.0 их формы и схемы хранились под именами объектов конфигурации.
 pub(crate) fn canonical_object_name(conn: &rusqlite::Connection, input: &str) -> String {
-    resolve_object(conn, input).0
+    resolve_object_or_external(conn, input).0
+}
+
+/// [`resolve_object`], который находит внешний отчёт или обработку и по прежнему имени.
+/// Из тёзок берётся самая полная, остальные называет [`note_namesakes`].
+/// В поиске ссылок не нужен: код обращается к объекту конфигурации, и такие ссылки
+/// хранятся под её именем.
+pub(crate) fn resolve_object_or_external(
+    conn: &rusqlite::Connection,
+    input: &str,
+) -> (String, bool) {
+    let (name, found) = resolve_object(conn, input);
+    if found {
+        return (name, true);
+    }
+    let external = external_name(&name)
+        .and_then(|external| resolve_object_name(conn, &external))
+        .or_else(|| {
+            let tail = name.find(".Template.").map_or("", |at| &name[at..]);
+            external_namesakes(conn, &name)
+                .iter()
+                .find_map(|owner| resolve_object_name(conn, &format!("{owner}{tail}")))
+        });
+    match external {
+        Some(external) => (external, true),
+        None => (name, false),
+    }
+}
+
+/// То же имя среди внешних отчётов и обработок. `None` — вид другой.
+fn external_name(name: &str) -> Option<String> {
+    let (kind, rest) = name.split_once('.')?;
+    match crate::code_usages::canonical_meta_type(kind)? {
+        "Report" | "ExternalReport" => Some(format!("ExternalReport.{rest}")),
+        "DataProcessor" | "ExternalDataProcessor" => Some(format!("ExternalDataProcessor.{rest}")),
+        _ => None,
+    }
+}
+
+/// Внешние отчёты и обработки, которые делят это имя: у каждой в имени папка. Самая
+/// полная (по числу форм и связей) идёт первой. Пусто, если имя указывает на один объект.
+pub(crate) fn external_namesakes(conn: &rusqlite::Connection, name: &str) -> Vec<String> {
+    let Some(external) = external_name(name) else {
+        return Vec::new();
+    };
+    if resolve_object(conn, name).1 {
+        return Vec::new();
+    }
+    let owner = external.split(".Template.").next().unwrap_or(&external);
+    let kind = owner.split('.').next().unwrap_or_default();
+    // Отрезок ключей `имя (…`: `)` — следующий знак после `(`.
+    let key = name_key(owner);
+    conn.prepare(
+        "SELECT o.full_name FROM metadata_objects o \
+         WHERE o.repo = 'default' AND o.full_name_key >= ?1 AND o.full_name_key < ?2 \
+           AND o.meta_type = ?3 \
+         ORDER BY (SELECT COUNT(*) FROM metadata_forms f WHERE f.repo = 'default' \
+                     AND f.owner_full_name = ?3 || 's' || substr(o.full_name, length(?3) + 1)) DESC, \
+                  (SELECT COUNT(*) FROM data_links l WHERE l.repo = 'default' \
+                     AND l.from_object = o.full_name) DESC, \
+                  o.full_name",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_map(
+            rusqlite::params![format!("{key} ("), format!("{key} )"), kind],
+            |r| r.get(0),
+        )?
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Внешняя обработка или отчёт, чья форма описана в файле `path`.
+pub(crate) fn external_form_owner(
+    conn: &rusqlite::Connection,
+    form_name: &str,
+    path: &str,
+) -> Option<String> {
+    conn.prepare_cached(
+        "SELECT owner_full_name FROM metadata_forms \
+         WHERE repo = 'default' AND owner_full_name >= 'ExternalDataProcessors.' \
+           AND owner_full_name < 'ExternalReports/' AND form_name = ?1 \
+           AND EXISTS (SELECT 1 FROM json_each(source_paths_json) WHERE value = ?2) \
+         LIMIT 1",
+    )
+    .and_then(|mut stmt| stmt.query_row([form_name, path], |r| r.get(0)))
+    .ok()
+}
+
+/// Сказать в ответе, что имя носят несколько внешних обработок, и назвать точные имена.
+pub(crate) fn note_namesakes(result: &mut Value, namesakes: &[String]) {
+    if namesakes.is_empty() {
+        return;
+    }
+    result["namesakes_total"] = json!(namesakes.len());
+    result["namesakes"] = json!(namesakes.iter().take(10).collect::<Vec<_>>());
+    result["namesakes_hint"] = json!(
+        "Это имя носят несколько внешних обработок или отчётов. Первой отвечает самая полная. \
+         Только одна из них — тот же вызов с точным именем из namesakes."
+    );
+}
+
+/// Прежнее имя внешнего объекта в тексте SQL.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FormerRef {
+    /// То же значение с нынешним видом.
+    One(String),
+    /// Имя у нескольких: начало до папки, конец после неё и сами значения.
+    Several {
+        head: String,
+        tail: String,
+        names: Vec<String>,
+    },
+}
+
+/// Разобрать значение из SQL: `Report.X`, `Reports.X`, имя макета, шаблон `LIKE` или ключ
+/// графа вызовов (`form::Reports.X::Форма::Событие`). `None` — замена не нужна.
+pub(crate) fn former_external_ref(conn: &rusqlite::Connection, value: &str) -> Option<FormerRef> {
+    if let Some(body) = value.strip_prefix("form::") {
+        // Раньше формы разных копий различал файл в конце ключа, теперь — имя обработки.
+        if let Some((key, path)) = body.split_once("::source=") {
+            let named = key.split_once("::").and_then(|(_, event)| {
+                let form = event.split("::").next()?;
+                let owner = external_form_owner(conn, form, path)?;
+                Some(FormerRef::One(format!("form::{owner}::{event}")))
+            });
+            let any = if path.ends_with('%') { "%" } else { "" };
+            return named.or_else(|| former_external_ref(conn, &format!("form::{key}{any}")));
+        }
+        return former_external_ref(conn, body).map(|found| match found {
+            FormerRef::One(name) => FormerRef::One(format!("form::{name}")),
+            FormerRef::Several { head, tail, names } => FormerRef::Several {
+                head: format!("form::{head}"),
+                tail,
+                names: names.iter().map(|name| format!("form::{name}")).collect(),
+            },
+        });
+    }
+    let (folder, rest) = value.split_once('.')?;
+    let kind = match folder {
+        "Report" | "Reports" => "Report",
+        "DataProcessor" | "DataProcessors" => "DataProcessor",
+        _ => return None,
+    };
+    let name = rest
+        .split(['.', '%', '*', ':'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let plain = format!("{kind}.{name}");
+    if resolve_object_name(conn, &plain).is_some() {
+        return None;
+    }
+    if resolve_object_name(conn, &format!("External{plain}")).is_some() {
+        return Some(FormerRef::One(format!("External{value}")));
+    }
+    let owners = external_namesakes(conn, &plain);
+    if owners.is_empty() {
+        return None;
+    }
+    let tail = &rest[name.len()..];
+    let names = owners.iter().filter_map(|owner| owner.split_once('.'));
+    Some(FormerRef::Several {
+        head: format!("External{folder}.{name}"),
+        tail: tail.to_string(),
+        names: names
+            .map(|(_, name)| format!("External{folder}.{name}{tail}"))
+            .collect(),
+    })
 }
 
 /// Похожие имена из перечня для объекта, которого в нём нет: сначала то же имя
@@ -1013,6 +1183,109 @@ mod tests {
             canonical_object_name(&conn, "*DefinedType.ЛюбаяСумма"),
             "*DefinedType.ЛюбаяСумма"
         );
+    }
+
+    /// Внешний отчёт отвечает и по имени объекта конфигурации, под которым его формы и
+    /// схемы хранились до 1.28.0. Объект конфигурации главнее, тёзки не подставляются.
+    #[test]
+    fn external_object_answers_to_its_former_name() {
+        let conn = mem_db();
+        for (kind, name) in [
+            ("ExternalReport", "Влажность"),
+            ("Template", "Влажность.Template.Схема"),
+            ("ExternalReport", "Полив"),
+            ("Report", "Полив"),
+            ("ExternalDataProcessor", "Чистка (epf/1)"),
+            ("ExternalDataProcessor", "Чистка (epf/2)"),
+            ("ExternalDataProcessor", "ЧисткаСклада (epf/3)"),
+            ("Template", "Чистка (epf/1).Template.Т"),
+        ] {
+            let prefix = match kind {
+                "Template" if name.starts_with("Чистка") => "ExternalDataProcessor",
+                "Template" => "ExternalReport",
+                kind => kind,
+            };
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+                 VALUES ('default', ?1, ?2, ?3)",
+                rusqlite::params![format!("{prefix}.{name}"), kind, name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, source_paths_json) \
+             VALUES ('default', 'ExternalDataProcessors.Чистка (epf/2)', 'Ф', '[\"epf/2.xml\"]')",
+            [],
+        )
+        .unwrap();
+        crate::schema::backfill_metadata_object_keys(&conn).unwrap();
+        for (given, expected) in [
+            ("Report.Влажность", "ExternalReport.Влажность"),
+            ("Reports.влажность", "ExternalReport.Влажность"),
+            (
+                "Report.Влажность.Template.Схема",
+                "ExternalReport.Влажность.Template.Схема",
+            ),
+            ("Report.Полив", "Report.Полив"),
+            ("DataProcessor.Влажность", "DataProcessor.Влажность"),
+            // У второй есть форма, поэтому она полнее.
+            (
+                "DataProcessor.Чистка",
+                "ExternalDataProcessor.Чистка (epf/2)",
+            ),
+            (
+                "DataProcessor.Чистка.Template.Т",
+                "ExternalDataProcessor.Чистка (epf/1).Template.Т",
+            ),
+            ("Catalog.Влажность", "Catalog.Влажность"),
+        ] {
+            assert_eq!(canonical_object_name(&conn, given), expected, "{given}");
+        }
+        let both = [
+            "ExternalDataProcessor.Чистка (epf/2)",
+            "ExternalDataProcessor.Чистка (epf/1)",
+        ];
+        for given in ["DataProcessor.Чистка", "ExternalDataProcessor.чистка"] {
+            assert_eq!(external_namesakes(&conn, given), both, "{given}");
+        }
+        assert!(external_namesakes(&conn, "Catalog.Чистка").is_empty());
+        for (given, expected) in [
+            ("Report.Влажность", Some("ExternalReport.Влажность")),
+            ("Reports.Влажность", Some("ExternalReports.Влажность")),
+            (
+                "Report.Влажность.Template.%",
+                Some("ExternalReport.Влажность.Template.%"),
+            ),
+            (
+                "form::Reports.Влажность::Ф::Соб",
+                Some("form::ExternalReports.Влажность::Ф::Соб"),
+            ),
+            (
+                "form::DataProcessors.Чистка::Ф::Соб::source=epf/2.xml",
+                Some("form::ExternalDataProcessors.Чистка (epf/2)::Ф::Соб"),
+            ),
+            (
+                "form::Reports.Влажность::%::source=%",
+                Some("form::ExternalReports.Влажность::%%"),
+            ),
+            ("Reports.Влаж%", None),
+            ("Reports.%", None),
+            ("Report.Полив", None),
+            ("Catalog.Влажность", None),
+        ] {
+            let found = former_external_ref(&conn, given);
+            assert_eq!(found, expected.map(|s| FormerRef::One(s.into())), "{given}");
+        }
+        let several = former_external_ref(&conn, "DataProcessors.Чистка.%");
+        let expected = FormerRef::Several {
+            head: "ExternalDataProcessors.Чистка".into(),
+            tail: ".%".into(),
+            names: vec![
+                "ExternalDataProcessors.Чистка (epf/2).%".into(),
+                "ExternalDataProcessors.Чистка (epf/1).%".into(),
+            ],
+        };
+        assert_eq!(several, Some(expected));
     }
 
     #[test]

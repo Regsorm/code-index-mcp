@@ -155,7 +155,14 @@ impl IndexTool for FindPathBslTool {
             // разворачиваем в ключи-кандидаты по суффиксу и пробуем по очереди:
             // без этого вызов молча отвечал «пути нет».
             let from_keys: Vec<String> = if from.contains("::") {
-                vec![from.clone()]
+                // Ключ формы внешней обработки до 1.28.0 начинался с имени объекта конфигурации.
+                use crate::tools::FormerRef;
+                let former = match crate::tools::former_external_ref(conn, &from) {
+                    Some(FormerRef::One(key)) => vec![key],
+                    Some(FormerRef::Several { names, .. }) => names,
+                    None => Vec::new(),
+                };
+                std::iter::once(from.clone()).chain(former).collect()
             } else {
                 // Само значение пробуем первым: ключ может храниться и голым
                 // (нерезолвленные листья, синтетические рёбра).

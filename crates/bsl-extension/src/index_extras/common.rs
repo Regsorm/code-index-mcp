@@ -622,7 +622,11 @@ pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_file() && entry.file_name().to_str() == Some("Configuration.xml") {
-            if let Some(parent) = entry.path().parent() {
+            if let Some(parent) = entry
+                .path()
+                .parent()
+                .filter(|p| !super::is_unpacked_area(p))
+            {
                 roots.push(parent.to_path_buf());
             }
         }
@@ -677,10 +681,13 @@ pub(crate) fn merged_object_structure(
 pub(crate) fn decode_form_path(repo_root: &Path, form_xml_path: &Path) -> Option<(String, String)> {
     use unicode_normalization::UnicodeNormalization;
     let dir = form_xml_path.strip_prefix(repo_root).ok()?.parent()?;
+    // Проверка по диску идёт от корня репозитория: сам `dir` относительный.
+    let config_form =
+        |dir| form_owner_from_dir(dir).filter(|_| is_config_form_dir(&repo_root.join(dir)));
     let ext_form = (dir.file_name()?.to_str()? == "Ext")
-        .then(|| dir.parent().and_then(form_owner_from_dir))
+        .then(|| dir.parent().and_then(config_form))
         .flatten();
-    let flat_form = form_owner_from_dir(dir);
+    let flat_form = config_form(dir);
     let (owner, name) = match (ext_form, flat_form) {
         (Some(nested), Some(flat)) => {
             // `Ext` может быть именем формы. Обе трактовки совпадают по
@@ -703,6 +710,27 @@ pub(crate) fn decode_form_path(repo_root: &Path, form_xml_path: &Path) -> Option
         (nested, flat) => nested.or(flat)?,
     };
     Some((owner.nfc().collect(), name.nfc().collect()))
+}
+
+/// Форма объекта конфигурации. Формы внешних обработок ведёт свой слой, под своими
+/// именами. Форма вне папок видов ничья и тогда, когда описание обработки удалено:
+/// иначе ответ зависел бы от порядка правок. `dir` — полный путь к папке формы.
+pub(crate) fn is_config_form_dir(dir: &Path) -> bool {
+    let name = |path: &Path| path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+    let Some(container) = dir.parent() else {
+        return false;
+    };
+    if name(container).as_deref() == Some("CommonForms") {
+        return true;
+    }
+    let Some(object) = container.parent() else {
+        return false;
+    };
+    let folder = object.parent().and_then(name).unwrap_or_default();
+    let known = ALL_OBJECT_FOLDERS.iter().any(|(kind, _)| *kind == folder)
+        // Таблицы и кубы внешнего источника лежат внутри него.
+        || object.components().any(|part| part.as_os_str() == "ExternalDataSources");
+    known && !super::is_external_object_dir(object)
 }
 
 /// Владелец и имя по самой папке формы, без поиска совпадений выше по пути.
@@ -729,7 +757,7 @@ pub(crate) fn form_owner_from_dir(dir: &Path) -> Option<(String, &str)> {
 pub(crate) fn sub_root_for_path(repo_root: &Path, path: &Path) -> Option<std::path::PathBuf> {
     let mut cur = path.parent();
     while let Some(dir) = cur {
-        if dir.join("Configuration.xml").is_file() {
+        if dir.join("Configuration.xml").is_file() && !super::is_unpacked_area(dir) {
             return Some(dir.to_path_buf());
         }
         if dir == repo_root {

@@ -160,6 +160,7 @@ impl IndexTool for GetObjectProfileTool {
             // Имя приводим к записи из конфигурации (регистр кириллицы). Разбор
             // на тип и имя повторяем по канону: паспорт собирает формы и модули
             // по этим кускам, и с исходным написанием секции приходили пустыми.
+            let namesakes = crate::tools::external_namesakes(conn, &full_name);
             let full_name = crate::tools::canonical_object_name(conn, &full_name);
             let (meta_type, name) = match full_name.split_once('.') {
                 Some((mt, nm)) => (mt.to_string(), nm.to_string()),
@@ -182,6 +183,7 @@ impl IndexTool for GetObjectProfileTool {
                     full_name: &full_name,
                     meta_type: &meta_type,
                     name: &name,
+                    namesakes: &namesakes,
                     sections: &sections,
                     expand_handlers,
                     expand_modules,
@@ -198,6 +200,7 @@ impl IndexTool for GetObjectProfileTool {
                     }));
                 }
             };
+            crate::tools::note_namesakes(&mut value, &namesakes);
             if value["found"].as_bool() == Some(true) {
                 crate::tools::add_descriptor_freshness(&storage, ctx.root_path, &mut value);
             } else if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
@@ -358,6 +361,8 @@ struct ProfileAssembly<'a> {
     full_name: &'a str,
     meta_type: &'a str,
     name: &'a str,
+    /// Внешние обработки с этим же именем; пусто, если имя у одного объекта.
+    namesakes: &'a [String],
     sections: &'a [String],
     expand_handlers: bool,
     expand_modules: bool,
@@ -374,6 +379,7 @@ fn assemble_profile(
         full_name,
         meta_type,
         name,
+        namesakes,
         sections,
         expand_handlers,
         expand_modules,
@@ -430,6 +436,15 @@ fn assemble_profile(
     // ── Формы / модули (plural folder key) ── только если запрошены ────────
     let forms = if want_forms {
         match folder.as_deref() {
+            Some(_) if !namesakes.is_empty() => {
+                super::get_form_handlers::namesake_forms(conn, namesakes, None, |_, _, _| {})?
+                    .into_iter()
+                    .map(|f| {
+                        let handlers = f.rows.as_array().cloned().unwrap_or_default();
+                        json!({ "form_name": f.name, "handlers": handlers })
+                    })
+                    .collect()
+            }
             Some(fld) => query_forms(conn, &format!("{}.{}", fld, name))?,
             None => Vec::new(),
         }
@@ -924,6 +939,7 @@ mod tests {
                 full_name: "Document.Реализация",
                 meta_type: "Document",
                 name: "Реализация",
+                namesakes: &[],
                 sections: &["structure".to_string()],
                 expand_handlers: false,
                 expand_modules: false,
@@ -948,6 +964,7 @@ mod tests {
                 full_name: "Document.Реализация",
                 meta_type: "Document",
                 name: "Реализация",
+                namesakes: &[],
                 sections: &[],
                 expand_handlers: false,
                 expand_modules: false,
@@ -984,6 +1001,7 @@ mod tests {
                 full_name: "Document.Реализация",
                 meta_type: "Document",
                 name: "Реализация",
+                namesakes: &[],
                 sections: &[],
                 expand_handlers: false,
                 expand_modules: false,
@@ -1017,6 +1035,7 @@ mod tests {
                 full_name: "Document.Реализация",
                 meta_type: "Document",
                 name: "Реализация",
+                namesakes: &[],
                 sections: &[],
                 expand_handlers: true,
                 expand_modules: false,

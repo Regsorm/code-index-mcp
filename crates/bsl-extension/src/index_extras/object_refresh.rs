@@ -220,7 +220,9 @@ pub(crate) fn sync_listed_objects(
     };
     let known: Vec<String> = conn
         .prepare(
-            "SELECT full_name FROM metadata_objects WHERE repo = ?1 AND meta_type <> 'Template'",
+            // Внешние обработки в состав конфигурации не входят, их ведёт свой слой.
+            "SELECT full_name FROM metadata_objects WHERE repo = ?1 \
+             AND meta_type NOT IN ('Template', 'ExternalDataProcessor', 'ExternalReport')",
         )?
         .query_map([REPO_DEFAULT], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

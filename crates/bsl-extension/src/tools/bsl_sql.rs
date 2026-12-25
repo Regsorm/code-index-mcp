@@ -63,7 +63,8 @@ impl IndexTool for BslSqlTool {
          Параметры: repo (alias репо), sql (текст запроса), limit (потолок строк, \
          default 500, max 5000), params (опц. массив скаляров для ?1,?2,…). \
          Русский тип в начале литерала ('Документ.X', 'Документы.X') приводится к \
-         английскому. Замены перечислены в normalized_literals. Для сравнения с \
+         английскому, а прежние имена внешних отчётов и обработок (Report.X) — \
+         к ExternalReport.X. Замены перечислены в normalized_literals. Для сравнения с \
          текстом как он записан в коде (например calls.callee) передавай значение \
          через params или задай normalize_object_literals=false для всего запроса. \
          ВАЖНО: каждый репо — отдельная БД, колонка repo во всех BSL-таблицах всегда \
@@ -227,7 +228,7 @@ impl IndexTool for BslSqlTool {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let sql_raw = sql_raw.trim();
-            let (sql_normalized, normalized_literals) = if normalize {
+            let (mut sql_normalized, mut normalized_literals) = if normalize {
                 let (sql, literals) = crate::code_usages::normalize_sql_object_refs(sql_raw);
                 (Some(sql), literals)
             } else {
@@ -249,7 +250,7 @@ impl IndexTool for BslSqlTool {
                 .unwrap_or(DEFAULT_LIMIT);
 
             // Опциональные позиционные параметры (?1, ?2, …).
-            let bound = match parse_params(args.get("params")) {
+            let mut bound = match parse_params(args.get("params")) {
                 Ok(b) => b,
                 Err(msg) => {
                     return crate::tools::wrap_error(json!({ "error": msg }));
@@ -266,6 +267,13 @@ impl IndexTool for BslSqlTool {
                 }
             };
             let conn = storage.conn();
+            let mut namesakes = Vec::new();
+            if normalize {
+                let (text, replaced) = former_names(conn, sql, &mut bound, &mut namesakes);
+                normalized_literals.extend(replaced);
+                sql_normalized = Some(text);
+            }
+            let sql = sql_normalized.as_deref().unwrap_or(sql_raw);
             // Запрос выполняется синхронно. На многопоточной среде поток
             // уступается остальным задачам (`block_in_place`), чтобы долгий
             // SELECT не держал HTTP-обработчики соседних запросов; срок при
@@ -277,6 +285,7 @@ impl IndexTool for BslSqlTool {
                     bound,
                     limit,
                     &normalized_literals,
+                    &namesakes,
                     Duration::from_secs(QUERY_TIMEOUT_SECS),
                 )
             };
@@ -354,6 +363,7 @@ fn run_sql(
     bound: Vec<SqlValue>,
     limit: u64,
     normalized_literals: &[(String, String)],
+    namesakes: &[String],
     timeout: Duration,
 ) -> Value {
     let mut stmt = match conn.prepare(sql) {
@@ -404,6 +414,13 @@ fn run_sql(
                     .iter()
                     .map(|(from, to)| json!({ "from": from, "to": to }))
                     .collect();
+            }
+            if !namesakes.is_empty() {
+                payload["did_you_mean"] = json!(namesakes);
+                payload["hint"] = json!(
+                    "Имя из запроса носят несколько внешних обработок или отчётов, у каждой \
+                     в имени папка. Подставьте точное имя из did_you_mean."
+                );
             }
             // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
             // `truncated` считается только от лимита инструмента. Если
@@ -610,6 +627,139 @@ fn empty_result_hint(sql: &str) -> &'static str {
          search_terms(query=…) идёт по триграммному индексу (подстроки от 3 символов, регистр/ё \
          неважны) и находит то, что точный LIKE пропускает; термы = имя процедуры + синоним владельца + комментарий."
     }
+}
+
+/// Заменить в запросе и его параметрах прежние имена внешних отчётов и обработок.
+/// Имя, которое носят несколько, сравнивается по образцу `имя (*)`, чтобы нашлись все;
+/// где оператор для этого не подходит, имена складываются в `namesakes`.
+fn former_names(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    bound: &mut [SqlValue],
+    namesakes: &mut Vec<String>,
+) -> (String, Vec<(String, String)>) {
+    use crate::tools::FormerRef;
+    let original = bound.to_vec();
+    let objects = reads_only_object_names(sql);
+    let mut renamed = Vec::new();
+    let mut last_param = 0usize;
+    let (text, mut replaced) = crate::code_usages::rewrite_sql_literals(sql, |out, content, ch| {
+        let param = (ch == '?').then(|| {
+            // Номер вне границ SQLite отвергнет сама, здесь он лишь не должен навредить.
+            let number = content.parse().unwrap_or(last_param + 1).min(1 << 20);
+            last_param = last_param.max(number);
+            number.saturating_sub(1)
+        });
+        let value = match param {
+            Some(index) => match original.get(index)? {
+                SqlValue::Text(text) => text.as_str(),
+                _ => return None,
+            },
+            None => content,
+        };
+        // В таблицах кода заменяется только ключ графа: имя без `::` там написано в коде.
+        if !objects && !value.contains("::") {
+            return None;
+        }
+        let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let new = match crate::tools::former_external_ref(conn, value)? {
+            FormerRef::One(name) => name,
+            FormerRef::Several { head, tail, names } => match pattern_operator(out) {
+                Some(Operator::Glob) => format!("{head} (*){tail}"),
+                Some(Operator::Like) => format!("{head} (%){tail}"),
+                Some(Operator::List) => {
+                    let list: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+                    let list = list.join(", ");
+                    return Some(match param {
+                        Some(_) => format!("?{content}, {list}"),
+                        None => list,
+                    });
+                }
+                None => {
+                    namesakes.extend(names);
+                    return None;
+                }
+            },
+        };
+        match param {
+            Some(index) => {
+                renamed.push((value.to_string(), new.clone()));
+                bound[index] = SqlValue::Text(new);
+                None
+            }
+            None => Some(format!("{ch}{new}{ch}")),
+        }
+    });
+    replaced.extend(renamed);
+    (text, replaced)
+}
+
+enum Operator {
+    Glob,
+    Like,
+    List,
+}
+
+/// Каким сравнением заканчивается начало запроса `out`. Равенство заменяется на `GLOB`.
+fn pattern_operator(out: &mut String) -> Option<Operator> {
+    let text = out.trim_end();
+    for (equality, pattern) in [
+        ("!=", " NOT GLOB "),
+        ("<>", " NOT GLOB "),
+        ("==", " GLOB "),
+        ("=", " GLOB "),
+    ] {
+        if let Some(left) = text.strip_suffix(equality) {
+            if left.ends_with(['<', '>']) {
+                return None;
+            }
+            let left = left.len();
+            out.truncate(left);
+            out.push_str(pattern);
+            return Some(Operator::Glob);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.ends_with("like") {
+        return Some(Operator::Like);
+    }
+    if lower.ends_with("glob") {
+        return Some(Operator::Glob);
+    }
+    if !lower.ends_with(['(', ',']) {
+        return None;
+    }
+    // Список `IN (…)`: последняя незакрытая скобка вне кавычек стоит после IN.
+    let (mut open, mut quote) = (Vec::new(), None);
+    for (at, ch) in lower.char_indices() {
+        match (quote, ch) {
+            (Some(q), _) if q == ch => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '(') => open.push(at),
+            (None, ')') => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    let before = lower[..*open.last()?].trim_end();
+    let before = before.strip_suffix("in")?;
+    before
+        .ends_with(char::is_whitespace)
+        .then_some(Operator::List)
+}
+
+/// Запрос читает таблицы, где внешние отчёты и обработки до 1.28.0 лежали под именами
+/// объектов конфигурации. Ссылки из кода по-прежнему хранятся под именем из кода,
+/// поэтому запрос к ним не переписывается.
+fn reads_only_object_names(sql: &str) -> bool {
+    let lower = sql.to_lowercase();
+    ["metadata_objects", "metadata_forms", "dcs_", "data_links"]
+        .iter()
+        .any(|table| lower.contains(table))
+        && !lower.contains("metadata_code_usages")
+        && !searched_proc_tables(sql)
 }
 
 /// Запрос обращался к таблицам процедур (functions/proc_call_graph/
@@ -927,6 +1077,7 @@ mod tests {
                 Vec::new(),
                 10,
                 &[],
+                &[],
                 Duration::from_millis(150),
             )
         });
@@ -945,6 +1096,7 @@ mod tests {
             Vec::new(),
             10,
             &[],
+            &[],
             Duration::from_millis(150),
         );
         assert!(!is_timeout(&v), "{v}");
@@ -961,6 +1113,7 @@ mod tests {
                 "SELECT full_name FROM metadata_objects",
                 Vec::new(),
                 10,
+                &[],
                 &[],
                 Duration::from_millis(50),
             );
@@ -986,6 +1139,7 @@ mod tests {
                         ENDLESS,
                         Vec::new(),
                         10,
+                        &[],
                         &[],
                         Duration::from_millis(1500),
                     )
@@ -1123,6 +1277,29 @@ mod tests {
             collect_rows(&mut stmt, vec![SqlValue::Text("Document".into())], 100).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], json!("Document.Реализация"));
+    }
+
+    #[test]
+    fn pattern_operator_reads_the_comparison_before_the_value() {
+        for (sql, expected, kind) in [
+            ("a = ", "a  GLOB ", 'g'),
+            ("a != ", "a  NOT GLOB ", 'g'),
+            ("a NOT LIKE ", "a NOT LIKE ", 'l'),
+            ("a IN ('x (y', ", "a IN ('x (y', ", 'i'),
+            ("a not in (", "a not in (", 'i'),
+            ("a >= ", "a >= ", '-'),
+            ("instr(a, ", "instr(a, ", '-'),
+            ("WHERE ", "WHERE ", '-'),
+        ] {
+            let mut out = sql.to_string();
+            let found = match pattern_operator(&mut out) {
+                Some(Operator::Glob) => 'g',
+                Some(Operator::Like) => 'l',
+                Some(Operator::List) => 'i',
+                None => '-',
+            };
+            assert_eq!((out.as_str(), found), (expected, kind), "{sql}");
+        }
     }
 
     #[test]

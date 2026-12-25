@@ -157,7 +157,17 @@ impl IndexTool for GetDcsSchemaTool {
             // Имя приводим к записи индекса: SQLite не сворачивает регистр
             // кириллицы, иначе 'report.отчет' дал бы пустоту.
             let name = crate::tools::canonical_object_name(conn, &full_name);
-            let templates = resolve_templates(conn, &name);
+            let namesakes = crate::tools::external_namesakes(conn, &full_name);
+            let mut templates = resolve_templates(conn, &name);
+            if !name.contains(".Template.") {
+                // Схемы, которых у самой полной из тёзок нет, берутся у остальных.
+                let short = |t: &str| t.split_once(".Template.").map(|(_, t)| t.to_string());
+                for template in namesakes.iter().flat_map(|n| resolve_templates(conn, n)) {
+                    if templates.iter().all(|t| short(t) != short(&template)) {
+                        templates.push(template);
+                    }
+                }
+            }
             if templates.is_empty() {
                 return crate::tools::wrap_error(json!({
                     "error": format!("Схема компоновки не найдена: {}", full_name),
@@ -172,11 +182,12 @@ impl IndexTool for GetDcsSchemaTool {
                 .iter()
                 .map(|t| schema_payload(conn, t, sections.as_deref(), include_query))
                 .collect();
-            let payload = json!({
+            let mut payload = json!({
                 "requested": name,
                 "schemas_count": templates.len(),
                 "schemas": schemas,
             });
+            crate::tools::note_namesakes(&mut payload, &namesakes);
 
             // Урезание по бюджету: сначала тексты запросов, затем поля наборов,
             // затем секции целиком. Опознание и счётчики не трогаются никогда.

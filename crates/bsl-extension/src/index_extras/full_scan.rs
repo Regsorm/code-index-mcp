@@ -1623,7 +1623,7 @@ pub(crate) struct TemplateRow {
     pub full_name: String,
     name: String,
     synonym: Option<String>,
-    owner_full_name: String,
+    pub owner_full_name: String,
     template_type: Option<String>,
     content_rel: Option<String>,
     content_size: Option<u64>,
@@ -1719,7 +1719,15 @@ fn template_content_path(
 /// Собрать паспорт макета по пути его описания. `None` — файл не читается,
 /// это не описание макета либо папка вида неизвестна.
 pub(crate) fn template_row_from_path(repo_root: &Path, path: &Path) -> Option<TemplateRow> {
-    let owner_full_name = template_owner_from_path(path)?;
+    template_row_of_owner(repo_root, path, template_owner_from_path(path)?)
+}
+
+/// То же для макета, владелец которого уже известен.
+pub(crate) fn template_row_of_owner(
+    repo_root: &Path,
+    path: &Path,
+    owner_full_name: String,
+) -> Option<TemplateRow> {
     let content = crate::xml::read_text(path).ok()?;
     let (meta_type, name, synonym) = parse_object_header_xml(&content)?;
     if meta_type != "Template" {
@@ -1851,6 +1859,10 @@ pub(crate) fn template_owner_from_path(path: &Path) -> Option<String> {
         .iter()
         .find(|(plural, _)| *plural == folder)
         .map(|(_, singular)| *singular)?;
+    // Макеты внешних обработок ведёт свой слой, под своими именами.
+    if is_external_object_dir(object_dir) {
+        return None;
+    }
     Some(format!(
         "{}.{}",
         meta_type,

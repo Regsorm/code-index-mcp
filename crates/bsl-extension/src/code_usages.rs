@@ -495,6 +495,20 @@ fn query_map() -> &'static HashMap<String, &'static str> {
 /// выгрузки для типов без менеджера коллекции (`CommonModules`, `Roles`).
 pub(crate) fn canonical_meta_type(meta_type: &str) -> Option<&'static str> {
     let key = meta_type.to_lowercase();
+    // Внешних обработок нет в составе конфигурации, поэтому нет и в общих картах.
+    match key.as_str() {
+        "externaldataprocessor"
+        | "externaldataprocessors"
+        | "внешняяобработка"
+        | "внешниеобработки" => return Some("ExternalDataProcessor"),
+        "externalreport"
+        | "externalreports"
+        | "внешнийотчет"
+        | "внешнийотчёт"
+        | "внешниеотчеты"
+        | "внешниеотчёты" => return Some("ExternalReport"),
+        _ => {}
+    }
     query_map()
         .get(&key)
         .or_else(|| manager_map().get(&key))
@@ -542,6 +556,19 @@ pub(crate) fn normalize_object_ref(name: &str) -> std::borrow::Cow<'_, str> {
 /// нельзя отличить ссылку на объект от вызова метода переменной
 /// (`callee = 'Документ.Записать'`).
 pub(crate) fn normalize_sql_object_refs(sql: &str) -> (String, Vec<(String, String)>) {
+    rewrite_sql_literals(sql, |_, content, quote| {
+        normalized_ref_literal(content).map(|text| format!("{quote}{text}{quote}"))
+    })
+}
+
+/// Заменить в SQL строки и параметры: `rewrite` получает готовое начало запроса (в нём
+/// можно сменить оператор), содержимое без кавычек и вид кавычки, а возвращает новый
+/// токен целиком. У параметра (`?`, `?2`) вид `?`, содержимое — его номер или пусто.
+/// Комментарии и имена в `[…]` не трогаются. Возвращает запрос и замены `(было, стало)`.
+pub(crate) fn rewrite_sql_literals(
+    sql: &str,
+    mut rewrite: impl FnMut(&mut String, &str, char) -> Option<String>,
+) -> (String, Vec<(String, String)>) {
     let mut out = String::with_capacity(sql.len());
     let mut replaced = Vec::new();
     let mut rest = sql;
@@ -553,7 +580,7 @@ pub(crate) fn normalize_sql_object_refs(sql: &str) -> (String, Vec<(String, Stri
                 let end = sql_quoted_len(rest, ch);
                 let len = end.unwrap_or(rest.len());
                 if let Some(normalized) =
-                    end.and_then(|end| normalized_ref_literal(&rest[..end], ch))
+                    end.and_then(|end| rewrite(&mut out, &rest[1..end - 1], ch))
                 {
                     replaced.push((rest[..len].to_string(), normalized.clone()));
                     out.push_str(&normalized);
@@ -561,6 +588,16 @@ pub(crate) fn normalize_sql_object_refs(sql: &str) -> (String, Vec<(String, Stri
                     continue;
                 }
                 len
+            }
+            '?' => {
+                let digits = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+                if let Some(token) = rewrite(&mut out, &rest[1..=digits], ch) {
+                    replaced.push((rest[..=digits].to_string(), token.clone()));
+                    out.push_str(&token);
+                    rest = &rest[digits + 1..];
+                    continue;
+                }
+                digits + 1
             }
             '`' => sql_quoted_len(rest, '`').unwrap_or(rest.len()),
             '[' => rest.find(']').map_or(rest.len(), |i| i + 1),
@@ -592,7 +629,7 @@ fn sql_quoted_len(text: &str, quote: char) -> Option<usize> {
 }
 
 /// Литерал SQL с русским типом перед первой точкой в начале токена.
-fn normalized_ref_literal(token: &str, quote: char) -> Option<String> {
+fn normalized_ref_literal(content: &str) -> Option<String> {
     static TYPES: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let types = TYPES.get_or_init(|| {
         let mut m = HashMap::new();
@@ -606,10 +643,9 @@ fn normalized_ref_literal(token: &str, quote: char) -> Option<String> {
         }
         m
     });
-    let content = token.strip_prefix(quote)?.strip_suffix(quote)?;
     let (ru, suffix) = content.split_once('.')?;
     let en = types.get(ru)?;
-    Some(format!("{quote}{en}.{suffix}{quote}"))
+    Some(format!("{en}.{suffix}"))
 }
 
 /// lower(RU-форма тип-ссылки без точки) → канонический префикс (`ref_type`).

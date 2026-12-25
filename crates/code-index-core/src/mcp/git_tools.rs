@@ -1270,6 +1270,8 @@ struct ObjectAcc {
 ///
 /// Таблица принадлежит bsl-extension: `code_path` относителен корня индекса,
 /// `object_name` — множественное имя категории, колонки `meta_type` нет.
+/// Внешние отчёты и обработки сюда не входят: в таблице только их модули, и форма с
+/// описанием оказались бы в другой группе. Их файлы собирает папка в `External/`.
 /// Отсутствие таблицы (не-BSL репозиторий) не ошибка — вызывающая сторона
 /// разберёт раскладку сама.
 async fn metadata_objects(entry: &RepoEntry, paths: &BTreeSet<String>) -> BTreeMap<String, String> {
@@ -1292,7 +1294,9 @@ async fn metadata_objects(entry: &RepoEntry, paths: &BTreeSet<String>) -> BTreeM
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
             "SELECT code_path, object_name FROM metadata_modules \
-             WHERE repo = ? AND code_path IN ({placeholders})"
+             WHERE repo = ? AND code_path IN ({placeholders}) \
+               AND object_name NOT GLOB 'ExternalReports.*' \
+               AND object_name NOT GLOB 'ExternalDataProcessors.*'"
         );
         let mut stmt = match conn.prepare(&sql) {
             Ok(stmt) => stmt,
@@ -2025,6 +2029,30 @@ mod tests {
             out.status.success(),
             "git commit упал: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Модуль внешней обработки не отрывается от её формы и описания: их группу
+    /// задаёт папка, потому что в таблице модулей есть только модули (#202).
+    #[tokio::test]
+    async fn external_module_stays_with_its_folder() {
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "CREATE TABLE metadata_modules (repo TEXT, code_path TEXT, object_name TEXT);
+                 INSERT INTO metadata_modules VALUES
+                     ('default', 'External/Полив/Модуль.bsl', 'ExternalReports.Полив'),
+                     ('default', 'base/Модуль.bsl', 'Reports.Полив');",
+            )
+            .unwrap();
+        let mut entry = entry(Path::new("."), true);
+        entry.storage = Some(crate::storage::StoragePool::single(storage));
+        let paths = ["External/Полив/Модуль.bsl", "base/Модуль.bsl"].map(String::from);
+        let found = metadata_objects(&entry, &paths.into_iter().collect()).await;
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            [("base/Модуль.bsl".to_string(), "Reports.Полив".to_string())]
         );
     }
 
