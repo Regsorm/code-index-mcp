@@ -20,7 +20,7 @@ use crate::parser::text::TextParser;
 use crate::parser::LanguageParser;
 use crate::parser::ParserRegistry;
 use crate::storage::memory::StorageConfig;
-use crate::storage::Storage;
+use crate::storage::{FileMarks, Storage};
 use crate::watcher::{create_watcher, event_path, poll_batch, FileEvent, WatcherConfig};
 
 use super::cache_client::CacheClient;
@@ -3978,6 +3978,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                     file_size,
                                     text_for_fts,
                                     content: ContentInput::Raw(content.as_str()),
+                                    marks: FileMarks::of(&content, &language),
                                 }) {
                                     tracing::debug!(
                                         "[{}] запись кода {}: {}",
@@ -4026,6 +4027,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                         file_size,
                                         text_for_fts: None,
                                         content: ContentInput::Raw(content.as_str()),
+                                        marks: FileMarks::of(&content, "xml_1c"),
                                     })
                                     .is_ok()
                             } else {

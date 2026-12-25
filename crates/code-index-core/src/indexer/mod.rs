@@ -16,7 +16,7 @@ use crate::parser::types::ParseResult;
 use crate::parser::LanguageParser;
 use crate::parser::ParserRegistry;
 use crate::storage::models::*;
-use crate::storage::Storage;
+use crate::storage::{FileMarks, Storage};
 use config::IndexConfig;
 
 fn stop_requested(stop: Option<&AtomicBool>) -> bool {
@@ -186,6 +186,7 @@ pub enum ParsedFile {
         /// (v0.47.0; раньше сжималось в потоке-писателе). `None` до фазы 2c
         /// и для файлов крупнее `max_code_file_size_bytes` (oversize-запись).
         content_blob: Option<Vec<u8>>,
+        marks: FileMarks,
     },
     /// Текстовый файл (без AST)
     Text {
@@ -226,6 +227,7 @@ pub struct CodeWriteParams<'a, P = &'a ParseResult> {
     pub file_size: Option<i64>,
     pub text_for_fts: Option<&'a str>,
     pub content: ContentInput<'a>,
+    pub marks: FileMarks,
 }
 
 pub struct TextWriteParams<'a> {
@@ -1066,6 +1068,7 @@ impl<'a> Indexer<'a> {
             file_size,
             text_for_fts,
             content,
+            marks,
         } = params;
         // Сохраняем запись о файле
         let file_record = FileRecord {
@@ -1081,6 +1084,7 @@ impl<'a> Indexer<'a> {
             file_size,
         };
         let file_id = self.storage.upsert_file(&file_record)?;
+        self.storage.set_file_marks(file_id, &marks, skip_delete)?;
 
         // Удаляем старые данные перед вставкой новых
         // При первичной индексации (skip_delete) — пропускаем, БД пуста
@@ -1258,6 +1262,8 @@ impl<'a> Indexer<'a> {
             file_size,
         };
         let file_id = self.storage.upsert_file(&file_record)?;
+        self.storage
+            .set_file_marks(file_id, &FileMarks::of(content, "text"), skip_delete)?;
 
         self.clear_before_text(file_id, skip_delete)?;
 
@@ -1312,6 +1318,8 @@ impl<'a> Indexer<'a> {
             file_size,
         };
         let file_id = self.storage.upsert_file(&file_record)?;
+        self.storage
+            .set_file_marks(file_id, &FileMarks::of(content, "text"), skip_delete)?;
 
         self.clear_before_text(file_id, skip_delete)?;
 
@@ -1786,6 +1794,7 @@ fn parse_candidates(
                                 mtime,
                                 file_size,
                                 text_for_fts: None,
+                                marks: FileMarks::of(&content, &language),
                                 language,
                                 rel_path,
                                 raw_content: content,
@@ -1825,6 +1834,7 @@ fn parse_candidates(
                                     mtime,
                                     file_size,
                                     text_for_fts: None,
+                                    marks: FileMarks::of(&content, "xml_1c"),
                                     raw_content: content,
                                     content_blob: None,
                                 });
@@ -2110,6 +2120,7 @@ fn write_parsed_chunk(
                 file_size,
                 text_for_fts,
                 content_blob,
+                marks,
                 raw_content: _,
             } => {
                 let t = std::time::Instant::now();
@@ -2130,6 +2141,7 @@ fn write_parsed_chunk(
                                 Some(b) => ContentInput::Blob(b),
                                 None => ContentInput::Oversize,
                             },
+                            marks,
                         },
                         &mut accum,
                     )
@@ -2310,6 +2322,77 @@ mod tests {
         }
         assert_eq!(found("net/http", Some("go")), 1);
         assert_eq!(found("net/http", Some("java")), 0);
+    }
+
+    /// Производный файл узнаётся по признаку из индекса, а не по шапке: число и
+    /// размер файлов ответа на проверку не влияют (#196).
+    #[test]
+    fn derived_files_are_marked_at_indexing() {
+        use crate::storage::search_support::{HeaderProbe, HeaderStatus};
+        let tmp = TempDir::new().unwrap();
+        for i in 0..120 {
+            let head = if i % 2 == 0 { "# DO NOT EDIT\n" } else { "" };
+            fs::write(
+                tmp.path().join(format!("m{i:03}.py")),
+                format!("{head}def f{i}(): pass\n"),
+            )
+            .unwrap();
+        }
+        fs::write(tmp.path().join("doc.md"), "<!-- Generated file -->\n# Т\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        storage
+            .set_data_version(crate::storage::schema::INDEX_DATA_VERSION)
+            .unwrap();
+        let mut probe = HeaderProbe::new();
+        for i in 0..120 {
+            let status = probe.probe_any(storage.conn(), &format!("m{i:03}.py"));
+            assert_eq!(matches!(status, HeaderStatus::Derived(_)), i % 2 == 0);
+            assert_eq!(status == HeaderStatus::Clean, i % 2 == 1);
+        }
+        let HeaderStatus::Derived(doc) = probe.probe_any(storage.conn(), "doc.md") else {
+            panic!("шапка md не распознана");
+        };
+        assert_eq!(
+            (doc.header_line, doc.phrase.as_str()),
+            (1, "generated file")
+        );
+        assert!(!probe.incomplete());
+
+        // Признак снимается вместе с шапкой.
+        fs::write(tmp.path().join("m000.py"), "def f0(): return 1\n").unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        let mut probe = HeaderProbe::new();
+        assert_eq!(
+            probe.probe_any(storage.conn(), "m000.py"),
+            HeaderStatus::Clean
+        );
+    }
+
+    /// Файл не в UTF-8 помечен, перекодированный — нет (#211).
+    #[test]
+    fn lossy_files_are_counted_until_reencoded() {
+        let tmp = TempDir::new().unwrap();
+        let cp1251: &[u8] = b"def hi():\n    return \"\xcf\xf0\xe8\xe2\xe5\xf2\"\n";
+        fs::write(tmp.path().join("old.py"), cp1251).unwrap();
+        fs::write(tmp.path().join("old.md"), b"\xcf\xf0\n").unwrap();
+        fs::write(tmp.path().join("new.py"), "def ok(): return 'Привет'\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let count = |storage: &mut Storage| {
+            Indexer::new(storage)
+                .full_reindex(tmp.path(), false)
+                .unwrap();
+            storage.get_stats().unwrap().files_not_utf8
+        };
+        assert_eq!(count(&mut storage), 2);
+        fs::write(tmp.path().join("old.py"), "def hi(): return 'Привет'\n").unwrap();
+        assert_eq!(count(&mut storage), 1);
+        fs::remove_file(tmp.path().join("old.md")).unwrap();
+        assert_eq!(count(&mut storage), 0);
     }
 
     #[test]

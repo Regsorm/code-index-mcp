@@ -4263,6 +4263,19 @@ pub async fn read_file(
                         .into(),
                 );
             }
+            if r.hint.is_none() && crate::indexer::hasher::is_lossy(&r.content) {
+                r.hint = Some(
+                    "Файл не в UTF-8: вместо части символов в индексе стоит U+FFFD. Поиск по \
+                     русскому тексту такого файла ничего не найдёт."
+                        .into(),
+                );
+            }
+            if r.hint.is_none() && line_start.is_some_and(|start| start > r.lines_total.max(1)) {
+                r.hint = Some(format!(
+                    "Строк с такими номерами нет: всего в файле — {}.",
+                    r.lines_total
+                ));
+            }
             wrap_with_meta(&storage, &r, vec![path])
         }
         Ok(None) => explain_missing_file(
@@ -7467,6 +7480,7 @@ mod call_graph_and_override_tests {
                     file_size: None,
                     text_for_fts: None,
                     content: ContentInput::None,
+                    marks: Default::default(),
                 })
                 .unwrap();
             parsed

@@ -213,6 +213,7 @@ pub fn apply_all_migrations(conn: &rusqlite::Connection) -> rusqlite::Result<()>
     migrate_v6(conn)?;
     migrate_v7(conn)?;
     migrate_v8(conn)?;
+    migrate_v9(conn)?;
     Ok(())
 }
 
@@ -271,6 +272,23 @@ fn migrate_v8(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     )?;
     Ok(())
 }
+
+/// Миграция v9: таблица `file_marks` — признаки содержимого файла: байты не в
+/// UTF-8 заменены (#211), шапка объявляет файл производным (#196). Строка есть
+/// только у файла с признаком, удаление файла уносит её каскадом.
+fn migrate_v9(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS file_marks (
+            file_id        INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+            lossy          INTEGER NOT NULL DEFAULT 0,
+            derived_line   INTEGER,
+            derived_phrase TEXT
+        );",
+    )
+}
+
+/// С этой версии данных признаки в `file_marks` есть у всех файлов.
+pub const FILE_MARKS_DATA_VERSION: u32 = 26;
 
 /// Ключ отметки «массовая загрузка не завершена» в таблице `index_state`.
 pub const BULK_IN_PROGRESS_KEY: &str = "bulk_load_in_progress";

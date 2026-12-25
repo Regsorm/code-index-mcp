@@ -226,6 +226,10 @@ pub struct ReadFileResult {
     pub hint: Option<String>,
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 fn is_zero(value: &i64) -> bool {
     *value == 0
 }
@@ -329,6 +333,9 @@ pub struct DbStats {
     pub total_calls: usize,
     pub total_variables: usize,
     pub total_text_files: usize,
+    /// Файлы не в UTF-8: часть символов в индексе заменена на U+FFFD.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_not_utf8: usize,
     /// Статус фоновой индексации (заполняется MCP-сервером)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexing_status: Option<IndexingStatus>,

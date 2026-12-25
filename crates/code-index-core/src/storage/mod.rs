@@ -331,6 +331,29 @@ pub struct Storage {
     in_memory: bool,
 }
 
+/// Признаки содержимого, которые определяются один раз при индексации.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileMarks {
+    /// Часть байтов файла заменена на U+FFFD: он не в UTF-8 (#211).
+    pub lossy: bool,
+    /// Шапка объявляет файл производным (#196).
+    pub derived: Option<Box<search_support::DerivedHeader>>,
+}
+
+impl FileMarks {
+    /// Признаки текста, который записывается в индекс с языком `language`.
+    pub fn of(content: &str, language: &str) -> Self {
+        Self {
+            lossy: crate::indexer::hasher::is_lossy(content),
+            derived: search_support::detect_derived_header(content, language).map(Box::new),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.lossy && self.derived.is_none()
+    }
+}
+
 /// Исход поиска пути в графе вызовов ([`Storage::find_call_path`]).
 ///
 /// Голого `Option` мало: обход в ширину прерывается и по потолку узлов, и по
@@ -1190,6 +1213,32 @@ impl Storage {
         self.conn
             .execute("DELETE FROM functions WHERE file_id = ?1", params![file_id])
             .context("delete_functions_by_file")?;
+        Ok(())
+    }
+
+    /// Записать признаки содержимого файла либо снять прежние. `fresh` — база
+    /// пуста или прежние строки файла уже удалены пакетно.
+    pub fn set_file_marks(&self, file_id: i64, marks: &FileMarks, fresh: bool) -> Result<()> {
+        if marks.is_empty() {
+            if !fresh {
+                self.conn
+                    .prepare_cached("DELETE FROM file_marks WHERE file_id = ?1")?
+                    .execute([file_id])?;
+            }
+            return Ok(());
+        }
+        let derived = marks.derived.as_ref();
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO file_marks (file_id, lossy, derived_line, derived_phrase) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                file_id,
+                marks.lossy,
+                derived.map(|d| d.header_line as i64),
+                derived.map(|d| &d.phrase),
+            ])?;
         Ok(())
     }
 
@@ -4096,6 +4145,8 @@ impl Storage {
             total_calls: count("calls")?,
             total_variables: count("variables")?,
             total_text_files: count("text_contents")?,
+            // База прежней версии таблицы не имеет, а сервер чтения её не создаёт.
+            files_not_utf8: count("file_marks WHERE lossy = 1").unwrap_or(0),
             indexing_status: None,
         })
     }
@@ -4867,13 +4918,14 @@ impl Storage {
         }
         // Таблицы с дропаемым в bulk вторичным индексом по file_id и признаки
         // неполного разбора: запись полного результата в bulk их не снимает.
-        const TABLES: [&str; 6] = [
+        const TABLES: [&str; 7] = [
             "functions",
             "classes",
             "imports",
             "calls",
             "variables",
             "file_parse_issues",
+            "file_marks",
         ];
         // Чанк ≤ 900 id — с запасом под лимит переменных SQLite (999) и длину SQL.
         const CHUNK: usize = 900;

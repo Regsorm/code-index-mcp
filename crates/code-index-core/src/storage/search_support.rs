@@ -712,6 +712,30 @@ fn read_header_limited(
     (status, blob.len(), size)
 }
 
+/// Признак производного файла, записанный при индексации (#196).
+fn stored_header(conn: &rusqlite::Connection, path: &str) -> HeaderStatus {
+    let row = conn
+        .prepare_cached(
+            "SELECT m.derived_line, m.derived_phrase FROM files f \
+             LEFT JOIN file_marks m ON m.file_id = f.id WHERE f.path = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([path], |r| {
+                Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()
+        });
+    match row {
+        Ok(Some((Some(line), phrase))) => HeaderStatus::Derived(DerivedHeader {
+            header_line: usize::try_from(line).unwrap_or(1),
+            phrase: phrase.unwrap_or_default(),
+        }),
+        Ok(Some((None, _))) => HeaderStatus::Clean,
+        Ok(None) => HeaderStatus::Unknown("файла нет в индексе".into()),
+        Err(e) => HeaderStatus::Unknown(format!("чтение индекса: {e}")),
+    }
+}
+
 /// Проверка шапок для набора путей ОДНОГО ответа.
 ///
 /// Один путь проверяется один раз (уникальные пути), суммарно — не больше
@@ -723,6 +747,8 @@ pub struct HeaderProbe {
     seen: BTreeMap<String, HeaderStatus>,
     usage: SearchUsage,
     budget: SearchBudget,
+    /// Признаки посчитаны при индексации: шапки читать незачем.
+    stored: Option<bool>,
 }
 
 impl Default for HeaderProbe {
@@ -752,7 +778,15 @@ impl HeaderProbe {
             seen: BTreeMap::new(),
             usage: SearchUsage::new(),
             budget,
+            stored: None,
         }
+    }
+
+    fn marks_stored(&mut self, conn: &rusqlite::Connection) -> bool {
+        use super::schema::{index_data_version, FILE_MARKS_DATA_VERSION};
+        *self
+            .stored
+            .get_or_insert_with(|| index_data_version(conn) >= FILE_MARKS_DATA_VERSION)
     }
 
     /// Повторный путь внутри одного repo берётся из кэша запроса. Между
@@ -765,6 +799,11 @@ impl HeaderProbe {
     ) -> HeaderStatus {
         if let Some(status) = self.seen.get(path) {
             return status.clone();
+        }
+        if self.marks_stored(conn) {
+            let status = stored_header(conn, path);
+            self.seen.insert(path.to_string(), status.clone());
+            return status;
         }
         let shared = remaining_header_budget();
         let compressed = self
@@ -810,6 +849,9 @@ impl HeaderProbe {
     pub fn probe_any(&mut self, conn: &rusqlite::Connection, path: &str) -> HeaderStatus {
         if let Some(status) = self.seen.get(path) {
             return status.clone();
+        }
+        if self.marks_stored(conn) {
+            return self.probe(conn, IndexedCategory::Code, path);
         }
         let category = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM file_contents fc JOIN files fi ON fi.id=fc.file_id WHERE fi.path=?1)",
