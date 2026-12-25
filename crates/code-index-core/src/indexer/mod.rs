@@ -1871,6 +1871,7 @@ fn parse_candidates(
     // проход пропускается, накладных расходов ноль.
     if let Some(collector) = collector {
         use crate::extension::ParsedFileCtx;
+        let collect_start = std::time::Instant::now();
         parse_results.par_iter().for_each(|pf| match pf {
             ParsedFile::Code {
                 rel_path,
@@ -1898,6 +1899,7 @@ fn parse_candidates(
             }
             ParsedFile::Error { .. } => {}
         });
+        crate::logging::stage_done("сбор обращений и терминов", collect_start.elapsed());
     }
 
     // ── Этап 2c: параллельное сжатие content (v0.47.0) ───────────────────

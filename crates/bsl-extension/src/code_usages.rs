@@ -1234,13 +1234,16 @@ pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>,
     let mut continuation = in_string && head.starts_with('|');
     let mut in_query_constant = false;
     let mut query_comment: Option<usize> = None;
-    let chars: Vec<char> = raw.chars().collect();
-    let n = chars.len();
+    // Все разделители — ASCII, поэтому разбор идёт по байтам, а код и литералы
+    // берутся кусками исходной строки: посимвольная копия каждой строки модуля
+    // занимала заметную часть первичной индексации.
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
     let mut i = 0usize;
-    let mut code = String::new();
+    let mut code = String::with_capacity(n + 1);
     let mut strings: Vec<String> = Vec::new();
-    // Начало текущего строкового сегмента. -1 = вне строки.
-    let mut seg_start: isize = if in_string { 0 } else { -1 };
+    // Начало текущего куска: литерала (внутри строки) или кода (вне её).
+    let mut start = 0usize;
     if in_string {
         // Продолжение многострочного литерала: маркер ставится на его месте и
         // в начале строки, чтобы порядок маркеров и `strings` совпадал.
@@ -1248,49 +1251,84 @@ pub(crate) fn scan_line(raw: &str, mut in_string: bool) -> (String, Vec<String>,
     }
 
     while i < n {
-        let ch = chars[i];
+        let b = bytes[i];
         if in_string {
-            if ch == '"' {
-                if i + 1 < n && chars[i + 1] == '"' {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
                     in_query_constant = !in_query_constant;
                     i += 2; // экранированная "" — остаёмся в строке
                     continue;
                 }
-                let seg_end = query_comment.take().unwrap_or(i);
-                strings.push(chars[seg_start as usize..seg_end].iter().collect());
+                let end = query_comment.take().unwrap_or(i);
+                strings.push(raw[start..end].to_string());
                 in_string = false;
                 continuation = false;
-                seg_start = -1;
-                i += 1;
-            } else {
-                if continuation
-                    && !in_query_constant
-                    && query_comment.is_none()
-                    && ch == '/'
-                    && chars.get(i + 1) == Some(&'/')
-                {
-                    query_comment = Some(i);
-                }
-                i += 1;
+                start = i + 1;
+            } else if continuation
+                && !in_query_constant
+                && query_comment.is_none()
+                && b == b'/'
+                && bytes.get(i + 1) == Some(&b'/')
+            {
+                query_comment = Some(i);
             }
-        } else if ch == '"' {
-            in_string = true;
-            seg_start = (i + 1) as isize;
+        } else if b == b'"' {
+            code.push_str(&raw[start..i]);
             code.push(STRING_MARKER);
-            i += 1;
-        } else if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+            in_string = true;
+            start = i + 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             break; // комментарий до конца строки — ни код, ни строка
-        } else {
-            code.push(ch);
-            i += 1;
         }
+        i += 1;
     }
     if in_string {
         // Литерал продолжается на следующей строке — отдаём фрагмент этой строки.
-        let seg_end = query_comment.unwrap_or(n);
-        strings.push(chars[seg_start as usize..seg_end].iter().collect());
+        strings.push(raw[start..query_comment.unwrap_or(n)].to_string());
+    } else {
+        code.push_str(&raw[start..i]);
     }
     (code, strings, in_string)
+}
+
+/// Строка модуля после [`scan_line`].
+struct ScannedLine {
+    code: String,
+    strings: Vec<String>,
+    /// Строка началась внутри многострочного литерала.
+    started_in_string: bool,
+    /// Литерал не закрыт и продолжается на следующей строке.
+    carry: bool,
+}
+
+/// Разобрать модуль построчно один раз: результат читают оба набора каналов.
+fn scan_module(content: &str) -> Vec<ScannedLine> {
+    let mut in_string = false;
+    content
+        .split('\n')
+        .map(|raw| {
+            let started_in_string = in_string;
+            let (code, strings, carry) =
+                scan_line(raw.strip_suffix('\r').unwrap_or(raw), in_string);
+            in_string = carry;
+            ScannedLine {
+                code,
+                strings,
+                started_in_string,
+                carry,
+            }
+        })
+        .collect()
+}
+
+/// Совпадает ли слово с одним из имён без учёта регистра. Имена — в нижнем
+/// регистре. Без выделения памяти: так проверяется каждое слово строки.
+fn word_in(word: &[char], names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        word.iter()
+            .flat_map(|c| c.to_lowercase())
+            .eq(name.chars())
+    })
 }
 
 fn is_space(c: char) -> bool {
@@ -1339,11 +1377,13 @@ fn template_calls(
         while i < n && is_word(chars[i]) {
             i += 1;
         }
-        let ident: String = chars[start..i].iter().collect();
-        let kind = match ident.to_lowercase().as_str() {
-            "получитьмакет" | "gettemplate" => "template_call",
-            "получитьобщиймакет" | "getcommontemplate" => "common_template_call",
-            _ => continue,
+        let word = &chars[start..i];
+        let kind = if word_in(word, &["получитьмакет", "gettemplate"]) {
+            "template_call"
+        } else if word_in(word, &["получитьобщиймакет", "getcommontemplate"]) {
+            "common_template_call"
+        } else {
+            continue;
         };
         let common = kind == "common_template_call";
         let method_form = start > 0 && chars[start - 1] == '.';
@@ -1558,10 +1598,8 @@ fn common_module_literals(
         while i < n && is_word(chars[i]) {
             i += 1;
         }
-        let ident: String = chars[start..i].iter().collect();
-        match ident.to_lowercase().as_str() {
-            "общиймодуль" | "commonmodule" => {}
-            _ => continue,
+        if !word_in(&chars[start..i], &["общиймодуль", "commonmodule"]) {
+            continue;
         }
         let mut j = i;
         while j < n && is_space(chars[j]) {
@@ -1678,43 +1716,27 @@ fn receiver_chain(chars: &[char], dot: usize) -> Vec<String> {
 /// глобальным «библиотекам» (`БиблиотекаКартинок.X`, `ЦветаСтиля.X`): там
 /// `БиблиотекаКартинок.Есть(...)` — метод коллекции, а
 /// `Объект.БиблиотекаКартинок.Комментарий` — поле объекта, а не объект-картинка.
-fn dotted_pairs(s: &str) -> Vec<(String, String, bool)> {
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len();
+///
+/// Пары перекрываются: в `Метаданные.Справочники.X` коллекция стоит вторым
+/// сегментом, и `Справочники.X` обязана попасть в выдачу (E-11). Поэтому пара —
+/// это каждая точка, у которой с обеих сторон слова.
+fn dotted_pairs(s: &str) -> Vec<(&str, &str, bool)> {
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        if is_word(chars[i]) {
-            let st = i;
-            while i < n && is_word(chars[i]) {
-                i += 1;
-            }
-            if i + 1 < n && chars[i] == '.' && is_word(chars[i + 1]) {
-                let id1: String = chars[st..i].iter().collect();
-                i += 1; // skip '.'
-                let s2 = i;
-                while i < n && is_word(chars[i]) {
-                    i += 1;
-                }
-                let id2: String = chars[s2..i].iter().collect();
-                // Доступ к полю: перед первым идентификатором стоит `.`.
-                // Проверки `is_word(chars[st - 1])` здесь НЕТ и она недостижима:
-                // цикл выше съедает максимальный прогон словных символов, поэтому
-                // в `st` он попадает только на позицию, где слева либо начало
-                // строки, либо НЕсловный символ (F3).
-                let field_access = st > 0 && chars[st - 1] == '.';
-                // Метод: сразу за вторым идентификатором — открывающая скобка.
-                let method_call = i < n && chars[i] == '(';
-                out.push((id1, id2, field_access || method_call));
-                // Перекрытие: продолжаем со ВТОРОГО идентификатора пары, а не за
-                // ней. Иначе в `Метаданные.Справочники.X` коллекция стоит вторым
-                // сегментом, первая пара отбрасывается, и `Справочники.X` уже не
-                // рассматривается (E-11). Прогресс гарантирован: s2 строго растёт.
-                i = s2;
-            }
-        } else {
-            i += 1;
+    for (dot, _) in s.match_indices('.') {
+        let left = &s[..dot];
+        let before = left.trim_end_matches(is_word);
+        let right = &s[dot + 1..];
+        let after = right.trim_start_matches(is_word);
+        let (id1, id2) = (
+            &left[before.len()..],
+            &right[..right.len() - after.len()],
+        );
+        if id1.is_empty() || id2.is_empty() {
+            continue;
         }
+        // Доступ к полю: перед первым идентификатором стоит `.`; метод: сразу за
+        // вторым идентификатором — открывающая скобка.
+        out.push((id1, id2, before.ends_with('.') || after.starts_with('(')));
     }
     out
 }
@@ -1894,19 +1916,24 @@ fn literal_call_args(
         while i < n && is_word(chars[i]) {
             i += 1;
         }
-        let ident: String = chars[start..i].iter().collect();
+        let word = &chars[start..i];
         let after_dot = start > 0 && chars[start - 1] == '.';
-        let kind = match ident.to_lowercase().as_str() {
-            "открытьформу" | "получитьформу" | "openform" | "getform" if !after_dot => {
-                "form_via_literal"
+        let kind = if after_dot {
+            if !word_in(word, &["добавить", "add"])
+                || !receiver_is_lock(&chars, start - 1, lock_vars)
+            {
+                continue;
             }
-            "предопределенноезначение" | "predefinedvalue" if !after_dot => {
-                "predefined_via_literal"
-            }
-            "добавить" | "add" if after_dot && receiver_is_lock(&chars, start - 1, lock_vars) => {
-                "data_lock_via_literal"
-            }
-            _ => continue,
+            "data_lock_via_literal"
+        } else if word_in(
+            word,
+            &["открытьформу", "получитьформу", "openform", "getform"],
+        ) {
+            "form_via_literal"
+        } else if word_in(word, &["предопределенноезначение", "predefinedvalue"]) {
+            "predefined_via_literal"
+        } else {
+            continue;
         };
         let mut j = i;
         while j < n && is_space(chars[j]) {
@@ -1959,6 +1986,9 @@ fn receiver_is_lock(chars: &[char], dot: usize, lock_vars: &HashSet<String>) -> 
 /// `Новый БлокировкаДанных`/`New DataLock`, попадает в набор; получившая
 /// другое значение — уходит из него.
 fn track_lock_assignments(code: &str, lock_vars: &mut HashSet<String>) {
+    if !code.contains('=') {
+        return;
+    }
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
     for (eq, &c) in chars.iter().enumerate() {
@@ -1988,13 +2018,17 @@ fn track_lock_assignments(code: &str, lock_vars: &mut HashSet<String>) {
         if b > 0 && chars[b - 1] != ';' {
             continue;
         }
-        let name: String = chars[s..e].iter().collect::<String>().to_lowercase();
-        let rest: String = chars[eq + 1..n].iter().collect::<String>().to_lowercase();
-        let mut words = rest.split(|c: char| !is_word(c)).filter(|w| !w.is_empty());
-        let is_lock = matches!(
-            (words.next(), words.next()),
-            (Some("новый" | "new"), Some("блокировкаданных" | "datalock"))
-        );
+        let mut words = chars[eq + 1..n]
+            .split(|c| !is_word(*c))
+            .filter(|w| !w.is_empty());
+        let is_lock = words.next().is_some_and(|w| word_in(w, &["новый", "new"]))
+            && words
+                .next()
+                .is_some_and(|w| word_in(w, &["блокировкаданных", "datalock"]));
+        if !is_lock && lock_vars.is_empty() {
+            continue;
+        }
+        let name = chars[s..e].iter().collect::<String>().to_lowercase();
         if is_lock {
             lock_vars.insert(name);
         } else {
@@ -2005,7 +2039,15 @@ fn track_lock_assignments(code: &str, lock_vars: &mut HashSet<String>) {
 
 /// Начало или конец процедуры/функции: граница области переменных блокировки.
 fn is_method_boundary(code: &str) -> bool {
-    let low = code.trim_start().to_lowercase();
+    let code = code.trim_start();
+    // Первые буквы искомых слов: остальные строки незачем приводить к нижнему
+    // регистру целиком.
+    if !code.starts_with([
+        'а', 'А', 'a', 'A', 'п', 'П', 'p', 'P', 'ф', 'Ф', 'f', 'F', 'к', 'К', 'e', 'E',
+    ]) {
+        return false;
+    }
+    let low = code.to_lowercase();
     let low = low
         .strip_prefix("асинх ")
         .or_else(|| low.strip_prefix("async "))
@@ -2193,8 +2235,11 @@ fn literal_call_usage(kind: &'static str, literal: &str, line: usize) -> Option<
 /// живут в [`extract_extra_usages`]; индексатор складывает оба набора через
 /// [`extract_code_usages_for_index`].
 pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
+    code_usages(&scan_module(content))
+}
+
+fn code_usages(lines: &[ScannedLine]) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
-    let mut in_string = false;
     // Литералов на предыдущих строках: номер литерала в модуле.
     let mut literals_before = 0usize;
     // Строки `out` с полем через точку, имя которого может оказаться псевдонимом,
@@ -2207,27 +2252,25 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     // Строка кода кончилась `+`: первый литерал следующей — продолжение склейки.
     let mut prev_ends_plus = false;
 
-    for (idx, raw) in content.split('\n').enumerate() {
+    for (idx, scanned) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let started_in_string = in_string;
-        let (code, strings, carry) = scan_line(raw, in_string);
-        in_string = carry;
-        if !started_in_string && is_method_boundary(&code) {
+        let (code, strings) = (&scanned.code, &scanned.strings);
+        let (started_in_string, carry) = (scanned.started_in_string, scanned.carry);
+        if !started_in_string && is_method_boundary(code) {
             lock_vars.clear();
             pending_call = None;
         }
 
         // manager — только в реальном коде (строки/комментарии вырезаны).
         if code.contains('.') {
-            for (g1, g2, _) in dotted_pairs(&code) {
+            for (g1, g2, _) in dotted_pairs(code) {
                 if let Some(&canon) = manager_map().get(&g1.to_lowercase()) {
-                    out.push(make_usage(canon, &g2, None, "manager", lineno));
+                    out.push(make_usage(canon, g2, None, "manager", lineno));
                 }
             }
         }
         if code.contains('[') {
-            for (canon, name) in bracketed_managers(&code, &strings) {
+            for (canon, name) in bracketed_managers(code, strings) {
                 out.push(make_usage(canon, name, None, "manager", lineno));
             }
         }
@@ -2235,9 +2278,9 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
         // ref_type / query — только внутри строковых литералов.
         let literal_base = literals_before;
         literals_before += strings.len();
-        track_lock_assignments(&code, &mut lock_vars);
+        track_lock_assignments(code, &mut lock_vars);
         let (mut call_args, trailing) = if code.contains('(') {
-            literal_call_args(&code, &lock_vars)
+            literal_call_args(code, &lock_vars)
         } else {
             (Vec::new(), None)
         };
@@ -2283,7 +2326,7 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
             let glued_from_above = k == 0
                 && prev_ends_plus
                 && code.trim_start_matches(is_gap).starts_with(STRING_MARKER);
-            if complete && !glued_from_above && !literal_concatenated(&code, k) {
+            if complete && !glued_from_above && !literal_concatenated(code, k) {
                 if let Some(usage) = standalone_full_name_usage(content, lineno) {
                     out.push(usage);
                     continue;
@@ -2341,26 +2384,22 @@ pub fn extract_code_usages(content: &str) -> Vec<CodeUsage> {
     }
     if !pending.is_empty() {
         // Псевдоним может быть объявлен в другом литерале модуля, в том числе
-        // в запросе из нескольких присваиваний. Повторно собираем литералы и
-        // код только в модулях, где есть потенциальная ссылка на тип ТЧ.
-        let mut in_string = false;
+        // в запросе из нескольких присваиваний. Собираем литералы и
+        // код вместе только в модулях, где есть потенциальная ссылка на тип ТЧ.
         let mut module_code = String::new();
         let mut conditions = Vec::new();
         let mut aliases: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         let mut last_keyword = None;
         let mut ordinal = 0;
-        for raw in content.split('\n') {
-            let raw = raw.strip_suffix('\r').unwrap_or(raw);
-            let (code, strings, carry) = scan_line(raw, in_string);
-            in_string = carry;
+        for ScannedLine { code, strings, .. } in lines {
             if code.trim_start().starts_with('#') && !code.contains(STRING_MARKER) {
-                let mark = preprocessor_mark(&code);
+                let mark = preprocessor_mark(code);
                 if matches!(mark, Some(PP_OPEN | PP_MID)) {
-                    conditions.push(preprocessor_condition(&code));
+                    conditions.push(preprocessor_condition(code));
                 }
                 module_code.extend(mark);
             } else {
-                module_code.push_str(&code);
+                module_code.push_str(code);
             }
             module_code.push('\n');
             for literal in strings {
@@ -2444,8 +2483,9 @@ pub fn owner_ref_from_path(rel_path: &str) -> Option<String> {
 /// позволяет записать ссылку на макет объекта сразу разрешённой
 /// (`<Владелец>.Template.<Имя>`), не откладывая резолв на сторону потребителя.
 pub fn extract_code_usages_for_index(content: &str, owner_ref: Option<&str>) -> Vec<CodeUsage> {
-    let mut out = extract_code_usages(content);
-    out.extend(extract_extra_usages(content, owner_ref));
+    let lines = scan_module(content);
+    let mut out = code_usages(&lines);
+    out.extend(extra_usages(&lines, owner_ref));
     out
 }
 
@@ -2475,21 +2515,21 @@ pub fn extract_code_usages_for_index(content: &str, owner_ref: Option<&str>) -> 
 /// по виду каналов (здесь — вызовы по строковому аргументу и «библиотеки»),
 /// и индексатор складывает их через [`extract_code_usages_for_index`].
 pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeUsage> {
+    extra_usages(&scan_module(content), owner_ref)
+}
+
+fn extra_usages(lines: &[ScannedLine], owner_ref: Option<&str>) -> Vec<CodeUsage> {
     let mut out: Vec<CodeUsage> = Vec::new();
-    let mut in_string = false;
     let mut open_module: Option<OpenModuleCall> = None;
 
-    for (idx, raw) in content.split('\n').enumerate() {
+    for (idx, ScannedLine { code, strings, .. }) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let (code, strings, carry) = scan_line(raw, in_string);
-        in_string = carry;
 
         // Глобальные «библиотеки» (`БиблиотекаКартинок.X`, `ЦветаСтиля.X`) —
         // пары `Идент.Идент` с фиксированной целью. Менеджеры коллекций здесь не
         // нужны: их даёт `manager` в базовой ветке.
         if code.contains('.') {
-            for (g1, g2, not_a_ref) in dotted_pairs(&code) {
+            for (g1, g2, not_a_ref) in dotted_pairs(code) {
                 let low = g1.to_lowercase();
                 if manager_map().contains_key(&low) {
                     continue;
@@ -2499,7 +2539,7 @@ pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeU
                     // к полю объекта (`Объект.БиблиотекаКартинок.Комментарий`) —
                     // НЕ ссылки на объекты `CommonPicture`/`StyleItem`.
                     if !not_a_ref {
-                        out.push(make_usage(canon, &g2, None, kind, lineno));
+                        out.push(make_usage(canon, g2, None, kind, lineno));
                     }
                 }
             }
@@ -2510,17 +2550,23 @@ pub fn extract_extra_usages(content: &str, owner_ref: Option<&str>) -> Vec<CodeU
         // Владелец берётся из `owner_ref` (путь модуля) для галой формы и
         // приёмника-самого-объекта; у метод-формы с менеджер-приёмником он
         // известен из приёмника; нераспознанный приёмник остаётся счётчиком.
-        out.extend(template_calls(&code, &strings, lineno, owner_ref));
+        // Без скобки в строке вызова нет: разбирать её незачем.
+        let has_call = code.contains('(');
+        if has_call {
+            out.extend(template_calls(code, strings, lineno, owner_ref));
+        }
 
         // common_module_via_literal — `ОбщийМодуль("Имя")`: строковый доступ к
         // общему модулю по имени (канал общих модулей, F1b). Имя модуля уже
         // канонично (`CommonModule.<Имя>`) — резолв по файлу не нужен.
-        out.extend(common_module_literals(
-            &code,
-            &strings,
-            lineno,
-            &mut open_module,
-        ));
+        if has_call || open_module.is_some() {
+            out.extend(common_module_literals(
+                code,
+                strings,
+                lineno,
+                &mut open_module,
+            ));
+        }
     }
     out
 }
