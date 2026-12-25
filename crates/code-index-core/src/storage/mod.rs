@@ -329,6 +329,8 @@ pub struct Storage {
     /// журнал, разросшийся до 4,3 ГБ. Признак несёт сам объект, потому что
     /// снаружи режим известен только тому, кто базу открывал.
     in_memory: bool,
+    /// Какой файл открыт, см. [`file_id`]. `None` — база в памяти.
+    file_id: Option<(u64, u64)>,
 }
 
 /// Признаки содержимого, которые определяются один раз при индексации.
@@ -351,6 +353,22 @@ impl FileMarks {
 
     fn is_empty(&self) -> bool {
         !self.lossy && self.derived.is_none()
+    }
+}
+
+/// Устройство и inode файла: открытую базу могли удалить или подменить, а
+/// соединение продолжает работать с прежним файлом (#214). В Windows открытый
+/// SQLite файл удалить нельзя, поэтому различать нечего.
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -773,6 +791,7 @@ impl Storage {
             code_trigrams_enabled: code_trigrams::ready_for_writes(&conn),
             conn,
             in_memory: false,
+            file_id: file_id(path),
         })
     }
 
@@ -780,6 +799,18 @@ impl Storage {
     /// сброс на диск для неё не нужен (см. поле `in_memory`).
     pub fn is_in_memory(&self) -> bool {
         self.in_memory
+    }
+
+    /// На месте `path` лежит уже другой файл, а не тот, что открыт.
+    pub fn file_replaced(&self, path: &Path) -> bool {
+        self.file_id
+            .zip(file_id(path))
+            .is_some_and(|(opened, now)| opened != now)
+    }
+
+    /// Открытого файла по пути `path` больше нет: удалён или подменён.
+    pub fn file_lost(&self, path: &Path) -> bool {
+        !self.in_memory && (self.file_replaced(path) || !path.exists())
     }
 
     /// Применить дополнительный DDL (CREATE TABLE/INDEX/...) поверх базовой
@@ -840,6 +871,8 @@ impl Storage {
     /// Открыть БД только для чтения — не пишет в БД, не блокирует.
     /// Используется CLI-командами для параллельной работы с MCP-демоном.
     pub fn open_file_readonly(path: &Path) -> Result<Self> {
+        // До открытия: подмену между двумя действиями заметит следующая проверка.
+        let file_id = file_id(path);
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -853,6 +886,7 @@ impl Storage {
             code_trigrams_enabled: false,
             conn,
             in_memory: false,
+            file_id,
         })
     }
 
@@ -866,6 +900,7 @@ impl Storage {
             code_trigrams_enabled: false,
             conn,
             in_memory: true,
+            file_id: None,
         })
     }
 
@@ -920,6 +955,7 @@ impl Storage {
                         code_trigrams_enabled: code_trigrams::ready_for_writes(&memory_conn),
                         conn: memory_conn,
                         in_memory: true,
+                        file_id: None,
                     })
                 } else {
                     // Новая БД — чистая in-memory со схемой

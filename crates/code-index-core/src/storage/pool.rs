@@ -238,7 +238,15 @@ impl StoragePool {
             .await
             .map_err(|_| anyhow!("пул соединений закрыт — сервер выдачи останавливается"))?;
 
-        let existing = self.lock_idle().pop();
+        let existing = {
+            let mut idle = self.lock_idle();
+            if let Some(path) = &self.db_path {
+                // Базу удалили и построили заново: прежние соединения читают
+                // уже удалённый файл (#214).
+                idle.retain(|storage| !storage.file_replaced(path));
+            }
+            idle.pop()
+        };
         let storage = match existing {
             Some(s) => s,
             None => {
@@ -294,7 +302,7 @@ impl StoragePool {
             return Ok(read(&storage));
         };
         let mut slot = self.state_conn.lock().await;
-        let storage = match slot.take() {
+        let storage = match slot.take().filter(|storage| !storage.file_replaced(path)) {
             Some(storage) => storage,
             None => match open_state_conn(path, &self.cfg) {
                 Ok(storage) => {
@@ -338,7 +346,10 @@ impl StoragePool {
     pub(crate) async fn change_mark(self: &Arc<Self>) -> Option<(u64, i64)> {
         let path = self.db_path.as_ref()?;
         let mut slot = self.state_conn.lock().await;
-        if slot.is_none() {
+        if slot
+            .as_ref()
+            .is_none_or(|storage| storage.file_replaced(path))
+        {
             *slot = open_state_conn(path, &self.cfg).ok();
             self.state_conn_id
                 .store(next_state_conn_id(), Ordering::SeqCst);
@@ -527,6 +538,39 @@ fn open_conn(db_path: &Path, cfg: &PoolConfig) -> Result<Storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Базу удалили и построили заново: пул читает новый файл, отметка кэша
+    /// меняется, а база без файла не считается подменённой (#214).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_reopens_a_replaced_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let writer = Storage::open_file(&path).unwrap();
+        writer.set_fts_build_pending(true).unwrap();
+        let pool = StoragePool::open_file_readonly(&path, PoolConfig::default()).unwrap();
+        let pending = |pool: Arc<StoragePool>| async move {
+            let direct = pool.get().await.unwrap().fts_build_pending();
+            let state = pool.read_state(|s| s.fts_build_pending()).await.unwrap();
+            assert_eq!(direct, state);
+            direct
+        };
+        assert!(pending(Arc::clone(&pool)).await);
+        let mark = pool.change_mark().await;
+        assert!(!writer.file_lost(&path));
+
+        for name in ["index.db", "index.db-wal", "index.db-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(name));
+        }
+        assert!(writer.file_lost(&path));
+        assert!(!writer.file_replaced(&path));
+        assert!(pending(Arc::clone(&pool)).await, "нового файла ещё нет");
+
+        drop(Storage::open_file(&path).unwrap());
+        assert!(writer.file_replaced(&path));
+        assert!(!pending(Arc::clone(&pool)).await);
+        assert_ne!(pool.change_mark().await, mark);
+    }
 
     #[tokio::test]
     async fn pool_reuses_and_parallelizes() {

@@ -2013,6 +2013,18 @@ pub(crate) fn run_worker(
             Err(_) => break, // канал закрыт — watcher дропнут
         };
 
+        // `.code-index` удалили под работающим демоном: соединение писало бы в
+        // уже удалённый файл, а папка оставалась бы `ready` (#214). Воркер
+        // завершается, сторож запускает его снова, и папка строится с нуля.
+        if storage.file_lost(&db_path) {
+            fail_worker(
+                &state,
+                &path,
+                "файл базы удалён или подменён, индекс строится заново".to_string(),
+            );
+            return;
+        }
+
         let from_watcher = collected.len();
         let now = std::time::Instant::now();
         postpone_unreadable(&mut retries, now);
