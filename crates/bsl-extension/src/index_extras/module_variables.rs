@@ -1318,7 +1318,12 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         module_vars: &module_vars[path],
         globals: &globals,
     };
-    let path_of = |caller: &str| caller.split_once("::").map_or(caller, |(p, _)| p).to_string();
+    let path_of = |caller: &str| {
+        caller
+            .split_once("::")
+            .map_or(caller, |(p, _)| p)
+            .to_string()
+    };
     // Разбор тел — на всех ядрах. Передачи переменных между процедурами читают
     // базу, поэтому добираются следом в одном потоке.
     let parsed: Vec<_> = bodies
@@ -1335,7 +1340,13 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         if let Some(tokens) = tokens {
             let path = path_of(caller);
             let ctx = context(&path);
-            vars.extend(local::infer(conn, &path, &tokens, &ctx, &by_caller[caller])?);
+            vars.extend(local::infer(
+                conn,
+                &path,
+                &tokens,
+                &ctx,
+                &by_caller[caller],
+            )?);
         }
         if !vars.is_empty() {
             caller_vars.push((caller, vars));

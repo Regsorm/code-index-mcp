@@ -121,7 +121,11 @@ fn object_copies_keep_every_area_with_the_descriptor() {
 
     let mut copies = ObjectCopies::new(&roots);
     let found = |copies: &mut ObjectCopies<'_>, folder, stem| {
-        let areas: Vec<_> = copies.roots(folder, stem).iter().map(|r| (*r).clone()).collect();
+        let areas: Vec<_> = copies
+            .roots(folder, stem)
+            .iter()
+            .map(|r| (*r).clone())
+            .collect();
         areas
     };
     assert_eq!(found(&mut copies, "Catalogs", "Ёлка"), roots[..3]);
@@ -2887,7 +2891,8 @@ fn repeated_incremental_update_keeps_platform_edge_single() {
     for pass in 1..=2 {
         call_graph::create_batch_scope(conn, &paths).unwrap();
         call_graph::update_call_graph_direct_for_file(&repo, conn, &module).unwrap();
-        edge_rules::resolve_and_prune_batch_edges(conn).unwrap_or_else(|e| panic!("проход {pass} упал: {e}"));
+        edge_rules::resolve_and_prune_batch_edges(conn)
+            .unwrap_or_else(|e| panic!("проход {pass} упал: {e}"));
     }
 
     let rows: Vec<(String, String, Option<String>)> = conn

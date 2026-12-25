@@ -210,9 +210,12 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
                 String::new()
             } else {
                 match plural_folder(&obj.meta_type) {
-                    Some(folder) => {
-                        object_sub_config(&scan.repo_root, copies.roots(folder, &obj.name), folder, &obj.name)
-                    }
+                    Some(folder) => object_sub_config(
+                        &scan.repo_root,
+                        copies.roots(folder, &obj.name),
+                        folder,
+                        &obj.name,
+                    ),
                     None => String::new(),
                 }
             };

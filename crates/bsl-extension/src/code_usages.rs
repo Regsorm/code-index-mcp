@@ -1324,11 +1324,9 @@ fn scan_module(content: &str) -> Vec<ScannedLine> {
 /// Совпадает ли слово с одним из имён без учёта регистра. Имена — в нижнем
 /// регистре. Без выделения памяти: так проверяется каждое слово строки.
 fn word_in(word: &[char], names: &[&str]) -> bool {
-    names.iter().any(|name| {
-        word.iter()
-            .flat_map(|c| c.to_lowercase())
-            .eq(name.chars())
-    })
+    names
+        .iter()
+        .any(|name| word.iter().flat_map(|c| c.to_lowercase()).eq(name.chars()))
 }
 
 fn is_space(c: char) -> bool {
@@ -1727,10 +1725,7 @@ fn dotted_pairs(s: &str) -> Vec<(&str, &str, bool)> {
         let before = left.trim_end_matches(is_word);
         let right = &s[dot + 1..];
         let after = right.trim_start_matches(is_word);
-        let (id1, id2) = (
-            &left[before.len()..],
-            &right[..right.len() - after.len()],
-        );
+        let (id1, id2) = (&left[before.len()..], &right[..right.len() - after.len()]);
         if id1.is_empty() || id2.is_empty() {
             continue;
         }
@@ -1930,7 +1925,8 @@ fn literal_call_args(
             &["открытьформу", "получитьформу", "openform", "getform"],
         ) {
             "form_via_literal"
-        } else if word_in(word, &["предопределенноезначение", "predefinedvalue"]) {
+        } else if word_in(word, &["предопределенноезначение", "predefinedvalue"])
+        {
             "predefined_via_literal"
         } else {
             continue;

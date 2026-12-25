@@ -218,7 +218,8 @@ fn load_batch_edges(conn: &rusqlite::Connection) -> Result<Vec<Edge>> {
 }
 
 fn store_batch_edges(conn: &rusqlite::Connection, edges: &[Edge]) -> Result<()> {
-    let mut address = conn.prepare("UPDATE proc_call_graph SET callee_proc_key = ?2 WHERE id = ?1")?;
+    let mut address =
+        conn.prepare("UPDATE proc_call_graph SET callee_proc_key = ?2 WHERE id = ?1")?;
     let mut platform =
         conn.prepare("UPDATE proc_call_graph SET call_type = 'platform' WHERE id = ?1")?;
     let mut drop_row = conn.prepare("DELETE FROM proc_call_graph WHERE id = ?1")?;
@@ -401,11 +402,7 @@ impl Lookups {
                 .or_else(|| self.unique.get(&folded).cloned().flatten());
         };
         let Some(third) = segments.next() else {
-            return self
-                .common
-                .get(&e.callee.to_lowercase())
-                .cloned()
-                .flatten();
+            return self.common.get(&e.callee.to_lowercase()).cloned().flatten();
         };
         if segments.next().is_some() {
             return None;
@@ -639,9 +636,7 @@ fn resolve_by_form_owner(
         for object in form_owner_object_module_candidates(&path) {
             let exists = match scope {
                 EdgeScope::All => with_exports.contains(object.as_str()),
-                EdgeScope::Batch => {
-                    known.query_row(params![REPO_DEFAULT, object], |r| r.get(0))?
-                }
+                EdgeScope::Batch => known.query_row(params![REPO_DEFAULT, object], |r| r.get(0))?,
             };
             if exists {
                 let client = client_of
@@ -671,9 +666,11 @@ fn resolve_by_form_owner(
         // Квалификатор вызова не должен быть ни именем общего модуля (правило
         // (в)), ни коллекцией метаданных (правило (г)).
         let folded = receiver.to_lowercase();
-        let named_module = ["модуль", "module"]
-            .iter()
-            .any(|prefix| folded.strip_prefix(prefix).is_some_and(|m| modules.contains(m)));
+        let named_module = ["модуль", "module"].iter().any(|prefix| {
+            folded
+                .strip_prefix(prefix)
+                .is_some_and(|m| modules.contains(m))
+        });
         if named_module
             || modules.contains(&folded)
             || collections.contains(receiver)
@@ -836,8 +833,8 @@ fn prune_unresolved(
     lookups: &Lookups,
     edges: &mut [Edge],
 ) -> Result<()> {
-    let mut exported = conn
-        .prepare("SELECT EXISTS (SELECT 1 FROM exported_procs WHERE repo = ?1 AND name = ?2)")?;
+    let mut exported =
+        conn.prepare("SELECT EXISTS (SELECT 1 FROM exported_procs WHERE repo = ?1 AND name = ?2)")?;
     let mut balast: HashSet<&str> = HashSet::new();
     for name in PLATFORM_BALAST {
         if !exported.query_row(params![REPO_DEFAULT, name], |r| r.get::<_, bool>(0))? {
