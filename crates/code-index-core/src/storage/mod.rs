@@ -8291,6 +8291,30 @@ mod tests {
         );
     }
 
+    /// `serve` и демон открывают новую базу одновременно. Пока она не в WAL, чужая
+    /// запись даёт «database is locked» сразу, и процесс завершался, не подождав.
+    #[test]
+    fn test_open_file_waits_for_writer_of_a_new_base() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES (1);")
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.execute_batch("COMMIT;").unwrap();
+        });
+
+        let storage = Storage::open_file(&db_path).unwrap();
+        writer.join().unwrap();
+        let mode: String = storage
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
     /// `serve` создаёт недостающую базу, и демон может открыть её раньше, чем схема
     /// готова. На каком бы шаге создание ни застали, база в памяти должна получить
     /// всю схему, а поиск - находить записанное. Шаги берутся из самой схемы.
