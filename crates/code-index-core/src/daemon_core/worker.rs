@@ -2682,6 +2682,67 @@ mod tests {
         ));
     }
 
+    /// Правка, которую не удалось записать, оставляет прежнюю запись целиком:
+    /// с новым хешем и без функций файл не перечитал бы и перезапуск.
+    #[test]
+    fn failed_write_keeps_the_previous_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 102400,
+            max_file_size: 102400,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+        let (code, text) = (root.join("a.py"), root.join("n.txt"));
+        std::fs::write(&code, "def before():\n    pass\n").unwrap();
+        std::fs::write(&text, "oldmarker").unwrap();
+        for file in [&code, &text] {
+            let event = FileEvent::Created(file.clone());
+            assert_eq!(
+                apply_event(&mut storage, &event, &ctx),
+                ApplyOutcome::Applied
+            );
+        }
+        let hashes = |storage: &Storage| {
+            ["a.py", "n.txt"].map(|path| {
+                let file = storage.get_file_by_path(path).unwrap().unwrap();
+                file.content_hash
+            })
+        };
+        let previous = hashes(&storage);
+        storage
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER no_functions BEFORE INSERT ON functions
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;
+                 CREATE TRIGGER no_texts BEFORE INSERT ON text_contents
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
+            )
+            .unwrap();
+
+        std::fs::write(&code, "def after():\n    pass\n").unwrap();
+        std::fs::write(&text, "newmarker").unwrap();
+        storage.begin_batch().unwrap();
+        for file in [&code, &text] {
+            let event = FileEvent::Modified(file.clone());
+            assert_eq!(
+                apply_event(&mut storage, &event, &ctx),
+                ApplyOutcome::Failed
+            );
+        }
+        storage.commit_batch().unwrap();
+
+        assert_eq!(hashes(&storage), previous);
+        assert_eq!(storage.get_function_by_name("before").unwrap().len(), 1);
+        assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+    }
+
     /// Файл стал двоичным под демоном: прежний текст уходит (issue #195).
     #[test]
     fn watcher_drops_text_of_file_turned_binary() {
