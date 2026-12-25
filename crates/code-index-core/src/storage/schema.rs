@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 /// SQL для создания индексов (отдельная константа, чтобы переиспользовать при rebuild)
 pub const INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_files_path         ON files(path);
@@ -444,10 +446,33 @@ pub fn index_data_version(conn: &rusqlite::Connection) -> u32 {
     .unwrap_or(0)
 }
 
+/// Сколько ждать чужую запись, прежде чем признать, что в WAL базу не перевести.
+/// Столько же ждут остальные запросы: это умолчание `busy_timeout` в rusqlite.
+const WAL_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Включает WAL для параллельного чтения/записи.
+///
+/// Новую базу `serve` и демон открывают одновременно. Пока она не в WAL и в неё пишет
+/// другой процесс, SQLite отвечает на этот PRAGMA «database is locked» сразу, не
+/// выдерживая `busy_timeout`, поэтому ожидание здесь своё.
+fn enable_wal(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < WAL_SWITCH_TIMEOUT =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Инициализирует базу данных: применяет PRAGMA и создаёт схему
 pub fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    // Включаем WAL для параллельного чтения/записи
-    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    enable_wal(conn)?;
     // Снижаем нагрузку на диск — допускаем задержку fsync
     conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
     // Принудительно включаем поддержку внешних ключей
