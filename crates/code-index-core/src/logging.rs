@@ -67,6 +67,37 @@ impl Inner {
         })
     }
 
+    /// Сдвинуть файлы, если журнал действительно полон. Его пишут несколько
+    /// процессов, и соседний мог сдвинуть файлы раньше: тогда остаётся открыть
+    /// новый файл, иначе лишний сдвиг вытолкнул бы старые записи (#197).
+    fn rotate_if_full(&mut self, incoming: u64) {
+        let mut lock_path = self.path.clone().into_os_string();
+        lock_path.push(".lock");
+        // Без блокировки журнал тоже работает: в худшем случае лишний сдвиг.
+        let guard = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
+            .ok();
+        if let Some(guard) = &guard {
+            let _ = guard.lock();
+        }
+        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        if size + incoming > self.max_bytes {
+            self.rotate();
+            return;
+        }
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.file = Some(file);
+        }
+        self.written = size;
+    }
+
     /// Сдвинуть файлы: `.{keep}` удаляется, `.{n}` → `.{n+1}`, текущий → `.1`.
     /// Ошибки переименования не фатальны — журнал не имеет права ронять процесс,
     /// в худшем случае текущий файл продолжит расти.
@@ -102,7 +133,7 @@ impl Inner {
 impl Write for Inner {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.written + buf.len() as u64 > self.max_bytes {
-            self.rotate();
+            self.rotate_if_full(buf.len() as u64);
         }
         match self.file.as_mut() {
             Some(f) => {
@@ -746,6 +777,27 @@ mod tests {
         assert!(
             !log.with_extension("log.3").exists(),
             "файлов сверх keep=2 быть не должно"
+        );
+    }
+
+    /// Журнал пишут два процесса: сдвиг соседа второго сдвига не вызывает (#197).
+    #[test]
+    fn второй_писатель_не_сдвигает_журнал_повторно() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.log");
+        let numbered = |n: usize| dir.path().join(format!("serve.log.{n}"));
+        std::fs::write(numbered(1), "старый 1").unwrap();
+        let mut first = RotatingFile::open(&path, 100, 3).unwrap();
+        first.write_all(&[b'o'; 90]).unwrap();
+        let mut second = RotatingFile::open(&path, 100, 3).unwrap();
+        second.write_all(b"second line\n").unwrap();
+        first.write_all(b"first line\n").unwrap();
+        assert_eq!(std::fs::read(numbered(1)).unwrap(), [b'o'; 90]);
+        assert_eq!(std::fs::read_to_string(numbered(2)).unwrap(), "старый 1");
+        assert!(!numbered(3).exists());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "second line\nfirst line\n"
         );
     }
 
