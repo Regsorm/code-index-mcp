@@ -196,9 +196,25 @@ pub fn write_language_back(
 /// новый текст пишется рядом и встаёт на место переименованием.
 ///
 /// Если рядом создать файл нельзя или на место не встать (файл примонтирован
-/// отдельно, папка закрыта на запись), пишем поверх, как раньше.
+/// отдельно, папка закрыта на запись), пишем поверх, как раньше. Когда рядом нет
+/// места, поверх писать нельзя: запись начинается с обрезки прежнего файла.
 fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
+    replace_file_with(path, text, |temporary| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(temporary)
+    })
+}
+
+/// [`replace_file`], которому можно подменить создание временного файла.
+fn replace_file_with(
+    path: &Path,
+    text: &str,
+    create: impl Fn(&Path) -> std::io::Result<fs::File>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
 
     // Ссылка остаётся ссылкой: меняется файл, на который она указывает.
     let real = fs::canonicalize(path)?;
@@ -211,8 +227,12 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     let mut name = real.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let temporary = real.with_file_name(name);
-    let Ok(mut file) = fs::File::create(&temporary) else {
-        return fs::write(&real, text);
+    let mut file = match create(&temporary) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
+            return Err(e)
+        }
+        Err(_) => return fs::write(&real, text),
     };
     let written = file
         .write_all(text.as_bytes())
@@ -446,6 +466,25 @@ path = "/srv/repos/other"
             2,
             "временный файл остался"
         );
+    }
+
+    /// Нет места даже на временный файл - прежние настройки целы. Нет прав создать
+    /// его рядом - пишем поверх.
+    #[test]
+    fn full_disk_does_not_truncate_the_file() {
+        use std::io::ErrorKind;
+        let tmp = TempDir::new().unwrap();
+        let toml_path = tmp.path().join("daemon.toml");
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, "old"),
+            (ErrorKind::QuotaExceeded, "old"),
+            (ErrorKind::PermissionDenied, "new"),
+        ] {
+            fs::write(&toml_path, "old").unwrap();
+            let result = replace_file_with(&toml_path, "new", |_| Err(kind.into()));
+            assert_eq!(result.is_ok(), expected == "new", "{kind:?}");
+            assert_eq!(fs::read_to_string(&toml_path).unwrap(), expected);
+        }
     }
 
     #[cfg(unix)]
