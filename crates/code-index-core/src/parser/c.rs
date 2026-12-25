@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
@@ -95,6 +97,20 @@ fn find_descendant_by_kind<'a>(
     None
 }
 
+/// Имя операции C++ в одном виде: `operator <<` и `operator<<` - одно имя. Пробел
+/// остаётся только между словами: `operator new[]`, `operator const char*`.
+fn operator_name(text: &str) -> String {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut name = String::new();
+    for part in text.split_whitespace() {
+        if name.ends_with(in_word) && part.starts_with(in_word) {
+            name.push(' ');
+        }
+        name.push_str(part);
+    }
+    name
+}
+
 /// Извлечь имя из декларатора C: спускаемся через
 /// function_declarator / pointer_declarator / parenthesized_declarator / array_declarator
 /// до identifier / field_identifier, не глубже `MAX_VISIT_DEPTH`.
@@ -103,9 +119,10 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Opti
         return None;
     }
     match node.kind() {
-        "identifier" | "field_identifier" | "type_identifier" | "operator_name" => {
+        "identifier" | "field_identifier" | "type_identifier" => {
             Some(node_text(node, source).to_string())
         }
+        "operator_name" => Some(operator_name(node_text(node, source))),
         // C++: `operator bool()`. Имя — всё до скобок с параметрами, вместе с
         // `const` и `*`: `operator const char*`.
         "operator_cast" => {
@@ -113,7 +130,7 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Opti
                 .child_by_field_name("declarator")
                 .and_then(|d| find_descendant_by_kind(d, "parameter_list", 0))?;
             let name = std::str::from_utf8(&source[node.start_byte()..params.start_byte()]).ok()?;
-            Some(name.trim_end().to_string())
+            Some(operator_name(name))
         }
         _ => {
             // `Vec<T>::operator=`: имя лежит в поле `name`, а левее - имя класса.
@@ -411,6 +428,27 @@ fn visit_include(node: tree_sitter::Node, ctx: &mut VisitContext) {
     });
 }
 
+/// Текст для грамматики: пробелы в конце строк препроцессора перенесены за конец
+/// строки. Иначе после `#define X ` значением макроса становится следующая строка,
+/// и её `#include` или функция теряются. Смещения и номера строк не меняются.
+fn without_directive_tails(source: &str) -> Cow<'_, [u8]> {
+    let mut text = Cow::Borrowed(source.as_bytes());
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.trim_start_matches([' ', '\t']).starts_with('#') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            let kept = body.trim_end_matches([' ', '\t']);
+            // После `\` пробел отделяет её от конца строки: это не перенос.
+            if body.len() < line.len() && kept.len() < body.len() && !kept.ends_with('\\') {
+                text.to_mut()[start + kept.len()..end].rotate_left(body.len() - kept.len());
+            }
+        }
+        start = end;
+    }
+    text
+}
+
 /// Общая точка входа для C и C++ (`is_cpp` управляет обходом тел классов).
 pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     let mut ts_parser = tree_sitter::Parser::new();
@@ -429,7 +467,7 @@ pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
 
     let tree = ts_parser
-        .parse(source, None)
+        .parse(without_directive_tails(source), None)
         .ok_or_else(|| anyhow!("tree-sitter не смог распарсить файл"))?;
 
     let root = tree.root_node();
@@ -505,6 +543,31 @@ void run() {
         let result = parser.parse(source, "test.c").unwrap();
         assert!(result.classes.iter().any(|c| c.name == "Point"));
         assert!(result.calls.iter().any(|c| c.callee == "do_work"));
+    }
+
+    /// Пробел после `#define` без значения не съедает следующую строку.
+    #[test]
+    fn test_parse_c_line_after_define_with_trailing_space() {
+        let parser = CParser::new();
+        let source = "#define GUARD_H \n#include \"after.h\"\n#define EMPTY()\t\r\n\
+                      #include <crlf.h>\r\n#define NOTHING \nint add(int a) {\n\
+                      #define INNER \n    return sub(a);\n}\n";
+        let result = parser.parse(source, "test.c").unwrap();
+        let imports: Vec<_> = result
+            .imports
+            .iter()
+            .map(|i| (i.module.as_deref().unwrap(), i.line))
+            .collect();
+        assert_eq!(imports, [("\"after.h\"", 2), ("<crlf.h>", 4)]);
+        assert_eq!(result.functions.len(), 1);
+        let add = &result.functions[0];
+        assert_eq!((add.name.as_str(), add.line_start), ("add", 6));
+        assert_eq!(
+            add.body,
+            source[source.find("int add").unwrap()..].trim_end()
+        );
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(result.calls[0].callee, "sub");
     }
 
     #[test]

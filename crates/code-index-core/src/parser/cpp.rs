@@ -211,4 +211,35 @@ template <class T> void Vec<T>::push(T value) { }
         );
         assert_eq!(result.functions[4].args.as_deref(), Some("(T a, T b)"));
     }
+
+    /// Пробелы в имени операции её не раздваивают.
+    #[test]
+    fn test_parse_cpp_operator_spacing() {
+        let parser = CppParser::new();
+        let source = r#"
+Out& operator <<(Out& out, T value) { return out; }
+Out& operator<<(Out& out, U value) { return out; }
+T& T::operator  ++ () { return *this; }
+void* operator  new(size_t size) { return get(size); }
+void operator delete [](void* p) { put(p); }
+struct S { operator const char *() const { return text; } };
+struct D { operator const  char* () const { return text; } };
+S::operator unsigned  long() const { return 1; }
+"#;
+        let result = parser.parse(source, "test.cpp").unwrap();
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "operator<<",
+                "operator<<",
+                "operator++",
+                "operator new",
+                "operator delete[]",
+                "operator const char*",
+                "operator const char*",
+                "operator unsigned long",
+            ]
+        );
+    }
 }
