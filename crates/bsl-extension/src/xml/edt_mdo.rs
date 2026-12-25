@@ -129,9 +129,8 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
         FieldName,
         TabName,
         TypeValue,
+        SynKey,
         SynValue,
-        TabSynKey,
-        TabSynValue,
         FillChecking,
         Indexing,
         PostingProp,
@@ -147,10 +146,9 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut expecting_tab_name = false;
     let mut field: Option<FieldBuild> = None;
     let mut in_type = false;
+    // `<synonym>` поля или самой табличной части: каждый язык отдельным элементом.
     let mut in_synonym = false;
-    // `<synonym>` самой табличной части: каждый язык отдельным элементом.
-    let mut in_tab_synonym = false;
-    let mut tab_syn_lang = String::new();
+    let mut syn_lang = String::new();
     // Предопределённые элементы: `<predefined><items><name>...</name>...`.
     // Внутри `<items>` берём только первый `<name>` (дальше идут description/code).
     let mut in_predefined = false;
@@ -246,15 +244,13 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                         }
                     }
                     "synonym" => {
-                        if field.is_some() {
+                        if field.is_some() || (in_tabular && depth == 3) {
                             in_synonym = true;
-                        } else if in_tabular && depth == 3 {
-                            in_tab_synonym = true;
-                            tab_syn_lang.clear();
+                            syn_lang.clear();
                         }
                     }
-                    "key" if in_tab_synonym => tt = T::TabSynKey,
-                    "value" if in_tab_synonym => tt = T::TabSynValue,
+                    "key" if in_synonym => tt = T::SynKey,
+                    "value" if in_synonym => tt = T::SynValue,
                     "type" => {
                         if field.is_some() {
                             in_type = true;
@@ -271,11 +267,6 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                             tt = T::TypeValue;
                         } else if field.is_none() && in_obj_type {
                             tt = T::ValueType;
-                        }
-                    }
-                    "value" => {
-                        if field.is_some() && in_synonym {
-                            tt = T::SynValue;
                         }
                     }
                     "fillChecking" => {
@@ -372,20 +363,17 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                 }
                             }
                         }
-                        T::SynValue => {
-                            if let Some(f) = field.as_mut() {
-                                if !txt.is_empty() && f.synonym.is_none() {
-                                    f.synonym = Some(txt);
-                                }
-                            }
-                        }
-                        T::TabSynKey => tab_syn_lang = txt,
+                        T::SynKey => syn_lang = txt,
                         // Русская подпись главнее, иначе первая непустая — как у
                         // выгрузки Конфигуратора.
-                        T::TabSynValue => {
-                            if let Some(i) = cur_tab.filter(|_| !txt.is_empty()) {
-                                let synonym = &mut out.tabular_sections[i].synonym;
-                                if synonym.is_none() || tab_syn_lang == "ru" {
+                        T::SynValue => {
+                            let synonym = match (field.as_mut(), cur_tab) {
+                                (Some(f), _) => Some(&mut f.synonym),
+                                (None, Some(i)) => Some(&mut out.tabular_sections[i].synonym),
+                                (None, None) => None,
+                            };
+                            if let Some(synonym) = synonym {
+                                if !txt.is_empty() && (synonym.is_none() || syn_lang == "ru") {
                                     *synonym = Some(txt);
                                 }
                             }
@@ -507,10 +495,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                         cur_tab = None;
                         expecting_tab_name = false;
                     }
-                    "synonym" => {
-                        in_synonym = false;
-                        in_tab_synonym = false;
-                    }
+                    "synonym" => in_synonym = false,
                     "type" => {
                         in_type = false;
                         in_obj_type = false;
@@ -967,9 +952,9 @@ pub struct MdoTemplate {
 /// В отличие от `parse_mdo_header`, который прерывается на первой секции
 /// состава, здесь нужен ВЕСЬ файл: `<templates>` идут вперемешку с прочими
 /// секциями. Берём только прямых детей корня (глубина 2), внутри — прямые
-/// `<name>`, `<synonym><value>` и `<templateType>`. Вид макета EDT по
-/// умолчанию не пишет: нет `<templateType>` — значит табличный документ
-/// (`SpreadsheetDocument`). Элемент без `<name>` пропускаем.
+/// `<name>`, `<synonym>` и `<templateType>`. Подпись русская, иначе первая
+/// непустая. Вид макета EDT по умолчанию не пишет: нет `<templateType>` — значит
+/// табличный документ (`SpreadsheetDocument`). Элемент без `<name>` пропускаем.
 pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
@@ -981,7 +966,9 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
     let mut depth = 0i32;
     let mut in_templates = false;
     let mut in_synonym = false;
-    // Подхватываемый текст: 1 — `<name>`, 2 — `<value>` синонима, 3 — `<templateType>`.
+    let mut syn_lang = String::new();
+    // Подхватываемый текст: 1 — `<name>`, 2 — `<value>` синонима, 3 — `<templateType>`,
+    // 4 — `<key>` синонима.
     let mut tt = 0u8;
     let mut acc = String::new();
 
@@ -1000,12 +987,19 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
                 } else if in_templates && depth == 3 {
                     match local {
                         "name" => tt = 1,
-                        "synonym" => in_synonym = true,
+                        "synonym" => {
+                            in_synonym = true;
+                            syn_lang.clear();
+                        }
                         "templateType" => tt = 3,
                         _ => {}
                     }
-                } else if in_templates && depth == 4 && in_synonym && local == "value" {
-                    tt = 2;
+                } else if in_templates && depth == 4 && in_synonym {
+                    match local {
+                        "key" => tt = 4,
+                        "value" => tt = 2,
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::Text(t)) => {
@@ -1025,10 +1019,11 @@ pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
                     if let Some(cur) = out.last_mut() {
                         match tt {
                             1 if !txt.is_empty() && cur.name.is_empty() => cur.name = txt,
-                            2 if !txt.is_empty() && cur.synonym.is_none() => {
+                            2 if !txt.is_empty() && (cur.synonym.is_none() || syn_lang == "ru") => {
                                 cur.synonym = Some(txt)
                             }
                             3 if !txt.is_empty() => cur.template_type = txt,
+                            4 => syn_lang = txt,
                             _ => {}
                         }
                     }
@@ -2045,6 +2040,34 @@ mod tests {
             s.enum_synonyms,
             vec![("Оптовая".to_string(), "Оптовая цена".to_string())]
         );
+    }
+
+    /// Подпись реквизита, значения перечисления, команды и макета - русская, даже
+    /// если первым записан другой язык.
+    #[test]
+    fn field_synonyms_prefer_russian() {
+        let label = "<synonym><key>en</key><value>Price</value></synonym>\
+                     <synonym><key>ru</key><value>Цена продажи</value></synonym>\
+                     <synonym><key>de</key><value>Preis</value></synonym>";
+        let mdo = format!(
+            r#"<mdclass:Catalog xmlns:mdclass="m"><name>Товары</name>
+            <attributes><name>Цена</name>{label}<toolTip><key>ru</key><value>Подсказка</value></toolTip></attributes>
+            <attributes><name>Код</name><synonym><key>en</key><value>Code</value></synonym></attributes>
+            <enumValues><name>Оптовая</name>{label}</enumValues>
+            <commands><name>Печать</name>{label}</commands>
+            <templates><name>Ценник</name>{label}</templates>
+            <templates><name>Этикетка</name><synonym><key>en</key><value>Label</value></synonym></templates>
+            </mdclass:Catalog>"#
+        );
+        let s = parse_mdo_structure_xml(&mdo).unwrap();
+        let ru = Some("Цена продажи");
+        assert_eq!(s.attributes[0].synonym.as_deref(), ru);
+        assert_eq!(s.attributes[1].synonym.as_deref(), Some("Code"));
+        assert_eq!(s.enum_synonyms[0].1, "Цена продажи");
+        assert_eq!(s.commands[0].1.as_deref(), ru);
+        let templates = parse_mdo_templates(&mdo);
+        assert_eq!(templates[0].synonym.as_deref(), ru);
+        assert_eq!(templates[1].synonym.as_deref(), Some("Label"));
     }
 
     #[test]
