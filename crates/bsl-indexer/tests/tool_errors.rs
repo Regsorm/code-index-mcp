@@ -198,3 +198,34 @@ fn floats_are_not_changed_on_the_way_to_the_client() {
     );
     assert!(text.contains("92.69364161849711"), "{text}");
 }
+
+/// Отрицательное число - ошибка и у инструмента ядра, и у инструмента 1С, а не
+/// ответ с молча подставленным значением.
+#[test]
+fn negative_numbers_are_refused() {
+    let ws = Workspace::new("negative");
+    for (tool, param, args) in [
+        (
+            "get_call_tree",
+            "depth",
+            json!({"repo": "py", "root": "g", "depth": -5}),
+        ),
+        (
+            "get_imports",
+            "file_id",
+            json!({"repo": "py", "file_id": -5}),
+        ),
+        (
+            "get_object_structure",
+            "max_response_bytes",
+            json!({"repo": "ut", "full_name": "Catalog.X", "max_response_bytes": -5}),
+        ),
+    ] {
+        let answer = call_json(&ws, tool, args);
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(param) && error.contains("отрицательным"),
+            "{tool}: {answer}"
+        );
+    }
+}

@@ -3354,7 +3354,8 @@ impl ServerHandler for CodeIndexServer {
             let checked = match &extension {
                 Some(tool) => args::check_schema(&tool.input_schema(), arguments),
                 None => args::check_core(request.name.as_ref(), arguments),
-            };
+            }
+            .and_then(|()| args::check_negative(arguments, &unknown.names));
             if let Err(error) = checked {
                 let result = CallToolResult::structured_error(serde_json::json!({"error": error}));
                 return self
