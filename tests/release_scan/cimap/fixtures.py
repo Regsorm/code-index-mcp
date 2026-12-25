@@ -743,13 +743,22 @@ def bsl_edt_files() -> dict[str, str]:
 
 # ───────────────────────────── git: известная история ───────────────────────
 
+def git_env() -> dict[str, str]:
+    """Без GIT_DIR и прочего, что git передаёт из rebase -x и хуков: иначе эталон записался бы в чужой репозиторий."""
+    return {**{k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_AUTHOR_NAME": "Scanner", "GIT_AUTHOR_EMAIL": "scanner@example.invalid",
+            "GIT_COMMITTER_NAME": "Scanner", "GIT_COMMITTER_EMAIL": "scanner@example.invalid"}
+
+
+# attributes и ignore из домашней папки git читает и без GIT_CONFIG_GLOBAL
+GIT_SETTINGS = (("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("core.attributesFile", ""), ("core.excludesFile", ""))
+
+
 def make_git_repo(root: Path) -> None:
     """Четыре коммита с заранее известным содержимым."""
     root.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
-                "GIT_AUTHOR_NAME": "Scanner", "GIT_AUTHOR_EMAIL": "scanner@example.invalid",
-                "GIT_COMMITTER_NAME": "Scanner", "GIT_COMMITTER_EMAIL": "scanner@example.invalid"})
+    env = git_env()
 
     def git(*args: str, date: str | None = None) -> str:
         e = dict(env)
@@ -759,8 +768,8 @@ def make_git_repo(root: Path) -> None:
                               text=True, encoding="utf-8").stdout.strip()
 
     git("init", "-q", "-b", "main")
-    git("config", "commit.gpgsign", "false")
-    git("config", "core.autocrlf", "false")
+    for name, value in GIT_SETTINGS:
+        git("config", name, value)
 
     def commit(message: str, date: str) -> None:
         git("add", "-A")
@@ -779,10 +788,7 @@ def make_git_repo(root: Path) -> None:
 
 def make_git_bsl(root: Path) -> None:
     """Конфигурация 1С под git: во втором коммите меняется ОкруглитьСумму."""
-    env = dict(os.environ)
-    env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
-                "GIT_AUTHOR_NAME": "Scanner", "GIT_AUTHOR_EMAIL": "scanner@example.invalid",
-                "GIT_COMMITTER_NAME": "Scanner", "GIT_COMMITTER_EMAIL": "scanner@example.invalid"})
+    env = git_env()
     write_all(root, bsl_cfg_files())
 
     def git(*args: str) -> None:
@@ -791,8 +797,8 @@ def make_git_bsl(root: Path) -> None:
         subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=false", *args], env=env, check=True, capture_output=True)
 
     git("init", "-q", "-b", "main")
-    git("config", "commit.gpgsign", "false")
-    git("config", "core.autocrlf", "false")
+    for name, value in GIT_SETTINGS:
+        git("config", name, value)
     git("add", "-A")
     git("commit", "-q", "-m", "исходная конфигурация")
     module = root / "CommonModules/РаботаСЗаказами/Ext/Module.bsl"

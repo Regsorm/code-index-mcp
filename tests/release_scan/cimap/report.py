@@ -21,8 +21,8 @@ SERVER = ("server.start", "server.alive", "server.edits")
 
 
 def cut(rep: dict[str, Any]) -> list[str]:
-    """Почему отчёт неполный: сервер упал или сломалась сама проверка. Чего в нём нет, того не сравнить."""
-    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or c["cause"] == "scanner-crash" and c["area"] != "source")]
+    """Почему отчёт неполный: упал сервер, сломалась проверка или не прошла самопроверка сканера. Такому отчёту верить нельзя."""
+    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or c["cause"] == "scanner-blind" or c["cause"] == "scanner-crash" and c["area"] != "source")]
 
 
 def build(lab: Lab, static: dict[str, Any], ws: Path, version: str, version_line: str, seconds: float) -> dict[str, Any]:
@@ -181,8 +181,8 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     changed = {(s["tool"], s["param"]) for s in schema if s["bad"] and "param" in s}
     eased = {f"{t}.{p}.required" for t, x in old["schema"].items() if t in new["schema"] for p in x["required"] if p not in new["schema"][t]["required"]}
     eased |= {f"{s['tool']}.{s['param']}.enum" for s in schema if s["what"] == "изменилось: список значений" and not s["new"]}
-    # Пропуск из-за сбоя рядом (параметр не действует, не прошёл прошлый шаг сценария) назван этим сбоем.
-    near = {place(i) for i in out["regressed"]}
+    # Пропуск из-за сбоя рядом (параметр не действует, не прошёл прошлый шаг сценария) назван этим сбоем. Сбой в разборе исходников выпуск не останавливает, поэтому и пропуск собой не объясняет.
+    near = {place(i) for i in out["regressed"] if b[i]["area"] != "source"}
     gone = lambda i: i not in b or b[i]["status"] == "skip" and place(i) not in near  # noqa: E731
     vanished = [{k: c.get(k) for k in ("id", "title", "tool", "table")} for i, c in a.items()
                 if c["status"] == "pass" and c["area"] != "source" and gone(i) and i not in eased and c.get("tool") not in whole and (c.get("tool"), c.get("param")) not in changed]
@@ -231,6 +231,7 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
     lines = [f"Версия {rep['version']}: проверок {len(rep['checks'])}, порядок {n['pass']}, сбои {n['fail']}, без проверки {n['skip']}. Вызовов {rep['calls']}, {rep['seconds']} с."]
     by = {c["id"]: c for c in rep["checks"]}
     verdict = rep.get("verdict") or {"down": [], "stops": {}, "accepted": {}}
+    lines += [f"Проверено не всё: {' '.join(text.split())}" for text in rep.get("gaps", [])]
     if diff:
         lines.append(f"По сравнению с {diff['old']}: отвалилось {len(diff['regressed'])}, новые сбои {len(diff['appeared'])}, исправлено {len(diff['fixed'])}, "
                      f"изменений в схеме {len(diff['schema'])}, изменившихся ответов {len(diff['answers'])}, таблиц индекса с другим содержимым {len(diff['index'])}.")
@@ -309,6 +310,7 @@ def html(rep: dict[str, Any], diff: dict[str, Any] | None, out: Path) -> None:
                       "tables": st.get("tables", {})}
     data["rows"] = {t: {a: len(rep["index"][a].get(t, [])) for a in DUMPS if rep["index"].get(a)} for t in {t for a in rep["index"].values() for t in a}}
     data["areas"], data["groups"], data["diff"], data["verdict"] = AREAS, groups(rep, diff), diff, rep.get("verdict")
+    data["gaps"] = rep.get("gaps", [])
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "<\\!--").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     page = (HERE / "template.html").read_text(encoding="utf-8")
     out.write_text(page.replace("/*DATA*/null", text), encoding="utf-8")

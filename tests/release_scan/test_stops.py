@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 import scan
-from cimap import index_checks, release, report
+from cimap import fixtures, index_checks, release, report
 from cimap.lab import Lab, fields
 from cimap.server import Down, McpClient, Stand, free_port, run_cli
 
@@ -168,6 +169,13 @@ class Stops(unittest.TestCase):
         self.new["checks"].pop()
         del self.new["schema"]["t"]["params"]["tz"]
         self.assertEqual(set(self.why()), {"schema.t.tz"})
+
+    def test_source_failure_does_not_excuse_a_skip(self) -> None:
+        """Сбой в разборе исходников выпуск не останавливает, значит и соседнюю пропажу прятать не должен."""
+        self.old["checks"].append(check("t.tz.read", tool="t", param="tz", area="source"))
+        self.new["checks"][3]["status"] = "skip"
+        self.new["checks"].append(check("t.tz.read", "fail", tool="t", param="tz", area="source"))
+        self.assertEqual(set(self.why()), {"t.tz.type"})
 
     def test_accepted(self) -> None:
         del self.new["schema"]["t"]["params"]["tz"]
@@ -334,6 +342,37 @@ class PreviousRelease(unittest.TestCase):
                 self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), want)
 
 
+class SelfCheck(unittest.TestCase):
+    """Сканер не заметил порчу данных или пустую проверку: такому отчёту верить нельзя, чей бы он ни был."""
+
+    IDS = ("scanner.damage", "scanner.effects")
+
+    def blind(self, cid: str, status: str = "fail") -> dict:
+        return check(cid, status, cause="scanner-blind", area="source", actual="порча не замечена")
+
+    def test_failed_in_either_version(self) -> None:
+        for cid in self.IDS:
+            for old, new, want in (("fail", "pass", 3), ("pass", "fail", 3), ("pass", "pass", 0)):
+                with self.subTest(cid, old=old, new=new):
+                    code, kept, _ = gate(rep("1.0.0", self.blind(cid, old)), *[rep("1.1.0", self.blind(cid, new))])
+                    self.assertEqual((code, report.summary(kept, None).count("\nПроверено не всё: ")), (want, 1 if want else 0))
+
+    def test_saved_report_is_replaced(self) -> None:
+        for cid in self.IDS:
+            for again in ([rep("1.0.0", self.blind(cid)), rep("1.0.0", self.blind(cid, "pass"))], [rep("1.0.0", self.blind(cid))] * 2):
+                with self.subTest(cid), tempfile.TemporaryDirectory() as tmp, mock.patch.object(scan, "scan", side_effect=again) as run, mock.patch.object(scan, "save"), \
+                        mock.patch.object(release, "get", return_value=(None, None)):
+                    Path(tmp, "1.0.0").mkdir()
+                    Path(tmp, "1.0.0", "report.json").write_text(json.dumps(rep("1.0.0", self.blind(cid))), encoding="utf-8")
+                    self.assertIs(scan.by_version("1.0.0", mock.Mock(out=Path(tmp), fresh=False)), again[-1])
+                    self.assertEqual(run.call_count, 2)
+
+    def test_reason_is_on_the_map(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report.html({**rep("1.1.0"), "static": {}, "version_line": "", "platform": "", "date": "", "gaps": ["прошлый выпуск не скачался"]}, None, Path(tmp, "map.html"))
+            self.assertIn('"gaps":["прошлый выпуск не скачался"]', Path(tmp, "map.html").read_text(encoding="utf-8"))
+
+
 class Hung(unittest.TestCase):
     def serve(self, *answers: bytes) -> str:
         """Сервер, который на запрос шлёт эти куски по очереди, последний - без конца."""
@@ -430,6 +469,31 @@ class Isolation(unittest.TestCase):
             env = Stand(Path(sys.executable), Path("стенд"), []).env
         self.assertEqual({k: v for k, v in env.items() if k.startswith(("CODE_INDEX_H", "GIT_"))},
                          {"CODE_INDEX_HOME": str(Path("стенд/home")), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+
+
+    @unittest.skipUnless(shutil.which("git"), "нужен git")
+    def test_reference_repositories_are_on_their_own(self) -> None:
+        """git rebase -x передаёт GIT_DIR, а attributes и ignore лежат в домашней папке: ни то ни другое не трогает эталон."""
+        def git(root: Path, *args: str) -> str:
+            return subprocess.run(["git", "-C", str(root), *args], env=fixtures.git_env(), check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine, home = Path(tmp, "mine"), Path(tmp, "home")
+            (home / "git").mkdir(parents=True)
+            for name, text in (("attributes", "* -diff\n"), ("ignore", "*.py\n*.bsl\n")):
+                (home / "git" / name).write_text(text, encoding="utf-8")
+            mine.mkdir()
+            git(mine, "init", "-q", "-b", "main")
+            before = {p.name: p.read_bytes() for p in (mine / ".git").iterdir() if p.is_file()}
+            with mock.patch.dict("os.environ", {"GIT_DIR": str(mine / ".git"), "GIT_WORK_TREE": str(mine), "XDG_CONFIG_HOME": str(home)}):
+                for make, commits, file in ((fixtures.make_git_repo, 4, "app/main.py"), (fixtures.make_git_bsl, 2, "CommonModules/РаботаСЗаказами/Ext/Module.bsl")):
+                    root = Path(tmp, make.__name__)
+                    make(root)
+                    self.assertEqual(git(root, "rev-list", "--count", "HEAD").strip(), str(commits))
+                    self.assertIn("+", git(root, "log", "-p", "--format=", "--", file))
+                    self.assertNotIn("Binary files", git(root, "log", "-p", "--format=", "--", file))
+            self.assertEqual({p.name: p.read_bytes() for p in (mine / ".git").iterdir() if p.is_file()}, before)
+            self.assertEqual(git(mine, "for-each-ref"), "")
 
 
 class Reason(unittest.TestCase):

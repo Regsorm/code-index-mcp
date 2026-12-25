@@ -213,17 +213,16 @@ def main() -> int:
         diff = report.compare(rep, base) if base else None
         down, broken = stops(rep, base, diff, accept)
         rep["verdict"]["unstable"] = {i: text for i, text in once.items() if i not in broken}
+    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner-blind", "scanner-crash") and c["status"] == "fail"]
+    if base and report.cut(base):
+        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, сравнению с ним верить нельзя. Не прошло: {'; '.join(report.cut(base))}")
+    rep["gaps"] = gaps
     new = save(rep, diff, args.out / version)
     print()
     print(report.summary(rep, diff))
     print(f"\nКарта: {args.out / version / 'map.html'}")
     if new:
         print(f"Черновики issue по новым причинам ({len(new)}): {args.out / version / 'new_issues'}")
-    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner-blind", "scanner-crash") and c["status"] == "fail"]
-    if base and report.cut(base):
-        gaps.append(f"Отчёт прошлой версии {base['version']} неполный, часть проверок сравнить не с чем: {'; '.join(report.cut(base))}")
-    for text in gaps:
-        print(f"Проверено не всё: {text}")
     return 2 if down else 1 if broken else 3 if gaps else 0
 
 
