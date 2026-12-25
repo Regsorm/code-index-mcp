@@ -548,6 +548,9 @@ pub struct StructField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructTabular {
     pub name: String,
+    /// Подпись табличной части. Заполняет только разбор EDT: у выгрузки
+    /// Конфигуратора подпись добавляется к ответу из XML ([`add_table_labels`]).
+    pub synonym: Option<String>,
     pub attributes: Vec<StructField>,
 }
 
@@ -642,10 +645,14 @@ impl ObjectStructure {
             .tabular_sections
             .iter()
             .map(|t| {
-                json!({
+                let mut table = json!({
                     "name": t.name,
                     "attributes": t.attributes.iter().map(field).collect::<Vec<_>>(),
-                })
+                });
+                if let Some(synonym) = &t.synonym {
+                    table["synonym"] = json!(synonym);
+                }
+                table
             })
             .collect();
         let mut map = serde_json::Map::new();
@@ -784,7 +791,12 @@ impl ObjectStructure {
         );
         for ot in &other.tabular_sections {
             match self.tabular_sections.iter_mut().find(|t| t.name == ot.name) {
-                Some(existing) => merge_fields(&mut existing.attributes, &ot.attributes),
+                Some(existing) => {
+                    merge_fields(&mut existing.attributes, &ot.attributes);
+                    if existing.synonym.is_none() {
+                        existing.synonym = ot.synonym.clone();
+                    }
+                }
                 None => self.tabular_sections.push(ot.clone()),
             }
         }
@@ -1669,6 +1681,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                             if !txt.is_empty() {
                                 out.tabular_sections.push(StructTabular {
                                     name: txt,
+                                    synonym: None,
                                     attributes: Vec::new(),
                                 });
                                 cur_tab = Some(out.tabular_sections.len() - 1);
@@ -2107,6 +2120,7 @@ mod tests {
             attributes: vec![sf("Контрагент", "СправочникСсылка.Контрагенты")],
             tabular_sections: vec![StructTabular {
                 name: "Товары".into(),
+                synonym: None,
                 attributes: vec![sf("Номенклатура", "СправочникСсылка.Номенклатура")],
             }],
             ..Default::default()
@@ -2120,6 +2134,7 @@ mod tests {
             ],
             tabular_sections: vec![StructTabular {
                 name: "Товары".into(),
+                synonym: None,
                 attributes: vec![sf("УОП_ТЧПоле", "Число")],
             }],
             ..Default::default()

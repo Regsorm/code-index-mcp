@@ -494,11 +494,6 @@ fn run_edt_metadata_layer(
          (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )?;
-    let mut ins_sub = conn.prepare(
-        "INSERT OR IGNORE INTO event_subscriptions \
-         (repo, name, event, handler_module, handler_proc, sources_json, adopted) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )?;
 
     let mut objects = 0usize;
     let mut links = 0usize;
@@ -628,16 +623,7 @@ fn run_edt_metadata_layer(
             // event_subscriptions (источник get_event_subscriptions).
             if meta_type == "EventSubscription" {
                 if let Some(sub) = edt_mdo::parse_mdo_event_subscription(&content) {
-                    let sources_json = serde_json::to_string(&sub.sources)?;
-                    ins_sub.execute(params![
-                        REPO_DEFAULT,
-                        &sub.name,
-                        &sub.event,
-                        &sub.handler_module,
-                        &sub.handler_proc,
-                        &sources_json,
-                        sub.adopted,
-                    ])?;
+                    insert_edt_subscription(repo_root, conn, &mdo, &sub)?;
                     subs += 1;
                 }
             }
@@ -681,7 +667,6 @@ fn run_edt_metadata_layer(
     }
     drop(ins_obj);
     drop(ins_link);
-    drop(ins_sub);
     backfill_data_link_keys(conn)?;
     crate::schema::backfill_metadata_object_keys(conn)?;
     conn.execute("COMMIT", [])?;

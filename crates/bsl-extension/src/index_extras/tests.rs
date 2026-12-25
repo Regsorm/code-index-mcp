@@ -11326,15 +11326,28 @@ fn edt_incremental_subscription_writes_adopted_flag() {
 </mdclass:EventSubscription>"#,
     );
     run_incremental_extras(&repo, &mut storage, std::slice::from_ref(&mdo), &[]).unwrap();
-    let row: (i64, String, String) = storage
-        .conn()
-        .query_row(
-            "SELECT adopted, event, handler_proc FROM event_subscriptions WHERE name = 'Подписка'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(row, (1, String::new(), String::new()));
+    let row = |storage: &Storage| -> (i64, String, String, String, String) {
+        storage
+            .conn()
+            .query_row(
+                "SELECT adopted, event, handler_proc, source_path, sources_json \
+                 FROM event_subscriptions WHERE name = 'Подписка'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+    };
+    let expected = (
+        1,
+        String::new(),
+        String::new(),
+        // Путь и приставка источника — как у выгрузки Конфигуратора (#213).
+        "src/EventSubscriptions/Подписка/Подписка.mdo".to_string(),
+        r#"["cfg:DocumentObject.Заказ"]"#.to_string(),
+    );
+    assert_eq!(row(&storage), expected);
+    run_index_extras(&repo, &mut storage).unwrap();
+    assert_eq!(row(&storage), expected);
 }
 
 // ── #120: одноимённые вложенные подсистемы ─────────────────────────────────

@@ -425,6 +425,176 @@ fn object_removed_with_its_files() {
     );
 }
 
+/// Объект есть и в основе, и в проекте расширения EDT: правка описания в основе не
+/// стирает связи реквизитов расширения, а удаление оставляет объект расширения.
+#[test]
+fn edt_object_of_two_projects() {
+    const CATALOG: &str = "src/Catalogs/Товары/Товары.mdo";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let conf = mdo("Configuration", "Конф", "");
+    let catalog = |label: &str, attribute: &str| {
+        let body = format!(
+            "<synonym><key>ru</key><value>{label}</value></synonym>\
+             <attributes uuid=\"{attribute}\"><name>{attribute}</name>\
+             <type><types>CatalogRef.{attribute}</types></type></attributes>"
+        );
+        mdo("Catalog", "Товары", &body)
+    };
+    let mut p = Project::new(&[
+        ("src/Configuration/Configuration.mdo", Some(&conf)),
+        (CATALOG, Some(&catalog("Товары", "Склад"))),
+        (
+            "extensions/Доработка/src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Доработка", "")),
+        ),
+        (
+            "extensions/Доработка/src/Catalogs/Товары/Товары.mdo",
+            Some(&catalog("Заимствованный", "Расш_Цена")),
+        ),
+    ]);
+    let links = "SELECT COUNT(*) FROM data_links WHERE from_object = 'Catalog.Товары'";
+    p.edit(
+        "правка в основе",
+        &[(CATALOG, Some(&catalog("Запчасти", "Поставщик")))],
+    );
+    assert_eq!(p.count(links), 2);
+    p.edit("удаление в основе", &[(CATALOG, None)]);
+    assert_eq!(p.count(links), 1);
+
+    // Макет есть в обоих проектах: файл в основе изменён, затем удалён.
+    const SCHEMA: &str = "Reports/Продажи/Templates/Схема/Template.dcs";
+    let (base, extension) = (
+        format!("src/{SCHEMA}"),
+        format!("extensions/Доработка/src/{SCHEMA}"),
+    );
+    let report = mdo(
+        "Report",
+        "Продажи",
+        "<templates uuid=\"t\"><name>Схема</name>\
+         <templateType>DataCompositionSchema</templateType></templates>",
+    );
+    p.edit(
+        "отчёт в двух проектах",
+        &[
+            ("src/Reports/Продажи/Продажи.mdo", Some(&report)),
+            (
+                "extensions/Доработка/src/Reports/Продажи/Продажи.mdo",
+                Some(&report),
+            ),
+            (&base, Some(&schema("Справочник.Товары"))),
+            (&extension, Some(&schema("Документ.Заказ"))),
+        ],
+    );
+    p.edit(
+        "схема в основе изменена",
+        &[(&base, Some(&schema("Справочник.Склады")))],
+    );
+    // Описание в основе макет больше не называет: паспорт и схема взяты из расширения,
+    // и удаление файла в основе не должно их снять.
+    p.edit(
+        "макет убран из описания в основе",
+        &[(
+            "src/Reports/Продажи/Продажи.mdo",
+            Some(&mdo("Report", "Продажи", "")),
+        )],
+    );
+    p.edit("схема в основе удалена", &[(&base, None)]);
+}
+
+/// Права, общий макет, подписка и модуль объекта из двух проектов EDT: правка и
+/// удаление в основе обновляют их точечно и так же, как полный проход (#201).
+#[test]
+fn edt_rights_templates_and_subscriptions_of_two_projects() {
+    const EXT: &str = "extensions/Доработка/src";
+    let mdo = |kind: &str, name: &str, body: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name>{body}</mdclass:{kind}>"
+        )
+    };
+    let rights = |object: &str| {
+        format!(
+            "<Rights xmlns=\"http://v8.1c.ru/8.2/roles\"><object><name>Catalog.{object}</name>\
+             <right><name>Read</name><value>true</value></right></object></Rights>"
+        )
+    };
+    let subscription = |source: &str, event: &str| {
+        let body = format!(
+            "<source><types>DocumentObject.{source}</types></source><event>{event}</event>\
+             <handler>CommonModule.Общий.Обработать</handler>"
+        );
+        mdo("EventSubscription", "Подписка", &body)
+    };
+    let catalog = |label: &str| {
+        let body = format!("<synonym><key>ru</key><value>{label}</value></synonym>");
+        mdo("Catalog", "Товары", &body)
+    };
+    let common = mdo("CommonTemplate", "Общая", "");
+    let ext = |path: &str| format!("{EXT}/{path}");
+    const ROLE: &str = "Roles/Кладовщик/Rights.rights";
+    const TEMPLATE: &str = "CommonTemplates/Общая/Template.dcs";
+    const SUBSCRIPTION: &str = "EventSubscriptions/Подписка/Подписка.mdo";
+    const CATALOG_MDO: &str = "Catalogs/Товары/Товары.mdo";
+    let base = |path: &str| format!("src/{path}");
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф", "")),
+        ),
+        (
+            &ext("Configuration/Configuration.mdo"),
+            Some(&mdo("Configuration", "Доработка", "")),
+        ),
+        (&base(ROLE), Some(&rights("Товары"))),
+        (&ext(ROLE), Some(&rights("Склады"))),
+        (&base("CommonTemplates/Общая/Общая.mdo"), Some(&common)),
+        (&ext("CommonTemplates/Общая/Общая.mdo"), Some(&common)),
+        (&base(TEMPLATE), Some(&schema("Справочник.Товары"))),
+        (&ext(TEMPLATE), Some(&schema("Документ.Заказ"))),
+        (
+            &base(SUBSCRIPTION),
+            Some(&subscription("Заказ", "BeforeWrite")),
+        ),
+        (
+            &ext(SUBSCRIPTION),
+            Some(&subscription("Возврат", "OnWrite")),
+        ),
+        (&base(CATALOG_MDO), Some(&catalog("Товары"))),
+        (&ext(CATALOG_MDO), Some(&catalog("Заимствованный"))),
+        (
+            &ext("Catalogs/Товары/ObjectModule.bsl"),
+            Some("Процедура Заполнить() Экспорт\nКонецПроцедуры\n"),
+        ),
+    ]);
+    let rights_count = "SELECT COUNT(*) FROM role_rights WHERE role_name = 'Кладовщик'";
+    p.edit("права в основе", &[(&base(ROLE), Some(&rights("Цены")))]);
+    assert_eq!(p.count(rights_count), 2);
+    p.edit("права в основе удалены", &[(&base(ROLE), None)]);
+    assert_eq!(p.count(rights_count), 1);
+    p.edit(
+        "общий макет в основе",
+        &[(&base(TEMPLATE), Some(&schema("Справочник.Склады")))],
+    );
+    p.edit("общий макет в основе удалён", &[(&base(TEMPLATE), None)]);
+    p.edit(
+        "подписка в основе",
+        &[(&base(SUBSCRIPTION), Some(&subscription("Заказ", "OnCopy")))],
+    );
+    p.edit("подписка в основе удалена", &[(&base(SUBSCRIPTION), None)]);
+    assert_eq!(p.count("SELECT COUNT(*) FROM event_subscriptions"), 1);
+    // Слова процедур модуля расширения зависят от синонима объекта.
+    p.edit(
+        "синоним в основе",
+        &[(&base(CATALOG_MDO), Some(&catalog("Запчасти")))],
+    );
+    p.edit("справочник в основе удалён", &[(&base(CATALOG_MDO), None)]);
+}
+
 /// #161: повреждённый определяемый тип не убирает подписки.
 #[test]
 fn broken_defined_type_keeps_subscriptions() {

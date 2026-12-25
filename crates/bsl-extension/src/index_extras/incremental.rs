@@ -1377,42 +1377,70 @@ fn edt_role_name(path: &Path) -> Option<String> {
     Some(role.to_string())
 }
 
-/// Завести/обновить один объект EDT по его `.mdo`: строка перечня, структура,
-/// связи данных (объектные и конфигурационные), подписка на событие, паспорта
-/// макетов. `repo_root` нужен паспортам макетов — путь их содержимого пишется
+/// Тот же файл во всех проектах EDT, основа первой (#201). Объект, который есть в
+/// основе и в расширении, полный проход собирает из всех описаний, и точечное
+/// обновление обязано делать то же. Файла в каком-то из проектов может не быть.
+fn edt_copies(srcs: &[std::path::PathBuf], path: &Path) -> Vec<std::path::PathBuf> {
+    // Проекты бывают вложены: свой — самый глубокий из содержащих файл.
+    let relative = srcs
+        .iter()
+        .filter_map(|src| path.strip_prefix(src).ok())
+        .min_by_key(|rel| rel.components().count());
+    match relative {
+        Some(rel) => srcs.iter().map(|src| src.join(rel)).collect(),
+        None => vec![path.to_path_buf()],
+    }
+}
+
+/// Завести/обновить один объект EDT по его `.mdo` во всех проектах: строка
+/// перечня, структура, связи данных (объектные и конфигурационные), подписка на
+/// событие, паспорта макетов. Правила слияния — как у полного прохода: строка
+/// перечня, макет и подписка берутся из первого проекта, где они есть, связи — из
+/// всех. `repo_root` нужен паспортам макетов — путь их содержимого пишется
 /// относительно корня репозитория.
 fn upsert_edt_object(
     repo_root: &Path,
-    primary: Option<&Path>,
+    srcs: &[std::path::PathBuf],
     conn: &rusqlite::Connection,
     mdo_path: &Path,
     obj_name: &str,
 ) -> Result<()> {
     use crate::xml::edt_mdo;
 
-    let content = match crate::xml::read_text(mdo_path) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("edt upsert read {}: {}", mdo_path.display(), e);
-            return Ok(());
+    let primary = srcs.first().map(std::path::PathBuf::as_path);
+    let mut copies = Vec::new();
+    for path in edt_copies(srcs, mdo_path) {
+        if !path.is_file() {
+            continue;
         }
-    };
-    let (meta_type, synonym, synonyms) = match edt_mdo::parse_mdo_header_labels(&content) {
-        Some((mt, _name, syn, labels)) => (mt, syn, synonyms_json(&labels)),
-        // Описание оборвано: полный проход такого объекта не заводит (#176).
-        None => {
-            return match edt_object_from_mdo(mdo_path) {
-                Some((folder, _)) => {
-                    delete_edt_object(repo_root, conn, primary, mdo_path, &folder, obj_name)
+        let content = match crate::xml::read_text(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("edt upsert read {}: {}", path.display(), e);
+                if path == mdo_path {
+                    return Ok(());
                 }
-                None => Ok(()),
+                continue;
             }
+        };
+        // Описание оборвано: полный проход такого объекта не заводит (#176).
+        if let Some(header) = edt_mdo::parse_mdo_header_labels(&content) {
+            copies.push((path, content, header));
         }
+    }
+    let Some((_, content, (meta_type, _, synonym, labels))) = copies.first() else {
+        return match edt_object_from_mdo(mdo_path) {
+            Some((folder, _)) => {
+                delete_edt_object(repo_root, conn, primary, mdo_path, &folder, obj_name)
+            }
+            None => Ok(()),
+        };
     };
-    let Some(full_name) = edt_full_name(primary, mdo_path, &meta_type, obj_name) else {
+    let synonyms = synonyms_json(labels);
+    let Some(full_name) = edt_full_name(primary, mdo_path, meta_type, obj_name) else {
         return Ok(());
     };
-    let attributes_json = match edt_mdo::parse_mdo_structure_xml(&content) {
+    let attributes_json = match edt_mdo::parse_mdo_structure_xml(content) {
         Ok(s) if !s.is_empty() => Some(s.to_json().to_string()),
         Ok(_) => None,
         Err(e) => {
@@ -1436,7 +1464,7 @@ fn upsert_edt_object(
         params![
             REPO_DEFAULT,
             &full_name,
-            &meta_type,
+            meta_type,
             obj_name,
             synonym,
             attributes_json,
@@ -1459,11 +1487,17 @@ fn upsert_edt_object(
             format!("{}.Template.%", like_escape(&full_name))
         ],
     )?;
-    if let Some(obj_dir) = mdo_path.parent() {
-        let tpls = edt_mdo::parse_mdo_templates(&content);
-        for t in &tpls {
-            let row = template_row_from_edt(repo_root, &full_name, obj_dir, t);
-            insert_template_row(conn, &row)?;
+    let mut schemas = Vec::new();
+    for (path, content, _) in &copies {
+        let Some(obj_dir) = path.parent() else {
+            continue;
+        };
+        for t in edt_mdo::parse_mdo_templates(content) {
+            let row = template_row_from_edt(repo_root, &full_name, obj_dir, &t);
+            let (inserted, _) = insert_template_row(conn, &row)?;
+            if inserted > 0 && t.template_type == "DataCompositionSchema" {
+                schemas.push((obj_dir, t));
+            }
         }
     }
 
@@ -1479,34 +1513,36 @@ fn upsert_edt_object(
              (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
         )?;
-        match edt_mdo::parse_mdo_datalinks_xml(&content) {
-            Ok(edges) => {
-                for edge in edges {
-                    ins_link.execute(params![
-                        REPO_DEFAULT,
-                        &full_name,
-                        &edge.from_path,
-                        &edge.to_object,
-                        edge.link_kind,
-                        edge.is_composite as i64,
-                        edge.is_universal as i64,
-                    ])?;
+        for (path, content, _) in &copies {
+            match edt_mdo::parse_mdo_datalinks_xml(content) {
+                Ok(edges) => {
+                    for edge in edges {
+                        ins_link.execute(params![
+                            REPO_DEFAULT,
+                            &full_name,
+                            &edge.from_path,
+                            &edge.to_object,
+                            edge.link_kind,
+                            edge.is_composite as i64,
+                            edge.is_universal as i64,
+                        ])?;
+                    }
                 }
+                Err(e) => tracing::warn!("edt data_links {}: {}", path.display(), e),
             }
-            Err(e) => tracing::warn!("edt data_links {}: {}", mdo_path.display(), e),
-        }
-        for (kind, to_object, from_path, is_composite, is_universal) in
-            edt_mdo::parse_mdo_config_refs(&meta_type, &content)
-        {
-            ins_link.execute(params![
-                REPO_DEFAULT,
-                &full_name,
-                &from_path,
-                &to_object,
-                kind,
-                is_composite as i64,
-                is_universal as i64,
-            ])?;
+            for (kind, to_object, from_path, is_composite, is_universal) in
+                edt_mdo::parse_mdo_config_refs(meta_type, content)
+            {
+                ins_link.execute(params![
+                    REPO_DEFAULT,
+                    &full_name,
+                    &from_path,
+                    &to_object,
+                    kind,
+                    is_composite as i64,
+                    is_universal as i64,
+                ])?;
+            }
         }
     }
 
@@ -1515,26 +1551,21 @@ fn upsert_edt_object(
     // и унёс бы вместе с ними только что записанные рёбра `dcs_query`.
     // Пересобираем сразу, не дожидаясь полного прохода: иначе после правки
     // `.mdo` строк схемы в индексе не было бы вовсе.
-    if let Some(obj_dir) = mdo_path.parent() {
-        for t in edt_mdo::parse_mdo_templates(&content) {
-            if t.template_type != "DataCompositionSchema" {
-                continue;
-            }
-            let dir = obj_dir.join("Templates").join(&t.name);
-            let Some(abs) = template_content_in_dir(&dir, Some(&t.template_type)) else {
-                continue;
-            };
-            if !abs.is_file() {
-                continue;
-            }
-            let target = DcsTarget {
-                template_full_name: format!("{}.Template.{}", full_name, t.name),
-                owner_full_name: full_name.clone(),
-                content_rel: rel_path(repo_root, &abs),
-                content_abs: abs,
-            };
-            rebuild_dcs_schema(conn, &target)?;
+    for (obj_dir, t) in &schemas {
+        let dir = obj_dir.join("Templates").join(&t.name);
+        let Some(abs) = template_content_in_dir(&dir, Some(&t.template_type)) else {
+            continue;
+        };
+        if !abs.is_file() {
+            continue;
         }
+        let target = DcsTarget {
+            template_full_name: format!("{}.Template.{}", full_name, t.name),
+            owner_full_name: full_name.clone(),
+            content_rel: rel_path(repo_root, &abs),
+            content_abs: abs,
+        };
+        rebuild_dcs_schema(conn, &target)?;
     }
 
     if meta_type == "EventSubscription" {
@@ -1542,22 +1573,10 @@ fn upsert_edt_object(
             "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
             params![REPO_DEFAULT, obj_name],
         )?;
-        if let Some(sub) = edt_mdo::parse_mdo_event_subscription(&content) {
-            let sources_json = serde_json::to_string(&sub.sources)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO event_subscriptions \
-                 (repo, name, event, handler_module, handler_proc, sources_json, adopted) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    REPO_DEFAULT,
-                    &sub.name,
-                    &sub.event,
-                    &sub.handler_module,
-                    &sub.handler_proc,
-                    &sources_json,
-                    sub.adopted
-                ],
-            )?;
+        for (path, content, _) in &copies {
+            if let Some(sub) = edt_mdo::parse_mdo_event_subscription(content) {
+                insert_edt_subscription(repo_root, conn, path, &sub)?;
+            }
         }
     }
     backfill_data_link_keys(conn)?;
@@ -1639,6 +1658,7 @@ fn delete_edt_object(
 /// исчез). Точечно: пересборка всей таблицы прав тут не нужна.
 fn update_edt_role_rights(
     repo_root: &Path,
+    srcs: &[std::path::PathBuf],
     conn: &rusqlite::Connection,
     rights_path: &Path,
 ) -> Result<()> {
@@ -1649,16 +1669,22 @@ fn update_edt_role_rights(
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     clear_role_rights(conn, Some(&role_name))?;
-    let source = rel_path(repo_root, rights_path);
-    match crate::xml::metadata_refs::parse_role_access_file(rights_path) {
-        Ok(Some(access)) => {
-            insert_role_access(conn, &role_name, access, &source)?;
+    // Права роли полный проход собирает из всех проектов (#201).
+    for path in edt_copies(srcs, rights_path) {
+        if !path.is_file() {
+            continue;
         }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!("edt role_rights {}: {}", rights_path.display(), e);
-            let message = format!("файл прав не прочитан: {}", e.root_cause());
-            set_parse_issue(conn, &source, ISSUE_RIGHTS, &role_name, Some(&message))?;
+        let source = rel_path(repo_root, &path);
+        match crate::xml::metadata_refs::parse_role_access_file(&path) {
+            Ok(Some(access)) => {
+                insert_role_access(conn, &role_name, access, &source)?;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("edt role_rights {}: {}", path.display(), e);
+                let message = format!("файл прав не прочитан: {}", e.root_cause());
+                set_parse_issue(conn, &source, ISSUE_RIGHTS, &role_name, Some(&message))?;
+            }
         }
     }
     backfill_role_right_keys(conn)?;
@@ -1669,32 +1695,50 @@ fn update_edt_role_rights(
 /// Обновить паспорт одного макета EDT по файлу его содержимого (или убрать
 /// паспорт, если файл исчез), а у схемы компоновки — и её строки `dcs_*`.
 ///
-/// Описание макета живёт в `.mdo` объекта-владельца, поэтому читаем его и
-/// берём имя/вид оттуда. Объект удалён — паспорта уже снял `delete_edt_object`,
-/// здесь делать нечего.
+/// Описание макета живёт в `.mdo` объекта-владельца, поэтому читаем его и берём
+/// имя/вид оттуда. Объект есть в нескольких проектах — макет берётся из первого,
+/// который его описывает, как у полного прохода (#201). Объект удалён — паспорта
+/// уже снял `delete_edt_object`, здесь делать нечего.
 fn update_edt_template_for_file(
     repo_root: &Path,
+    srcs: &[std::path::PathBuf],
     conn: &rusqlite::Connection,
     path: &Path,
 ) -> Result<()> {
-    let Some((full_name, template_name)) = edt_template_ident(path) else {
-        return Ok(());
-    };
-    let Some(obj_dir) = path
-        .parent()
-        .and_then(|d| d.parent())
-        .and_then(|d| d.parent())
+    let name_of = |dir: Option<&Path>| Some(dir?.file_name()?.to_str()?.to_string());
+    let template_dir = path.parent();
+    let obj_dir = template_dir.and_then(Path::parent).and_then(Path::parent);
+    let (Some(template_name), Some(obj_dir), Some(obj_name)) =
+        (name_of(template_dir), obj_dir, name_of(obj_dir))
     else {
         return Ok(());
     };
-    let Some(obj_name) = obj_dir.file_name().and_then(|s| s.to_str()) else {
+    let mut owner = None;
+    let mut row = None;
+    for mdo in edt_copies(srcs, &obj_dir.join(format!("{obj_name}.mdo"))) {
+        let Some(content) = crate::xml::read_text(&mdo).ok() else {
+            continue;
+        };
+        let (Some((meta_type, ..)), Some(dir)) = (
+            crate::xml::edt_mdo::parse_mdo_header(&content),
+            mdo.parent(),
+        ) else {
+            continue;
+        };
+        let full_name = format!("{meta_type}.{obj_name}");
+        // У удалённого файла содержимого паспорт получит причину «нет файла
+        // содержимого», у нового — размер и путь.
+        row = crate::xml::edt_mdo::parse_mdo_templates(&content)
+            .iter()
+            .find(|t| t.name == template_name)
+            .map(|t| template_row_from_edt(repo_root, &full_name, dir, t));
+        owner.get_or_insert(full_name);
+        if row.is_some() {
+            break;
+        }
+    }
+    let Some(full_name) = owner else {
         return Ok(());
-    };
-    let mdo = obj_dir.join(format!("{}.mdo", obj_name));
-    let content = match crate::xml::read_text(&mdo) {
-        Ok(c) => c,
-        // Объект удалён вместе с макетами — их паспорта снял delete_edt_object.
-        Err(_) => return Ok(()),
     };
     let template_full = format!("{}.Template.{}", full_name, template_name);
 
@@ -1704,12 +1748,6 @@ fn update_edt_template_for_file(
         "DELETE FROM metadata_objects WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
         params![REPO_DEFAULT, &template_full],
     )?;
-    // У удалённого файла содержимого паспорт получит причину «нет файла
-    // содержимого», у нового — размер и путь.
-    let row = crate::xml::edt_mdo::parse_mdo_templates(&content)
-        .iter()
-        .find(|t| t.name == template_name)
-        .map(|t| template_row_from_edt(repo_root, &full_name, obj_dir, t));
     if let Some(row) = &row {
         insert_template_row(conn, row)?;
     }
@@ -1731,19 +1769,6 @@ fn update_edt_template_for_file(
     }
 }
 
-/// Полное имя владельца макета EDT и имя макета по пути файла его содержимого
-/// (`<Папка типа>/<Объект>/Templates/<Имя>/Template.<ext>`). `None`, если
-/// раскладка не та или описание объекта (`.mdo`) уже исчезло.
-fn edt_template_ident(path: &Path) -> Option<(String, String)> {
-    let template_name = path.parent()?.file_name()?.to_str()?.to_string();
-    let obj_dir = path.parent()?.parent()?.parent()?;
-    let obj_name = obj_dir.file_name()?.to_str()?;
-    let mdo = obj_dir.join(format!("{}.mdo", obj_name));
-    let content = crate::xml::read_text(&mdo).ok()?;
-    let (meta_type, _name, _syn) = crate::xml::edt_mdo::parse_mdo_header(&content)?;
-    Some((format!("{}.{}", meta_type, obj_name), template_name))
-}
-
 /// Инкрементальное обновление extras для батча выгрузки 1C:EDT.
 #[cfg(test)]
 pub(crate) fn run_incremental_extras_edt(
@@ -1759,9 +1784,9 @@ pub(crate) fn run_incremental_extras_edt(
     run_edt_incremental(repo_root, &edt_srcs, storage, changed, deleted)
 }
 
-/// Инкремент выгрузки EDT. Точечное обновление рассчитано на один проект; при
-/// нескольких проектах (#137) пачка, затронувшая что-либо вне `.bsl`
-/// основного проекта, пересобирает слой целиком — тем же путём, что полный
+/// Инкремент выгрузки EDT. Объект основного проекта обновляется точечно, вместе с
+/// его описаниями в других проектах (#201). Пачка, затронувшая метаданные самих
+/// других проектов (#137), пересобирает слой целиком — тем же путём, что полный
 /// проход, поэтому итог совпадает с ним и по составу, и по приоритету
 /// основы над расширением.
 fn run_edt_incremental(
@@ -1911,20 +1936,34 @@ fn run_edt_batch(
     // зависят от синонима объекта (#164).
     let mut rows_changed: BTreeSet<String> = BTreeSet::new();
     let mut renamed: BTreeSet<String> = BTreeSet::new();
-    for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
-        if let Some(dir) = path.parent() {
-            renamed.extend(modules_under(conn, &rel_path(repo_root, dir))?);
+    // Модули объекта во всех проектах: слова их процедур зависят от синонима, а он
+    // берётся из первого проекта, где объект описан.
+    let modules_of = |path: &Path| -> Result<Vec<String>> {
+        let mut own = Vec::new();
+        for copy in edt_copies(edt_srcs, path) {
+            if let Some(dir) = copy.parent() {
+                own.extend(modules_under(conn, &rel_path(repo_root, dir))?);
+            }
         }
-        if let Err(e) = delete_edt_object(repo_root, conn, primary, path, folder, name) {
+        Ok(own)
+    };
+    for (path, folder, name) in removed_objects.iter().filter(|(p, _, _)| in_primary(p)) {
+        renamed.extend(modules_of(path)?);
+        let removed =
+            delete_edt_object(repo_root, conn, primary, path, folder, name).and_then(|()| {
+                // В другом проекте объект остался: он собирается оттуда (#201).
+                if edt_copies(edt_srcs, path).iter().any(|copy| copy.is_file()) {
+                    upsert_edt_object(repo_root, edt_srcs, conn, path, name)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = removed {
             tracing::warn!("edt delete {}: {}", path.display(), e);
         }
     }
     let mut mdo_cache = std::collections::HashMap::new();
     for (path, _folder, name) in objects.iter().filter(|(p, _, _)| in_primary(p)) {
-        let own = match path.parent() {
-            Some(dir) => modules_under(conn, &rel_path(repo_root, dir))?,
-            None => Vec::new(),
-        };
+        let own = modules_of(path)?;
         let synonym = |conn: &rusqlite::Connection| -> Result<Option<String>> {
             let Some((folder, object)) = edt_object_from_mdo(path) else {
                 return Ok(None);
@@ -1942,7 +1981,7 @@ fn run_edt_batch(
                 .flatten())
         };
         let old = synonym(conn)?;
-        if let Err(e) = upsert_edt_object(repo_root, primary, conn, path, name) {
+        if let Err(e) = upsert_edt_object(repo_root, edt_srcs, conn, path, name) {
             tracing::warn!("edt upsert {}: {}", path.display(), e);
         }
         if synonym(conn)? != old {
@@ -1982,18 +2021,18 @@ fn run_edt_batch(
     // Права и макеты полный проход тоже берёт только из проектов: одноимённые из
     // посторонней папки не должны заменить или убрать настоящие.
     for p in roles.iter().filter(|p| in_primary(p)) {
-        if let Err(e) = update_edt_role_rights(repo_root, conn, p) {
+        if let Err(e) = update_edt_role_rights(repo_root, edt_srcs, conn, p) {
             tracing::warn!("edt rights {}: {}", p.display(), e);
         }
     }
     for p in templates.iter().filter(|p| in_primary(p)) {
-        if let Err(e) = update_edt_template_for_file(repo_root, conn, p) {
+        if let Err(e) = update_edt_template_for_file(repo_root, edt_srcs, conn, p) {
             tracing::warn!("edt template {}: {}", p.display(), e);
         }
     }
 
     // Общий макет — сам себе объект: его схему меняет и содержимое, и описание.
-    if let Some(src) = primary {
+    if primary.is_some() {
         let descriptors = objects.iter().chain(&removed_objects);
         let names: BTreeSet<&str> = common_templates
             .iter()
@@ -2006,7 +2045,10 @@ fn run_edt_batch(
             )
             .collect();
         for name in names {
-            let dirs = [src.join("CommonTemplates").join(name)];
+            let dirs: Vec<_> = edt_srcs
+                .iter()
+                .map(|src| src.join("CommonTemplates").join(name))
+                .collect();
             if let Err(e) = update_dcs_for_common_template_in(repo_root, conn, &dirs, name) {
                 tracing::warn!("edt dcs {}: {}", name, e);
             }

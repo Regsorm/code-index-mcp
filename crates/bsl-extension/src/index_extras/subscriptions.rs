@@ -39,6 +39,32 @@ pub(crate) fn insert_event_subscription(
     Ok(())
 }
 
+/// Подписка проекта EDT. Проекты идут основой вперёд, поэтому первая запись
+/// с этим именем остаётся: повтор из расширения её не заменяет.
+pub(crate) fn insert_edt_subscription(
+    repo_root: &Path,
+    conn: &Connection,
+    mdo_path: &Path,
+    sub: &EventSubscription,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO event_subscriptions
+         (repo,name,event,handler_module,handler_proc,sources_json,source_path,adopted)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?
+    .execute(params![
+        REPO_DEFAULT,
+        sub.name,
+        sub.event,
+        sub.handler_module,
+        sub.handler_proc,
+        serde_json::to_string(&sub.sources)?,
+        rel_path(repo_root, mdo_path),
+        sub.adopted,
+    ])?;
+    Ok(())
+}
+
 pub(crate) fn index_subscription_defined_types(scan: &RepoScan, conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(

@@ -130,6 +130,8 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
         TabName,
         TypeValue,
         SynValue,
+        TabSynKey,
+        TabSynValue,
         FillChecking,
         Indexing,
         PostingProp,
@@ -146,6 +148,9 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut field: Option<FieldBuild> = None;
     let mut in_type = false;
     let mut in_synonym = false;
+    // `<synonym>` самой табличной части: каждый язык отдельным элементом.
+    let mut in_tab_synonym = false;
+    let mut tab_syn_lang = String::new();
     // Предопределённые элементы: `<predefined><items><name>...</name>...`.
     // Внутри `<items>` берём только первый `<name>` (дальше идут description/code).
     let mut in_predefined = false;
@@ -184,6 +189,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                         expecting_tab_name = true;
                         out.tabular_sections.push(StructTabular {
                             name: String::new(),
+                            synonym: None,
                             attributes: Vec::new(),
                         });
                         cur_tab = Some(out.tabular_sections.len() - 1);
@@ -242,8 +248,13 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     "synonym" => {
                         if field.is_some() {
                             in_synonym = true;
+                        } else if in_tabular && depth == 3 {
+                            in_tab_synonym = true;
+                            tab_syn_lang.clear();
                         }
                     }
+                    "key" if in_tab_synonym => tt = T::TabSynKey,
+                    "value" if in_tab_synonym => tt = T::TabSynValue,
                     "type" => {
                         if field.is_some() {
                             in_type = true;
@@ -368,6 +379,17 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                 }
                             }
                         }
+                        T::TabSynKey => tab_syn_lang = txt,
+                        // Русская подпись главнее, иначе первая непустая — как у
+                        // выгрузки Конфигуратора.
+                        T::TabSynValue => {
+                            if let Some(i) = cur_tab.filter(|_| !txt.is_empty()) {
+                                let synonym = &mut out.tabular_sections[i].synonym;
+                                if synonym.is_none() || tab_syn_lang == "ru" {
+                                    *synonym = Some(txt);
+                                }
+                            }
+                        }
                         T::FillChecking => {
                             if let Some(f) = field.as_mut() {
                                 f.required = txt == "ShowError";
@@ -485,7 +507,10 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                         cur_tab = None;
                         expecting_tab_name = false;
                     }
-                    "synonym" => in_synonym = false,
+                    "synonym" => {
+                        in_synonym = false;
+                        in_tab_synonym = false;
+                    }
                     "type" => {
                         in_type = false;
                         in_obj_type = false;
@@ -1214,7 +1239,8 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
 /// Разобрать `.mdo` подписки на событие (EventSubscriptions/<Имя>/<Имя>.mdo).
 /// `event` нормализуется к русскому виду (как у формата Конфигуратора),
 /// `handler` (`CommonModule.Модуль.Процедура`) режется по последней точке на
-/// модуль и процедуру, `sources` — типы источников (`DocumentObject.X`).
+/// модуль и процедуру, `sources` — типы источников с приставкой `cfg:`, как в
+/// выгрузке Конфигуратора (`cfg:DocumentObject.X`).
 /// Возвращает `None`, если нет name, а у своей подписки — ещё и event/handler.
 /// Подписка, заимствованная расширением (`<objectBelonging>Adopted`), их не
 /// несёт — как и в формате Конфигуратора, они остаются пустыми.
@@ -1276,7 +1302,7 @@ pub fn parse_mdo_event_subscription(content: &str) -> Option<EventSubscription> 
                             1 => name = Some(txt),
                             2 => event = Some(txt),
                             3 => handler = Some(txt),
-                            4 => sources.push(txt),
+                            4 => sources.push(format!("cfg:{txt}")),
                             5 => belonging = Some(txt),
                             _ => {}
                         }
@@ -1859,6 +1885,9 @@ mod tests {
   <attributes uuid="1"><name>Организация</name><type><types>CatalogRef.Организации</types></type></attributes>
   <tabularSections uuid="2">
     <name>Товары</name>
+    <synonym><key>en</key><value>Goods</value></synonym>
+    <synonym><key>ru</key><value>Товары и услуги</value></synonym>
+    <synonym><key>de</key><value>Waren</value></synonym>
     <attributes uuid="3"><name>Номенклатура</name><type><types>CatalogRef.Номенклатура</types></type></attributes>
   </tabularSections>
 </mdclass:Document>"#;
@@ -1871,6 +1900,12 @@ mod tests {
         assert_eq!(s.tabular_sections.len(), 1);
         assert_eq!(s.tabular_sections[0].name, "Товары");
         assert_eq!(s.tabular_sections[0].attributes[0].name, "Номенклатура");
+        // Подпись табличной части (#213): своя, русская, реквизиту не достаётся.
+        assert_eq!(
+            s.to_json()["tabular_sections"][0]["synonym"],
+            "Товары и услуги"
+        );
+        assert_eq!(s.tabular_sections[0].attributes[0].synonym, None);
         // Свойства проведения.
         assert!(s
             .posting
@@ -2237,7 +2272,7 @@ mod tests {
         assert_eq!(sub.event, "ОбработкаПроведения");
         assert_eq!(sub.handler_module, "CommonModule.УчетЗарплаты");
         assert_eq!(sub.handler_proc, "ПриПроведении");
-        assert_eq!(sub.sources, vec!["DocumentObject.АвансовыйОтчет"]);
+        assert_eq!(sub.sources, vec!["cfg:DocumentObject.АвансовыйОтчет"]);
         assert!(!sub.adopted);
     }
 
@@ -2255,7 +2290,7 @@ mod tests {
         let sub = parse_mdo_event_subscription(mdo).unwrap();
         assert!(sub.adopted);
         assert_eq!(sub.name, "ПриЗаписиДокумента");
-        assert_eq!(sub.sources, vec!["DocumentObject.Расш1Документ"]);
+        assert_eq!(sub.sources, vec!["cfg:DocumentObject.Расш1Документ"]);
         assert_eq!(sub.event, "");
         assert_eq!(sub.handler_proc, "");
         // Своя подписка без события и обработчика по-прежнему не берётся.
