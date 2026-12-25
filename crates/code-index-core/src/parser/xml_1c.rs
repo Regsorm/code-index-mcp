@@ -132,11 +132,12 @@ fn is_1c_xml(source: &str) -> bool {
     probe.contains("<MetaDataObject")
 }
 
-// Для проверки Properties/Name важны только эти два имени и глубина.
+// Для проверки Properties/Name и языка подписи важны только эти имена и глубина.
 #[derive(Debug, PartialEq, Eq)]
 enum Tag {
     Properties,
     Name,
+    Lang,
     Other,
 }
 
@@ -167,8 +168,10 @@ struct ParseContext {
     in_form: bool,
     /// Имя текущей формы
     form_name: Option<String>,
-    /// Флаг: мы внутри <Synonym>
+    /// Флаг: мы внутри <Synonym> самого объекта
     in_synonym: bool,
+    /// Язык подписи, которая сейчас читается (из <v8:lang>)
+    synonym_lang: String,
     /// Флаг: мы ищем content синонима (следующий <v8:content>)
     reading_synonym: bool,
     /// Имя текущего реквизита (пока собирается)
@@ -215,8 +218,13 @@ fn apply_element_text(
     // <v8:content> внутри Synonym — синоним объекта
     if text.is_empty() {
         // нечего разбирать
-    } else if ctx.reading_synonym && ctx.object_synonym.is_none() {
-        ctx.object_synonym = Some(text.to_string());
+    } else if ctx.in_synonym && ctx.tag_stack.last() == Some(&Tag::Lang) {
+        ctx.synonym_lang = text.to_string();
+    } else if ctx.reading_synonym {
+        // Русская подпись главнее, иначе первая непустая.
+        if ctx.object_synonym.is_none() || ctx.synonym_lang == "ru" {
+            ctx.object_synonym = Some(text.to_string());
+        }
     }
     // <Name> внутри <Properties>
     else if ctx.in_properties_name() {
@@ -308,6 +316,7 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
                 ctx.tag_stack.push(match tag {
                     "Name" => Tag::Name,
                     "Properties" => Tag::Properties,
+                    "lang" => Tag::Lang,
                     _ => Tag::Other,
                 });
 
@@ -343,8 +352,9 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
                         ctx.form_name = None;
                         ctx.form_start_line = current_line;
                     }
+                    // У стандартных реквизитов объекта подписи свои, они лежат глубже.
                     "Synonym" => {
-                        ctx.in_synonym = true;
+                        ctx.in_synonym = ctx.tag_stack.ends_with(&[Tag::Properties, Tag::Other]);
                     }
                     // <v8:content> внутри Synonym — читаем синоним объекта
                     "content" if ctx.in_synonym && !ctx.root_properties_done => {
@@ -620,6 +630,39 @@ mod tests {
             result.classes[0].docstring.as_deref(),
             Some("Отдел & Партнёры")
         );
+    }
+
+    /// Подпись объекта русская, даже если первой записана другая. Подпись
+    /// стандартного реквизита ей не достаётся.
+    #[test]
+    fn test_object_synonym_prefers_russian() {
+        let label = |lang: &str, text: &str| {
+            format!("<v8:item><v8:lang>{lang}</v8:lang><v8:content>{text}</v8:content></v8:item>")
+        };
+        let docstring = |labels: &str| {
+            let source = format!(
+                r#"<MetaDataObject xmlns:v8="v" xmlns:xr="x"><Catalog><Properties>
+                <Name>Товары</Name><Synonym>{labels}</Synonym><StandardAttributes>
+                <xr:StandardAttribute name="Code"><xr:Synonym>{}</xr:Synonym></xr:StandardAttribute>
+                </StandardAttributes></Properties></Catalog></MetaDataObject>"#,
+                label("ru", "Код"),
+            );
+            let result = Xml1CParser::new()
+                .parse(&source, "Catalogs/Товары.xml")
+                .unwrap();
+            result.classes[0].docstring.clone()
+        };
+        let (en, ru, de) = (
+            label("en", "Goods"),
+            label("ru", "Товары и услуги"),
+            label("de", "Waren"),
+        );
+        assert_eq!(
+            docstring(&format!("{en}{ru}{de}")).as_deref(),
+            Some("Товары и услуги")
+        );
+        assert_eq!(docstring(&en).as_deref(), Some("Goods"));
+        assert_eq!(docstring(""), None);
     }
 
     #[test]
