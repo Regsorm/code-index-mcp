@@ -548,8 +548,8 @@ pub struct StructField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructTabular {
     pub name: String,
-    /// Подпись табличной части. Заполняет только разбор EDT: у выгрузки
-    /// Конфигуратора подпись добавляется к ответу из XML ([`add_table_labels`]).
+    /// Подпись табличной части. В индексах, где её ещё нет, подпись добавляется
+    /// к ответу из XML ([`add_table_labels`]).
     pub synonym: Option<String>,
     pub attributes: Vec<StructField>,
 }
@@ -1503,7 +1503,8 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
     let mut depth: usize = 0;
     // Внутри <StandardAttributes> — стандартные атрибуты не разбираем.
     let mut in_std_attrs = false;
-    // W11: внутри <Synonym> текущего поля; последний прочитанный <v8:lang>.
+    // W11: внутри <Synonym> текущего поля или самой табличной части; последний
+    // прочитанный <v8:lang>.
     let mut in_field_syn = false;
     let mut syn_lang: Option<String> = None;
     let mut acc = String::new();
@@ -1567,8 +1568,9 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     "StandardAttributes" => {
                         in_std_attrs = true;
                     }
-                    // W11: синоним поля (у ТЧ и корня свои Synonym — field=None).
-                    "Synonym" if field.is_some() => {
+                    // W11: синоним поля или табличной части. У стандартных реквизитов
+                    // табличной части подписи свои.
+                    "Synonym" if field.is_some() || (cur_tab.is_some() && !in_std_attrs) => {
                         in_field_syn = true;
                         syn_lang = None;
                     }
@@ -1717,7 +1719,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                 out.value_types.push(pretty_one_type(&txt));
                             }
                         }
-                        // W11: синоним поля — ru-приоритет, иначе первый попавшийся.
+                        // W11: синоним — ru-приоритет, иначе первый попавшийся.
                         TextTarget::FieldSynLang => syn_lang = Some(txt),
                         TextTarget::FieldSynContent => {
                             if details.is_some() && !txt.is_empty() {
@@ -1725,11 +1727,16 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                     labels.insert(lang.clone(), json!(txt));
                                 }
                             }
-                            if let Some(f) = field.as_mut() {
+                            let synonym = match (field.as_mut(), cur_tab) {
+                                (Some(f), _) => Some(&mut f.synonym),
+                                (None, Some(i)) => Some(&mut out.tabular_sections[i].synonym),
+                                (None, None) => None,
+                            };
+                            if let Some(synonym) = synonym {
                                 if !txt.is_empty()
-                                    && (syn_lang.as_deref() == Some("ru") || f.synonym.is_none())
+                                    && (syn_lang.as_deref() == Some("ru") || synonym.is_none())
                                 {
-                                    f.synonym = Some(txt);
+                                    *synonym = Some(txt);
                                 }
                             }
                         }
@@ -2355,6 +2362,35 @@ mod tests {
             .unwrap();
         assert_eq!(tab.link_kind, "tabular_attr");
         assert_eq!(tab.to_object, "Catalog.Номенклатура");
+    }
+
+    /// Подпись табличной части попадает в индекс, как у EDT: русская, а не первая.
+    /// Подписи стандартного реквизита и реквизита ей не достаются.
+    #[test]
+    fn tabular_section_keeps_its_own_synonym() {
+        let label = |lang: &str, text: &str| {
+            format!("<v8:item><v8:lang>{lang}</v8:lang><v8:content>{text}</v8:content></v8:item>")
+        };
+        let xml = format!(
+            r#"<MetaDataObject xmlns:v8="v" xmlns:xr="x"><Document><Properties><Name>Заказ</Name>
+            <Synonym>{}</Synonym></Properties><ChildObjects>
+            <TabularSection><Properties><Name>Товары</Name><Synonym>{}{}</Synonym>
+            <StandardAttributes><xr:StandardAttribute name="LineNumber"><xr:Synonym>{}</xr:Synonym>
+            </xr:StandardAttribute></StandardAttributes></Properties><ChildObjects>
+            <Attribute><Properties><Name>Цена</Name><Synonym>{}</Synonym></Properties></Attribute>
+            </ChildObjects></TabularSection>
+            <TabularSection><Properties><Name>Услуги</Name><Synonym/></Properties></TabularSection>
+            </ChildObjects></Document></MetaDataObject>"#,
+            label("ru", "Заказ клиента"),
+            label("en", "Goods"),
+            label("ru", "Товары и услуги"),
+            label("ru", "Номер"),
+            label("ru", "Цена продажи"),
+        );
+        let tables = &parse_object_structure_xml(&xml).unwrap().to_json()["tabular_sections"];
+        assert_eq!(tables[0]["synonym"], "Товары и услуги");
+        assert_eq!(tables[0]["attributes"][0]["synonym"], "Цена продажи");
+        assert!(tables[1].get("synonym").is_none(), "{tables}");
     }
 
     #[test]
