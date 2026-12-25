@@ -433,11 +433,14 @@ def known_traps(lab: Lab) -> None:
     t("get_object_profile.full_name.hijack", "expand строкой подменяет объект", "get_object_profile", {"repo": "cfg", "full_name": D, "expand": "forms.handlers"},
       lambda a: dig(a.body, "full_name") == D or a.error and "expand" in a.text, "паспорт Document.ЗаказКлиента или ошибка о типе expand", "crit", param="full_name", cause="extra-param-hijack")
     # не-1С репозиторий
-    for tool, args in (("find_path", {"from": "step_one", "to": "hot_target"}), ("get_call_tree", {"root": "step_one"}), ("get_callers", {"function_name": "hot_target"})):
-        t(f"extras.poly.{tool}", f"{tool} на репозитории без 1С", tool, {"repo": "poly", **args}, lambda a: not a.pending and not a.error and len(a.rows) > 0,
-          "граф вызовов, а не status=indexing: пристройки 1С у этого языка нет", "crit", cause="answer-pending")
-    t("extras.poly.get_object_structure", "Инструмент 1С на репозитории без 1С", "get_object_structure", {"repo": "poly", "full_name": D}, lambda a: not a.pending,
-      "ошибка «инструмент только для 1С», а не status=indexing навсегда", cause="answer-pending")
+    chain = [("step_one", "step_two"), ("step_two", "step_three"), ("step_three", "hot_target")]
+    calls = lambda a: [(r["caller"], r["callee"]) for r in a.rows]  # noqa: E731
+    for tool, args, right in (("find_path", {"from": "step_one", "to": "hot_target"}, lambda a: calls(a) == chain), ("get_call_tree", {"root": "step_one"}, lambda a: calls(a) == chain),
+                              ("get_callers", {"function_name": "hot_target"}, lambda a: a.rows and all(y == "hot_target" and re.fullmatch(r"step_three|hot_caller_\d\d", x) for x, y in calls(a)))):
+        t(f"extras.poly.{tool}", f"{tool} на репозитории без 1С", tool, {"repo": "poly", **args}, lambda a, right=right: not a.pending and not a.error and right(a),
+          "граф вызовов этого репозитория, а не status=indexing: пристройки 1С у этого языка нет", "crit", cause="answer-pending")
+    t("extras.poly.get_object_structure", "Инструмент 1С на репозитории без 1С", "get_object_structure", {"repo": "poly", "full_name": D}, lambda a: not a.pending and (a.error or dig(a.body, "found") is False),
+      "ошибка «инструмент только для 1С», а не status=indexing навсегда и не объект другого репозитория", cause="answer-pending")
     # тексты ошибок
     t("grep_body.regex.json", "Ошибка в регулярном выражении — корректный JSON", "grep_body", {"repo": "poly", "regex": 'a"('}, is_json, "ответ разбирается как JSON", param="regex", cause="error-not-json")
     t("search_function.query.json", "Пустой запрос — корректный JSON", "search_function", {"repo": "poly", "query": ""}, is_json, "ответ разбирается как JSON", param="query", cause="error-not-json")
@@ -446,7 +449,7 @@ def known_traps(lab: Lab) -> None:
     t("query_call_sites.min_depth.256", "min_depth=256", "query_call_sites", {"repo": "tricky", "path": f.TRICKY_PATH, "min_depth": 256}, lambda a: a.error or a.rows == [], "пусто или ошибка: такой глубины нет", param="min_depth")
     t("git_show_file.dir", "Каталог вместо файла", "git_show_file", {"repo": "git", "path": "app"}, lambda a: bool(a.error), "ошибка: это каталог", "minor", param="path")
     t("bsl_sql.float", "Дробное число без потери разрядов", "bsl_sql", {"repo": "cfg", "sql": "SELECT 0.1 + 0.2 AS x, 123456789.123 AS y"}, lambda a: a.rows == [[0.30000000000000004, 123456789.123]], "[[0.30000000000000004, 123456789.123]]", "minor")
-    t("get_callers.common_form", "Обработчик общей формы виден в get_callers", "get_callers", {"repo": "tricky", "function_name": "ОткрытьНастройки"}, lambda a: any(r.get("kind") for r in a.rows), "привязка к событию общей формы")
+    t("get_callers.common_form", "Обработчик общей формы виден в get_callers", "get_callers", {"repo": "tricky", "function_name": "ОткрытьНастройки"}, lambda a: any(r.get("kind") for r in a.rows) and all("ФормаНастроек" in r["path"] for r in a.rows), "привязка к событию формы ФормаНастроек и ничего о других формах")
     t("get_event_subscriptions.event.unknown", "Неизвестное событие", "get_event_subscriptions", {"repo": "cfg", "event": "НетТакогоСобытия"}, lambda a: a.error or a.warns_about("НетТакогоСобытия", "событи"), "подсказка: такого события нет", "minor", param="event", cause="bad-value-silent")
     t("get_object_structure.found.bad", "Неизвестный объект", "get_object_structure", {"repo": "cfg", "full_name": "Document.НетТакого"}, lambda a: a.error or dig(a.body, "found") is False, "ошибка или found=false", param="full_name")
     t("posting_map.object.bad", "Неизвестный документ", "posting_map", {"repo": "cfg", "object": "Document.НетТакого"}, lambda a: a.error or dig(a.body, "object_found") is False or a.warns_about("НетТакого", "не найден"), "ошибка или пометка «не найден»", param="object")
@@ -462,7 +465,7 @@ def known_traps(lab: Lab) -> None:
     t("read_file.cp1251", "Файл в кодировке cp1251", "read_file", {"repo": "hard", "path": h.CP1251_PATH}, lambda a: "Привет" in a.text or a.error or a.warns_about("UTF-8", "кодиров", "encoding"), "текст по-русски или предупреждение о кодировке", "minor", cause="encoding")
     # запись пути
     for form, path in (("dot", "./" + PY), ("slash", "/" + PY), ("back", PY.replace("/", "\\"))):
-        t(f"read_file.path.{form}", f"Путь вида {path}", "read_file", {"repo": "poly", "path": path}, lambda a: not a.error or a.warns_about(PY), "содержимое файла или подсказка с верным путём", "minor", param="path", cause="path-spelling")
+        t(f"read_file.path.{form}", f"Путь вида {path}", "read_file", {"repo": "poly", "path": path}, lambda a: dig(a.body, "content") == f.POLY["python"]["text"].rstrip("\n") or a.warns_about(PY), "содержимое этого файла или подсказка с верным путём", "minor", param="path", cause="path-spelling")
     t("grep_code.path_glob.dot", "Маска с ./ в начале", "grep_code", {"repo": "poly", "pattern": "beta_py", "path_glob": "./src/**"}, lambda a: n_lines(a) == 2 or a.warns_about("./"), "2 строки или подсказка", "minor", param="path_glob", cause="path-spelling")
 
 

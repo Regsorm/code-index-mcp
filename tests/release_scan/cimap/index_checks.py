@@ -422,9 +422,15 @@ def crashes(lab: Lab, binary: Path, ws: Path) -> None:
         dead = st.alive()
         log = tail(st.ws / "daemon.log", 3)
         st.stop()
+        if not failure and not dead:
+            try:
+                with Db(root) as c:
+                    failure = "" if q(c, "SELECT 1 FROM functions WHERE name = 'survivor'") else "функции survivor из соседнего файла ok.py в индексе нет"
+            except (sqlite3.Error, FileNotFoundError) as exc:
+                failure = f"база не читается: {exc}"
         lab.add(f"crash.deep.{key}", f"Глубокая вложенность: {lang}, {what}", not failure and not dead, area="index", sev="crit", cause="deep-nesting", lang=lang, table="files",
                 call={"code": f"{name}: {what}, вложенность {6000 if what != 'типы' else 3000}. Начало файла: {text[:60]}"},
-                crash="daemon" in dead, expected="демон жив, репозиторий готов", actual=f"упал процесс: {dead}. {log[-400:]}" if dead else failure[-500:])
+                crash="daemon" in dead, expected="демон жив, репозиторий готов, соседний файл в индексе", actual=f"упал процесс: {dead}. {log[-400:]}" if dead else failure[-500:])
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(one, cases.items()))
     for folder in ("build", "target", "env"):

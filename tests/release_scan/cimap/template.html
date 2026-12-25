@@ -95,6 +95,7 @@ const ST={regress:['✕','Отвалилось'],bad:['!','Ошибка'],warn:[
 const ORDER=['regress','bad','warn','none','ok'];
 for(const c of D.checks)c.st=c.status==='pass'?'ok':c.status==='skip'?'none':reg.has(c.id)?'regress':(causeOf[c.cause]||{}).kind==='bug'&&c.sev!=='minor'?'bad':'warn';
 const byId=Object.fromEntries(D.checks.map(c=>[c.id,c]));
+const once=Object.entries((D.verdict||{}).unstable||{});
 const T=D.static.tools,TB=D.static.tables;
 const names=[...new Set([...Object.keys(D.schema),...Object.keys(T)])];
 const GROUP=n=>(T[n]||{}).origin==='1c'?'1С':n.startsWith('git_')?'Git':'Поиск и код';
@@ -129,7 +130,10 @@ if(good.length&&state.show.has('ok')){const d=h('details',{},h('summary',{},glyp
 
 // ── карта ──
 const connectedTables=n=>Object.keys((T[n]||{}).tables||{});
+const fallen=D.checks.filter(c=>c.status==='fail'&&c.id.startsWith('server.')).reverse();
 function mapView(){
+  const down=fallen.length?[h('h2',{},'Сервер упал или не запустился'),...fallen.map(c=>card(c,true))]:[];
+  if(!names.length)return[...down,h('p',{cls:'empty'},'Карты нет: сервер не назвал ни одного инструмента.')];
   if(!state.sel||(!toolChecks[state.sel]&&!tableChecks[state.sel])){state.sel=[...names].sort((a,b)=>ORDER.indexOf(worst(toolChecks[a]))-ORDER.indexOf(worst(toolChecks[b]))||fails(toolChecks[b])-fails(toolChecks[a]))[0]}
   const isTool=!!toolChecks[state.sel],sel=state.sel,q=state.q.toLowerCase();
   const reads=isTool?new Set(connectedTables(sel)):new Set([sel]);
@@ -182,7 +186,7 @@ function mapView(){
   if(isTool&&T[sel]&&!state.param)detail.append(h('p',{cls:'meta'},'Упоминаний в тестах: '+(T[sel].tests+T[sel].ext_tests)+'. Документы: '+(T[sel].docs.join(', ')||'нет')+'. Обработчик: ',src(T[sel].handler.file+':'+T[sel].handler.line)));
   detail.append(h('div',{},listing(mine,true)));
   requestAnimationFrame(()=>{const cur=c1.querySelector('[aria-current]')||c4.querySelector('[aria-current]');if(cur){const c=cur.closest('.col');c.scrollTop=Math.max(0,cur.offsetTop-c.offsetTop-c.clientHeight/3)}later()});
-  return[map,detail];
+  return[...down,map,detail];
 }
 const scrollDetail=()=>{const d=$('detail');if(d&&d.getBoundingClientRect().top>innerHeight-120)d.scrollIntoView({block:'nearest'})};
 
@@ -200,6 +204,7 @@ function diffView(){
   const out=[];const sec=(t,ids,empty)=>{out.push(h('h2',{},t+': '+ids.length));if(!ids.length)out.push(h('p',{cls:'empty'},empty));const by={};for(const i of ids){const c=byId[i];if(c&&match(c))(by[c.tool||c.table||c.lang||'прочее']??=[]).push(c)}
     for(const[k,cs]of Object.entries(by).sort((a,b)=>b[1].length-a[1].length)){const d=h('details',{},h('summary',{},glyph(worst(cs)),h('span',{},k),h('small',{},plural(cs.length,'проверка','проверки','проверок'))));d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.done){d.dataset.done=1;d.append(h('div',{cls:'body'},cs.map(c=>card(c))))}});out.push(d)}};
   sec(`Отвалилось с версии ${diff.old}`,diff.regressed,'Ничего не отвалилось.');if(diff.appeared.length)sec('Сбои новых проверок',diff.appeared,'');
+  if(once.length)out.push(h('h2',{},'Только в одном прогоне из двух: '+once.length),h('p',{cls:'desc'},'Второй прогон этого не показал, поэтому выпуск это не останавливает.'),...once.map(([i,why])=>h('details',{},h('summary',{},glyph('none'),h('span',{},byId[i]?byId[i].title:i),h('small',{},why)),h('div',{cls:'body'},h('code',{},i)))));
   const gone=(t,note,list,text)=>{if(list.length)out.push(h('h2',{},t+': '+list.length),h('p',{cls:'desc'},note),...list.map(x=>h('details',{},h('summary',{},glyph('bad'),h('span',{},x.tool||x.table||'прочее'),h('small',{},text(x))),h('div',{cls:'body'},h('code',{},x.id)))))};
   gone('Проверки пропали','В прошлой версии они проходили, а теперь не выполнились.',diff.vanished,x=>x.title);gone('Поля ответа пропали','Этих полей больше нет ни в одном ответе инструмента.',diff.fields,x=>x.field);
   sec('Исправлено',diff.fixed,'Исправлений проверки не заметили.');
@@ -242,7 +247,7 @@ $('title').textContent='Карта code-index-mcp '+D.version;document.title=$('
 {const n=s=>D.checks.filter(c=>c.st===s).length;const v=D.verdict||{down:[],stops:{}},lost=diff?diff.regressed.filter(i=>!v.down.includes(i)):[];const tools=diff?[...new Set(lost.map(i=>byId[i]&&(byId[i].tool||byId[i].table)).filter(Boolean))]:[];
 const extra=Object.keys(v.stops).filter(i=>!reg.has(i)).length;
 const bugs=D.groups.filter(g=>g.kind==='bug').length,imp=D.groups.length-bugs;
-$('verdict').textContent=(v.down.length?'Сервер упал или не запустился. ':'')+(diff?(lost.length?`С версии ${diff.old} отвалилось: ${tools.join(', ')} (${plural(lost.length,'проверка','проверки','проверок')}). `:extra||v.down.length?'':`С версии ${diff.old} ничего не отвалилось. `):'')+(extra?`Выпуск останавливают и другие изменения (${extra}), они на вкладке «Изменения». `:'')+`Всего найдено ${plural(bugs,'причина ошибок','причины ошибок','причин ошибок')} и ${plural(imp,'повод','повода','поводов')} для улучшения.`;
+$('verdict').textContent=(v.down.length?'Сервер упал или не запустился. ':'')+(diff?(lost.length?`С версии ${diff.old} отвалилось: ${tools.join(', ')} (${plural(lost.length,'проверка','проверки','проверок')}). `:extra||v.down.length?'':`С версии ${diff.old} ничего не отвалилось. `):'')+(extra?`Выпуск останавливают и другие изменения (${extra}), они на вкладке «Изменения». `:'')+(once.length?`Нестабильно, только в одном прогоне из двух: ${once.length}, тоже на вкладке «Изменения». `:'')+`Всего найдено ${plural(bugs,'причина ошибок','причины ошибок','причин ошибок')} и ${plural(imp,'повод','повода','поводов')} для улучшения.`;
 $('meta').textContent=`${D.version_line}, ${D.platform}, ${D.date.slice(0,16).replace('T',' ')}. ${plural(D.checks.length,'проверка','проверки','проверок')}, ${plural(D.calls,'вызов','вызова','вызовов')} инструментов за ${Math.round(D.seconds)} с.`;
 $('tabs').append(...Object.entries(TABS).map(([k,[t]])=>h('button',{type:'button',role:'tab','data-t':k,onclick:()=>go(k)},t)));
 const s=h('input',{type:'search',id:'search',placeholder:'Инструмент, параметр, таблица','aria-label':'Поиск'});s.addEventListener('input',()=>{state.q=s.value.trim();render()});

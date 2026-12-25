@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import http.client
 import http.server
+import io
+import json
+import os
 import socket
 import subprocess
 import sys
@@ -28,7 +32,22 @@ def check(cid: str, status: str = "pass", **kw) -> dict:
 def rep(version: str, *checks: dict) -> dict:
     schema = {"t": {"description": "", "required": ["q"], "params": {p: {"type": "string", "description": "", "enum": []} for p in ("q", "tz")}}}
     answer = {"tool": "t", "args": {}, "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
-    return {"version": version, "calls": 1, "seconds": 1, "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}, "index": {}}
+    return {"version": version, "version_line": version, "platform": "", "date": "", "calls": 1, "seconds": 1, "static": {},
+            "checks": [check("server.alive"), *checks], "schema": schema, "answers": {"t {}": answer}, "index": {}}
+
+
+def gate(old: dict, *runs: dict) -> tuple[int, dict, str]:
+    """Весь путь до кода возврата, только вместо прогонов сервера готовые отчёты: (код, отчёт, сводка)."""
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")) as out:
+        base = Path(tmp) / "old.json"
+        base.write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["scan.py", "--binary", sys.executable, "--baseline", str(base), "--out", tmp]), \
+                mock.patch.object(release, "binary_version", return_value="1.1.0"), mock.patch.object(scan, "scan", side_effect=copy.deepcopy(runs)) as scans:
+            code = scan.main()
+        if scans.call_count != len(runs):
+            raise AssertionError(f"прогонов {scans.call_count}, а не {len(runs)}")
+        out.seek(0)
+        return code, json.loads((Path(tmp) / "1.1.0-local/report.json").read_text(encoding="utf-8")), out.read()
 
 
 CRASH = dict(status="fail", cause="scanner-crash", actual="AttributeError")
@@ -113,6 +132,17 @@ class Stops(unittest.TestCase):
         self.new["answers"]["t {}"]["fields"] = []
         self.assertEqual(set(self.why()), {"field.t.rows"})
 
+    def test_field_moved_to_another_answer(self) -> None:
+        """Раньше поле a было только в первом ответе, теперь только во втором: из инструмента оно не пропало."""
+        for r, one, two in ((self.old, ["a"], []), (self.new, [], ["a"])):
+            r["answers"] = {f"t {n}": {"tool": "t", "args": {"n": n}, "answer": "{}", "fields": f} for n, f in ((1, one), (2, two))}
+        self.assertEqual(self.why(), {})
+        self.old["answers"], self.new["answers"] = self.new["answers"], self.old["answers"]
+        self.assertEqual(self.why(), {}, "и в обратную сторону")
+        for a in self.new["answers"].values():
+            a["fields"] = []
+        self.assertEqual(set(self.why()), {"field.t.a"}, "нет ни в одном из двух")
+
     def test_failed_answer_has_no_fields(self) -> None:
         self.new["answers"]["t {}"]["fields"] = None
         self.assertEqual(self.why(), {})
@@ -123,9 +153,21 @@ class Stops(unittest.TestCase):
         self.old["checks"].append(check("scanner.crash.f.1", **CRASH))
         self.assertEqual(self.why(), {}, "сломана и на прошлой версии: дело в сканере")
 
-    def test_source_parser_does_not_stop(self) -> None:
+    def test_source_checks_do_not_stop(self) -> None:
         self.new["checks"].append(check("scanner.crash.f.1", **CRASH, area="source"))
+        self.old["checks"] += [check(i, area="source") for i in ("t.read", "t.docs", "t.source")]
+        self.new["checks"] += [check("t.read", "fail", area="source"), check("t.source", "skip", area="source")]
         self.assertEqual(self.why(), {})
+
+    def test_skip_is_named_once(self) -> None:
+        """Проверку пропускают и из-за сбоя, который уже назван: у того же параметра или на прошлом шаге сценария."""
+        self.old["checks"].append(check("t.tz.effect", tool="t", param="tz"))
+        self.new["checks"][3]["status"] = "skip"
+        self.new["checks"].append(check("t.tz.effect", "fail", tool="t", param="tz"))
+        self.assertEqual(set(self.why()), {"t.tz.effect"})
+        self.new["checks"].pop()
+        del self.new["schema"]["t"]["params"]["tz"]
+        self.assertEqual(set(self.why()), {"schema.t.tz"})
 
     def test_accepted(self) -> None:
         del self.new["schema"]["t"]["params"]["tz"]
@@ -137,6 +179,70 @@ class Stops(unittest.TestCase):
 
 
 class TwoRuns(unittest.TestCase):
+    def test_incompatible_schema_once_and_twice(self) -> None:
+        old = rep("1.0.0", check("a"), check("t.tz.type", tool="t", param="tz"))
+        old["schema"]["t"]["params"]["tz"]["enum"] = ["x", "y"]
+        full, shaky = copy.deepcopy(old), copy.deepcopy(old)
+        shaky["checks"][1]["status"] = "fail"
+
+        def change(what: str) -> dict:
+            r = copy.deepcopy(old)
+            tool = r["schema"]["t"]
+            if what == "инструмент":
+                r["schema"], r["checks"] = {}, r["checks"][:-1]
+            elif what == "параметр":
+                del tool["params"]["tz"], r["checks"][-1]
+            elif what == "обязательный":
+                tool["required"].append("tz")
+            elif what == "новый обязательный":
+                tool["params"]["new"] = {"type": "string", "description": "", "enum": []}
+                tool["required"].append("new")
+            else:
+                tool["params"]["tz"].update({"type": "integer"} if what == "тип" else {"enum": ["x"]})
+            return r
+        for what, cid in (("инструмент", "schema.t"), ("параметр", "schema.t.tz"), ("тип", "schema.t.tz"), ("значение", "schema.t.tz"), ("обязательный", "schema.t.tz"), ("новый обязательный", "schema.t.new")):
+            bad = change(what)
+            with self.subTest(what):
+                code, _new, text = gate(old, bad, bad)
+                self.assertEqual(code, 1, text)
+                self.assertRegex(text, rf"выпуск останавливают: 1\b.*\n  {cid}: ")
+                for runs in ((bad, full), (shaky, bad)):
+                    code, new, text = gate(old, *runs)
+                    self.assertEqual(code, 0, text)
+                    self.assertIn(cid, new["verdict"]["unstable"])
+                    self.assertRegex(text, rf"только в одном прогоне из двух.*\n(  .*\n)*  {cid}: ")
+                    self.assertEqual(new["schema"]["t"]["required"], ["q"], "отчёт потом станет прошлым")
+                    self.assertEqual({p: v for p, v in new["schema"]["t"]["params"].items() if p != "new"}, old["schema"]["t"]["params"])
+
+    def test_broken_schema_differs_between_runs(self) -> None:
+        """Совместимой схема не была ни разу: один раз параметра нет, другой раз он обязательный."""
+        old = rep("1.0.0")
+        one, two = rep("1.1.0"), rep("1.1.0")
+        del one["schema"]["t"]["params"]["tz"]
+        two["schema"]["t"]["required"].append("tz")
+        for runs in ((one, two), (two, one)):
+            self.assertEqual(gate(old, *runs)[0], 1)
+
+    def test_passed_then_skipped(self) -> None:
+        old, passed, skipped = rep("1.0.0", check("a")), rep("1.1.0", check("a")), rep("1.1.0", check("a", "skip"))
+        code, _new, text = gate(old, skipped, skipped)
+        self.assertEqual(code, 1, text)
+        self.assertIn("  a: проверка раньше проходила, а теперь не выполнилась", text)
+        code, new, text = gate(old, skipped, passed)
+        self.assertEqual(code, 0, text)
+        self.assertEqual([(c["id"], c["status"]) for c in new["checks"] if c.get("flaky")], [("a", "pass")])
+        self.assertIn("Нестабильно, прошли только в одном прогоне из двух: 1. a", text)
+        self.assertEqual(gate(old, rep("1.1.0", check("a"), check("t.new.coverage", "skip")))[0], 0, "новый параметр без проверки")
+
+    def test_field_lost_once_and_twice(self) -> None:
+        old, full, cut, absent = rep("1.0.0"), rep("1.1.0"), rep("1.1.0"), rep("1.1.0")
+        cut["answers"]["t {}"]["fields"] = ["rows", "rows[].path"]
+        code, new, text = gate(old, cut, full)
+        self.assertEqual((code, set(new["verdict"]["unstable"])), (0, {"field.t.rows[].line"}), text)
+        self.assertEqual(gate(old, cut, cut)[0], 1)
+        absent["schema"], absent["answers"] = {}, {}
+        self.assertEqual(gate(old, absent, cut)[0], 1, "единственный ответ инструмента без поля")
+
     def test_flaky_is_marked_and_not_fixed(self) -> None:
         old = rep("1.0.0", check("a"), check("b", "fail"))
         one, two = rep("1.1.0", check("a", "fail"), check("b", "fail")), rep("1.1.0", check("a"), check("b"))
@@ -316,6 +422,14 @@ class Hung(unittest.TestCase):
                 for n in range(3):
                     lab.call("t", {"n": n})
                 self.assertEqual(lab.hung.call_count, want)
+
+
+class Isolation(unittest.TestCase):
+    def test_settings_of_the_machine_do_not_reach_the_server(self) -> None:
+        with mock.patch.dict("os.environ", {"CODE_INDEX_HOME": "свой", "GIT_CONFIG_GLOBAL": "свой", "GIT_CONFIG_COUNT": "1", "GIT_DIR": "свой"}):
+            env = Stand(Path(sys.executable), Path("стенд"), []).env
+        self.assertEqual({k: v for k, v in env.items() if k.startswith(("CODE_INDEX_H", "GIT_"))},
+                         {"CODE_INDEX_HOME": str(Path("стенд/home")), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
 
 
 class Reason(unittest.TestCase):

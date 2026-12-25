@@ -142,8 +142,9 @@ class Stand:
         self.port = 0
         self.env = dict(os.environ)
         for key in list(self.env):
-            if key.startswith("CODE_INDEX_"):
+            if key.startswith(("CODE_INDEX_", "GIT_")):
                 del self.env[key]
+        self.env["GIT_CONFIG_GLOBAL"] = self.env["GIT_CONFIG_SYSTEM"] = os.devnull  # diff.noprefix и подобное меняет ответы git_*
         self.env["CODE_INDEX_HOME"] = str(self.home)
         self.env["RUST_LOG"] = "info"
         self.env["TZ"] = "UTC"  # даты без пояса сервер читает по местному времени

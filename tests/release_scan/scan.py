@@ -201,15 +201,18 @@ def main() -> int:
     if down or broken:
         print(f"Не прошло то, что проходило раньше: {len(down) + len(broken)}. Проверяю ещё раз, чтобы отсеять случайность.")
         again = scan(binary, source, version, args.keep)
-        down_again = stops(again, base, None, accept)[0]
+        down_again, broken_again = stops(again, base, report.compare(again, base) if base else None, accept)
+        once: dict[str, str] = {}
         if down and not down_again:
             rep, again = again, rep  # показываем прогон, который дошёл до конца
         if down or down_again:
             report.crashed(rep, again)  # по оборванному прогону остальное не перепроверить
         else:
-            report.confirm(rep, again)
+            once = {**broken_again, **broken}
+            report.confirm(rep, again, base)
         diff = report.compare(rep, base) if base else None
         down, broken = stops(rep, base, diff, accept)
+        rep["verdict"]["unstable"] = {i: text for i, text in once.items() if i not in broken}
     new = save(rep, diff, args.out / version)
     print()
     print(report.summary(rep, diff))
