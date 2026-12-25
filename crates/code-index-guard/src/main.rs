@@ -609,13 +609,15 @@ fn decide_bash(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
     let home = home_dir();
     let mut link: Option<String> = None;
     let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for part in split_chain(&strip_heredocs(&lower)) {
-        let part = expand_vars(part.trim(), &vars);
+    for part in split_chain(&strip_heredocs(&original)) {
+        // Регистр нужен ключам: `-E` и `-e` у grep и rg значат разное.
+        let spelled = expand_vars(part.trim(), &vars);
+        let part = fold_path(&spelled);
         if part.is_empty() {
             continue;
         }
         // `root="/c/tmp"` — не команда, а значение для следующих звеньев.
-        if let Some((name, value)) = parse_assignment(&part, false) {
+        if let Some((name, value)) = parse_assignment(&spelled, false) {
             vars.insert(name, value);
             continue;
         }
@@ -638,7 +640,7 @@ fn decide_bash(ti: &Value, cwd: Option<&str>) -> Option<Decision> {
             if head.starts_with("ls ") && ls_targets_are_files(&part, &base) {
                 continue;
             }
-            link = Some(part);
+            link = Some(spelled);
             break;
         }
     }
@@ -845,7 +847,14 @@ fn expand_vars(text: &str, vars: &std::collections::HashMap<String, String>) -> 
 /// Общий хвост redirect-веток Bash и PowerShell: найти индексированный корень по
 /// звену команды (или по рабочему каталогу для bare-команды), отсеять исключения
 /// проекта и выдать Deny с подсказкой про MCP. `tool_label` — начало текста отказа.
-fn redirect_for_link(link: &str, original: &str, base: &str, tool_label: &str) -> Option<Decision> {
+/// `spelled` — звено, у Bash в исходном регистре.
+fn redirect_for_link(
+    spelled: &str,
+    original: &str,
+    base: &str,
+    tool_label: &str,
+) -> Option<Decision> {
+    let link = &fold_path(spelled);
     // Нераскрытая подстановка ($var из окружения, $(...), обратные кавычки) — цель звена
     // неизвестна. Воздерживаемся: подставить вместо неё каталог сессии значит отказать по
     // репозиторию, к которому команда может не иметь отношения.
@@ -874,7 +883,7 @@ fn redirect_for_link(link: &str, original: &str, base: &str, tool_label: &str) -
     // Раньше проверялось лишь отсутствие ':/' (Windows-диск), из-за чего
     // 'ls ~/.claude/...' и 'ls /tmp' из индексированного cwd ложно блокировались —
     // их цель явно вне репо. Теперь учитываем '~/' и Unix-absolute '/...' тоже.
-    if alias.is_none() && !has_explicit_path(link) {
+    if alias.is_none() && !has_explicit_path(spelled) {
         if let Some((a, _, root)) = match_indexed(base, &paths) {
             alias = Some(a);
             matched_root = Some(root);
@@ -1449,15 +1458,162 @@ fn ls_targets_are_files(link: &str, base: &str) -> bool {
 /// или Unix-absolute токен ('/...'), в том числе в кавычках. Гейт cwd-fallback в decide_bash: если путь
 /// задан явно, подменять его на индексированный cwd сессии нельзя (иначе
 /// 'ls ~/.claude/...' и 'ls /tmp' из repo-cwd ложно блокировались).
-fn has_explicit_path(lower: &str) -> bool {
-    if lower.contains(":/") || lower.contains("~/") {
+fn has_explicit_path(link: &str) -> bool {
+    if link.contains(":/") || link.contains("~/") {
         return true;
     }
-    lower.split_whitespace().any(|tok| tok.starts_with('/')) || has_quoted_absolute_path(lower)
+    let words: Vec<String> = words_with_quotes(link)
+        .into_iter()
+        .map(|(_, word)| word)
+        .collect();
+    if let Some((util, args)) = words.split_first() {
+        let valued = match util.to_lowercase().as_str() {
+            "grep" => Some(&GREP_VALUED),
+            "rg" => Some(&RG_VALUED),
+            "find" => return find_starts_outside(args),
+            _ => None,
+        };
+        if let Some(valued) = valued {
+            return search_places(args, valued)
+                .iter()
+                .any(|p| p.starts_with('/'));
+        }
+    }
+    link.split_whitespace().any(|tok| tok.starts_with('/')) || has_quoted_absolute_path(link)
+}
+
+/// Ключи, значение которых может стоять отдельным словом: `-A 3`, `--include "*.rs"`. У grep
+/// и rg они разные: `--color` у rg всегда со значением, у grep - только через `=`, а `-E` у rg -
+/// кодировка, у grep - вид образца.
+struct ValuedKeys {
+    short: &'static str,
+    long: &'static [&'static str],
+}
+
+const GREP_VALUED: ValuedKeys = ValuedKeys {
+    short: "ABCDdefm",
+    long: &[
+        "after-context",
+        "before-context",
+        "binary-files",
+        "context",
+        "devices",
+        "directories",
+        "exclude",
+        "exclude-dir",
+        "exclude-from",
+        "file",
+        "group-separator",
+        "include",
+        "include-dir",
+        "label",
+        "max-count",
+        "regexp",
+    ],
+};
+
+const RG_VALUED: ValuedKeys = ValuedKeys {
+    short: "ABCEMTdefgjmrt",
+    long: &[
+        "after-context",
+        "before-context",
+        "color",
+        "colors",
+        "context",
+        "context-separator",
+        "dfa-size-limit",
+        "encoding",
+        "engine",
+        "field-context-separator",
+        "field-match-separator",
+        "file",
+        "generate",
+        "glob",
+        "hostname-bin",
+        "hyperlink-format",
+        "iglob",
+        "ignore-file",
+        "max-columns",
+        "max-count",
+        "max-depth",
+        "maxdepth",
+        "max-filesize",
+        "path-separator",
+        "pre",
+        "pre-glob",
+        "regex-size-limit",
+        "regexp",
+        "replace",
+        "sort",
+        "sortr",
+        "threads",
+        "type",
+        "type-add",
+        "type-clear",
+        "type-not",
+    ],
+};
+
+/// Где ищут `grep` и `rg`: слова без ключей, их значений и образца.
+fn search_places<'a>(args: &'a [String], valued: &ValuedKeys) -> Vec<&'a str> {
+    // Образец дан ключом либо не нужен (`rg --files`): все остальные слова - места.
+    let mut pattern_given = false;
+    let mut places = Vec::new();
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            places.extend(rest.by_ref());
+        } else if let Some(key) = word.strip_prefix("--") {
+            let name = key.split('=').next().unwrap_or(key);
+            pattern_given |= matches!(name, "regexp" | "file" | "files");
+            if name == key && valued.long.contains(&name) {
+                rest.next();
+            }
+        } else if let Some(keys) = word.strip_prefix('-').filter(|k| !k.is_empty()) {
+            // Ключ со значением в связке последний: `-rne образец`, `-rneобразец`.
+            if let Some(at) = keys.find(|c: char| valued.short.contains(c)) {
+                pattern_given |= keys[at..].starts_with(['e', 'f']);
+                if at + 1 == keys.len() {
+                    rest.next();
+                }
+            }
+        } else {
+            places.push(word);
+        }
+    }
+    if !pattern_given && !places.is_empty() {
+        places.remove(0);
+    }
+    places
+}
+
+/// Начинает ли `find` с абсолютного пути. Папки стоят до условий, а в условиях бывает образец:
+/// `find . -path "/src/*"`. Обратная черта в `\(` к этому месту уже заменена на прямую.
+fn find_starts_outside(args: &[String]) -> bool {
+    let mut rest = args.iter().peekable();
+    while let Some(key) = rest.next_if(|w| is_find_option(w)) {
+        if key == "-D" {
+            rest.next();
+        }
+    }
+    rest.take_while(|w| !w.starts_with(['-', '(', '!']) && !matches!(w.as_str(), "/(" | "/!"))
+        .any(|w| w.starts_with('/'))
+}
+
+/// Ключ `find`, который стоит до папок: `-H -L -P` и `--`, у BSD и macOS ещё `-E -X -d -s -x`
+/// и `-f` (за ним сама папка), у GNU - `-O3` и `-D tree`.
+fn is_find_option(word: &str) -> bool {
+    let Some(keys) = word.strip_prefix('-').filter(|k| !k.is_empty()) else {
+        return false;
+    };
+    if let Some(level) = keys.strip_prefix('O') {
+        return !level.is_empty() && level.chars().all(|c| c.is_ascii_digit());
+    }
+    matches!(keys, "-" | "D") || keys.chars().all(|c| "HLPEXdsxf".contains(c))
 }
 
 /// Утилиты, у которых первым идёт образец поиска, а пути — после него.
-const PATTERN_FIRST_UTILS: &[&str] = &["grep", "rg", "select-string", "sls", "findstr"];
+const PATTERN_FIRST_UTILS: &[&str] = &["select-string", "sls", "findstr"];
 
 /// true → среди слов в кавычках есть абсолютный путь: `ls "/srv/other"`.
 ///
@@ -1475,9 +1631,6 @@ fn has_quoted_absolute_path(link: &str) -> bool {
     let mut flag = String::new();
     for (quoted, word) in words {
         if word.starts_with('-') {
-            if util == "find" {
-                return false; // дальше условия: `-path "/src/*"`
-            }
             flag = word.to_lowercase();
             continue;
         }
@@ -1490,7 +1643,7 @@ fn has_quoted_absolute_path(link: &str) -> bool {
             if is_path {
                 return true;
             }
-        } else if may_take_value(&util, searches, &flag) {
+        } else if may_take_value(searches, &flag) {
             // значение ключа либо первое слово после незнакомого ключа
         } else if !pattern_seen {
             pattern_seen = true;
@@ -1501,19 +1654,13 @@ fn has_quoted_absolute_path(link: &str) -> bool {
     false
 }
 
-/// Может ли слово после ключа `flag` быть его значением (`-A 3`, `-e "//TODO"`). `flag` в нижнем
-/// регистре: команда на Windows уже свёрнута, и `-A` от `-a` там не отличить.
-fn may_take_value(util: &str, searches: bool, flag: &str) -> bool {
+/// Может ли слово после ключа `flag` (в нижнем регистре) быть его значением:
+/// `-pattern "//TODO"`.
+fn may_take_value(searches: bool, flag: &str) -> bool {
     if flag.is_empty() || flag.contains('=') {
         return false;
     }
-    if !searches {
-        return matches!(flag, "-filter" | "-include" | "-exclude");
-    }
-    // `-r` у rg — замена со значением, у grep — обход папок.
-    !flag[1..]
-        .chars()
-        .all(|c| "nilowhsvqxzup".contains(c) || (c == 'r' && util == "grep"))
+    searches || matches!(flag, "-filter" | "-include" | "-exclude")
 }
 
 /// Слова звена и признак «начинается с кавычки». Незакрытая кавычка → пусто.
@@ -2036,6 +2183,15 @@ mod explicit_path_tests {
             "ls \"c:/other\"",
             "find \"/srv/other dir\" -name x",
             "get-childitem -path \"/srv/other\"",
+            "rg --files \"/srv/other\"",
+            "find -L \"/srv/other\"",
+            "find -H /srv/other -name x",
+            "find -E /srv/other -regex \".*(a|b)\"",
+            "find -dsx /srv/other",
+            "find -X -f /srv/other -name x",
+            "find -O3 /srv/other -name x",
+            "find -D tree -L /srv/other -name x",
+            "find -- /srv/other",
         ] {
             assert!(has_explicit_path(cmd), "{cmd}");
         }
@@ -2061,6 +2217,40 @@ mod explicit_path_tests {
             "sls \"todo\", \"//TODO\" *.bsl",
             "findstr \"//TODO\" *.bsl",
             "find . -path \"/src/*\"",
+            "find . -path /src -prune",
+            "find -D tree . -path \"/src/*\"",
+            "find -O3 -L src -path \"/src/*\"",
+            "find src /( -name a -o -name b /)",
+            "grep -rn /api src",
+            "grep -rn /api/orders",
+            "grep -c /api src",
+            "grep -rnF /api src",
+            "grep -Ern /api src",
+            "grep -EHn /api src",
+            "grep -rn -e /api src",
+            "grep -e/api src",
+            "grep -rnA 3 /api src",
+            "grep -rnA3 /api src",
+            "grep -rn --color /api src",
+            "grep -rn --include \"*.rs\" /api src",
+            "grep -rn --regexp=/api src",
+            "grep -rn -- /api src",
+            "rg -t rust /api src",
+            "grep -rnEC3 /api src",
+            "grep -rnFe /api src",
+            "grep \"/api\" -rnE src",
+            "grep --binary-files text /api src",
+            "grep --label x /api src",
+            "rg --color never /api src",
+            "rg --color never \"//TODO\" src",
+            "rg --colors match:none /api src",
+            "rg --engine pcre2 /api src",
+            "rg --pre cat /api src",
+            "rg --type-add \"x:*.x\" /api src",
+            "rg --context-separator x /api src",
+            "rg --field-match-separator x /api src",
+            "rg -E utf8 /api src",
+            "rg -Fg \"*.rs\" /api src",
         ] {
             assert!(!has_explicit_path(cmd), "{cmd}");
         }
@@ -2069,6 +2259,24 @@ mod explicit_path_tests {
             "grep -rn \"//TODO\" \"/другая/папка\"",
             "rg 'todo' '/srv/other'",
             "select-string -pattern \"//TODO\" -path \"/srv/other\"",
+            "grep -e foo \"/etc/hosts\"",
+            "grep -efoo /etc/hosts",
+            "grep --regexp=foo \"/etc/hosts\"",
+            "grep \"/etc/hosts\" -e foo",
+            "grep -rn /api /etc/nginx",
+            "grep -c foo /etc/hosts",
+            "grep -c \"\" /etc/hosts",
+            "grep -E -n foo /etc/hosts",
+            "grep -rnE foo /etc/hosts",
+            "grep -c 3 /etc/hosts",
+            "grep -rn -e \"-x\" /srv/other",
+            "grep foo -rnE /srv/other",
+            "grep --color foo /etc/hosts",
+            "rg -uu foo /srv/other",
+            "rg -g \"*.rs\" foo \"/srv/other\"",
+            "rg --color never foo /srv/other",
+            "rg -E utf8 foo /srv/other",
+            "rg -F foo /srv/other",
         ] {
             assert!(has_explicit_path(cmd), "{cmd}");
         }

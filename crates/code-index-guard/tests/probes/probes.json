@@ -9,6 +9,8 @@
    "cwd": "{REPO1}", "cmd": "grep -n \"Ограничения\" README.md"},
   {"n": "find -name по проекту", "want": "ОТКАЗ", "tool": "Bash",
    "cwd": "{REPO1}", "cmd": "find src -name \"*.rs\""},
+  {"n": "rg -E с кодировкой: образец идёт следом", "want": "ОТКАЗ", "tool": "Bash",
+   "cwd": "{REPO1}", "cmd": "rg -E utf8 \"/api\" src"},
   {"n": "ls -R по каталогу", "want": "ОТКАЗ", "tool": "Bash",
    "cwd": "{REPO1}", "cmd": "ls -R src"},
   {"n": "ls каталога без флагов", "want": "ОТКАЗ", "tool": "Bash",
@@ -28,6 +30,8 @@
 
   {"n": "grep ПОСЛЕ трубы (фильтр вывода)", "want": "пропуск", "tool": "Bash",
    "cwd": "{REPO1}", "cmd": "docker compose exec -T postgres psql -U dbuser -c \"select 1\" | grep -c row"},
+  {"n": "grep -c с числом-образцом вне индекса", "want": "пропуск", "tool": "Bash",
+   "cwd": "{REPO1}", "cmd": "grep -c 3 /etc/hosts"},
   {"n": "cargo test | grep (фильтр вывода)", "want": "пропуск", "tool": "Bash",
    "cwd": "{REPO1}", "cmd": "cargo test 2>&1 | grep -E \"passed|failed\""},
   {"n": "git log -S (история)", "want": "пропуск", "tool": "Bash",
