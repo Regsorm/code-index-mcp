@@ -198,8 +198,8 @@ def main() -> int:
             gaps.append(f"Сравнить не с чем, новые сбои не отличить от прежних. Всего не прошло проверок: {failed}. {exc}")
     diff = report.compare(rep, base) if base else None
     down, broken = stops(rep, base, diff, accept)
-    if down or broken:
-        print(f"Не прошло то, что проходило раньше: {len(down) + len(broken)}. Проверяю ещё раз, чтобы отсеять случайность.")
+    if down or broken or report.cut(rep):
+        print(f"Не прошло то, что проходило раньше: {len(down) + len(broken)}." if down or broken else f"Сравнение неполное: {'; '.join(report.cut(rep))}.", "Проверяю ещё раз, чтобы отсеять случайность.")
         again = scan(binary, source, version, args.keep)
         down_again, broken_again = stops(again, base, report.compare(again, base) if base else None, accept)
         once: dict[str, str] = {}
@@ -213,7 +213,7 @@ def main() -> int:
         diff = report.compare(rep, base) if base else None
         down, broken = stops(rep, base, diff, accept)
         rep["verdict"]["unstable"] = {i: text for i, text in once.items() if i not in broken}
-    gaps += [f"{c['title']}. {c['actual']}" for c in rep["checks"] if c["cause"] in ("scanner-blind", "scanner-crash") and c["status"] == "fail"]
+    gaps += [("Не прошла самопроверка сканера: " if report.blind(c) else "") + f"{c['title']}. {c['actual']}" for c in rep["checks"] if (report.blind(c) or c["cause"] == "scanner-crash") and c["status"] == "fail"]
     if base and report.cut(base):
         gaps.append(f"Отчёт прошлой версии {base['version']} неполный, сравнению с ним верить нельзя. Не прошло: {'; '.join(report.cut(base))}")
     rep["gaps"] = gaps

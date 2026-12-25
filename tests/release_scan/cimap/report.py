@@ -22,7 +22,12 @@ SERVER = ("server.start", "server.alive", "server.edits")
 
 def cut(rep: dict[str, Any]) -> list[str]:
     """Почему отчёт неполный: упал сервер, сломалась проверка или не прошла самопроверка сканера. Такому отчёту верить нельзя."""
-    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or c["cause"] == "scanner-blind" or c["cause"] == "scanner-crash" and c["area"] != "source")]
+    return [c["title"] for c in rep["checks"] if c["status"] == "fail" and (c["id"] in SERVER or blind(c) or c["cause"] == "scanner-crash" and c["area"] != "source")]
+
+
+def blind(c: dict[str, Any]) -> bool:
+    """Самопроверка сканера. Её сбой значит, что проверено не всё, а в самой программе ничего не отвалилось."""
+    return c["cause"] == "scanner-blind"
 
 
 def build(lab: Lab, static: dict[str, Any], ws: Path, version: str, version_line: str, seconds: float) -> dict[str, Any]:
@@ -148,9 +153,9 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     a, b = {c["id"]: c for c in old["checks"]}, {c["id"]: c for c in new["checks"]}
     failed = lambda c: c and c["status"] == "fail"  # noqa: E731
     out: dict[str, Any] = {"old": old["version"], "new": new["version"],
-                           "regressed": [i for i, c in b.items() if failed(c) and i in a and a[i]["status"] == "pass"],
-                           "appeared": [i for i, c in b.items() if failed(c) and i not in a],
-                           "fixed": [i for i, c in a.items() if failed(c) and i in b and b[i]["status"] == "pass" and not b[i].get("flaky")]}
+                           "regressed": [i for i, c in b.items() if failed(c) and not blind(c) and i in a and a[i]["status"] == "pass"],
+                           "appeared": [i for i, c in b.items() if failed(c) and not blind(c) and i not in a],
+                           "fixed": [i for i, c in a.items() if failed(c) and not blind(c) and i in b and b[i]["status"] == "pass" and not b[i].get("flaky")]}
     schema = []
     for t in sorted(set(old["schema"]) | set(new["schema"])):
         x, y = old["schema"].get(t), new["schema"].get(t)

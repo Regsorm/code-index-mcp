@@ -354,8 +354,20 @@ class SelfCheck(unittest.TestCase):
         for cid in self.IDS:
             for old, new, want in (("fail", "pass", 3), ("pass", "fail", 3), ("pass", "pass", 0)):
                 with self.subTest(cid, old=old, new=new):
-                    code, kept, _ = gate(rep("1.0.0", self.blind(cid, old)), *[rep("1.1.0", self.blind(cid, new))])
+                    code, kept, _ = gate(rep("1.0.0", self.blind(cid, old)), *[rep("1.1.0", self.blind(cid, new))] * (2 if new == "fail" else 1))
                     self.assertEqual((code, report.summary(kept, None).count("\nПроверено не всё: ")), (want, 1 if want else 0))
+
+    def test_is_not_a_regression(self) -> None:
+        """Не прошла только у новой версии: сравнение неполное, но в программе ничего не отвалилось. Удачный повтор снимает и это."""
+        for cid in self.IDS:
+            old, bad, good = rep("1.0.0", self.blind(cid, "pass")), rep("1.1.0", self.blind(cid)), rep("1.1.0", self.blind(cid, "pass"))
+            with self.subTest(cid):
+                code, kept, text = gate(old, bad, bad)
+                self.assertEqual((code, report.compare(kept, old)["regressed"]), (3, []), "заголовок карты строится по этому списку")
+                self.assertIn("\nПроверено не всё: Не прошла самопроверка сканера: ", text)
+                self.assertIn("отвалилось 0, новые сбои 0", text)
+                self.assertNotIn("  отвалилось  ", text)
+                self.assertEqual(gate(old, bad, good)[0], 0)
 
     def test_saved_report_is_replaced(self) -> None:
         for cid in self.IDS:
