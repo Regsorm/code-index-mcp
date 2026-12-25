@@ -122,7 +122,7 @@ fn visit_node(
     }
 
     match node.kind() {
-        "function_declaration" => {
+        "function_declaration" | "generator_function_declaration" => {
             visit_function_declaration(node, ctx, class_name, current_func, depth);
         }
         "method_definition" | "method_signature" => {
@@ -504,7 +504,7 @@ fn visit_variable_declarator(
 
     if let Some(val) = value_node {
         match val.kind() {
-            "arrow_function" | "function_expression" => {
+            "arrow_function" | "function_expression" | "generator_function" => {
                 let line_start = node.start_position().row + 1;
                 let line_end = node.end_position().row + 1;
 
@@ -795,6 +795,24 @@ class Box {
         let result = parser.parse(source, "test.ts").unwrap();
         assert_eq!(result.functions.len(), 1);
         assert_eq!(result.functions[0].name, "greet");
+    }
+
+    #[test]
+    fn test_parse_ts_generators() {
+        let parser = TypeScriptParser::new();
+        let source = r#"
+export function* plain(n: number): Generator<number> { yield one(n); }
+const assigned = function* (n: number) { two(n); };
+"#;
+        let result = parser.parse(source, "test.ts").unwrap();
+        let names: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["plain", "assigned"]);
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(calls, [("plain", "one"), ("assigned", "two")]);
     }
 
     #[test]
