@@ -102,6 +102,76 @@ void m() {
         assert!(result.calls.iter().all(|c| c.caller == "m"));
     }
 
+    /// Ветка `else if` после `#else` функцией не считается, а вызовы в ней — вызовы
+    /// окружающей функции. `short()` — приведение типа (#194).
+    #[test]
+    fn test_parse_cpp_reserved_words_are_not_functions() {
+        let parser = CppParser::new();
+        let source = r#"
+void m(int a, int b) {
+  if (a) { g(); }
+#ifdef Q
+  else if (a) { g(); }
+#else
+  else if (b) { h(); }
+#endif
+  int c = short() + unsigned();
+}
+"#;
+        let result = parser.parse(source, "a.cpp").unwrap();
+        let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["m"]);
+        let mut calls: Vec<(&str, &str)> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [("m", "g"), ("m", "g"), ("m", "h")]);
+    }
+
+    /// Код глубже предела обхода отмечен как разобранный не полностью (#194).
+    #[test]
+    fn too_deep_file_is_marked_incomplete() {
+        let parser = CppParser::new();
+        let deep = format!("void deep() {{ out << f(){}; }}\n", " << 1".repeat(520));
+        let result = parser.parse_guarded(&deep, "a.cpp").unwrap();
+        let reason = result.incomplete.map(|issue| issue.reason);
+        assert_eq!(
+            reason.as_deref(),
+            Some(crate::parser::types::PARSE_TOO_DEEP)
+        );
+        let flat = parser.parse_guarded("void m() { f(); }", "a.cpp").unwrap();
+        assert_eq!(flat.incomplete, None);
+    }
+
+    /// Предки записываются без уровня доступа, тип перечисления предком не считается (#212).
+    #[test]
+    fn test_parse_cpp_bases() {
+        let parser = CppParser::new();
+        let source = r#"
+class Base {};
+class Child : public Base { };
+struct Many final : Base, virtual public ns::Other, private Tpl<int> { };
+enum class Color : int { Red };
+"#;
+        let result = parser.parse(source, "test.cpp").unwrap();
+        let bases: Vec<(&str, Option<&str>)> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.bases.as_deref()))
+            .collect();
+        assert_eq!(
+            bases,
+            [
+                ("Base", None),
+                ("Child", Some("Base")),
+                ("Many", Some("Base, ns::Other, Tpl<int>")),
+                ("Color", None),
+            ]
+        );
+    }
+
     /// Операции записываются под своим именем, а не под именем параметра.
     #[test]
     fn test_parse_cpp_operators() {

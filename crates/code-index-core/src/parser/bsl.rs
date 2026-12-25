@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::is_plain_qualifier;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::{
     empty_parse_result, looks_binary, sha256_hex, ParseIncomplete, ParseResult, ParsedCall,
     ParsedFunction, ParsedVariable, PARSE_STOPPED_BY_CLOCK, PARSE_STOPPED_BY_CPU,
@@ -168,7 +168,7 @@ fn visit_node(
     depth: usize,
 ) {
     // Ограничение глубины для защиты от переполнения стека
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -309,7 +309,7 @@ fn visit_body_for_calls(
     current_func: Option<&str>,
     depth: usize,
 ) {
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
     if node.kind() == "method_call" {

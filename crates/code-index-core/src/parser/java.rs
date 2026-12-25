@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
     PARSE_TIMEOUT_MS,
@@ -114,7 +114,7 @@ fn visit_node(
     parent_kind: &str,
     depth: usize,
 ) {
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -128,10 +128,14 @@ fn visit_node(
         "enum_declaration" => {
             visit_class(node, ctx, "enum", current_func, depth);
         }
+        "record_declaration" => {
+            visit_class(node, ctx, "record", current_func, depth);
+        }
         "method_declaration" => {
             visit_method(node, ctx, class_name, current_func, depth);
         }
-        "constructor_declaration" => {
+        // `compact_constructor_declaration` — `Point { … }` внутри записи
+        "constructor_declaration" | "compact_constructor_declaration" => {
             visit_constructor(node, ctx, class_name, current_func, depth);
         }
         "import_declaration" => {
@@ -159,7 +163,7 @@ fn visit_node(
     }
 }
 
-/// Обработать class_declaration / interface_declaration / enum_declaration
+/// Обработать class_declaration / interface_declaration / enum_declaration / record_declaration
 fn visit_class(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
@@ -205,6 +209,8 @@ fn visit_class(
             parts.insert(0, "interface".to_string());
         } else if kind_hint == "enum" {
             parts.insert(0, "enum".to_string());
+        } else if kind_hint == "record" {
+            parts.insert(0, "record".to_string());
         }
 
         if parts.is_empty() {
@@ -577,6 +583,37 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("interface"));
+    }
+
+    /// Запись попадает в классы, её методы и краткий конструктор — в функции (#212).
+    #[test]
+    fn test_parse_java_record() {
+        let parser = JavaParser::new();
+        let source = r#"
+record Point(int x, int y) implements Shape {
+    Point { check(x); }
+    int sum() { return add(x, y); }
+}
+"#;
+        let result = parser.parse(source, "Point.java").unwrap();
+        assert_eq!(result.classes.len(), 1);
+        assert_eq!(result.classes[0].name, "Point");
+        assert_eq!(
+            result.classes[0].bases.as_deref(),
+            Some("record implements Shape")
+        );
+        let names: Vec<_> = result
+            .functions
+            .iter()
+            .filter_map(|f| f.qualified_name.as_deref())
+            .collect();
+        assert_eq!(names, ["Point.Point", "Point.sum"]);
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(calls, [("Point", "check"), ("sum", "add")]);
     }
 
     #[test]

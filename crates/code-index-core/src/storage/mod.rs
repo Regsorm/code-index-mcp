@@ -3960,31 +3960,40 @@ impl Storage {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
-    /// Найти все импорты указанного модуля
+    /// Найти все импорты указанного модуля. Кроме точного `module` подходит имя, как оно
+    /// написано в коде: в Go, Java и Rust последняя часть пути хранится отдельно в `name`,
+    /// а в C и C++ имя хранится вместе со скобками или кавычками.
     pub fn get_imports_by_module(
         &self,
         module: &str,
         language: Option<&str>,
     ) -> Result<Vec<ImportRecord>> {
-        match language {
-            Some(lang) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT i.id, i.file_id, i.module, i.name, i.alias, i.line, i.kind
-                     FROM imports i JOIN files fi ON fi.id = i.file_id
-                     WHERE i.module = ?1 AND fi.language = ?2",
-                )?;
-                let rows = stmt.query_map(params![module, lang], row_to_import)?;
-                rows.map(|r| r.map_err(Into::into)).collect()
-            }
-            None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, file_id, module, name, alias, line, kind
-                     FROM imports WHERE module = ?1",
-                )?;
-                let rows = stmt.query_map(params![module], row_to_import)?;
-                rows.map(|r| r.map_err(Into::into)).collect()
-            }
-        }
+        let split = |sep: &str| module.rsplit_once(sep).unwrap_or(("", ""));
+        let (go, java, rust) = (split("/"), split("."), split("::"));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, i.file_id, i.module, i.name, i.alias, i.line, i.kind
+             FROM imports i JOIN files f ON f.id = i.file_id
+             WHERE (?2 IS NULL OR f.language = ?2) AND i.id IN (
+                 SELECT id FROM imports WHERE module = ?1
+                 UNION SELECT s.id FROM imports s JOIN files fs ON fs.id = s.file_id
+                     WHERE s.module IN ('<' || ?1 || '>', '\"' || ?1 || '\"')
+                       AND fs.language IN ('c', 'cpp')
+                 UNION SELECT s.id FROM imports s JOIN files fs ON fs.id = s.file_id
+                     WHERE s.module IS NULL AND s.name = ?1
+                       AND fs.language IN ('go', 'java', 'rust')
+                 UNION SELECT s.id FROM imports s JOIN files fs ON fs.id = s.file_id
+                     WHERE s.module = ?3 AND s.name = ?4 AND fs.language = 'go'
+                 UNION SELECT s.id FROM imports s JOIN files fs ON fs.id = s.file_id
+                     WHERE s.module = ?5 AND s.name = ?6 AND fs.language = 'java'
+                 UNION SELECT s.id FROM imports s JOIN files fs ON fs.id = s.file_id
+                     WHERE s.module = ?7 AND s.name = ?8 AND fs.language = 'rust')
+             ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map(
+            params![module, language, go.0, go.1, java.0, java.1, rust.0, rust.1],
+            row_to_import,
+        )?;
+        rows.map(|r| r.map_err(Into::into)).collect()
     }
 
     /// Сводная информация о файле по пути

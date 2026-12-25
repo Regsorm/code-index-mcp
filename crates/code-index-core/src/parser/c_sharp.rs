@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::PARSE_TIMEOUT_MS;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
@@ -127,7 +127,7 @@ fn visit_node(
     depth: usize,
 ) {
     // Предел глубины обхода — защита от переполнения стека (P-2)
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 

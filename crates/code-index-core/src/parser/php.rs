@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::PARSE_TIMEOUT_MS;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
@@ -123,7 +123,7 @@ fn visit_node(
     depth: usize,
 ) {
     // Предел глубины обхода — защита от переполнения стека (P-2)
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -373,6 +373,13 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         Some(name) => name,
         None => return,
     };
+    // Конструкция языка: `exit(1);` грамматика вызовом не считает, а то же самое
+    // после `or` — считает.
+    if node.kind() == "function_call_expression"
+        && (callee.eq_ignore_ascii_case("exit") || callee.eq_ignore_ascii_case("die"))
+    {
+        return;
+    }
 
     let caller = current_func.unwrap_or("<module>").to_string();
     ctx.calls.push(ParsedCall {
@@ -456,6 +463,17 @@ fn parse_php(source: &str) -> Result<ParseResult> {
 mod tests {
     use super::*;
     use crate::parser::LanguageParser;
+
+    /// `exit` не вызов ни отдельной строкой, ни после `or` (#194).
+    #[test]
+    fn test_exit_is_not_a_call() {
+        let parser = PhpParser::new();
+        let source =
+            "<?php\nfunction a($x) { exit(1); }\nfunction b($x) { $x->exit(); $x or exit(1); load(); }\n";
+        let result = parser.parse(source, "a.php").unwrap();
+        let calls: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(calls, ["exit", "load"], "метод exit объекта — вызов");
+    }
 
     #[test]
     fn test_parse_simple_function() {

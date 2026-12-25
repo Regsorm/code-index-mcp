@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::PARSE_TIMEOUT_MS;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
@@ -132,7 +132,7 @@ fn visit_node(
     depth: usize,
 ) {
     // Предел глубины обхода — защита от переполнения стека (P-2)
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -161,6 +161,14 @@ fn visit_node(
         "call_expression" => {
             visit_call(node, ctx, current_func);
             // Аргументы и цепочки вызовов могут содержать вложенные вызовы
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, false, depth + 1);
+            }
+        }
+        // `Foo<Int>(1)`: создание объекта с параметрами типа — отдельный узел
+        "constructor_expression" => {
+            visit_constructor(node, ctx, current_func);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 visit_node(child, ctx, class_name, current_func, false, depth + 1);
@@ -334,6 +342,26 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
     });
 }
 
+/// Записать создание `Модуль.Foo<Int>(1)` вызовом `Foo`. У `[Int]()` имени нет.
+fn visit_constructor(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+    let Some(target) = node.named_child(0).filter(|n| n.kind() == "user_type") else {
+        return;
+    };
+    let mut cursor = target.walk();
+    let name = target
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "type_identifier")
+        .last()
+        .map(|n| node_text(n, ctx.source).to_string());
+    if let Some(callee) = name {
+        ctx.calls.push(ParsedCall {
+            caller: current_func.unwrap_or("<module>").to_string(),
+            callee,
+            line: node.start_position().row + 1,
+        });
+    }
+}
+
 /// `items[i]` грамматика тоже отдаёт как `call_expression`: от вызова его отличают
 /// только квадратные скобки у аргументов.
 fn is_subscript(call: tree_sitter::Node) -> bool {
@@ -430,6 +458,21 @@ fn parse_swift(source: &str) -> Result<ParseResult> {
 mod tests {
     use super::*;
     use crate::parser::LanguageParser;
+
+    /// Создание объекта с параметрами типа — вызов, пустой массив — нет (#194).
+    #[test]
+    fn test_parse_generic_constructor() {
+        let parser = SwiftParser::new();
+        let source = "func m() { let a = Foo<Int>(make()); let b = [Int](); let c = Bar(1) }\n";
+        let result = parser.parse(source, "a.swift").unwrap();
+        let mut calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [("m", "Bar"), ("m", "Foo"), ("m", "make")]);
+    }
 
     #[test]
     fn test_parse_class_with_methods() {

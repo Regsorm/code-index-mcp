@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
     PARSE_TIMEOUT_MS,
@@ -102,7 +102,7 @@ fn visit_node(
     depth: usize,
 ) {
     // Ограничение глубины во избежание переполнения стека
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -131,6 +131,9 @@ fn visit_node(
             for child in node.children(&mut cursor) {
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
             }
+        }
+        "field_definition" if is_function_field(node) => {
+            visit_variable_declarator(node, ctx, class_name, current_func, parent_kind, depth);
         }
         "lexical_declaration" | "variable_declaration" => {
             // const/let/var объявления на верхнем уровне программы — переменные и стрелочные функции
@@ -329,7 +332,8 @@ fn visit_variable_declaration(
     }
 }
 
-/// Обработать variable_declarator: const add = (a, b) => a + b
+/// Обработать variable_declarator: const add = (a, b) => a + b, а также поле класса,
+/// значение которого — функция
 fn visit_variable_declarator(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
@@ -340,7 +344,10 @@ fn visit_variable_declarator(
 ) {
     let source = ctx.source;
 
-    let name_node = node.child_by_field_name("name");
+    // У поля класса имя лежит в `property`
+    let name_node = node
+        .child_by_field_name("name")
+        .or_else(|| node.child_by_field_name("property"));
     let value_node = node.child_by_field_name("value");
 
     let var_name = name_node
@@ -370,7 +377,12 @@ fn visit_variable_declarator(
                     });
 
                 let is_async = is_async_node(val, source);
-                let docstring = extract_jsdoc(node.parent().unwrap_or(node), source);
+                let doc_node = if node.kind() == "variable_declarator" {
+                    node.parent().unwrap_or(node)
+                } else {
+                    node
+                };
+                let docstring = extract_jsdoc(doc_node, source);
                 let body = node_text(node, source).to_string();
                 let node_hash = sha256_hex(&body);
 
@@ -565,10 +577,47 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
     }
 }
 
+/// Модуль из `require('fs')`: вызов с одним строковым аргументом — это импорт, как в
+/// Ruby. `require(переменная)` остаётся обычным вызовом.
+pub(super) fn required_module(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let function = node.child_by_field_name("function")?;
+    if function.kind() != "identifier" || node_text(function, source) != "require" {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut values = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let module = values.next().filter(|n| n.kind() == "string")?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = node_text(module, source).trim_matches(|c| c == '"' || c == '\'');
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Функция ли значение поля класса: `area = (x) => x * 2`.
+pub(super) fn is_function_field(node: tree_sitter::Node) -> bool {
+    node.child_by_field_name("value")
+        .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"))
+}
+
 /// Обработать call_expression
 fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
     let source = ctx.source;
     let line = node.start_position().row + 1;
+
+    if let Some(module) = required_module(node, source) {
+        ctx.imports.push(ParsedImport {
+            module: Some(module),
+            name: None,
+            alias: None,
+            line,
+            kind: "require".to_string(),
+        });
+        return;
+    }
 
     // Callee: имя из поля function (`obj.method` → `method`)
     let callee = match node
@@ -690,6 +739,54 @@ mod tests {
             "стрелочная функция должна быть в functions"
         );
         assert_eq!(result.functions[0].name, "add");
+    }
+
+    /// Поле класса — функция, только если его значение функция; `require` со строкой —
+    /// импорт, с переменной — вызов (#212).
+    #[test]
+    fn test_parse_js_function_fields_and_require() {
+        let parser = JavaScriptParser::new();
+        let source = r#"
+const { readFile } = require('fs');
+const own = require(name);
+class Box {
+  /** Площадь */
+  area = (x) => mul(x);
+  old = function (y) { return y; };
+  size = count();
+  empty;
+}
+"#;
+        let result = parser.parse(source, "a.js").unwrap();
+        let names: Vec<_> = result
+            .functions
+            .iter()
+            .filter_map(|f| f.qualified_name.as_deref())
+            .collect();
+        assert_eq!(names, ["Box.area", "Box.old"]);
+        assert!(result.functions[0]
+            .docstring
+            .as_deref()
+            .is_some_and(|d| d.contains("Площадь")));
+        let imports: Vec<_> = result
+            .imports
+            .iter()
+            .map(|i| (i.module.as_deref(), i.kind.as_str()))
+            .collect();
+        assert_eq!(imports, [(Some("fs"), "require")]);
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("<module>", "require"),
+                ("area", "mul"),
+                ("<module>", "count")
+            ]
+        );
     }
 
     #[test]

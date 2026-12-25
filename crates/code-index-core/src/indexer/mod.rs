@@ -2258,6 +2258,60 @@ mod tests {
         );
     }
 
+    /// `get_imports` находит модуль по имени, как оно написано в коде (#212): путь
+    /// разделён на `module` и `name`, у C в базе остались скобки и кавычки.
+    #[test]
+    fn imports_found_by_name_from_code() {
+        let tmp = TempDir::new().unwrap();
+        for (name, text) in [
+            (
+                "a.go",
+                "package main\n\nimport \"fmt\"\nimport \"net/http\"\n",
+            ),
+            ("A.java", "import java.util.List;\nclass A { }\n"),
+            ("a.rs", "use std::collections::HashMap;\n\nfn f() {}\n"),
+            (
+                "a.c",
+                "#include <stdio.h>\n#include \"own.h\"\nint f(int x) { return x; }\n",
+            ),
+            // `./utils/foo` — другой модуль, имя из `{ foo }` к пути не относится.
+            (
+                "a.js",
+                "import { foo } from './utils';\nimport fmt from './b';\n",
+            ),
+        ] {
+            fs::write(tmp.path().join(name), text).unwrap();
+        }
+        let mut storage = Storage::open_in_memory().unwrap();
+        Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        let found = |module: &str, language: Option<&str>| {
+            storage
+                .get_imports_by_module(module, language)
+                .unwrap()
+                .len()
+        };
+        for module in [
+            "fmt",
+            "net/http",
+            "java.util.List",
+            "java.util",
+            "std::collections::HashMap",
+            "stdio.h",
+            "<stdio.h>",
+            "own.h",
+            "./utils",
+        ] {
+            assert_eq!(found(module, None), 1, "{module}");
+        }
+        for module in ["./utils/foo", "http", "HashMap", "util.List", ""] {
+            assert_eq!(found(module, None), 0, "{module}");
+        }
+        assert_eq!(found("net/http", Some("go")), 1);
+        assert_eq!(found("net/http", Some("java")), 0);
+    }
+
     #[test]
     fn test_full_reindex() {
         let tmp = TempDir::new().unwrap();

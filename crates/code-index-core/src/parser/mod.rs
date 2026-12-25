@@ -47,7 +47,16 @@ pub trait LanguageParser: Send + Sync {
         if types::looks_binary(source) {
             return Ok(types::empty_parse_result(source));
         }
-        self.parse(source, file_path)
+        types::take_too_deep();
+        let mut result = self.parse(source, file_path)?;
+        if types::take_too_deep() && result.incomplete.is_none() {
+            result.incomplete = Some(Box::new(types::ParseIncomplete {
+                reason: types::PARSE_TOO_DEEP.to_string(),
+                line: None,
+                missing: Vec::new(),
+            }));
+        }
+        Ok(result)
     }
 }
 

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::PARSE_TIMEOUT_MS;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
@@ -80,7 +80,7 @@ fn find_descendant_by_kind<'a>(
     kind: &str,
     depth: usize,
 ) -> Option<tree_sitter::Node<'a>> {
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return None;
     }
     let mut cursor = node.walk();
@@ -99,7 +99,7 @@ fn find_descendant_by_kind<'a>(
 /// function_declarator / pointer_declarator / parenthesized_declarator / array_declarator
 /// до identifier / field_identifier, не глубже `MAX_VISIT_DEPTH`.
 fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Option<String> {
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return None;
     }
     match node.kind() {
@@ -175,13 +175,13 @@ fn visit_node(
     depth: usize,
 ) {
     // Предел глубины обхода — защита от переполнения стека (P-2)
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
     match node.kind() {
         "function_definition" => {
-            visit_function(node, ctx, class_name, depth);
+            visit_function(node, ctx, class_name, current_func, depth);
         }
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
             visit_record(node, ctx, depth);
@@ -205,10 +205,36 @@ fn visit_node(
     }
 }
 
+/// Слово языка, которое не бывает именем функции: управляющая конструкция или
+/// встроенный тип.
+fn is_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "return"
+            | "void"
+            | "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+    )
+}
+
 fn visit_function(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
     class_name: Option<&str>,
+    current_func: Option<&str>,
     depth: usize,
 ) {
     let source = ctx.source;
@@ -219,6 +245,15 @@ fn visit_function(
         .unwrap_or_default();
 
     if name.is_empty() {
+        return;
+    }
+    // `else if (b) {…}` сразу после `#else` грамматика отдаёт как функцию `if`
+    // с типом `else`. Вызовы в нём принадлежат окружающей функции.
+    if is_reserved(&name) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            visit_node(child, ctx, class_name, current_func, depth + 1);
+        }
         return;
     }
 
@@ -264,6 +299,25 @@ fn visit_function(
     }
 }
 
+/// Предки класса C++ через запятую, без `public`, `private`, `virtual`:
+/// `class A : public B, private ns::C<int>` → `B, ns::C<int>`.
+/// У `enum class E : int` после двоеточия стоит тип, это другой узел.
+fn base_classes(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let clause = find_child_by_kind(node, "base_class_clause")?;
+    let mut cursor = clause.walk();
+    let bases: Vec<&str> = clause
+        .named_children(&mut cursor)
+        .filter(|n| {
+            matches!(
+                n.kind(),
+                "type_identifier" | "qualified_identifier" | "template_type"
+            )
+        })
+        .map(|n| node_text(n, source))
+        .collect();
+    (!bases.is_empty()).then(|| bases.join(", "))
+}
+
 /// struct / union / enum / (C++) class — как «класс»
 fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     let source = ctx.source;
@@ -289,7 +343,7 @@ fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
         name: name.clone(),
         line_start,
         line_end,
-        bases: None,
+        bases: base_classes(node, source),
         docstring,
         body,
         node_hash,
@@ -323,6 +377,10 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         callee.as_str(),
         "static_cast" | "dynamic_cast" | "const_cast" | "reinterpret_cast"
     ) {
+        return;
+    }
+    // `short()` и `unsigned(x)` — приведение к встроенному типу.
+    if is_reserved(&callee) {
         return;
     }
 

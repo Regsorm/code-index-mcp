@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::{
     sha256_hex, ParseResult, ParsedCall, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
     PARSE_TIMEOUT_MS,
@@ -117,7 +117,7 @@ fn visit_node(
     parent_kind: &str,
     depth: usize,
 ) {
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
 
@@ -135,6 +135,9 @@ fn visit_node(
             // Интерфейс — трактуем как класс с пометкой
             visit_class_node(node, ctx, current_func, "interface", depth);
         }
+        "enum_declaration" => {
+            visit_class_node(node, ctx, current_func, "enum", depth);
+        }
         "type_alias_declaration" => {
             // type Alias = ... — трактуем как класс
             visit_type_alias(node, ctx);
@@ -150,6 +153,16 @@ fn visit_node(
             for child in node.children(&mut cursor) {
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
             }
+        }
+        "public_field_definition" if super::javascript::is_function_field(node) => {
+            // Поле класса со стрелочной функцией; декоратор тоже может содержать вызов
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "decorator" {
+                    visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+                }
+            }
+            visit_variable_declarator(node, ctx, class_name, current_func, parent_kind, depth);
         }
         "lexical_declaration" | "variable_declaration" => {
             visit_variable_declaration(node, ctx, class_name, current_func, parent_kind, depth);
@@ -343,7 +356,7 @@ fn visit_method_definition(
     }
 }
 
-/// Обработать class_declaration / interface_declaration / abstract_class_declaration
+/// Обработать class_declaration / interface_declaration / abstract_class_declaration / enum_declaration
 fn visit_class_node(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
@@ -373,15 +386,14 @@ fn visit_class_node(
     };
     let bases = find_child_by_kind(node, heritage_kind).map(|n| node_text(n, source).to_string());
 
-    // Для интерфейсов добавляем пометку в bases
-    let bases = if kind_hint == "interface" {
-        if let Some(b) = bases {
-            Some(format!("interface {}", b))
-        } else {
-            Some("interface".to_string())
-        }
-    } else {
-        bases
+    // Для интерфейсов и перечислений добавляем пометку в bases
+    let bases = match kind_hint {
+        "interface" => Some(match bases {
+            Some(b) => format!("interface {}", b),
+            None => "interface".to_string(),
+        }),
+        "enum" => Some("enum".to_string()),
+        _ => bases,
     };
 
     let docstring = extract_jsdoc(node, source);
@@ -468,7 +480,7 @@ fn visit_variable_declaration(
     }
 }
 
-/// Обработать variable_declarator
+/// Обработать variable_declarator, а также поле класса, значение которого — функция
 fn visit_variable_declarator(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
@@ -514,7 +526,11 @@ fn visit_variable_declarator(
                 });
 
                 let is_async = is_async_node(val, source);
-                let docstring = None;
+                let docstring = if node.kind() == "public_field_definition" {
+                    extract_jsdoc(node, source)
+                } else {
+                    None
+                };
                 let body = node_text(node, source).to_string();
                 let node_hash = sha256_hex(&body);
 
@@ -649,6 +665,17 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
     let source = ctx.source;
     let line = node.start_position().row + 1;
 
+    if let Some(module) = super::javascript::required_module(node, source) {
+        ctx.imports.push(ParsedImport {
+            module: Some(module),
+            name: None,
+            alias: None,
+            line,
+            kind: "require".to_string(),
+        });
+        return;
+    }
+
     let callee = match node
         .child_by_field_name("function")
         .and_then(|n| callee_name(n, source))
@@ -713,6 +740,53 @@ fn parse_typescript(source: &str, is_tsx: bool) -> Result<ParseResult> {
 mod tests {
     use super::*;
     use crate::parser::LanguageParser;
+
+    /// Перечисления — классы, поля со стрелочной функцией — функции, `require` со
+    /// строкой — импорт (#212).
+    #[test]
+    fn test_parse_ts_enum_function_field_require() {
+        let parser = TypeScriptParser::new();
+        let source = r#"
+export enum Color { Red, Green }
+const enum Mode { On = 1 }
+const fs = require("fs");
+class Box {
+  @Bind() area = (x: number): number => mul(x);
+  size: number = count();
+}
+"#;
+        let result = parser.parse(source, "a.ts").unwrap();
+        let classes: Vec<_> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.bases.as_deref()))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("Color", Some("enum")),
+                ("Mode", Some("enum")),
+                ("Box", None)
+            ]
+        );
+        assert_eq!(result.functions.len(), 1);
+        assert_eq!(
+            result.functions[0].qualified_name.as_deref(),
+            Some("Box.area")
+        );
+        assert_eq!(result.functions[0].return_type.as_deref(), Some("number"));
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].module.as_deref(), Some("fs"));
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [("<module>", "Bind"), ("area", "mul"), ("<module>", "count")]
+        );
+    }
 
     #[test]
     fn test_parse_ts_function() {

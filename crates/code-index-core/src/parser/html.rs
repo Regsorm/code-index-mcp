@@ -19,7 +19,7 @@
 
 use anyhow::{anyhow, Result};
 
-use super::types::MAX_VISIT_DEPTH;
+use super::types::too_deep;
 use super::types::PARSE_TIMEOUT_MS;
 use super::types::{
     sha256_hex, ParseResult, ParsedClass, ParsedFunction, ParsedImport, ParsedVariable,
@@ -205,7 +205,7 @@ fn raw_inner_text<'a>(element: tree_sitter::Node<'a>, source: &'a [u8]) -> Strin
 fn visit_node(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     // Предел глубины обхода — защита от переполнения стека (P-2).
     // У битой разметки дерево бывает вложено намного глубже вёрстки.
-    if depth > MAX_VISIT_DEPTH {
+    if too_deep(depth) {
         return;
     }
     match node.kind() {
