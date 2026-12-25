@@ -99,6 +99,8 @@ pub struct CallEdge {
 pub struct CallTreeEdge {
     pub caller: String,
     pub callee: String,
+    /// 0 — строки кода нет: привязка от формы или подписки. В ответ не выводится.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub line: i64,
     pub depth: i64,
     /// Путь файла-источника ребра (где находится вызов). Резолвится из file_id
@@ -222,6 +224,10 @@ pub struct ReadFileResult {
     /// (backfill в процессе).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[inline]

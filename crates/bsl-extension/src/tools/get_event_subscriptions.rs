@@ -78,6 +78,16 @@ fn module_ref(name: &str) -> String {
 /// буквально: в LIKE знак `_` из имени модуля — подстановка любого символа.
 const MODULE_MATCH: &str = "substr('.' || lower(unicode_nfc(handler_module)), -length(?2)) = ?2";
 
+/// События, на которые в индексе есть подписки, по алфавиту.
+fn stored_events(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT DISTINCT event FROM event_subscriptions \
+         WHERE repo = 'default' AND event <> '' ORDER BY event",
+    )?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
 pub struct GetEventSubscriptionsTool;
 
 impl IndexTool for GetEventSubscriptionsTool {
@@ -627,6 +637,23 @@ impl IndexTool for GetEventSubscriptionsTool {
                     )
                 })
             });
+            // Событие с опечаткой: сверяемся с событиями самого индекса (#211).
+            let missing_event = event_key
+                .as_ref()
+                .filter(|_| page.total == 0)
+                .and_then(|key| {
+                    let known = stored_events(conn).ok()?;
+                    let found = known
+                        .iter()
+                        .any(|name| crate::tools::name_key(name) == *key);
+                    result["event_found"] = json!(found);
+                    (!found && !known.is_empty()).then(|| {
+                        format!(
+                            "Подписок на такое событие в конфигурации нет. События подписок: {}.",
+                            known.join(", ")
+                        )
+                    })
+                });
             if let Some(obj) = result.as_object_mut() {
                 page.annotate(obj, "subscriptions");
                 if budget.requested.is_some() {
@@ -672,7 +699,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                 } else if page.total == 0 {
                     if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage)
                         .map(|hint| json!(hint))
-                        .or_else(|| missing_module.map(|hint| json!(hint)))
+                        .or_else(|| missing_module.or(missing_event).map(|hint| json!(hint)))
                     {
                         obj.insert("hint".into(), hint);
                     }

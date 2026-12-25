@@ -94,6 +94,16 @@ impl IndexTool for GetObjectStructureTool {
         })
     }
 
+    fn adopt_object_name(&self, args: &mut serde_json::Map<String, Value>) {
+        // Набор объектов задан — одиночное имя не ищется.
+        if ["full_names", "name_like"]
+            .iter()
+            .all(|key| args.get(*key).is_none_or(Value::is_null))
+        {
+            crate::tools::adopt_object_name(self, "full_name", args);
+        }
+    }
+
     fn applicable_languages(&self) -> Option<&'static [&'static str]> {
         Some(&["bsl"])
     }
@@ -343,7 +353,7 @@ impl IndexTool for GetObjectStructureTool {
                 } else {
                     json!({ "results": results })
                 }
-            } else if let Some(fqn) = crate::tools::object_value(&args) {
+            } else if let Some(fqn) = crate::tools::object_value(&args, "full_name") {
                 let storage = match ctx.storage.get().await {
                     Ok(s) => s,
                     Err(e) => {
@@ -417,7 +427,7 @@ impl IndexTool for GetObjectStructureTool {
             if let Some(obj) = out.as_object_mut() {
                 // Готовый вызов собираем только для одиночного объекта: в массовом
                 // режиме страницы по секции выключены намеренно.
-                let single = crate::tools::object_value(&args);
+                let single = crate::tools::object_value(&args, "full_name");
                 if let (Some(section), Some(name)) = (omitted_sections.first(), single) {
                     let mut params = vec![
                         ("repo", json!(ctx.repo)),

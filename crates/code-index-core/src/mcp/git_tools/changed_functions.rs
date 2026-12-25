@@ -601,7 +601,7 @@ fn walk_entry_points(
             Err(e) => {
                 return json!({
                     "supported": false,
-                    "reason": format!("{e:#}"),
+                    "reason": format!("include_entry_points: {e:#}"),
                     "note": DYNAMIC_CALLS_NOTE,
                 })
             }

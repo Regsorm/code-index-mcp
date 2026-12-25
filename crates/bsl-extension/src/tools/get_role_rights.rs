@@ -133,10 +133,6 @@ impl IndexTool for GetRoleRightsTool {
         })
     }
 
-    fn has_complete_input_schema(&self) -> bool {
-        true
-    }
-
     fn applicable_languages(&self) -> Option<&'static [&'static str]> {
         Some(&["bsl"])
     }

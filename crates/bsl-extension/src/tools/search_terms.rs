@@ -192,9 +192,9 @@ impl IndexTool for SearchTermsTool {
             // Репо-колонка в per-repo БД всегда 'default' (см. index_extras::REPO_DEFAULT);
             // ctx.repo — алиас маршрутизации, в данных его нет (как во всех BSL-tools).
             let pool = if words.is_empty() {
-                limit
+                limit + 1
             } else {
-                limit.max(RERANK_POOL)
+                (limit + 1).max(RERANK_POOL)
             };
             let rows_iter = stmt.query_map(params!["default", &fts_query, pool], |r| {
                 let proc_key: String = r.get(0)?;
@@ -244,6 +244,7 @@ impl IndexTool for SearchTermsTool {
 
             // Сортировка устойчивая: при равенстве остаётся порядок BM25.
             found.sort_by_key(|(relevance, _)| *relevance);
+            let truncated = found.len() > limit as usize;
             let rows: Vec<Value> = found
                 .into_iter()
                 .take(limit as usize)
@@ -254,6 +255,10 @@ impl IndexTool for SearchTermsTool {
             // запрос был переписан (OR-семантика), и может скорректироваться.
             let no_results = rows.is_empty();
             let mut result = json!({ "query": query, "fts_query": fts_query, "results": rows });
+            if truncated {
+                result["truncated"] = json!(true);
+                result["limit"] = json!(limit);
+            }
             if rows_unreadable > 0 {
                 result["rows_unreadable"] = json!(rows_unreadable);
                 result["rows_unreadable_hint"] = json!(format!(

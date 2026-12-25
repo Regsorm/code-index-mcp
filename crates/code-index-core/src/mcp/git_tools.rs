@@ -1157,6 +1157,12 @@ pub async fn git_log(entry: &RepoEntry, params: super::GitLogParams) -> String {
             "история обрезана по limit: увеличьте limit или сузьте path/rev".to_string(),
         );
     }
+    // Удалённый файл историю сохраняет, поэтому пусто бывает только без пути вовсе.
+    if let (0, Some(path)) = (total, params.path.as_deref()) {
+        response["hint"] = serde_json::json!(format!(
+            "в истории '{rev_input}' пути '{path}' не было: проверьте его через list_files"
+        ));
+    }
     ok_json(response)
 }
 

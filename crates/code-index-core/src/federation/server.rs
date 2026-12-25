@@ -268,7 +268,7 @@ async fn handle_get_function(
     };
     annotated_json(
         &entry,
-        tools::get_function(&entry, p.name, p.path_glob).await,
+        tools::get_function(&entry, p.name, p.path_glob, p.language).await,
     )
     .await
 }
@@ -281,7 +281,11 @@ async fn handle_get_class(
         Ok(e) => e,
         Err(r) => return *r,
     };
-    annotated_json(&entry, tools::get_class(&entry, p.name, p.path_glob).await).await
+    annotated_json(
+        &entry,
+        tools::get_class(&entry, p.name, p.path_glob, p.language).await,
+    )
+    .await
 }
 
 async fn handle_get_callers(
@@ -676,7 +680,7 @@ async fn handle_grep_code(
 /// мог отличить «tool не найден на target» от «target недоступен».
 async fn handle_extension_tool(
     State(server): State<Server>,
-    Json(p): Json<ExtensionToolParams>,
+    Json(mut p): Json<ExtensionToolParams>,
 ) -> axum::response::Response {
     // Извлечь repo из args — стандартный контракт: у extension-tools repo
     // обязателен.
@@ -714,6 +718,10 @@ async fn handle_extension_tool(
         }
     };
     drop(snapshot);
+    // Узел прежней версии присылает имя объекта под тем ключом, что дал клиент.
+    if let Some(args) = p.args.as_object_mut() {
+        ext.adopt_object_name(args);
+    }
 
     let storage = entry.storage_pool();
     // Тот же гейт, что и в штатном `call_tool`: пока надстройка репо

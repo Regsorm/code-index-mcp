@@ -31,6 +31,7 @@ use crate::serve_cache::ServeCache;
 use crate::serve_dedup::SessionDedup;
 use crate::storage::{PoolConfig, Storage, StoragePool};
 
+mod args;
 pub mod cap;
 pub mod config_watch;
 pub mod git_tools;
@@ -317,7 +318,7 @@ pub struct GrepBodyParams {
     /// Если ни `pattern`, ни `regex` не заданы — используется `query` как regex.
     pub query: Option<String>,
     pub language: Option<String>,
-    /// Максимум находок в ответе. Default 100. При обрезке — `truncated=true`.
+    /// Максимум находок в ответе. Default 30. При обрезке — `truncated=true`.
     pub limit: Option<usize>,
     /// Glob по path для сужения поиска. SQL-pushdown.
     pub path_glob: Option<String>,
@@ -1667,16 +1668,25 @@ impl CodeIndexServer {
             let pool = entry.storage_pool().clone();
             let root = entry.local_root().to_owned();
             let glob = p.path_glob.clone();
+            let language = p.language.clone();
             let bsl = entry.language.as_deref() == Some("bsl");
             let processor = entry.processor.clone();
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_function_with(st, &root, nm, glob.clone(), bsl, processor.as_deref())
+                tools::get_function_with(
+                    st,
+                    &root,
+                    nm,
+                    glob.clone(),
+                    language.as_deref(),
+                    bsl,
+                    processor.as_deref(),
+                )
             })
             .await;
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_function(&entry, nm, p.path_glob).await,
+            Some(nm) => tools::get_function(&entry, nm, p.path_glob, p.language).await,
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -1713,15 +1723,16 @@ impl CodeIndexServer {
             }
             let pool = entry.storage_pool().clone();
             let glob = p.path_glob.clone();
+            let language = p.language.clone();
             let bsl = entry.language.as_deref() == Some("bsl");
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_class_with(st, nm, glob.clone(), bsl)
+                tools::get_class_with(st, nm, glob.clone(), language.as_deref(), bsl)
             })
             .await;
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_class(&entry, nm, p.path_glob).await,
+            Some(nm) => tools::get_class(&entry, nm, p.path_glob, p.language).await,
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -2521,6 +2532,8 @@ struct ParamDiagnostics {
     allowed: Vec<String>,
     /// Конфликт известных ключей поиска, вычисленный до нормализации (issue #34).
     search_conflict: Option<serde_json::Value>,
+    /// Подсказка о языке, которого в репозитории нет.
+    unknown_language: Option<String>,
 }
 
 impl ParamDiagnostics {
@@ -2641,7 +2654,10 @@ fn annotate_param_diagnostics(
     result: CallToolResult,
     unknown: &ParamDiagnostics,
 ) -> CallToolResult {
-    if unknown.names.is_empty() && unknown.search_conflict.is_none() {
+    if unknown.names.is_empty()
+        && unknown.search_conflict.is_none()
+        && unknown.unknown_language.is_none()
+    {
         return result;
     }
     let mut value = match serde_json::to_value(&result) {
@@ -2663,6 +2679,9 @@ fn annotate_param_diagnostics(
     }
     if let Some(conflict) = &unknown.search_conflict {
         payload["search_param_conflict"] = conflict.clone();
+    }
+    if let Some(note) = &unknown.unknown_language {
+        payload["unknown_language"] = serde_json::json!(note);
     }
     let mut patched = false;
     if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
@@ -2915,7 +2934,23 @@ impl CodeIndexServer {
         tool
     }
 
-    /// Остальные extension-tools сохраняют свободные объектные ключи.
+    /// Подсказка, если файлов на запрошенном языке в индексе нет (#210): иначе
+    /// опечатка в `language` неотличима от «ничего не нашлось».
+    async fn unknown_language(&self, repo: &str, language: &str) -> Option<String> {
+        let entry = self.repos.load().get(repo).cloned()?;
+        if !entry.is_local || language.is_empty() {
+            return None;
+        }
+        let storage = entry.storage_pool().get().await.ok()?;
+        let known = storage.languages_without(language).ok()??;
+        Some(format!(
+            "Файлов на языке '{language}' в индексе этого репозитория нет. Есть: {}.",
+            known.join(", ")
+        ))
+    }
+
+    /// Ключи вызова, которых нет в схеме инструмента. Имя объекта под чужим
+    /// ключом сюда не попадает: его уже перенёс `IndexTool::adopt_object_name`.
     fn param_diagnostics(
         &self,
         name: &str,
@@ -2924,16 +2959,6 @@ impl CodeIndexServer {
         let Some(arguments) = arguments else {
             return ParamDiagnostics::default();
         };
-        if !self.tool_router.has_route(name)
-            && !multi_repo::supports_multi_repo(name)
-            && !self
-                .extension_tools
-                .load()
-                .iter()
-                .any(|tool| tool.name() == name && tool.has_complete_input_schema())
-        {
-            return ParamDiagnostics::default();
-        }
         let Some(tool) = self.get_tool(name) else {
             return ParamDiagnostics::default();
         };
@@ -2960,6 +2985,7 @@ impl CodeIndexServer {
             names,
             allowed,
             search_conflict,
+            unknown_language: None,
         }
     }
 
@@ -3265,7 +3291,19 @@ impl ServerHandler for CodeIndexServer {
         // ответ выглядит исправным, а отбор не сработал (issue #22). Считаем их
         // до разбора аргументов — и дописываем в каждый ответ этого вызова
         // (включая ответ из кэша и ответ extension-tool).
-        let unknown = self.param_diagnostics(request.name.as_ref(), request.arguments.as_ref());
+        let extension = self
+            .extension_tools
+            .load()
+            .iter()
+            .find(|tool| tool.name() == request.name.as_ref())
+            .cloned();
+        if let Some(arguments) = request.arguments.as_mut() {
+            args::normalize(arguments);
+            if let Some(tool) = &extension {
+                tool.adopt_object_name(arguments);
+            }
+        }
+        let mut unknown = self.param_diagnostics(request.name.as_ref(), request.arguments.as_ref());
 
         // 0. Whitelist-проверка ДО router-диспетча. Модель может вызвать
         // tool, отсутствующий в `tools/list` (из системного промпта, из
@@ -3309,6 +3347,19 @@ impl ServerHandler for CodeIndexServer {
                         None,
                     ));
                 }
+            }
+        }
+        // Неверное значение — ошибка, а не пустой ответ (#210).
+        if let Some(arguments) = &request.arguments {
+            let checked = match &extension {
+                Some(tool) => args::check_schema(&tool.input_schema(), arguments),
+                None => args::check_core(request.name.as_ref(), arguments),
+            };
+            if let Err(error) = checked {
+                let result = CallToolResult::structured_error(serde_json::json!({"error": error}));
+                return self
+                    .finish(&session_id, request.name.as_ref(), Ok(result), &unknown)
+                    .map(Into::into);
             }
         }
         // Набор распознаётся после whitelist/mass-mode, до подстановки repo и кэша.
@@ -3423,6 +3474,12 @@ impl ServerHandler for CodeIndexServer {
             .get("repo")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        if let (Some(repo), Some(language)) = (
+            repo_opt.as_deref(),
+            args_val.get("language").and_then(|v| v.as_str()),
+        ) {
+            unknown.unknown_language = self.unknown_language(repo, language).await;
+        }
         // Область сессионного отсева — «инструмент|репо». Без неё строки разных
         // репо с одинаковым текстом гасят друг друга: первый же запрос к соседней
         // базе приходит пустым (наблюдалось на `ut` против `ut-test`). Считаем до

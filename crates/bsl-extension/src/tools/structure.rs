@@ -149,6 +149,43 @@ fn files_calling(
     )
 }
 
+/// Как ещё записан вызов метода `callee`: `ОбщийМодуль.Метод` и число таких
+/// вызовов (#211). Имя с точкой уже полное, для него подсказки нет.
+fn qualified_calls_hint(
+    storage: &code_index_core::storage::Storage,
+    callee: &str,
+) -> Option<String> {
+    const SHOWN: usize = 5;
+    if callee.contains('.') {
+        return None;
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for call in crate::qualified_callers::qualified_callers(storage, callee) {
+        *counts.entry(call.callee).or_default() += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let total: usize = counts.values().sum();
+    let mut names: Vec<(String, usize)> = counts.into_iter().collect();
+    // Устойчивая сортировка: при равном числе — по имени.
+    names.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let rest = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    let mut list: Vec<String> = names
+        .iter()
+        .map(|(name, n)| format!("{name} — {n}"))
+        .collect();
+    if rest > 0 {
+        list.push(format!("других написаний — {rest}"));
+    }
+    Some(format!(
+        "Здесь только вызовы, записанные как {callee}. Ещё {total} записаны через имя модуля \
+         или переменную: {}. Чтобы разобрать и их, передайте полное имя в callee.",
+        list.join(", ")
+    ))
+}
+
 /// Первые `limit` путей (по алфавиту) из запроса `paths_sql` с параметром `?1`
 /// и полное число найденных путей — по нему видно, что кандидатов больше
 /// потолка разбора.
@@ -259,7 +296,7 @@ impl IndexTool for QueryCallSitesTool {
                     "type": "integer",
                     "description": "Минимальная глубина вложенности блоков (0 — любой уровень)"
                 },
-                "limit": { "type": "integer", "description": "Потолок строк выдачи (по умолчанию 50, максимум 500)" }
+                "limit": { "type": "integer", "minimum": 1, "description": "Потолок строк выдачи (по умолчанию 50, максимум 500)" }
             },
             "required": ["repo"]
         })
@@ -386,6 +423,9 @@ impl IndexTool for QueryCallSitesTool {
                      или caller) — иначе часть модулей не проверялась."
                 );
             }
+            if let Some(hint) = callee.and_then(|c| qualified_calls_hint(&storage, c)) {
+                out["qualified_calls_hint"] = json!(hint);
+            }
             if let Some(db) = sources.get("db") {
                 out["sources"] =
                     json!({ "db": db, "disk": sources.get("disk").copied().unwrap_or(0) });
@@ -429,7 +469,7 @@ impl IndexTool for GetNodeStructureTool {
                 "name": { "type": "string", "description": "Имя процедуры или функции" },
                 "path": { "type": "string", "description": "Путь модуля, если имя неоднозначно" },
                 "max_depth": { "type": "integer", "description": "Предел глубины блоков (по умолчанию 3)" },
-                "limit": { "type": "integer", "description": "Потолок числа блоков в ответе (по умолчанию 50)" }
+                "limit": { "type": "integer", "minimum": 1, "description": "Потолок числа блоков в ответе (по умолчанию 50)" }
             },
             "required": ["repo", "name"]
         })
@@ -482,6 +522,7 @@ impl IndexTool for GetNodeStructureTool {
 
             let mut blocks: Vec<Value> = Vec::new();
             let mut depth_truncated = false;
+            let mut blocks_total = 0usize;
             for b in structure
                 .blocks
                 .iter()
@@ -491,8 +532,9 @@ impl IndexTool for GetNodeStructureTool {
                     depth_truncated = true;
                     continue;
                 }
+                blocks_total += 1;
                 if blocks.len() >= limit {
-                    break;
+                    continue;
                 }
                 blocks.push(json!({
                     "kind": block_kind_name(b.kind),
@@ -529,7 +571,7 @@ impl IndexTool for GetNodeStructureTool {
                 "source": from,
                 "max_depth": max_depth,
                 "blocks": blocks,
-                "blocks_count": blocks.len(),
+                "blocks_count": blocks_total,
                 "variables": variables,
                 "variables_count": structure
                     .variables
@@ -543,6 +585,16 @@ impl IndexTool for GetNodeStructureTool {
                     .filter(|c| c.line >= start && c.line <= end)
                     .count(),
             });
+            // Показано меньше, чем есть: числа рядом — полные (#211).
+            let count_of = |owner: &str| {
+                let variables = structure.variables.iter();
+                variables.filter(|v| v.caller == owner).count()
+            };
+            if blocks_total > limit || count_of(name) > limit || count_of("<module>") > limit {
+                out["truncated"] = json!(true);
+                out["limit"] = json!(limit);
+                out["module_variables_count"] = json!(count_of("<module>"));
+            }
             if depth_truncated {
                 out["depth_truncated"] = json!(true);
                 out["hint"] = json!(

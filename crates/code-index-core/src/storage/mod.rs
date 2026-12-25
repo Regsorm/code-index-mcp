@@ -702,6 +702,7 @@ impl Storage {
     /// Resolve a user-supplied path without changing stored or on-disk names.
     /// Exact paths take precedence; ambiguous canonical equivalents are rejected.
     pub fn resolve_user_path(&self, path: &str) -> Result<Option<String>> {
+        let path = strip_current_dir(path);
         let matched = self.resolve_indexed_path(path)?;
         if matched.is_some() || !path.contains('\\') {
             return Ok(matched);
@@ -1031,6 +1032,33 @@ impl Storage {
             .optional()
             .context("get_path_by_file_id")?;
         Ok(r)
+    }
+
+    /// Язык файла по id: отбор найденных определений по `language`.
+    pub fn get_language_by_file_id(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT language FROM files WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Языки индекса, если `language` среди них нет. `None` — такой язык есть
+    /// либо индекс пуст.
+    pub fn languages_without(&self, language: &str) -> Result<Option<Vec<String>>> {
+        let known = self
+            .conn
+            .prepare_cached("SELECT 1 FROM files WHERE language = ?1 LIMIT 1")?
+            .exists([language])?;
+        if known {
+            return Ok(None);
+        }
+        let languages = self
+            .conn
+            .prepare_cached("SELECT DISTINCT language FROM files ORDER BY language")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((!languages.is_empty()).then_some(languages))
     }
 
     /// Индексный mtime файла (unix-секунды) по относительному пути из таблицы
@@ -4208,7 +4236,7 @@ impl Storage {
             // буквально стоит, — совпадений не бывает никогда, отказ молчаливый
             // (H-5). До правки экранирование не помогало, а само создавало дефект.
             conds.push("unicode_nfc(path) LIKE ? ESCAPE '\\'".to_string());
-            let normalized: String = p.nfc().collect();
+            let normalized: String = strip_current_dir(p).nfc().collect();
             let escaped = normalized
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
@@ -5571,10 +5599,19 @@ pub(crate) fn expand_doublestar(pattern: &str) -> Vec<String> {
 /// сегменты `**/`. Единая точка для всех путевых фильтров — SQL-пушдаун
 /// (`grep_*`, `list_files`) и пост-фильтр через `globset` в MCP-слое.
 pub(crate) fn expand_glob_variants(pattern: &str) -> Vec<String> {
-    expand_glob_braces(pattern)
+    expand_glob_braces(strip_current_dir(pattern))
         .iter()
         .flat_map(|p| expand_doublestar(p))
         .collect()
+}
+
+/// Путь без `./` в начале: так его печатают `find` и `rg`, а в индексе пути
+/// записаны от корня репозитория (#210).
+pub(crate) fn strip_current_dir(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix(".\\")) {
+        path = rest;
+    }
+    path
 }
 
 /// Раскрытие brace-альтернатив `{a,b}` в набор паттернов (W12-mini).
@@ -8458,6 +8495,10 @@ mod tests {
     /// обязан попадать хотя бы в один вариант.
     #[test]
     fn glob_variants_cover_repository_root() {
+        assert_eq!(expand_glob_variants("./src/*.py"), ["src/*.py"]);
+        assert_eq!(strip_current_dir("././a.py"), "a.py");
+        assert_eq!(strip_current_dir(".\\src\\a.py"), "src\\a.py");
+        assert_eq!(strip_current_dir(".github/a.yml"), ".github/a.yml");
         let variants = expand_glob_variants("**/*.{md,toml}");
         assert!(
             variants.contains(&"*.md".to_string()),

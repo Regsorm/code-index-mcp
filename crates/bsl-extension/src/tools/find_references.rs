@@ -150,6 +150,10 @@ impl IndexTool for FindReferencesTool {
         })
     }
 
+    fn adopt_object_name(&self, args: &mut serde_json::Map<String, Value>) {
+        crate::tools::adopt_object_name(self, "object", args);
+    }
+
     fn applicable_languages(&self) -> Option<&'static [&'static str]> {
         Some(&["bsl"])
     }
@@ -160,7 +164,7 @@ impl IndexTool for FindReferencesTool {
         ctx: ToolContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let object = match crate::tools::object_value(&args) {
+            let object = match crate::tools::object_value(&args, "object") {
                 Some(s) => crate::code_usages::normalize_object_ref(s).into_owned(),
                 None => {
                     return crate::tools::wrap_error(json!({

@@ -97,6 +97,21 @@ impl IndexTool for GetDcsSchemaTool {
         })
     }
 
+    fn adopt_object_name(&self, args: &mut serde_json::Map<String, Value>) {
+        // Имя необязательно, поэтому берётся только из известных синонимов.
+        let named = |args: &serde_json::Map<String, Value>, key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        if !named(args, "full_name") {
+            let alias = NAME_ALIASES.iter().find(|key| named(args, key));
+            if let Some(name) = alias.and_then(|key| args.remove(*key)) {
+                args.insert("full_name".to_string(), name);
+            }
+        }
+    }
+
     fn applicable_languages(&self) -> Option<&'static [&'static str]> {
         Some(&["bsl"])
     }
@@ -188,11 +203,14 @@ impl IndexTool for GetDcsSchemaTool {
     }
 }
 
+/// Синонимы ключа `full_name`.
+const NAME_ALIASES: [&str; 3] = ["object", "name", "template"];
+
 /// Полное имя из синонимов ключа (имя ключа не значимо — параметр один).
 fn full_name_arg(args: &Value) -> Option<String> {
-    ["full_name", "object", "name", "template"]
-        .iter()
-        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+    std::iter::once("full_name")
+        .chain(NAME_ALIASES)
+        .find_map(|k| args.get(k).and_then(|v| v.as_str()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)

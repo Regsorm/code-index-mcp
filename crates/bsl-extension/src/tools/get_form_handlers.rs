@@ -158,7 +158,12 @@ impl IndexTool for GetFormHandlersTool {
                         enrich(&matched_owner, form, rows);
                     }
                 }
-                let value = all_forms_response(&matched_owner, forms, budget.applied, ctx.repo);
+                let mut value = all_forms_response(&matched_owner, forms, budget.applied, ctx.repo);
+                if args.get("element").and_then(Value::as_str).is_some() {
+                    value["warning"] = json!(
+                        "element не применён: отбор по элементу работает только вместе с form_name"
+                    );
+                }
                 return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
             };
 

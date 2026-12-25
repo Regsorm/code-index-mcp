@@ -286,7 +286,7 @@ pub trait LanguageProcessor: Send + Sync {
         _name: &str,
         _accept_path: &dyn Fn(&str) -> bool,
     ) -> anyhow::Result<Vec<CallRecord>> {
-        anyhow::bail!("callee_path_glob поддерживается только для BSL")
+        anyhow::bail!("поддерживается только для BSL")
     }
 
     /// Вызовы процедуры `name`, определённой в файле `path`, и только её:

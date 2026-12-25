@@ -381,17 +381,24 @@ pub(crate) fn wrap_error(error_value: Value) -> Value {
     wrap_with_meta_structural(error_value, Vec::new(), false)
 }
 
-/// Имя объекта для single-object инструмента — берётся ЗНАЧЕНИЕ без оглядки на имя
-/// ключа. Агент мог назвать параметр `object`/`full_name`/`name`/как угодно — не
-/// важно: у такого инструмента ровно один объект, поэтому имя ключа не анализируем.
-/// Пропускаются служебные ключи (repo и общие модификаторы), первое непустое
-/// строковое значение трактуется как имя объекта.
+/// Непустая строка объявленного параметра `key`.
+pub(crate) fn object_value<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// Перенести имя объекта в объявленный параметр `key`, если агент назвал его
+/// иначе (`name`, `document`, как угодно): объект у такого инструмента один.
+/// Объявленный параметр главнее, а собственные параметры инструмента и общие
+/// модификаторы именем объекта не считаются (#210).
 ///
 /// НЕ применять в multi-object инструментах (`find_data_path` from/to,
 /// `get_form_handlers` owner+form_name) — там имя ключа значимо.
-pub(crate) fn object_value(args: &Value) -> Option<&str> {
+pub(crate) fn adopt_object_name(
+    tool: &dyn code_index_core::extension::IndexTool,
+    key: &str,
+    args: &mut serde_json::Map<String, Value>,
+) {
     const SERVICE: &[&str] = &[
-        "repo",
         "depth",
         "limit",
         "direction",
@@ -402,11 +409,26 @@ pub(crate) fn object_value(args: &Value) -> Option<&str> {
         "meta_type",
         "names_only",
         "max_response_bytes",
+        "path_glob",
+        "repos",
     ];
-    args.as_object()?
+    let empty = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    if args.get(key).is_some_and(|v| !empty(v)) {
+        return;
+    }
+    let schema = tool.input_schema();
+    let found = args
         .iter()
-        .filter(|(k, _)| !SERVICE.contains(&k.as_str()))
-        .find_map(|(_, v)| v.as_str().filter(|s| !s.trim().is_empty()))
+        .find(|(k, v)| {
+            schema["properties"].get(k.as_str()).is_none()
+                && !SERVICE.contains(&k.as_str())
+                && v.is_string()
+                && !empty(v)
+        })
+        .map(|(k, _)| k.clone());
+    if let Some(value) = found.and_then(|k| args.remove(&k)) {
+        args.insert(key.to_string(), value);
+    }
 }
 
 /// singular meta_type → имя папки выгрузки (plural), под которым хранятся
@@ -866,6 +888,46 @@ pub(crate) fn mark_object_found(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    /// Имя объекта под чужим ключом переносится в объявленный параметр, а
+    /// объявленный главнее любых других строк (#210).
+    #[test]
+    fn object_name_is_taken_from_the_declared_key_first() {
+        use code_index_core::extension::IndexTool;
+        let adopt = |tool: &dyn IndexTool, args: Value| {
+            let mut args = args.as_object().unwrap().clone();
+            tool.adopt_object_name(&mut args);
+            Value::Object(args)
+        };
+        for unchanged in [
+            json!({"object": "Document.A", "comment": "движения", "include_manager_module": "true"}),
+            // Собственный параметр инструмента и общий модификатор — не имя.
+            json!({"include_manager_module": "true", "language": "bsl"}),
+            // Неверный тип не заменяется чужим значением: о нём скажет проверка.
+            json!({"object": ["Document.A"], "name": "Document.B"}),
+        ] {
+            assert_eq!(adopt(&PostingMapTool, unchanged.clone()), unchanged);
+        }
+        for given in [
+            json!({"document": "Document.A"}),
+            json!({"object": "", "name": "Document.A"}),
+        ] {
+            assert_eq!(
+                adopt(&PostingMapTool, given),
+                json!({"object": "Document.A"})
+            );
+        }
+        // Набор объектов: лишняя строка именем не становится.
+        let set = json!({"name_like": "Заказ", "comment": "x"});
+        assert_eq!(adopt(&GetObjectStructureTool, set.clone()), set);
+        // Имя схемы необязательно, годятся только известные синонимы.
+        let list = json!({"comment": "x"});
+        assert_eq!(adopt(&GetDcsSchemaTool, list.clone()), list);
+        assert_eq!(
+            adopt(&GetDcsSchemaTool, json!({"template": "Report.A"})),
+            json!({"full_name": "Report.A"})
+        );
+    }
 
     fn mem_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

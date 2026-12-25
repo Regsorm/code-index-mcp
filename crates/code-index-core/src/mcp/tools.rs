@@ -66,6 +66,11 @@ pub(crate) const HINT_SEARCH_EMPTY_BSL: &str =
 Синоним объекта и комментарий к процедуре ищет search_terms: 1-3 слова, лучше основа слова. \
 Точное имя — find_symbol, regex по коду — grep_code.";
 
+/// Пусто при заданном `language` или `path_glob`: слово может быть в другом месте (#211).
+pub(crate) const HINT_SEARCH_EMPTY_FILTERED: &str =
+    "С этим language/path_glob совпадений нет. Снимите фильтр, чтобы проверить весь \
+репозиторий: слово может быть на другом языке или в другой папке.";
+
 /// Выбор hint'а пустого search_function по языку репо (search_terms есть только на BSL).
 pub(crate) fn search_empty_hint(language: Option<&str>) -> &'static str {
     if language == Some("bsl") {
@@ -544,7 +549,7 @@ fn to_json<T: serde::Serialize>(value: &T) -> String {
         Err(e) => return error_json(format_args!("Сериализация: {e}")),
     };
     strip_plumbing_recursive(&mut v);
-    serde_json::to_string(&v).unwrap_or_else(|e| format!("{{\"error\": \"Сериализация: {}\"}}", e))
+    serde_json::to_string(&v).unwrap_or_else(|e| error_json(format_args!("Сериализация: {e}")))
 }
 
 // ── Event-based invalidation helpers (Phase 2) ──────────────────────────────
@@ -633,7 +638,7 @@ pub(crate) fn wrap_with_meta_extra<T: serde::Serialize>(
         }
     }
     serde_json::to_string(&wrapped)
-        .unwrap_or_else(|e| format!("{{\"error\": \"Сериализация wrap: {}\"}}", e))
+        .unwrap_or_else(|e| error_json(format_args!("Сериализация wrap: {e}")))
 }
 
 /// Рекурсивно удалить внутренние «плумбинг»-поля из сериализованного результата
@@ -836,6 +841,38 @@ pub(crate) fn lookup_path(storage: &crate::storage::Storage, file_id: i64) -> St
         .unwrap_or_default()
 }
 
+/// Оставить записи на языке `language`. Не осталось ничего только из-за языка —
+/// вернуть подсказку с файлами, где это имя есть.
+fn retain_language<T>(
+    storage: &crate::storage::Storage,
+    records: &mut Vec<T>,
+    language: Option<&str>,
+    file_id: impl Fn(&T) -> i64,
+) -> Option<String> {
+    let language = language.filter(|l| !l.is_empty())?;
+    let mut other = Vec::new();
+    records.retain(|record| {
+        let id = file_id(record);
+        let found = storage.get_language_by_file_id(id).ok().flatten();
+        let keep = found.as_deref() == Some(language);
+        if !keep && other.len() < 5 {
+            other.push(format!(
+                "{} ({})",
+                lookup_path(storage, id),
+                found.unwrap_or_default()
+            ));
+        }
+        keep
+    });
+    (records.is_empty() && !other.is_empty()).then(|| {
+        format!(
+            "Определений на языке '{language}' нет. Это имя есть на другом языке: {}. \
+             Снимите language= или укажите нужный язык.",
+            other.join(", ")
+        )
+    })
+}
+
 pub(crate) fn matches_with(matcher: &globset::GlobSet, path: &str) -> bool {
     use unicode_normalization::UnicodeNormalization;
     if path.is_empty() {
@@ -933,6 +970,21 @@ fn search_extra(
     None
 }
 
+/// Отметить, что совпадений больше `limit`.
+fn with_truncated(
+    extra: Option<serde_json::Value>,
+    truncated: bool,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    if !truncated {
+        return extra;
+    }
+    let mut extra = extra.unwrap_or_else(|| serde_json::json!({}));
+    extra["truncated"] = serde_json::json!(true);
+    extra["limit"] = serde_json::json!(limit);
+    Some(extra)
+}
+
 // ── Реализации инструментов ─────────────────────────────────────────────────
 
 /// Обрезка docstring для компактных выдач (карта файла, поисковые hit'ы):
@@ -995,10 +1047,11 @@ pub async fn search_function(
     let want = limit.unwrap_or(20);
     // Если path_glob задан — берём с запасом (5×, до 500), потом фильтруем по пути,
     // потом обрезаем до want. Это компромисс между точностью и нагрузкой.
+    // Без сужения — на строку больше: по ней видно, что показано не всё (#211).
     let sql_limit = if path_glob.is_some() {
         (want.saturating_mul(5)).min(500)
     } else {
-        want
+        want.saturating_add(1)
     };
     let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
         Ok(m) => m,
@@ -1012,24 +1065,31 @@ pub async fn search_function(
         &storage,
         &query,
         sql_limit,
-        want,
+        want.saturating_add(1),
         language.as_deref(),
         in_path,
     ) {
         // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
-        Ok((r, prefetched)) => {
+        Ok((mut r, prefetched)) => {
+            let truncated = r.len() > want;
+            r.truncate(want);
             let deps = collect_paths_via(&storage, &r, |fr| fr.file_id);
             // W-бенч 11.06: на BSL-репо пустой результат ведёт в search_terms.
             // M-8: плюс признак, что пусто из-за исчерпанной предвыборки.
             // M-11: и то же самое, когда результат непуст, но неполон.
             let extra = search_extra(
                 &storage,
-                search_empty_hint(entry.language.as_deref()),
+                if language.is_some() || path_glob.is_some() {
+                    HINT_SEARCH_EMPTY_FILTERED
+                } else {
+                    search_empty_hint(entry.language.as_deref())
+                },
                 path_glob.is_some(),
                 prefetched,
                 sql_limit,
                 r.len(),
             );
+            let extra = with_truncated(extra, truncated, want);
             // Одно-два совпадения по имени процедуры — типичная картина
             // обработчика: только объявление. Подсказываем про привязку вне кода.
             let extra = extra.or_else(|| {
@@ -1141,11 +1201,11 @@ pub async fn search_class(
     let sql_limit = if path_glob.is_some() {
         (want.saturating_mul(5)).min(500)
     } else {
-        want
+        want.saturating_add(1)
     };
     let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
         Ok(m) => m,
-        Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+        Err(e) => return error_json(format_args!("path_glob: {e}")),
     };
     let in_path = path_glob
         .as_deref()
@@ -1155,21 +1215,28 @@ pub async fn search_class(
         &storage,
         &query,
         sql_limit,
-        want,
+        want.saturating_add(1),
         language.as_deref(),
         in_path,
     ) {
         // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
-        Ok((r, prefetched)) => {
+        Ok((mut r, prefetched)) => {
+            let truncated = r.len() > want;
+            r.truncate(want);
             let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             let extra = search_extra(
                 &storage,
-                HINT_SEARCH_EMPTY,
+                if language.is_some() || path_glob.is_some() {
+                    HINT_SEARCH_EMPTY_FILTERED
+                } else {
+                    HINT_SEARCH_EMPTY
+                },
                 path_glob.is_some(),
                 prefetched,
                 sql_limit,
                 r.len(),
             );
+            let extra = with_truncated(extra, truncated, want);
             // Поисковая выдача БЕЗ тел классов: имя/путь/строки/базы + обрезанный
             // docstring. Тело — get_class/read_file.
             let hits: Vec<serde_json::Value> = r
@@ -1185,7 +1252,7 @@ pub async fn search_class(
             .merge_into_extra(extra);
             wrap_with_meta_extra(&storage, &hits, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"search_class: {}\"}}", e),
+        Err(e) => error_json(format_args!("search_class: {e}")),
     }
 }
 
@@ -1237,7 +1304,12 @@ fn cap_record_body(
     record
 }
 
-pub async fn get_function(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
+pub async fn get_function(
+    entry: &RepoEntry,
+    name: String,
+    path_glob: Option<String>,
+    language: Option<String>,
+) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     get_function_with(
@@ -1245,6 +1317,7 @@ pub async fn get_function(entry: &RepoEntry, name: String, path_glob: Option<Str
         entry.local_root(),
         name,
         path_glob,
+        language.as_deref(),
         entry.language.as_deref() == Some("bsl"),
         entry.processor.as_deref(),
     )
@@ -1351,6 +1424,7 @@ pub fn get_function_with(
     root: &Path,
     name: String,
     path_glob: Option<String>,
+    language: Option<&str>,
     bsl: bool,
     processor: Option<&dyn crate::extension::LanguageProcessor>,
 ) -> String {
@@ -1384,10 +1458,11 @@ pub fn get_function_with(
             if let Some(ref g) = path_glob {
                 let matcher = match build_path_matcher(g) {
                     Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+                    Err(e) => return error_json(format_args!("path_glob: {e}")),
                 };
                 r.retain(|fr| matches_with(&matcher, &lookup_path(storage, fr.file_id)));
             }
+            let other_language = retain_language(storage, &mut r, language, |fr| fr.file_id);
             let mut deps = collect_paths_via(storage, &r, |fr| fr.file_id);
             // Путь файла — в КАЖДОЙ записи: при нескольких одноимённых телах
             // `line_start`/`line_end` без файла не адресуют ничего, и ответ
@@ -1418,6 +1493,9 @@ pub fn get_function_with(
             if r.is_empty() {
                 if let Some(hint) = empty_index_hint(storage) {
                     return wrap_with_meta_hint(storage, &r, deps, Some(hint));
+                }
+                if let Some(hint) = other_language {
+                    return wrap_with_meta_hint(storage, &r, deps, Some(&hint));
                 }
                 // 0 после точного и ci-поиска → did_you_mean с похожими именами
                 // (префикс-LIKE + FTS, ранжирование Левенштейном). Экономит модели
@@ -1472,17 +1550,23 @@ pub fn get_function_with(
                 .collect();
             wrap_with_meta_hint(storage, &records, deps, None)
         }
-        Err(e) => format!("{{\"error\": \"get_function: {}\"}}", e),
+        Err(e) => error_json(format_args!("get_function: {e}")),
     }
 }
 
-pub async fn get_class(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
+pub async fn get_class(
+    entry: &RepoEntry,
+    name: String,
+    path_glob: Option<String>,
+    language: Option<String>,
+) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     get_class_with(
         &storage,
         name,
         path_glob,
+        language.as_deref(),
         entry.language.as_deref() == Some("bsl"),
     )
 }
@@ -1492,6 +1576,7 @@ pub fn get_class_with(
     storage: &crate::storage::Storage,
     name: String,
     path_glob: Option<String>,
+    language: Option<&str>,
     bsl: bool,
 ) -> String {
     match storage.get_class_by_name(&name) {
@@ -1505,10 +1590,11 @@ pub fn get_class_with(
             if let Some(ref g) = path_glob {
                 let matcher = match build_path_matcher(g) {
                     Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+                    Err(e) => return error_json(format_args!("path_glob: {e}")),
                 };
                 r.retain(|cr| matches_with(&matcher, &lookup_path(storage, cr.file_id)));
             }
+            let other_language = retain_language(storage, &mut r, language, |cr| cr.file_id);
             let deps = collect_paths_via(storage, &r, |cr| cr.file_id);
             // Путь файла в каждой записи — см. get_function_with (issue #23).
             for cr in r.iter_mut() {
@@ -1530,6 +1616,9 @@ pub fn get_class_with(
                 return wrap_with_meta_extra(storage, &hits, deps, Some(extra));
             }
             if r.is_empty() {
+                if let Some(hint) = other_language {
+                    return wrap_with_meta_hint(storage, &r, deps, Some(&hint));
+                }
                 // did_you_mean — зеркало get_function_with.
                 let sugg = storage.suggest_class_names(&name, 5).unwrap_or_default();
                 let mut extra = serde_json::json!({ "hint": HINT_GET_EMPTY });
@@ -1553,7 +1642,7 @@ pub fn get_class_with(
                 .collect();
             wrap_with_meta_hint(storage, &records, deps, None)
         }
-        Err(e) => format!("{{\"error\": \"get_class: {}\"}}", e),
+        Err(e) => error_json(format_args!("get_class: {e}")),
     }
 }
 
@@ -2211,7 +2300,7 @@ async fn get_callees_ready(
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"get_callees: {}\"}}", e),
+        Err(e) => error_json(format_args!("get_callees: {e}")),
     }
 }
 
@@ -2333,7 +2422,7 @@ async fn find_path_ready(
         });
     let (from_found, to_found) = match ends {
         Ok(v) => v,
-        Err(e) => return format!("{{\"error\": \"find_path: {}\"}}", e),
+        Err(e) => return error_json(format_args!("find_path: {e}")),
     };
     if !from_found || !to_found {
         let unknown: Vec<String> = [(from_found, &from), (to_found, &to)]
@@ -2422,7 +2511,7 @@ async fn find_path_ready(
             });
             wrap_with_meta_hint(&storage, &result, deps, hint)
         }
-        Err(e) => format!("{{\"error\": \"find_path: {}\"}}", e),
+        Err(e) => error_json(format_args!("find_path: {e}")),
     }
 }
 
@@ -2607,7 +2696,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
             };
             wrap_with_meta_extra(&storage, &result, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"get_call_tree: {}\"}}", e),
+        Err(e) => error_json(format_args!("get_call_tree: {e}")),
     }
 }
 
@@ -2789,7 +2878,8 @@ fn build_call_tree_json(
             if let Some(kids) = by_depth.get(&(depth + 1)).and_then(|m| m.get(&node)) {
                 for (child, line) in kids {
                     let mut sub = build(*child, depth + 1, max_d, by_depth, expanded);
-                    if let Some(obj) = sub.as_object_mut() {
+                    // Строки нет у декларативных привязок (форма, подписка).
+                    if let (true, Some(obj)) = (*line != 0, sub.as_object_mut()) {
                         obj.insert("line".to_string(), serde_json::json!(line));
                     }
                     children.push(sub);
@@ -3065,7 +3155,7 @@ fn find_symbol_with(
             };
             wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"find_symbol: {}\"}}", e),
+        Err(e) => error_json(format_args!("find_symbol: {e}")),
     }
 }
 
@@ -3094,7 +3184,7 @@ pub async fn get_imports(
                 let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
                 wrap_with_meta_extra(&storage, &r, deps, extra)
             }
-            Err(e) => format!("{{\"error\": \"get_imports_by_file: {}\"}}", e),
+            Err(e) => error_json(format_args!("get_imports_by_file: {e}")),
         };
     }
     if let Some(ref m) = module {
@@ -3108,7 +3198,7 @@ pub async fn get_imports(
                 let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
                 wrap_with_meta_extra(&storage, &r, deps, extra)
             }
-            Err(e) => format!("{{\"error\": \"get_imports_by_module: {}\"}}", e),
+            Err(e) => error_json(format_args!("get_imports_by_module: {e}")),
         };
     }
     "{\"error\": \"Укажите file_id или module\"}".to_string()
@@ -3270,7 +3360,7 @@ fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> Strin
             }
             value.to_string()
         }
-        Err(e) => format!("{{\"error\": \"get_file_summary: {}\"}}", e),
+        Err(e) => error_json(format_args!("get_file_summary: {e}")),
     }
 }
 
@@ -3746,7 +3836,7 @@ pub async fn search_text(
             if let Some(ref g) = path_glob {
                 let matcher = match build_path_matcher(g) {
                     Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+                    Err(e) => return error_json(format_args!("path_glob: {e}")),
                 };
                 results.retain(|(p, _)| matches_with(&matcher, p));
                 results.truncate(want);
@@ -3773,7 +3863,7 @@ pub async fn search_text(
             .merge_into_extra(extra);
             wrap_with_meta_extra(&storage, &items, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"search_text: {}\"}}", e),
+        Err(e) => error_json(format_args!("search_text: {e}")),
     }
 }
 
@@ -4017,10 +4107,28 @@ fn list_files_with(
             want,
             remaining_budget(SearchBudget::multi_repo()),
         ) {
-            Ok(result) => {
+            Ok(mut result) => {
                 record_usage(&result.usage);
-                let deps = result.usage.dependent_files.clone();
+                // Список обязан уместиться в предел ответа: соседняя машина
+                // отклоняет ответ больше предела целиком (#196).
+                let budget = crate::storage::search_support::search_response_bytes(usize::MAX);
+                let mut bytes = 0usize;
+                let fits = compact_listed_files(&result.files)
+                    .iter()
+                    .take_while(|line| {
+                        bytes += line.to_string().len() + 1;
+                        bytes <= budget
+                    })
+                    .count();
+                let cut = fits < result.files.len();
+                if cut {
+                    result.files.truncate(fits);
+                    result.complete = false;
+                }
+                let mut deps = result.usage.dependent_files.clone();
+                deps.retain(|path| result.files.iter().any(|file| &file.path == path));
                 let reason = match result.usage.stopped {
+                    _ if cut => Some("response_bytes"),
                     Some(SearchStop::Matches) => Some("limit"),
                     Some(SearchStop::Cancelled) => Some("timeout"),
                     Some(_) => Some("scan_budget"),
@@ -4105,7 +4213,7 @@ fn list_files_with(
                 collect_derived_annotations_any(storage, deps.clone()).merge_into_extra(extra);
             wrap_with_meta_extra(storage, &listed, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"list_files: {}\"}}", e),
+        Err(e) => error_json(format_args!("list_files: {e}")),
     }
 }
 
@@ -4115,6 +4223,14 @@ pub async fn read_file(
     line_start: Option<usize>,
     line_end: Option<usize>,
 ) -> String {
+    if let (start, Some(end)) = (line_start.unwrap_or(1), line_end) {
+        if end < start {
+            return serde_json::json!({
+                "error": format!("read_file: line_end ({end}) не может быть меньше line_start ({start})")
+            })
+            .to_string();
+        }
+    }
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     let path = match storage.resolve_user_path(&path) {
@@ -7030,7 +7146,15 @@ mod tests {
                 assert_eq!(extra["hint"] == HINT_EMPTY_INDEX, is_empty);
             }
             let replies = [
-                get_function_with(&storage, Path::new("."), missing.into(), None, true, None),
+                get_function_with(
+                    &storage,
+                    Path::new("."),
+                    missing.into(),
+                    None,
+                    None,
+                    true,
+                    None,
+                ),
                 get_file_summary_with(&storage, path),
                 stat_file_with(&storage, path),
                 find_symbol_with(entry, storage, missing.into(), None, None),
@@ -7300,6 +7424,7 @@ mod call_graph_and_override_tests {
             Path::new("."),
             "Цель".into(),
             None,
+            None,
             true,
             processor,
         );
@@ -7352,6 +7477,7 @@ mod call_graph_and_override_tests {
                 storage,
                 Path::new("."),
                 name.into(),
+                None,
                 None,
                 true,
                 None,
@@ -7455,6 +7581,7 @@ mod call_graph_and_override_tests {
                 Path::new("."),
                 name.into(),
                 glob,
+                None,
                 true,
                 None,
             ))
@@ -7500,6 +7627,49 @@ mod call_graph_and_override_tests {
         }
     }
 
+    /// `language` отбирает определения, а пустой ответ из-за языка говорит, где имя есть (#210).
+    #[test]
+    fn get_function_filters_by_language() {
+        let storage = storage_with(&[("a.py", "python", "load"), ("A.java", "java", "load")]);
+        let reply = |language: Option<&str>| -> serde_json::Value {
+            serde_json::from_str(&get_function_with(
+                &storage,
+                Path::new("."),
+                "load".into(),
+                None,
+                language,
+                false,
+                None,
+            ))
+            .unwrap()
+        };
+        let paths = |value: &serde_json::Value| -> Vec<String> {
+            let list = value.get("result").unwrap_or(value).as_array().unwrap();
+            list.iter()
+                .map(|r| r["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(paths(&reply(None)).len(), 2);
+        assert_eq!(paths(&reply(Some("java"))), ["A.java"]);
+        let other = reply(Some("rust"));
+        assert!(paths(&other).is_empty());
+        let hint = other["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("a.py (python)") && hint.contains("A.java (java)"),
+            "{hint}"
+        );
+
+        assert_eq!(storage.languages_without("java").unwrap(), None);
+        assert_eq!(
+            storage.languages_without("pyton").unwrap(),
+            Some(vec!["java".to_string(), "python".to_string()])
+        );
+        assert_eq!(
+            storage.resolve_user_path("./a.py").unwrap().as_deref(),
+            Some("a.py")
+        );
+    }
+
     /// `Type::method` и `Class.method` других языков берутся из `qualified_name`,
     /// а не разбираются как путь.
     #[test]
@@ -7519,6 +7689,7 @@ mod call_graph_and_override_tests {
                 &storage,
                 Path::new("."),
                 name.into(),
+                None,
                 None,
                 false,
                 None,

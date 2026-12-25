@@ -34,11 +34,10 @@ pub trait IndexTool: Send + Sync {
     /// руками — без принудительной привязки к конкретной библиотеке.
     fn input_schema(&self) -> Value;
 
-    /// Includes every accepted parameter, including aliases. A tool with a
-    /// complete schema opts into the server's unknown-parameter diagnostics.
-    fn has_complete_input_schema(&self) -> bool {
-        false
-    }
+    /// Перенести имя объекта, переданное под чужим ключом, в объявленный
+    /// параметр. Вызывается до проверки аргументов, поэтому такой ключ не
+    /// считается неизвестным. По умолчанию имена ключей не меняются.
+    fn adopt_object_name(&self, _args: &mut serde_json::Map<String, Value>) {}
 
     /// Какие языки поддерживает инструмент.
     /// `None` — универсальный (применим к любому репо).
