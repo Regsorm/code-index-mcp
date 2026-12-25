@@ -472,7 +472,7 @@ fn refresh_batch_call_graph(
         found.as_millis(),
         (t.elapsed() - found).as_millis()
     );
-    resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
+    resolve_and_prune_batch_edges(&tx)?;
     drop_batch_scope(&tx)?;
     tx.commit()?;
     Ok(false)

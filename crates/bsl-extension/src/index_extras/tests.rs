@@ -2861,12 +2861,7 @@ fn repeated_incremental_update_keeps_platform_edge_single() {
     for pass in 1..=2 {
         call_graph::create_batch_scope(conn, &paths).unwrap();
         call_graph::update_call_graph_direct_for_file(&repo, conn, &module).unwrap();
-        call_graph::resolve_and_prune_direct_edges(
-            conn,
-            call_graph::EdgeScope::Batch,
-            "proc_call_graph",
-        )
-        .unwrap_or_else(|e| panic!("проход {pass} упал: {e}"));
+        edge_rules::resolve_and_prune_batch_edges(conn).unwrap_or_else(|e| panic!("проход {pass} упал: {e}"));
     }
 
     let rows: Vec<(String, String, Option<String>)> = conn
@@ -6994,14 +6989,14 @@ fn batch_resolve_matches_full_resolve() {
     let tmp_all = TempDir::new().unwrap();
     let st_all = fresh_storage(&tmp_all);
     seed(st_all.conn());
-    resolve_direct_callee_keys(st_all.conn(), EdgeScope::All, "proc_call_graph").unwrap();
+    edge_rules::resolve_exact_in_graph(st_all.conn(), EdgeScope::All).unwrap();
 
     // batch — резолв только рёбер файла вызывателя (как в точечном обновлении).
     let tmp_b = TempDir::new().unwrap();
     let st_b = fresh_storage(&tmp_b);
     seed(st_b.conn());
     create_batch_scope(st_b.conn(), &[p1.to_string()]).unwrap();
-    resolve_direct_callee_keys(st_b.conn(), EdgeScope::Batch, "proc_call_graph").unwrap();
+    edge_rules::resolve_exact_in_graph(st_b.conn(), EdgeScope::Batch).unwrap();
 
     let keys = |st: &Storage| -> Vec<(String, String, Option<String>)> {
         st.conn()

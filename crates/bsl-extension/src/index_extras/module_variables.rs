@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use code_index_core::parser::bsl::RESULT_CALL_PREFIX;
+use rayon::prelude::*;
 use rusqlite::params;
 use unicode_normalization::UnicodeNormalization;
 
@@ -924,7 +925,7 @@ pub(crate) fn upgrade_module_receivers(conn: &rusqlite::Connection) -> Result<()
         create_batch_scope(&tx, &[])?;
         reset_direct_edges_of_callers(&tx, &affected)?;
         extend_batch_scope(&tx, &affected)?;
-        resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
+        resolve_and_prune_batch_edges(&tx)?;
         drop_batch_scope(&tx)?;
     }
     mark_module_receivers_current(&tx)?;
@@ -1129,27 +1130,20 @@ pub(crate) fn module_variable_dependents(
 pub(crate) fn resolve_callee_keys_by_module_variable(
     conn: &rusqlite::Connection,
     scope: EdgeScope,
-    edges: &str,
+    edges: &mut [Edge],
 ) -> Result<()> {
     // Одноточечные вызовы переменных и помеченные вызовы через фабрику.
     let mut by_caller: HashMap<String, Vec<String>> = HashMap::new();
-    {
-        let sql = format!(
-            "SELECT caller_proc_key, callee_proc_name FROM {edges} \
-             WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND ((instr(callee_proc_name, '.') > 0 \
-                     AND instr(substr(callee_proc_name, instr(callee_proc_name, '.') + 1), '.') = 0 \
-                     AND callee_proc_name NOT GLOB ?2) OR callee_proc_name GLOB ?3){}",
-            scope.clause()
-        );
-        let mut st = conn.prepare(&sql)?;
-        let mut rows = st.query(params![
-            REPO_DEFAULT,
-            format!("{RESULT_CALL_PREFIX}*"),
-            format!("{RESULT_CALL_PREFIX}*.*")
-        ])?;
-        while let Some(r) = rows.next()? {
-            by_caller.entry(r.get(0)?).or_default().push(r.get(1)?);
+    for e in edges.iter().filter(|e| e.open()) {
+        let suits = match e.callee.strip_prefix(RESULT_CALL_PREFIX) {
+            Some(call) => call.contains('.'),
+            None => e.callee.matches('.').count() == 1,
+        };
+        if suits {
+            by_caller
+                .entry(e.caller_key())
+                .or_default()
+                .push(e.callee.to_string());
         }
     }
     // В полном проходе справочник пользователей фабрик уже построен.
@@ -1240,15 +1234,37 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
              WHERE EXISTS (SELECT 1 FROM tmp_mv_callers k \
                            WHERE k.key = fl.path || '::' || fn.name)",
         )?;
+        // Отбор сворачивает регистр всего тела, поэтому идёт на всех ядрах;
+        // порциями, чтобы тела не лежали в памяти все сразу.
+        let mut select = |portion: &mut Vec<(String, Option<String>)>| {
+            portion.par_iter_mut().for_each(|(key, body)| {
+                if !body
+                    .as_deref()
+                    .is_some_and(|b| transfers.contains(key) || mentions_factory(b))
+                {
+                    *body = None;
+                }
+            });
+            for (key, body) in portion.drain(..) {
+                // Две процедуры с одним ключом (ветки `#Если`) — какая из них
+                // вызывает, не понять; второе тело считается и без подстроки.
+                bodies.entry(key).and_modify(|b| *b = None).or_insert(body);
+            }
+        };
+        const PORTION_BYTES: usize = 32 << 20;
+        let mut portion: Vec<(String, Option<String>)> = Vec::new();
+        let mut bytes = 0usize;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            let key: String = r.get(0)?;
             let body: Option<String> = r.get(1)?;
-            let body = body.filter(|b| transfers.contains(&key) || mentions_factory(b));
-            // Две процедуры с одним ключом (ветки `#Если`) — какая из них
-            // вызывает, не понять; второе тело считается и без подстроки.
-            bodies.entry(key).and_modify(|b| *b = None).or_insert(body);
+            bytes += body.as_ref().map_or(0, String::len);
+            portion.push((r.get(0)?, body));
+            if bytes >= PORTION_BYTES {
+                select(&mut portion);
+                bytes = 0;
+            }
         }
+        select(&mut portion);
     }
     conn.execute_batch("DROP TABLE IF EXISTS temp.tmp_mv_callers;")?;
     bodies.retain(|_, body| body.is_some());
@@ -1296,20 +1312,30 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             bare_by_path.insert(path, bare);
         }
     }
+    let context = |path: &str| Context {
+        qualifiers: &qualifiers,
+        bare: bare_by_path.get(path).unwrap_or(&no_functions),
+        module_vars: &module_vars[path],
+        globals: &globals,
+    };
+    let path_of = |caller: &str| caller.split_once("::").map_or(caller, |(p, _)| p).to_string();
+    // Разбор тел — на всех ядрах. Передачи переменных между процедурами читают
+    // базу, поэтому добираются следом в одном потоке.
+    let parsed: Vec<_> = bodies
+        .par_iter()
+        .map(|(caller, source)| {
+            let tokens = lex(source.as_deref().unwrap_or_default());
+            let ctx = context(&path_of(caller));
+            let vars = module_variables(&tokens, &ctx, &HashSet::new(), &by_caller[caller]);
+            (caller, transfers.contains(caller).then_some(tokens), vars)
+        })
+        .collect();
     let mut caller_vars = Vec::new();
-    for (caller, source) in &bodies {
-        let path = caller.split_once("::").map_or(caller.as_str(), |(p, _)| p);
-        let tokens = lex(source.as_deref().unwrap_or_default());
-        let bare = bare_by_path.get(path).unwrap_or(&no_functions);
-        let ctx = Context {
-            qualifiers: &qualifiers,
-            bare,
-            module_vars: &module_vars[path],
-            globals: &globals,
-        };
-        let mut vars = module_variables(&tokens, &ctx, &HashSet::new(), &by_caller[caller]);
-        if transfers.contains(caller) {
-            vars.extend(local::infer(conn, path, &tokens, &ctx, &by_caller[caller])?);
+    for (caller, tokens, mut vars) in parsed {
+        if let Some(tokens) = tokens {
+            let path = path_of(caller);
+            let ctx = context(&path);
+            vars.extend(local::infer(conn, &path, &tokens, &ctx, &by_caller[caller])?);
         }
         if !vars.is_empty() {
             caller_vars.push((caller, vars));
@@ -1362,7 +1388,7 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         }
     }
 
-    let mut pairs: Vec<(&String, &String, &String)> = Vec::new();
+    let mut targets: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
     for (caller, vars) in &caller_vars {
         for callee in by_caller.get(*caller).into_iter().flatten() {
             let Some((receiver, method)) = callee.rsplit_once('.') else {
@@ -1376,41 +1402,24 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             let target =
                 module.and_then(|module| methods.get(&(name_key(module), name_key(method))));
             if let Some(Some(key)) = target {
-                pairs.push((caller, callee, key));
+                targets.entry(caller).or_default().insert(callee, key);
             }
         }
     }
-    if pairs.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
-
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS temp.tmp_mv_pairs;
-         CREATE TEMP TABLE tmp_mv_pairs(caller TEXT NOT NULL, callee TEXT NOT NULL, \
-                                        key TEXT NOT NULL, PRIMARY KEY (caller, callee));",
-    )?;
-    {
-        let mut ins = conn.prepare(
-            "INSERT OR IGNORE INTO tmp_mv_pairs(caller, callee, key) VALUES (?1, ?2, ?3)",
-        )?;
-        for (caller, callee, key) in &pairs {
-            ins.execute(params![caller, callee, key])?;
-        }
-    }
-    let n = conn.execute(
-        &format!(
-            "UPDATE {edges} SET callee_proc_key = \
-                 (SELECT p.key FROM tmp_mv_pairs p \
-                  WHERE p.caller = {edges}.caller_proc_key AND p.callee = {edges}.callee_proc_name) \
-             WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IS NULL \
-               AND EXISTS (SELECT 1 FROM tmp_mv_pairs p \
-                           WHERE p.caller = {edges}.caller_proc_key \
-                             AND p.callee = {edges}.callee_proc_name){}",
-            scope.clause()
-        ),
-        params![REPO_DEFAULT],
-    )?;
-    conn.execute_batch("DROP TABLE IF EXISTS temp.tmp_mv_pairs;")?;
+    let n: usize = edges
+        .par_iter_mut()
+        .filter(|e| e.open())
+        .map(|e| {
+            let target = targets
+                .get(e.caller_key().as_str())
+                .and_then(|callees| callees.get(&*e.callee));
+            e.key = target.map(|key| (*key).into());
+            usize::from(e.key.is_some())
+        })
+        .sum();
     tracing::debug!("вызовы модулей через фабрику: адресовано {} рёбер", n);
     Ok(())
 }
