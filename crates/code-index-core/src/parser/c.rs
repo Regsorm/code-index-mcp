@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
@@ -411,6 +413,27 @@ fn visit_include(node: tree_sitter::Node, ctx: &mut VisitContext) {
     });
 }
 
+/// Текст для грамматики: пробелы в конце строк препроцессора перенесены за конец
+/// строки. Иначе после `#define X ` значением макроса становится следующая строка,
+/// и её `#include` или функция теряются. Смещения и номера строк не меняются.
+fn without_directive_tails(source: &str) -> Cow<'_, [u8]> {
+    let mut text = Cow::Borrowed(source.as_bytes());
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.trim_start_matches([' ', '\t']).starts_with('#') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            let kept = body.trim_end_matches([' ', '\t']);
+            // После `\` пробел отделяет её от конца строки: это не перенос.
+            if body.len() < line.len() && kept.len() < body.len() && !kept.ends_with('\\') {
+                text.to_mut()[start + kept.len()..end].rotate_left(body.len() - kept.len());
+            }
+        }
+        start = end;
+    }
+    text
+}
+
 /// Общая точка входа для C и C++ (`is_cpp` управляет обходом тел классов).
 pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     let mut ts_parser = tree_sitter::Parser::new();
@@ -429,7 +452,7 @@ pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
 
     let tree = ts_parser
-        .parse(source, None)
+        .parse(without_directive_tails(source), None)
         .ok_or_else(|| anyhow!("tree-sitter не смог распарсить файл"))?;
 
     let root = tree.root_node();
@@ -505,6 +528,31 @@ void run() {
         let result = parser.parse(source, "test.c").unwrap();
         assert!(result.classes.iter().any(|c| c.name == "Point"));
         assert!(result.calls.iter().any(|c| c.callee == "do_work"));
+    }
+
+    /// Пробел после `#define` без значения не съедает следующую строку.
+    #[test]
+    fn test_parse_c_line_after_define_with_trailing_space() {
+        let parser = CParser::new();
+        let source = "#define GUARD_H \n#include \"after.h\"\n#define EMPTY()\t\r\n\
+                      #include <crlf.h>\r\n#define NOTHING \nint add(int a) {\n\
+                      #define INNER \n    return sub(a);\n}\n";
+        let result = parser.parse(source, "test.c").unwrap();
+        let imports: Vec<_> = result
+            .imports
+            .iter()
+            .map(|i| (i.module.as_deref().unwrap(), i.line))
+            .collect();
+        assert_eq!(imports, [("\"after.h\"", 2), ("<crlf.h>", 4)]);
+        assert_eq!(result.functions.len(), 1);
+        let add = &result.functions[0];
+        assert_eq!((add.name.as_str(), add.line_start), ("add", 6));
+        assert_eq!(
+            add.body,
+            source[source.find("int add").unwrap()..].trim_end()
+        );
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(result.calls[0].callee, "sub");
     }
 
     #[test]
