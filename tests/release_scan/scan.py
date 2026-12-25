@@ -27,12 +27,12 @@ from pathlib import Path
 if sys.version_info < (3, 9):
     sys.exit("Нужен Python 3.9 или новее.")
 
-from cimap import checks, index_checks, release, report, selftest, stands, static_checks, static_scan
+from cimap import checks, index_checks, release, report, selftest, stands, static_checks, static_scan, whole
 from cimap.lab import Lab
 from cimap.server import McpClient, remove, tail
 
 HERE = Path(__file__).resolve().parent
-LIMIT = 600 if os.environ.get("GITHUB_ACTIONS") else 1800  # секунд на прогон. Задача в GitHub Actions живёт 30 минут, а прогонов до трёх
+LIMIT = 600 if os.environ.get("GITHUB_ACTIONS") else 1800  # секунд на прогон. Задача в GitHub Actions живёт 45 минут вместе со сборкой, а прогонов до трёх
 
 
 def known() -> list[dict]:
@@ -73,6 +73,7 @@ def scan(binary: Path, source: Path | None, version: str, keep: bool) -> dict:
                         raise RuntimeError("в ответе tools/list нет ни одного инструмента")
                     checks.run(lab, ws / "stand")
                     index_checks.run_static(lab, ws / "stand")
+                    checks.guard(lab, lambda: whole.counts(lab))
                     checks.guard(lab, lambda: selftest.run(lab, ws / "stand"))
                     dead = stand.alive()
                     lab.add("server.alive", "Сервер и демон пережили все вызовы", not dead, area="tool", sev="crit", cause="server-down", expected="оба процесса работают",
@@ -150,7 +151,7 @@ def previous(args: argparse.Namespace, number: str) -> dict:
     """Отчёт версии, с которой сравниваем."""
     if args.baseline and args.baseline.endswith(".json"):
         return json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    prev = (args.baseline or "").lstrip("v") or release.latest(before=number or None)
+    prev = (args.baseline or "").lstrip("v") or release.latest(before=number or None, same=bool(args.binary) and not args.publish)
     if not prev:
         raise release.Unavailable(f"Нет выпуска раньше {number}")
     return by_version(prev, args)
@@ -163,8 +164,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--release", metavar="X.Y.Z", help="версия выпуска; по умолчанию последняя")
     ap.add_argument("--binary", type=Path, help="своя сборка bsl-indexer вместо выпуска")
+    ap.add_argument("--publish", action="store_true", help="сборка для выпуска: сравнить с предыдущим, даже если выпуск с этим номером уже вышел")
     ap.add_argument("--source", type=Path, help="исходники этой сборки: корень репозитория с папкой crates")
-    ap.add_argument("--baseline", metavar="X.Y.Z|report.json|no", help="с чем сравнить; по умолчанию предыдущий выпуск, no — не сравнивать")
+    ap.add_argument("--baseline", metavar="X.Y.Z|report.json|no", help="с чем сравнить; по умолчанию прошлый выпуск, no — не сравнивать")
     ap.add_argument("--out", type=Path, default=HERE / "results", help="папка отчётов")
     ap.add_argument("--cache", type=Path, default=HERE / "cache", help="папка скачанных выпусков")
     ap.add_argument("--fresh", action="store_true", help="прогнать прошлую версию заново, даже если её отчёт уже есть")

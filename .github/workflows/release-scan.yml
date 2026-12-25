@@ -1,13 +1,19 @@
 name: Release scan
 
-# Один и тот же прогон для двух случаев: выпуск вызывает его до публикации
-# (release.yml), а вручную он строит карту любой версии. Карта прикладывается
-# к прогону и тогда, когда нашлась поломка.
+# Один и тот же прогон для трёх случаев: выпуск вызывает его до публикации
+# (release.yml), а вручную он проверяет сборку выбранной ветки до метки или
+# строит карту любой версии. Карта прикладывается к прогону и тогда, когда
+# нашлась поломка.
 on:
   workflow_dispatch:
     inputs:
+      build:
+        description: 'Собрать программу из выбранной ветки и проверить её'
+        required: false
+        type: boolean
+        default: false
       release:
-        description: 'Проверить версию (X.Y.Z), пусто - последнюю'
+        description: 'Проверить готовый выпуск (X.Y.Z), пусто - последний'
         required: false
         type: string
       baseline:
@@ -28,8 +34,14 @@ jobs:
   scan:
     name: Scan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
+      - name: Check the inputs
+        if: inputs.build && inputs.release
+        run: |
+          echo "::error::Отметьте сборку ветки или укажите готовый выпуск, но не то и другое сразу"
+          exit 1
+
       - uses: actions/checkout@v5
 
       - name: Download the build
@@ -39,17 +51,34 @@ jobs:
           name: ${{ inputs.archive }}
           path: build
 
+      # Сборка под старую glibc, как в release.yml, здесь не нужна: программа
+      # запускается на этом же раннере.
+      - name: Install Rust 1.94.1
+        if: inputs.build
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.build
+
+      - name: Build bsl-indexer
+        if: inputs.build
+        run: cargo build --release -p bsl-indexer --features enrichment
+
       - name: Scan
         shell: bash
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           ARCHIVE: ${{ inputs.archive }}
+          BUILD: ${{ inputs.build }}
           RELEASE: ${{ inputs.release }}
           BASELINE: ${{ inputs.baseline }}
         run: |
           args=(--out scan)
           if [ -n "$ARCHIVE" ]; then
             tar xzf "build/$ARCHIVE" -C build
-            args+=(--binary build/bsl-indexer --source .)
+            args+=(--binary build/bsl-indexer --source . --publish)
+          elif [ "$BUILD" = true ]; then
+            args+=(--binary target/release/bsl-indexer --source .)
           elif [ -n "$RELEASE" ]; then
             args+=(--release "$RELEASE")
           fi

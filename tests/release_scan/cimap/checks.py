@@ -10,6 +10,7 @@ from typing import Any
 
 from . import fixtures as f
 from . import hard as h
+from . import whole
 from .effects import ACCEPT, BASE, EFFECTS, PY, cut, dig, fpaths, n_lines
 from .lab import Answer, Lab
 
@@ -27,7 +28,7 @@ def run(lab: Lab, ws: Path, workers: int = 8) -> None:
     jobs += [lambda t=t, p=p, v=v, r=r, why=why: accept(lab, t, p, v, r, why) for t, p, v, r, why in ACCEPT if lab.has(t, p)]
     jobs += [lambda n=n: negative(lab, n) for n in lab.schema]
     jobs += [lambda: polyglot(lab), lambda: formats(lab), lambda: files_match(lab, ws), lambda: grep_truth(lab, ws),
-             lambda: cross(lab), lambda: session(lab), lambda: known_traps(lab)]
+             lambda: cross(lab), lambda: session(lab), lambda: known_traps(lab), lambda: whole.run(lab, ws)]
     with ThreadPoolExecutor(workers) as pool:
         for fut in [pool.submit(guard, lab, j) for j in jobs]:
             fut.result()

@@ -1,9 +1,11 @@
-"""Получение выпуска: программа bsl-indexer и исходники нужной версии. Токен GitHub не нужен."""
+"""Получение выпуска: программа bsl-indexer и исходники нужной версии. Токен GitHub не обязателен."""
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
+import json
 import os
 import platform
 import re
@@ -19,6 +21,8 @@ import zlib
 from pathlib import Path
 
 REPO = "https://github.com/Regsorm/code-index-mcp"
+API = REPO.replace("github.com", "api.github.com/repos")
+TOKEN = os.environ.pop("GITHUB_TOKEN", "")  # только для лимита запросов к API; проверяемая программа его не увидит
 
 
 class Unavailable(Exception):
@@ -29,7 +33,10 @@ def fetch(url: str, method: str = "GET") -> bytes:
     """Скачать с тремя попытками: сеть раннера иногда подводит. 404 отдаётся как есть, остальное - Unavailable."""
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "code-index-map"}, method=method), timeout=180) as r:
+            request = urllib.request.Request(url, headers={"User-Agent": "code-index-map"}, method=method)
+            if TOKEN and url.startswith(API + "/"):
+                request.add_unredirected_header("Authorization", f"Bearer {TOKEN}")  # при перенаправлении на другой хост не уйдёт
+            with urllib.request.urlopen(request, timeout=180) as r:
                 return r.read() if method == "GET" else b""
         except (OSError, http.client.HTTPException) as exc:
             if getattr(exc, "code", None) == 404:
@@ -51,10 +58,12 @@ def vkey(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
 
 
-def latest(before: str | None = None) -> str:
-    """Последняя версия, у которой есть архивы: метка остановленного выпуска их не имеет."""
+def latest(before: str | None = None, same: bool = False) -> str:
+    """Последняя версия раньше before, у которой есть архивы: метка остановленного выпуска их не имеет.
+
+    same - подходит и сама before: сборка ветки носит номер прошлого выпуска, пока его не подняли."""
     for v in reversed(versions()):
-        if before is None or vkey(v) < vkey(before):
+        if before is None or vkey(v) < vkey(before) or same and vkey(v) == vkey(before):
             try:
                 fetch(f"{REPO}/releases/download/v{v}/{asset()}", "HEAD")
                 return v
@@ -72,6 +81,20 @@ def asset() -> str:
     if system == "Linux" and arch in ("x86_64", "amd64"):
         return "bsl-indexer-linux-x64.tar.gz"
     raise Unavailable(f"Для {system} {arch} нет готовой сборки. Соберите bsl-indexer сами и укажите --binary и --source.")
+
+
+def verified(version: str, name: str) -> bytes:
+    """Архив программы, чья SHA-256 совпала с той, что GitHub посчитал при загрузке файла в выпуск."""
+    answer = json.loads(fetch(f"{API}/releases/tags/v{version}"))
+    assets = answer.get("assets") if isinstance(answer, dict) else None
+    want = next((a.get("digest") or "" for a in (assets if isinstance(assets, list) else []) if isinstance(a, dict) and a.get("name") == name), None)
+    if not want:
+        raise Unavailable(f"В выпуске v{version} " + (f"у {name} нет контрольной суммы" if want == "" else f"нет {name}") + ". Программа не запускалась.")
+    blob = fetch(f"{REPO}/releases/download/v{version}/{name}")
+    got = "sha256:" + hashlib.sha256(blob).hexdigest()
+    if got != want:
+        raise Unavailable(f"Контрольная сумма {name} выпуска v{version} не совпала: {got}, в выпуске {want}. Программа не запускалась.")
+    return blob
 
 
 def unpack(blob: bytes, name: str, dest: Path) -> None:
@@ -93,6 +116,12 @@ def unpack(blob: bytes, name: str, dest: Path) -> None:
                 t.extract(m, dest, set_attrs=True)
 
 
+def program(folder: Path, exe: str) -> Path | None:
+    """Программа из кэша, если она та самая, что была в сверенном архиве."""
+    binary, mark = next(iter(sorted(folder.rglob(exe))), None), folder / ".ok"
+    return binary if binary and mark.is_file() and mark.read_bytes() == hashlib.sha256(binary.read_bytes()).hexdigest().encode() else None
+
+
 def get(version: str, cache: Path) -> tuple[Path, Path]:
     """(программа, папка исходников) версии; второй раз берётся из cache."""
     base = cache / f"v{version}"
@@ -100,18 +129,19 @@ def get(version: str, cache: Path) -> tuple[Path, Path]:
     exe = "bsl-indexer.exe" if name.endswith(".zip") else "bsl-indexer"
     for part, url, arc in (("bin", f"{REPO}/releases/download/v{version}/{name}", name),
                            ("src", REPO.replace("github.com", "codeload.github.com") + f"/tar.gz/refs/tags/v{version}", "src.tar.gz")):
-        if (base / part / ".ok").is_file():
+        if program(base / part, exe) if part == "bin" else (base / part / ".ok").is_file():
             continue
         print(f"  скачиваю {url}")
         shutil.rmtree(base / part, ignore_errors=True)
         (base / part).mkdir(parents=True)
         try:
-            unpack(fetch(url), arc, base / part)
-        except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
+            unpack(verified(version, name) if part == "bin" else fetch(url), arc, base / part)
+        except (OSError, EOFError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
             shutil.rmtree(base / part, ignore_errors=True)
             raise Unavailable(f"Не удалось скачать {url}: {exc}") from exc
-        (base / part / ".ok").write_text("ok", encoding="utf-8")
-    binary = next(iter(sorted((base / "bin").rglob(exe))), None)
+        found = next(iter(sorted((base / part).rglob(exe))), None) if part == "bin" else None
+        (base / part / ".ok").write_text(hashlib.sha256(found.read_bytes()).hexdigest() if found else "ok", encoding="utf-8")
+    binary = program(base / "bin", exe)
     source = next((p.parent for p in sorted((base / "src").glob("*/crates"))), None)
     if not binary or not source:
         raise Unavailable(f"В выпуске {version} нет {exe} или папки crates. Удалите {base} и повторите.")

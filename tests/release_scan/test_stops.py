@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import copy
+import hashlib
 import http.client
 import http.server
 import io
@@ -17,12 +19,14 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 import scan
-from cimap import fixtures, index_checks, release, report
-from cimap.lab import Lab, fields
+from cimap import fixtures, index_checks, release, report, truth, whole
+from cimap.effects import BASE
+from cimap.lab import Answer, Lab, fields
 from cimap.server import Down, McpClient, Stand, free_port, run_cli
 
 
@@ -528,6 +532,61 @@ class Summary(unittest.TestCase):
         self.assertIn("  b: проверка раньше проходила", report.summary(new, diff))
 
 
+class Whole(unittest.TestCase):
+    """Ответ сверяется целиком: число строк совпасть может и у неверного ответа."""
+
+    ROWS = [{"name": "Склад", "line": 3}, {"name": "Товар", "line": 7}]
+
+    def test_rows(self) -> None:
+        first, second = self.ROWS
+        self.assertEqual(truth.gaps([second, first], self.ROWS), [])
+        for bad in ([first], [first, second, second], [first, {**second, "line": 8}], [first, {"line": 7}], [first, second, "Склад"], {}, None, "не то"):
+            self.assertTrue(truth.gaps(bad, self.ROWS), bad)
+
+    def test_order_matters_in_a_path(self) -> None:
+        self.assertEqual(truth.gaps(self.ROWS, tuple(self.ROWS)), [])
+        self.assertTrue(truth.gaps(self.ROWS[::-1], tuple(self.ROWS)))
+
+    def test_new_field_is_not_an_error(self) -> None:
+        self.assertEqual(truth.gaps([{**x, "column": 1} for x in self.ROWS], self.ROWS), [])
+
+    def test_truth_is_read_from_the_code(self) -> None:
+        cfg, tricky = truth.Code(fixtures.bsl_cfg_files()), truth.Code(fixtures.tricky_files())
+        self.assertEqual([(c.caller, c.callee, c.line) for c in cfg.chain("ОбработкаПроведения", "ОкруглитьСумму")],
+                         [("ОбработкаПроведения", "РаботаСЗаказами.ОбработатьЗаказ", 2), ("ОбработатьЗаказ", "РассчитатьСумму", 13), ("РассчитатьСумму", "ОкруглитьСумму", 4)])
+        self.assertEqual([(c.callee, c.stack) for c in tricky.calls if c.caller == "ОбойтиСтроки"],
+                         [("ОбщегоНазначения.СообщитьПользователю", ("loop", "try", "if")), ("ВнутриПопытки", ("loop", "try", "if")), ("ВИсключении", ("loop", "try")), ("ВПока", ("loop",)), ("ПослеЦикла", ())])
+        self.assertNotIn("ФиктивныйВызов", [c.callee for c in tricky.calls])
+        self.assertEqual([x[1:] for x in truth.link_path("Document.ЗаказКлиента", "Catalog.Договоры")],
+                         [("Document.ЗаказКлиента", "Контрагент", "Catalog.Контрагенты"), ("Catalog.Контрагенты", "ОсновнойДоговор", "Catalog.Договоры")])
+
+    def test_wrong_answer_passes_nowhere(self) -> None:
+        for body in ("не то", {"result": []}, {"result": {}}, {"result": [{}]}):
+            lab = Lab("", [], [])
+            lab.schema = dict.fromkeys(BASE, {"inputSchema": {}})
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Lab, "call", lambda self, tool, args: Answer(tool, args, {"ok": True, "kind": "json", "data": body, "text": ""})):
+                fixtures.make_git_repo(Path(tmp) / "git")
+                whole.run(lab, Path(tmp))
+            self.assertGreater(len(lab.checks), 50)
+            self.assertEqual([c["id"] for c in lab.checks if c["status"] != "fail"], [], body)
+
+
+    def test_counts_agree_with_lists(self) -> None:
+        fine = ({"items": [1, 2], "items_total": 2, "items_count": 2}, {"items": [1], "items_total": 3, "items_has_more": True, "items_offset": 1, "items_shown": 1},
+                {"items": [], "items_total": 3, "items_offset": 9}, {"items": [1], "items_total": 3, "truncated": True}, {"items": [1], "items_total": 3, "items_listed": False},
+                {"items": [1], "items_count": 1, "items_has_more": True}, {"items_total": 3}, {"items": None, "items_total": 3},
+                {"items": [0] * 10, "items_total": 12}, {"data_sets": [{"items": [{}, {}]}], "data_sets_count": 3}, {"data_sets": [{}], "data_sets_count": 1})
+        wrong = ({"items": [1, 2], "items_total": 1}, {"items": [1, 2], "items_total": 3}, {"items": [], "items_total": 1}, {"items": [1], "items_shown": 2, "items_total": 1},
+                 {"items": [1], "items_total": 1, "items_has_more": True}, {"items": [1], "items_total": 1, "items_offset": 1}, {"items": [1], "items_total": 0, "truncated": True},
+                 {"data_sets": [{}], "data_sets_count": 0}, {"data_sets": [{}], "data_sets_count": 2}, {"data_sets": [{"items": [{}, {}]}], "data_sets_count": 1}, {"data_sets": [{"items": [{}, {}]}], "data_sets_count": 4})
+        for o in fine:
+            with self.subTest(o):
+                self.assertEqual(whole.miscounted({"result": [o]}), [])
+        for o in wrong:
+            with self.subTest(o):
+                self.assertEqual(len(whole.miscounted({"result": [o]})), 1)
+
+
 class Helpers(unittest.TestCase):
     def test_fields(self) -> None:
         self.assertEqual(fields({"files": {"src/a.py": ["1: x"]}, "rows": [{"a": 1}, {"b": {"c": None}}]}),
@@ -537,6 +596,58 @@ class Helpers(unittest.TestCase):
         for exc in (OSError("нет сети"), http.client.IncompleteRead(b"")):
             with self.subTest(exc), mock.patch("urllib.request.urlopen", side_effect=exc), mock.patch("time.sleep"):
                 self.assertRaises(release.Unavailable, release.fetch, "https://example.invalid/")
+
+    def test_download_is_checked(self) -> None:
+        """Программа чужой сборки не распаковывается и не запускается, а токен уходит только в API."""
+        name, blob = release.asset(), b"archive"
+        good = "sha256:" + hashlib.sha256(blob).hexdigest()
+        cases = ([{"name": name, "digest": good}], [{"name": name, "digest": "sha256:0"}], [{"name": name, "digest": None}], [{"name": "другой", "digest": good}], [], None, [None], 5)
+        for assets in (*cases, "не запись"):
+            asked = []
+
+            def opened(request: urllib.request.Request, timeout: int) -> io.BytesIO:
+                asked.append((request.full_url, request.unredirected_hdrs.get("Authorization"), request.headers.get("Authorization")))
+                return io.BytesIO(json.dumps([] if assets == "не запись" else {"assets": assets}).encode() if request.full_url.startswith(release.API) else blob)
+
+            with self.subTest(assets), tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen", side_effect=opened), \
+                    mock.patch.object(release, "TOKEN", "t"), mock.patch.object(release, "unpack") as unpack, contextlib.redirect_stdout(io.StringIO()):
+                self.assertRaises(release.Unavailable, release.get, "1.0.0", Path(tmp))  # в «архиве» нет программы, поэтому исключение есть всегда
+                self.assertEqual([c.args[0] for c in unpack.call_args_list], [blob, blob] if assets is cases[0] else [], "программа и исходники")
+                self.assertEqual([bool(token) for _, token, _ in asked], [True, False, False][:len(asked)])
+                self.assertEqual([again for _, _, again in asked], [None] * len(asked), "этот заголовок ушёл бы и при перенаправлении")
+
+    def test_cached_program_is_checked(self) -> None:
+        """Подменённая в кэше программа и отметка прежнего сканера: скачать заново."""
+        exe = "bsl-indexer.exe" if release.asset().endswith(".zip") else "bsl-indexer"
+
+        def unpack(blob: bytes, name: str, dest: Path) -> None:
+            if dest.name == "bin":
+                (dest / exe).write_bytes(b"good")
+            else:
+                (dest / "code-index-mcp-1.0.0/crates").mkdir(parents=True)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(release, "verified", return_value=b"") as verified, mock.patch.object(release, "fetch", return_value=b""), \
+                mock.patch.object(release, "unpack", side_effect=unpack), contextlib.redirect_stdout(io.StringIO()):
+            program, mark = Path(tmp) / "v1.0.0/bin" / exe, Path(tmp) / "v1.0.0/bin/.ok"
+            for spoil, downloads in ((lambda: None, 1), (lambda: None, 1), (lambda: program.write_bytes(b"bad"), 2), (lambda: mark.write_text("ok"), 3), (lambda: mark.write_bytes(b"\xff\xfe"), 4), (program.unlink, 5)):
+                if downloads > 1 or mark.exists():
+                    spoil()
+                self.assertEqual(release.get("1.0.0", Path(tmp))[0].read_bytes(), b"good")
+                self.assertEqual(verified.call_count, downloads)
+
+    def test_branch_build_is_compared_with_the_latest_release(self) -> None:
+        """Ветка носит номер вышедшего выпуска, пока его не подняли: сравнивать надо с ним. Выпуск сравнивается с предыдущим, и при повторе задачи тоже."""
+        def head(url: str, method: str = "GET") -> bytes:
+            if "/v1.3.0/" in url:  # метка есть, архивов ещё нет: выпуск собирается
+                raise urllib.error.HTTPError(url, 404, "", None, None)
+            return b""
+
+        with mock.patch.object(release, "versions", return_value=["1.1.0", "1.2.0", "1.3.0"]), mock.patch.object(release, "fetch", side_effect=head):
+            for binary, publish, number, want in ((True, False, "1.2.0", "1.2.0"), (True, False, "1.3.0", "1.2.0"), (True, False, "", "1.2.0"), (True, False, "1.1.5", "1.1.0"),
+                                                  (True, True, "1.2.0", "1.1.0"), (True, True, "1.3.0", "1.2.0"), (False, False, "1.2.0", "1.1.0")):
+                args = argparse.Namespace(baseline=None, binary=Path("x") if binary else None, publish=publish)
+                with self.subTest(binary=binary, publish=publish, number=number), mock.patch.object(scan, "by_version", side_effect=lambda v, _: {"version": v}):
+                    self.assertEqual(scan.previous(args, number)["version"], want)
 
     def test_taken_port_is_replaced(self) -> None:
         """Порт заняли между выбором и запуском serve: это не сбой сервера, нужен другой порт."""

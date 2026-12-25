@@ -149,7 +149,7 @@ EFFECTS: list[P] = [
     P("get_data_links", "max_response_bytes", 300, {**cfg, "object": "Catalog.Номенклатура", "direction": "in"}, lambda a, b: cut(a) and len(a.body["in"]) < len(b.body["in"]), "меньше связей и in_has_more=true"),
     P("get_dcs_schema", "full_name", "Report.АнализПродаж", cfg, lambda a, b: dig(a.rows, 0, "data_sets_count") == 1 and dig(a.rows, 0, "reads") == [D], "схема с одним набором, читает Document.ЗаказКлиента", "crit"),
     P("get_dcs_schema", "include_query", False, {**cfg, "full_name": "Report.АнализПродаж"}, lambda a, b: "ВЫБРАТЬ" not in a.text and "ВЫБРАТЬ" in b.text, "текста запроса нет"),
-    P("get_dcs_schema", "sections", ["parameters"], {**cfg, "full_name": "Report.АнализПродаж"}, lambda a, b: "parameters" in a.rows[0] and "data_sets" not in a.rows[0], "только параметры схемы"),
+    P("get_dcs_schema", "sections", ["parameters"], {**cfg, "full_name": "Report.АнализПродаж"}, lambda a, b: "parameters" in a.rows[0] and "data_sets" not in a.rows[0] and a.rows[0].get("data_sets_count") == 1, "только параметры схемы"),
     P("get_dcs_schema", "max_response_bytes", 300, {**cfg, "full_name": "Report.АнализПродаж"}, lambda a, b: "ВЫБРАТЬ" not in a.text, "текст запроса опущен"),
     P("get_event_subscriptions", "event", "ПриЗаписи", cfg, lambda a, b: a.names() == ["ПриЗаписиКонтрагента"] and len(b.rows) == 2, "одна подписка из двух", "crit"),
     P("get_event_subscriptions", "event", "BeforeWrite", cfg, lambda a, b: a.names() == ["ПередЗаписьюЗаказа"], "английское имя события понимается", "major", "en"),
