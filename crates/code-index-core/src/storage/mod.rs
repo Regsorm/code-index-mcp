@@ -2696,8 +2696,20 @@ impl Storage {
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<(String, String)>> {
+        Ok(self.search_text_page(query, limit, language)?.0)
+    }
+
+    /// Выдача [`search_text`](Self::search_text) и признак, что совпадений больше
+    /// `limit`. Содержимое лишнего файла не читается.
+    pub(crate) fn search_text_page(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<(Vec<(String, String)>, bool)> {
         let safe_query = build_fts_or_query(query);
-        let hits: Vec<(i64, String)> = match language {
+        let probe = limit.saturating_add(1) as i64;
+        let mut hits: Vec<(i64, String)> = match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT ft.rowid, fi.path
@@ -2707,7 +2719,7 @@ impl Storage {
                      ORDER BY rank
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![safe_query, lang, limit as i64], |row| {
+                let rows = stmt.query_map(params![safe_query, lang, probe], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
                 rows.map(|r| r.map_err(Into::into))
@@ -2722,13 +2734,15 @@ impl Storage {
                      ORDER BY rank
                      LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![safe_query, limit as i64], |row| {
+                let rows = stmt.query_map(params![safe_query, probe], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
                 rows.map(|r| r.map_err(Into::into))
                     .collect::<Result<Vec<_>>>()?
             }
         };
+        let more = hits.len() > limit;
+        hits.truncate(limit);
         let mut out: Vec<(String, String)> = Vec::with_capacity(hits.len());
         for (file_id, path) in hits {
             let snippet = match self.read_text_content(file_id)? {
@@ -2737,7 +2751,7 @@ impl Storage {
             };
             out.push((path, snippet));
         }
-        Ok(out)
+        Ok((out, more))
     }
 
     /// Поиск подстроки или regex в телах функций и классов.

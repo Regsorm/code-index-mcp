@@ -3892,6 +3892,23 @@ fn strip_mass_mode_param(tool: &mut Tool, plural: &str) {
     let mut schema = tool.input_schema.as_ref().clone();
     if let Some(serde_json::Value::Object(props)) = schema.get_mut("properties") {
         props.remove(plural);
+        // Описания соседних параметров тоже отсылают к списку.
+        for prop in props.values_mut() {
+            if let Some(serde_json::Value::String(text)) = prop.get_mut("description") {
+                if text.contains(plural) {
+                    let kept: String = text
+                        .split_inclusive(". ")
+                        .filter(|sentence| !sentence.contains(plural))
+                        .collect();
+                    *text = kept.trim_end().to_string();
+                }
+            }
+        }
+    }
+    // Описание схемы целиком - комментарий к структуре, а не к параметру.
+    let about = schema.get("description").and_then(|v| v.as_str());
+    if about.is_some_and(|text| text.contains(plural)) {
+        schema.remove("description");
     }
     if let Some(serde_json::Value::Array(req)) = schema.get_mut("required") {
         req.retain(|v| v.as_str() != Some(plural));
@@ -4392,6 +4409,40 @@ mod mass_mode_tests {
             .and_then(|v| v.as_object())
             .unwrap();
         assert!(!props.contains_key("full_names"));
+    }
+
+    /// Без массового режима ни одно описание не называет убранный параметр, а
+    /// остальные слова описания целы.
+    #[test]
+    fn strip_leaves_no_mention_of_plural() {
+        let router = CodeIndexServer::tool_router();
+        let mut tools: Vec<(Tool, &str, &str)> = ["get_function", "get_class"]
+            .into_iter()
+            .map(|name| {
+                (
+                    router.get(name).unwrap().clone(),
+                    "names",
+                    "Имя ОДНОГО символа.",
+                )
+            })
+            .collect();
+        let mut structure = tool_with_plural("get_object_structure", "full_names", "Структура.");
+        let mut schema = structure.input_schema.as_ref().clone();
+        schema["properties"]["name"]["description"] = serde_json::json!(
+            "Полное имя, например 'Catalog.Товары'. Для нескольких объектов используйте 'full_names'."
+        );
+        structure.input_schema = Arc::new(schema);
+        tools.push((
+            structure,
+            "full_names",
+            "Полное имя, например 'Catalog.Товары'.",
+        ));
+        for (mut tool, plural, single) in tools {
+            strip_mass_mode_param(&mut tool, plural);
+            let schema = serde_json::Value::Object(tool.input_schema.as_ref().clone());
+            assert!(!schema.to_string().contains(plural), "{schema}");
+            assert_eq!(schema["properties"]["name"]["description"], single);
+        }
     }
 
     #[test]
