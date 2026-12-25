@@ -19,6 +19,7 @@ toml = { workspace = true }
 rusqlite = { workspace = true }
 anyhow = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::Path;
 
-use crate::{git, report::Report};
+use crate::{git, interrupt, report::Report};
 
 // `set_readonly(false)` вызывается только вне Unix (там это снятие атрибута
 // «только для чтения»); на Unix права выставляются через `set_mode`.
@@ -43,6 +43,7 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<()> {
 
 pub fn copy_tracked(src: &Path, dest: &Path, report: &mut Report) -> Result<()> {
     for rel in git::paths(src, &["ls-files", "-z"])? {
+        interrupt::check()?;
         let from = src.join(&rel);
         if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
             copy_file(&from, &dest.join(&rel))?;
@@ -76,6 +77,7 @@ pub fn align(src: &Path, dest: &Path, sha: &str, report: &mut Report) -> Result<
     .collect();
     let mut stale = HashSet::new();
     for rel in git::paths(dest, &["ls-files", "-z"])? {
+        interrupt::check()?;
         if changed.contains(&rel) {
             report.not_aligned_modified += 1;
             stale.insert(rel);

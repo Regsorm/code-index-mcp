@@ -2,6 +2,7 @@ mod configs;
 mod database;
 mod files;
 mod git;
+mod interrupt;
 mod report;
 
 use anyhow::{bail, Context, Result};
@@ -267,6 +268,7 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
     let copied = (|| -> Result<()> {
         if cli.worktree {
             report.eol_raw = git::eol_raw(&src)?;
+            interrupt::check()?;
             git::add_worktree(
                 &src,
                 &cli.dest,
@@ -275,6 +277,7 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
                 report.eol_raw,
             )?;
             branch_created = true;
+            interrupt::check()?;
             for rel in git::paths(&cli.dest, &["ls-files", "-z"])? {
                 if fs::symlink_metadata(cli.dest.join(rel))
                     .is_ok_and(|meta| meta.file_type().is_file())
@@ -289,7 +292,7 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
             files::copy_tracked(&src, &cli.dest, report)?;
         }
         report.index_config_copied = files::copy_index_config(&src, &cli.dest)?;
-        Ok(())
+        interrupt::check()
     })();
     report.timings_ms.copy = copy_started.elapsed().as_millis();
     if let Err(error) = copied {
@@ -338,7 +341,8 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
 
     let step = Instant::now();
     eprintln!("Перенос базы индекса");
-    let transferred = database::transfer(&src, &cli.dest, report);
+    let transferred = database::transfer(&src, &cli.dest, report)
+        .and_then(|done| interrupt::check().map(|()| done));
     report.timings_ms.backup = step.elapsed().as_millis();
     let transferred = match transferred {
         Ok(value) => value,
@@ -356,7 +360,8 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
     if transferred {
         let step = Instant::now();
         eprintln!("Очистка базы копии");
-        let result = database::cleanup(&cli.dest, cli.language.as_deref(), &stale, report);
+        let result = database::cleanup(&cli.dest, cli.language.as_deref(), &stale, report)
+            .and_then(|()| interrupt::check());
         report.timings_ms.cleanup = step.elapsed().as_millis();
         if let Err(error) = result {
             report.rollback = Some(rollback(
@@ -378,7 +383,8 @@ fn execute(cli: &Cli, report: &mut Report) -> std::result::Result<(), Failure> {
             cli.port.expect("порт проверен"),
             cli.alias.as_deref().expect("алиас проверен"),
             cli.language.as_deref(),
-        );
+        )
+        .and_then(|()| interrupt::check());
         report.timings_ms.configs = step.elapsed().as_millis();
         if let Err(error) = result {
             report.rollback = Some(rollback(
@@ -449,6 +455,7 @@ fn main() {
             false,
         ))
     } else {
+        interrupt::listen();
         execute(&cli, &mut report)
     };
     let code = match result {

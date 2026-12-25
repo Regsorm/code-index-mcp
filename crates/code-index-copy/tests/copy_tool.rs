@@ -527,3 +527,74 @@ fn rollback_removes_worktree_with_relative_destination() {
     let listed = String::from_utf8_lossy(&worktrees.stdout);
     assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
 }
+
+/// Остановка сигналом посреди копирования проходит обычный откат: ни файлов, ни
+/// ветки не остаётся, и повторный запуск проходит (#214).
+#[cfg(unix)]
+#[test]
+fn signal_rolls_back_a_partial_copy() {
+    for worktree in [false, true] {
+        let f = Fixture::new();
+        for dir in 0..60 {
+            let dir = f.src.join(format!("d{dir}"));
+            fs::create_dir(&dir).unwrap();
+            for file in 0..50 {
+                fs::write(dir.join(format!("{file}.py")), "def f(): pass\n").unwrap();
+            }
+        }
+        git(&f.src, &["add", "."]);
+        git(
+            &f.src,
+            &[
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+                "commit",
+                "-m",
+                "Many",
+            ],
+        );
+        let command = || {
+            let mut cmd = clean_command(env!("CARGO_BIN_EXE_code-index-copy"));
+            cmd.arg(&f.src).arg(&f.dest);
+            if worktree {
+                cmd.args(["--worktree", "--branch", "copy"]);
+            }
+            cmd
+        };
+        let child = command()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !f.dest.join("d1").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "копирование не началось"
+            );
+            std::thread::yield_now();
+        }
+        let pid = child.id().to_string();
+        assert!(Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success());
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "worktree={worktree}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("остановлено сигналом"),
+            "{report}"
+        );
+        assert!(!f.dest.exists(), "worktree={worktree}");
+        let branches = git(&f.src, &["branch", "--list", "copy"]);
+        assert!(branches.stdout.is_empty());
+        assert!(command().output().unwrap().status.success());
+    }
+}
