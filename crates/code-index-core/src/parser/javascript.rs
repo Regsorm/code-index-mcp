@@ -107,7 +107,7 @@ fn visit_node(
     }
 
     match node.kind() {
-        "function_declaration" => {
+        "function_declaration" | "generator_function_declaration" => {
             visit_function_declaration(node, ctx, class_name, current_func, depth);
         }
         "function" => {
@@ -360,7 +360,7 @@ fn visit_variable_declarator(
 
     if let Some(val) = value_node {
         match val.kind() {
-            "arrow_function" | "function_expression" => {
+            "arrow_function" | "function_expression" | "generator_function" => {
                 // Стрелочная функция или function expression — трактуем как функцию
                 let line_start = node.start_position().row + 1;
                 let line_end = node.end_position().row + 1;
@@ -599,8 +599,12 @@ pub(super) fn required_module(node: tree_sitter::Node, source: &[u8]) -> Option<
 
 /// Функция ли значение поля класса: `area = (x) => x * 2`.
 pub(super) fn is_function_field(node: tree_sitter::Node) -> bool {
-    node.child_by_field_name("value")
-        .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"))
+    node.child_by_field_name("value").is_some_and(|v| {
+        matches!(
+            v.kind(),
+            "arrow_function" | "function_expression" | "generator_function"
+        )
+    })
 }
 
 /// Обработать call_expression
@@ -852,6 +856,36 @@ const b = (x) => { const local = inBlock(x); return local; };\n";
         assert_eq!(result.functions[0].args.as_deref(), Some("(x)"));
         // Функция записана функцией, а не ещё и переменной; `local` — локальная.
         assert!(result.variables.is_empty(), "{:?}", result.variables);
+    }
+
+    /// Генератор - такая же функция: и он сам, и его вызовы попадают в индекс.
+    #[test]
+    fn test_parse_js_generators() {
+        let parser = JavaScriptParser::new();
+        let source = r#"
+function* plain() { yield one(); }
+export function* exported() { yield* two(); }
+const assigned = function* () { three(); };
+class C { field = function* () { four(); }; *method() { five(); } }
+"#;
+        let result = parser.parse(source, "test.js").unwrap();
+        let names: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["plain", "exported", "assigned", "field", "method"]);
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("plain", "one"),
+                ("exported", "two"),
+                ("assigned", "three"),
+                ("field", "four"),
+                ("method", "five"),
+            ]
+        );
     }
 
     /// Класс без имени в индекс не пишется, но его методы и вызовы из них видны.
