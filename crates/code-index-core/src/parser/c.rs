@@ -97,6 +97,20 @@ fn find_descendant_by_kind<'a>(
     None
 }
 
+/// Имя операции C++ в одном виде: `operator <<` и `operator<<` - одно имя. Пробел
+/// остаётся только между словами: `operator new[]`, `operator const char*`.
+fn operator_name(text: &str) -> String {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut name = String::new();
+    for part in text.split_whitespace() {
+        if name.ends_with(in_word) && part.starts_with(in_word) {
+            name.push(' ');
+        }
+        name.push_str(part);
+    }
+    name
+}
+
 /// Извлечь имя из декларатора C: спускаемся через
 /// function_declarator / pointer_declarator / parenthesized_declarator / array_declarator
 /// до identifier / field_identifier, не глубже `MAX_VISIT_DEPTH`.
@@ -105,9 +119,10 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Opti
         return None;
     }
     match node.kind() {
-        "identifier" | "field_identifier" | "type_identifier" | "operator_name" => {
+        "identifier" | "field_identifier" | "type_identifier" => {
             Some(node_text(node, source).to_string())
         }
+        "operator_name" => Some(operator_name(node_text(node, source))),
         // C++: `operator bool()`. Имя — всё до скобок с параметрами, вместе с
         // `const` и `*`: `operator const char*`.
         "operator_cast" => {
@@ -115,7 +130,7 @@ fn declarator_name(node: tree_sitter::Node, source: &[u8], depth: usize) -> Opti
                 .child_by_field_name("declarator")
                 .and_then(|d| find_descendant_by_kind(d, "parameter_list", 0))?;
             let name = std::str::from_utf8(&source[node.start_byte()..params.start_byte()]).ok()?;
-            Some(name.trim_end().to_string())
+            Some(operator_name(name))
         }
         _ => {
             // `Vec<T>::operator=`: имя лежит в поле `name`, а левее - имя класса.
