@@ -187,6 +187,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
     )?;
     let mut total = 0usize;
     let mut sources: Vec<(String, usize)> = Vec::with_capacity(config_paths.len());
+    let mut copies = ObjectCopies::new(&scan.sub_roots);
     for cfg_path in config_paths {
         let objects = match parse_configuration_file(cfg_path) {
             Ok(o) => o,
@@ -210,7 +211,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
             } else {
                 match plural_folder(&obj.meta_type) {
                     Some(folder) => {
-                        object_sub_config(&scan.repo_root, &scan.sub_roots, folder, &obj.name)
+                        object_sub_config(&scan.repo_root, copies.roots(folder, &obj.name), folder, &obj.name)
                     }
                     None => String::new(),
                 }
@@ -1092,14 +1093,11 @@ pub(crate) fn index_object_synonyms(
     // full_name → (основной синоним, synonyms_json той же копии).
     let mut syn: std::collections::HashMap<String, (String, Option<String>)> =
         std::collections::HashMap::new();
+    let objects = scan.by_sub_root(&harvest.objects, |o| &o.path);
     for sub_root in sub_roots {
         // Шапки корневых XML всех папок типов области уже разобраны единым
         // чтением (`harvest.rs`) — берём готовые (meta_type, name, synonym).
-        for obj in harvest
-            .objects
-            .iter()
-            .filter(|o| scan.sub_root_of(&o.path) == Some(sub_root.as_path()))
-        {
+        for obj in objects.get(sub_root.as_path()).into_iter().flatten() {
             if let Some((mt, nm)) = &obj.header {
                 if let Some(s) = &obj.synonym {
                     if !s.is_empty() {

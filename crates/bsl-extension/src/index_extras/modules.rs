@@ -115,12 +115,11 @@ pub(crate) fn index_metadata_modules(
 
     // Файлы всех областей — плоский список пар (область, путь): строки
     // собираются параллельно, вставка серийная (SQLite — один писатель).
+    let files = scan.by_sub_root(&scan.bsl_files, |path| path);
     let pairs: Vec<(&std::path::PathBuf, &std::path::PathBuf)> = sub_configs
         .iter()
-        .flat_map(|sub_root| {
-            scan.files_of(&scan.bsl_files, sub_root)
-                .map(move |path| (sub_root, path))
-        })
+        .filter_map(|sub_root| Some((sub_root, files.get(sub_root.as_path())?)))
+        .flat_map(|(sub_root, paths)| paths.iter().map(move |path| (sub_root, *path)))
         .collect();
     use rayon::prelude::*;
     let empty_versions = std::collections::HashMap::new();

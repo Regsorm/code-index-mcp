@@ -11,7 +11,7 @@
 //! глубины. Основные области идут перед расширениями, сохраняя приоритет
 //! основной конфигурации при заимствовании объектов.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -233,14 +233,21 @@ impl RepoScan {
         None
     }
 
-    /// Файлы списка, лежащие в поддереве `sub_root` (в порядке исходного списка).
-    pub(crate) fn files_of<'a>(
+    /// Разложить элементы по областям выгрузки за один проход, порядок внутри
+    /// области исходный. Отбор списка заново для каждой области на репозитории
+    /// с сотнями внешних обработок (у каждой свой корень) занимал секунды.
+    pub(crate) fn by_sub_root<'a, T>(
         &'a self,
-        list: &'a [PathBuf],
-        sub_root: &'a Path,
-    ) -> impl Iterator<Item = &'a PathBuf> + 'a {
-        list.iter()
-            .filter(move |p| self.sub_root_of(p) == Some(sub_root))
+        items: &'a [T],
+        path: impl Fn(&'a T) -> &'a Path,
+    ) -> HashMap<&'a Path, Vec<&'a T>> {
+        let mut groups: HashMap<&'a Path, Vec<&'a T>> = HashMap::new();
+        for item in items {
+            if let Some(sub_root) = self.sub_root_of(path(item)) {
+                groups.entry(sub_root).or_default().push(item);
+            }
+        }
+        groups
     }
 }
 

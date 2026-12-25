@@ -761,6 +761,58 @@ pub(crate) fn compute_extension_name(repo_root: &Path, sub_root: &Path) -> Strin
     s
 }
 
+/// В каких областях может лежать описание объекта. Каждая папка читается один
+/// раз: без этого [`object_sub_config`] искал каждый объект расширения во всех
+/// областях, а [`equivalent_path`] при промахе перечитывал папку целиком.
+///
+/// Это только предварительный отбор: регистр здесь не различается (в Windows и
+/// macOS файл находится в любом), а точное имя проверяет сам поиск.
+pub(crate) struct ObjectCopies<'a> {
+    roots: &'a [std::path::PathBuf],
+    /// Папка типа → имя файла без регистра → области в исходном порядке.
+    folders: std::collections::HashMap<
+        &'static str,
+        std::collections::HashMap<String, Vec<&'a std::path::PathBuf>>,
+    >,
+}
+
+impl<'a> ObjectCopies<'a> {
+    pub(crate) fn new(roots: &'a [std::path::PathBuf]) -> Self {
+        Self {
+            roots,
+            folders: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn roots(&mut self, folder: &'static str, stem: &str) -> &[&'a std::path::PathBuf] {
+        use unicode_normalization::UnicodeNormalization;
+        let fold = |name: &str| name.nfc().collect::<String>().to_lowercase();
+        let roots = self.roots;
+        let files = self.folders.entry(folder).or_insert_with(|| {
+            let mut files: std::collections::HashMap<String, Vec<&'a std::path::PathBuf>> =
+                std::collections::HashMap::new();
+            for root in roots {
+                let Ok(entries) = std::fs::read_dir(root.join(folder)) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        let known = files.entry(fold(name)).or_default();
+                        // Две записи одной папки могут совпасть без учёта регистра.
+                        if known.last() != Some(&root) {
+                            known.push(root);
+                        }
+                    }
+                }
+            }
+            files
+        });
+        files
+            .get(&fold(&format!("{stem}.xml")))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Владелец объекта (`metadata_objects.sub_config`) по фактическим копиям
 /// объекта во ВСЕХ sub-config'ах (base-first). Тем же правилом, что пофайловый
 /// `upsert_metadata_object` ([`is_own_extension_object`]): копия в базовой
@@ -773,7 +825,7 @@ pub(crate) fn compute_extension_name(repo_root: &Path, sub_root: &Path) -> Strin
 /// `.xml`. Отсутствие копий на диске → `''` (строка перечня без владельца).
 pub(crate) fn object_sub_config(
     repo_root: &Path,
-    roots: &[std::path::PathBuf],
+    roots: &[&std::path::PathBuf],
     folder: &str,
     stem: &str,
 ) -> String {

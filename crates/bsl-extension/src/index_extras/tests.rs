@@ -104,6 +104,32 @@ fn unicode_equivalent_path_finds_ascii_equivalent() {
     assert_eq!(std::fs::read_to_string(found).unwrap(), "<x/>");
 }
 
+/// Предварительный отбор областей не теряет копий объекта: порядок областей прежний,
+/// регистр и форма записи имени не мешают, а папка без описания не попадает.
+#[test]
+fn object_copies_keep_every_area_with_the_descriptor() {
+    let tmp = TempDir::new().unwrap();
+    let roots: Vec<std::path::PathBuf> = ["base", "ext1", "ext2", "ext3"]
+        .iter()
+        .map(|name| tmp.path().join(name))
+        .collect();
+    write(&roots[2].join("Catalogs/Ёлка.xml"), "<x/>");
+    write(&roots[0].join("Catalogs/ёлка.xml"), "<x/>");
+    // Та же буква двумя знаками.
+    write(&roots[1].join("Catalogs/Е\u{308}лка.xml"), "<x/>");
+    write(&roots[3].join("Catalogs/Ель.xml"), "<x/>");
+
+    let mut copies = ObjectCopies::new(&roots);
+    let found = |copies: &mut ObjectCopies<'_>, folder, stem| {
+        let areas: Vec<_> = copies.roots(folder, stem).iter().map(|r| (*r).clone()).collect();
+        areas
+    };
+    assert_eq!(found(&mut copies, "Catalogs", "Ёлка"), roots[..3]);
+    assert_eq!(found(&mut copies, "Catalogs", "Ель"), roots[3..]);
+    assert!(found(&mut copies, "Catalogs", "Сосна").is_empty());
+    assert!(found(&mut copies, "Documents", "Ёлка").is_empty());
+}
+
 #[test]
 fn subscription_scopes_survive_deep_scan_incremental_rename_and_delete() {
     let tmp = TempDir::new().unwrap();
