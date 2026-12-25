@@ -192,8 +192,16 @@ jobs:
           path: '*-macos-arm64.tar.gz'
           if-no-files-found: error
 
+  # Сравнение с прошлым выпуском: если какой-то ответ работал и перестал,
+  # выпуск не публикуется, а карта с местом поломки лежит в прогоне.
+  scan:
+    needs: build
+    uses: ./.github/workflows/release-scan.yml
+    with:
+      archive: bsl-indexer-linux-x64.tar.gz
+
   release:
-    needs: [build, build-macos]
+    needs: [build, build-macos, scan]
     runs-on: ubuntu-latest
 
     steps:
@@ -203,6 +211,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: '!release-map' # карта проверки к выпуску не прикладывается
           merge-multiple: true
 
       - name: Verify all 12 release archives

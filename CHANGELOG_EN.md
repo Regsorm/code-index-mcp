@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `tests/release_scan`: a release check. Before publishing it compares the answers of all tools with the previous version and draws a map of the failures it finds. The map of any version can also be built by hand (Actions, Release scan).
+
 ## [1.28.0] - 2026-12-25
 
 ### Added

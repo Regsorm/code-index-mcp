@@ -128,7 +128,8 @@ jobs:
             exit 1
           fi
           digest_waits=0
-          for i in $(seq 1 60); do
+          # До 30 минут: перед публикацией выпуска идёт ещё и сверка с прошлым.
+          for i in $(seq 1 120); do
             if gh api "repos/$REPO/releases/tags/$TAG" > release.json; then
               rc=0
               node npm/scripts/pin-checksums.js --wait-digest release.json npm/package.json || rc=$?
