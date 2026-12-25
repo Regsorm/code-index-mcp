@@ -1,0 +1,81 @@
+name: Release scan
+
+# Карта любой версии по кнопке или для архива из другого прогона. Она
+# прикладывается к прогону и тогда, когда нашлась поломка.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Проверить версию (X.Y.Z), пусто - последнюю'
+        required: false
+        type: string
+      baseline:
+        description: 'Сравнить с версией (X.Y.Z), пусто - с предыдущей'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      archive:
+        description: 'Архив bsl-indexer для Linux из этого же прогона'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the build
+        if: inputs.archive
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.archive }}
+          path: build
+
+      - name: Scan
+        shell: bash
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+          RELEASE: ${{ inputs.release }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          args=(--out scan)
+          if [ -n "$ARCHIVE" ]; then
+            tar xzf "build/$ARCHIVE" -C build
+            args+=(--binary build/bsl-indexer --source .)
+          elif [ -n "$RELEASE" ]; then
+            args+=(--release "$RELEASE")
+          fi
+          if [ -n "$BASELINE" ]; then
+            args+=(--baseline "$BASELINE")
+          fi
+          code=0
+          python3 tests/release_scan/scan.py "${args[@]}" 2>&1 | tee scan.log || code=$?
+          # 3 - сервер не упал, но проверено не всё, чаще всего не с чем сравнить:
+          # например, не скачался прошлый выпуск. Любой другой код останавливает.
+          if [ "$code" = 3 ]; then
+            echo "::warning::Сборка проверена, но не полностью: причина в журнале шага"
+            code=0
+          fi
+          exit "$code"
+
+      - name: Show the summary
+        if: always()
+        shell: bash
+        run: |
+          [ ! -f scan.log ] || { echo '```text'; cat scan.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the map
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-map
+          path: scan
+          if-no-files-found: ignore
+          overwrite: true
