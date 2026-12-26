@@ -985,6 +985,20 @@ fn with_truncated(
     Some(extra)
 }
 
+/// Имя операции C++ так, как оно записано в этом индексе. С версии данных 27 лишних
+/// пробелов в нём нет, и `operator <<` ищется как `operator<<` (#221). В индексе прежней
+/// версии имя могло остаться с пробелом: если оно там есть, запрос не меняется.
+fn indexed_symbol(storage: &crate::storage::Storage, name: String) -> String {
+    match crate::parser::c::canonical_operator(&name) {
+        Some(canonical)
+            if canonical != name && !storage.symbol_known(&name, None).unwrap_or(false) =>
+        {
+            canonical
+        }
+        _ => name,
+    }
+}
+
 // ── Реализации инструментов ─────────────────────────────────────────────────
 
 /// Обрезка docstring для компактных выдач (карта файла, поисковые hit'ы):
@@ -1043,6 +1057,11 @@ pub async fn search_function(
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    // Запрос из слов остаётся как есть: `operator + docs` — не имя операции.
+    let query = match crate::parser::c::canonical_operator(&query) {
+        Some(name) if storage.symbol_known(&name, None).unwrap_or(false) => name,
+        _ => query,
+    };
     bail_if_fts_building!(storage);
     let want = limit.unwrap_or(20);
     // Если path_glob задан — берём с запасом (5×, до 500), потом фильтруем по пути,
@@ -1428,6 +1447,7 @@ pub fn get_function_with(
     bsl: bool,
     processor: Option<&dyn crate::extension::LanguageProcessor>,
 ) -> String {
+    let name = indexed_symbol(storage, name);
     // Тело функции и метаданные файла должны относиться к одному снимку SQLite.
     let _snapshot = match storage.conn().unchecked_transaction() {
         Ok(snapshot) => snapshot,
@@ -1956,6 +1976,7 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
         path_glob,
         ..
     } = params.function;
+    let function_name = indexed_symbol(&storage, function_name);
     let compile = |pattern: Option<&str>| {
         pattern
             .filter(|g| !g.trim().is_empty())
@@ -2146,6 +2167,7 @@ async fn get_callees_ready(
     path_glob: Option<String>,
 ) -> String {
     let storage = acquire_storage!(entry);
+    let function_name = indexed_symbol(&storage, function_name);
     match storage.get_callees_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
         Ok(mut r) => {
             let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
@@ -2409,6 +2431,7 @@ async fn find_path_ready(
     bail_if_extras_building!(entry);
     let depth = max_depth.unwrap_or(5);
     let storage = acquire_storage!(entry);
+    let (from, to) = (indexed_symbol(&storage, from), indexed_symbol(&storage, to));
     // Концы пути до обхода: символ объявлен функцией либо есть в графе вызовов
     // (внешнее имя без объявления). Неизвестный конец — опечатка, и совет
     // увеличить max_depth здесь вреден: обход не запускаем.
@@ -2549,6 +2572,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
     let depth = max_depth.unwrap_or(3);
     let cap = max_nodes.unwrap_or(200);
     let storage = acquire_storage!(entry);
+    let root = indexed_symbol(&storage, root);
     // Для 1С дерево строит обход по уровням: вверх добавляет вызовы с
     // квалификатором, вниз — разворачивает их по привязке графа. Проверяем
     // именно язык: процессор есть и у других языков, а их дерево строит CTE.
@@ -2916,6 +2940,7 @@ fn find_symbol_with(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
+    let name = indexed_symbol(&storage, name);
     let search_limit = crate::storage::search_support::search_limit();
     let bsl = language.as_deref() == Some("bsl")
         || (language.is_none() && entry.language.as_deref() == Some("bsl"));
@@ -6447,6 +6472,30 @@ mod tests {
             language: Some("bsl".to_string()),
             processor: None,
             git_config: Default::default(),
+        }
+    }
+
+    /// Имя операции C++ ищется так, как записано в индексе: и в новом, и в собранном
+    /// прежней версией, где пробел остался.
+    #[test]
+    fn operator_name_follows_the_index() {
+        for (stored, asked) in [
+            ("operator<<", ["operator <<", "operator<<"]),
+            ("operator <<", ["operator <<", "operator <<"]),
+        ] {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES (1, 'a.cpp', 'h', 'cpp');
+                     INSERT INTO functions (file_id, name, line_start, line_end, body, node_hash)
+                     VALUES (1, '{stored}', 1, 1, '', 'h');"
+                ))
+                .unwrap();
+            for name in asked {
+                assert_eq!(indexed_symbol(&storage, name.to_string()), stored);
+            }
+            assert_eq!(indexed_symbol(&storage, "run".into()), "run");
         }
     }
 

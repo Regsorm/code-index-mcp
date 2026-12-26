@@ -212,6 +212,32 @@ template <class T> void Vec<T>::push(T value) { }
         assert_eq!(result.functions[4].args.as_deref(), Some("(T a, T b)"));
     }
 
+    /// Имя операции из запроса приводится к тому же виду, что пишет разбор.
+    #[test]
+    fn test_canonical_operator() {
+        let canonical = crate::parser::c::canonical_operator;
+        for (name, expected) in [
+            ("operator <<", "operator<<"),
+            (" operator  ++ ", "operator++"),
+            ("Vec<T>::operator ( )", "Vec<T>::operator()"),
+            (
+                "operator std::map<int, char>",
+                "operator std::map<int,char>",
+            ),
+            ("operator new []", "operator new[]"),
+        ] {
+            assert_eq!(canonical(name).as_deref(), Some(expected), "{name}");
+        }
+        for name in [
+            "operator",
+            "operator_name",
+            "my_operator <<",
+            "Каталог.operator <<",
+        ] {
+            assert_eq!(canonical(name), None, "{name}");
+        }
+    }
+
     /// Пробелы в имени операции её не раздваивают.
     #[test]
     fn test_parse_cpp_operator_spacing() {

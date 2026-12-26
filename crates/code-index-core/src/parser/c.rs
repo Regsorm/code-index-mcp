@@ -111,6 +111,19 @@ fn operator_name(text: &str) -> String {
     name
 }
 
+/// Имя операции C++ из запроса в том виде, в каком его пишет разбор, вместе с классом
+/// впереди: `Vec::operator ++`. `None` — это не операция.
+pub(crate) fn canonical_operator(name: &str) -> Option<String> {
+    let name = name.trim();
+    let at = name.find("operator")?;
+    let (owner, operator) = name.split_at(at);
+    let tail = &operator["operator".len()..];
+    let is_operator = (owner.is_empty() || owner.ends_with("::"))
+        && !tail.trim().is_empty()
+        && !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    is_operator.then(|| format!("{owner}{}", operator_name(operator)))
+}
+
 /// Извлечь имя из декларатора C: спускаемся через
 /// function_declarator / pointer_declarator / parenthesized_declarator / array_declarator
 /// до identifier / field_identifier, не глубже `MAX_VISIT_DEPTH`.
