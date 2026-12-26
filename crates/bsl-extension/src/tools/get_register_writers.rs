@@ -25,6 +25,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::mcp::page::PageInfo;
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -62,7 +63,8 @@ impl IndexTool for GetRegisterWritersTool {
                 "object": {
                     "type": "string",
                     "description": "Канонический объект: регистр ('AccumulationRegister.ТоварыНаСкладах', 'InformationRegister.Цены', 'AccountingRegister.Хозрасчетный') или документ ('Document.РеализацияТоваровУслуг')"
-                }
+                },
+                "offset": crate::tools::offset_schema()
             },
             "required": ["repo", "object"]
         })
@@ -105,8 +107,12 @@ impl IndexTool for GetRegisterWritersTool {
             // давал `writers: []` — «у регистра нет ни одного регистратора».
             let (object, found) = crate::tools::resolve_object(conn, &object);
 
+            // Смещение действует в каждой стороне отдельно, как и потолок имён.
+            let offset = crate::tools::offset_arg(&args);
+
             // writers — кто пишет в этот объект как в регистр (to_object = object).
-            let (writers, writers_truncated) = match query_recorders(conn, &object, Side::Writers) {
+            let recorders = |side| query_recorders(conn, &object, side, offset);
+            let (writers, writers_truncated) = match recorders(Side::Writers) {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(json!({
@@ -116,15 +122,14 @@ impl IndexTool for GetRegisterWritersTool {
             };
             // writes_to — в какие регистры пишет этот объект как документ
             // (from_object = object).
-            let (writes_to, writes_to_truncated) =
-                match query_recorders(conn, &object, Side::WritesTo) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return crate::tools::wrap_error(json!({
-                            "error": format!("database error (writes_to): {}", e)
-                        }))
-                    }
-                };
+            let (writes_to, writes_to_truncated) = match recorders(Side::WritesTo) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::wrap_error(json!({
+                        "error": format!("database error (writes_to): {}", e)
+                    }))
+                }
+            };
 
             // Готовые счётчики (детерминированно): модель цитирует число, а не
             // пересчитывает массив — LLM занижает длину длинных списков (43→40).
@@ -154,9 +159,17 @@ impl IndexTool for GetRegisterWritersTool {
                 "writes_to_count_by_type": writes_to_by_type,
                 "writes_to_truncated": writes_to_truncated,
             });
+            let page = PageInfo::open(
+                offset,
+                writers_count.max(writes_to_count),
+                writers_truncated || writes_to_truncated,
+            );
+            if let Some(result) = result.as_object_mut() {
+                page.put(result);
+            }
             // Пустые списки у объекта, которого нет в перечне, — не «движений
             // нет», а неверное имя: отличаем одно от другого.
-            let empty = writers_count == 0 && writes_to_count == 0;
+            let empty = writers_count == 0 && writes_to_count == 0 && offset == 0;
             if let Some(hint) =
                 crate::tools::mark_object_found(conn, &mut result, &object, found, empty)
             {
@@ -183,22 +196,23 @@ fn query_recorders(
     conn: &rusqlite::Connection,
     object: &str,
     side: Side,
+    offset: usize,
 ) -> rusqlite::Result<(Vec<String>, bool)> {
     let sql = match side {
         Side::Writers => {
             "SELECT DISTINCT from_object FROM data_links \
              WHERE repo = ?1 AND link_kind = 'recorder' AND to_object = ?2 \
-             ORDER BY from_object LIMIT ?3"
+             ORDER BY from_object LIMIT ?3 OFFSET ?4"
         }
         Side::WritesTo => {
             "SELECT DISTINCT to_object FROM data_links \
              WHERE repo = ?1 AND link_kind = 'recorder' AND from_object = ?2 \
-             ORDER BY to_object LIMIT ?3"
+             ORDER BY to_object LIMIT ?3 OFFSET ?4"
         }
     };
     let mut stmt = conn.prepare(sql)?;
     // CAP+1 — чтобы отличить «ровно CAP» от «есть ещё».
-    let rows = stmt.query_map(params!["default", object, CAP + 1], |r| {
+    let rows = stmt.query_map(params!["default", object, CAP + 1, offset as i64], |r| {
         r.get::<_, String>(0)
     })?;
     let mut out = Vec::new();

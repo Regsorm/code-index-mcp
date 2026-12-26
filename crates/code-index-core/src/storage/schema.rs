@@ -457,6 +457,11 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// появятся после `index --force`.
 pub const INDEX_DATA_VERSION: u32 = 27;
 
+/// С какой версии данных полны права ролей и источники подписок на события. Следующие
+/// версии их не меняли, и ответы по такому индексу не беднее; поднимать только вместе с
+/// изменением этих данных.
+pub const ROLES_AND_EVENTS_SINCE: u32 = 26;
+
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";
 

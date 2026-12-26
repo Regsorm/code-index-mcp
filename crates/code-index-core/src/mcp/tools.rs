@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::page::{self, PageInfo, Window};
 use super::{CodeIndexServer, RepoEntry};
 use crate::daemon_core::client;
 use crate::daemon_core::ipc::{PathStatus, ToolUnavailable};
@@ -841,6 +842,14 @@ pub(crate) fn lookup_path(storage: &crate::storage::Storage, file_id: i64) -> St
         .unwrap_or_default()
 }
 
+/// Добавка к пустому ответу: смещение подтверждается и тогда, когда строк нет.
+fn with_page(page: Option<page::PageInfo>, extra: serde_json::Value) -> Option<serde_json::Value> {
+    match page {
+        Some(page) => page.put_extra(Some(extra)),
+        None => Some(extra),
+    }
+}
+
 /// Оставить записи на языке `language`. Не осталось ничего только из-за языка —
 /// вернуть подсказку с файлами, где это имя есть.
 fn retain_language<T>(
@@ -1051,7 +1060,7 @@ fn class_search_hit(cr: &ClassRecord, path: &str) -> serde_json::Value {
 pub async fn search_function(
     entry: &RepoEntry,
     query: String,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
@@ -1063,6 +1072,7 @@ pub async fn search_function(
         _ => query,
     };
     bail_if_fts_building!(storage);
+    let Window { limit, offset } = window.into();
     let want = limit.unwrap_or(20);
     // Если path_glob задан — берём с запасом (5×, до 500), потом фильтруем по пути,
     // потом обрезаем до want. Это компромисс между точностью и нагрузкой.
@@ -1083,15 +1093,17 @@ pub async fn search_function(
     match find_functions(
         &storage,
         &query,
-        sql_limit,
+        offset,
         want.saturating_add(1),
         language.as_deref(),
         in_path,
     ) {
         // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
-        Ok((mut r, prefetched)) => {
-            let truncated = r.len() > want;
-            r.truncate(want);
+        Ok((mut r, prefetched, exhausted)) => {
+            let page = page::cut(&mut r, offset, want);
+            let truncated = page.has_more;
+            // Просмотрено всё подходящее — ответ полон, сколько бы ни было предвыборки.
+            let sql_limit = if exhausted { usize::MAX } else { sql_limit };
             let deps = collect_paths_via(&storage, &r, |fr| fr.file_id);
             // W-бенч 11.06: на BSL-репо пустой результат ведёт в search_terms.
             // M-8: плюс признак, что пусто из-за исчерпанной предвыборки.
@@ -1108,7 +1120,7 @@ pub async fn search_function(
                 sql_limit,
                 r.len(),
             );
-            let extra = with_truncated(extra, truncated, want);
+            let extra = page.put_extra(with_truncated(extra, truncated, want));
             // Одно-два совпадения по имени процедуры — типичная картина
             // обработчика: только объявление. Подсказываем про привязку вне кода.
             let extra = extra.or_else(|| {
@@ -1137,85 +1149,112 @@ pub async fn search_function(
     }
 }
 
-/// Выдача `search_function` и размер предвыборки для подсказок M-8/M-11. Без
-/// сужения по пути — выдача хранилища, точное имя первым. С сужением — прежняя
-/// предвыборка в порядке `bm25`, отобранная по пути, а впереди неё точные имена
-/// под путём из отдельного запроса: в предвыборку из всего индекса они не
-/// попадают, когда определений вне пути больше её размера. `in_path` — образец
-/// `path_glob` и проверка пути по нему.
+/// Выдача `search_function` со смещения `offset`: `want` записей, число просмотренных
+/// для подсказок M-8/M-11 и признак, что подходящее просмотрено целиком. Без сужения
+/// по пути — выдача хранилища, точное имя первым. С сужением впереди точные имена
+/// под путём по возрастанию `id`, за ними остальные в порядке `bm25`. Путь отбирается
+/// по мере обхода, а не из первых сотен записей, поэтому страницы не обрываются.
+#[allow(clippy::too_many_arguments)]
 fn find_functions(
     storage: &crate::storage::Storage,
     query: &str,
-    sql_limit: usize,
+    offset: usize,
     want: usize,
     language: Option<&str>,
     in_path: Option<(&str, impl Fn(&str) -> bool)>,
-) -> anyhow::Result<(Vec<crate::storage::models::FunctionRecord>, usize)> {
+) -> anyhow::Result<(Vec<crate::storage::models::FunctionRecord>, usize, bool)> {
     let Some((glob, in_path)) = in_path else {
-        let rows = storage.search_functions(query, sql_limit, language)?;
+        let rows = storage.search_functions_page(query, want, offset, language)?;
         let prefetched = rows.len();
-        return Ok((rows, prefetched));
+        return Ok((rows, prefetched, true));
     };
-    let rows = storage.search_functions_by_rank(query, sql_limit, language)?;
-    let exact = storage.search_functions_named(query, language, want, glob, &in_path)?;
-    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
-    Ok(exact_then_rest(exact, rows, &in_file, want, |f| {
-        (f.id, f.file_id)
-    }))
+    let need = offset.saturating_add(want);
+    let exact = storage.search_functions_named(query, language, need, glob, &in_path)?;
+    let exact: Vec<i64> = exact.iter().filter_map(|f| f.id).collect();
+    let (ids, scanned, complete) = page_ids(
+        storage,
+        crate::storage::RankedKind::Functions,
+        query,
+        glob,
+        (offset, want),
+        language,
+        exact,
+        &in_path,
+    )?;
+    Ok((storage.functions_by_ids(&ids)?, scanned, complete))
 }
 
 /// Выдача `search_class` — зеркало [`find_functions`].
+#[allow(clippy::too_many_arguments)]
 fn find_classes(
     storage: &crate::storage::Storage,
     query: &str,
-    sql_limit: usize,
+    offset: usize,
     want: usize,
     language: Option<&str>,
     in_path: Option<(&str, impl Fn(&str) -> bool)>,
-) -> anyhow::Result<(Vec<crate::storage::models::ClassRecord>, usize)> {
+) -> anyhow::Result<(Vec<crate::storage::models::ClassRecord>, usize, bool)> {
     let Some((glob, in_path)) = in_path else {
-        let rows = storage.search_classes(query, sql_limit, language)?;
+        let rows = storage.search_classes_page(query, want, offset, language)?;
         let prefetched = rows.len();
-        return Ok((rows, prefetched));
+        return Ok((rows, prefetched, true));
     };
-    let rows = storage.search_classes_by_rank(query, sql_limit, language)?;
-    let exact = storage.search_classes_named(query, language, want, glob, &in_path)?;
-    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
-    Ok(exact_then_rest(exact, rows, &in_file, want, |c| {
-        (c.id, c.file_id)
-    }))
+    let need = offset.saturating_add(want);
+    let exact = storage.search_classes_named(query, language, need, glob, &in_path)?;
+    let exact: Vec<i64> = exact.iter().filter_map(|c| c.id).collect();
+    let (ids, scanned, complete) = page_ids(
+        storage,
+        crate::storage::RankedKind::Classes,
+        query,
+        glob,
+        (offset, want),
+        language,
+        exact,
+        &in_path,
+    )?;
+    Ok((storage.classes_by_ids(&ids)?, scanned, complete))
 }
 
-/// Точные имена под путём, за ними предвыборка под путём (`in_path` по
-/// `file_id`) без повторов, не больше `want`. Размер — предвыборки до отбора по
-/// пути, как и раньше.
-fn exact_then_rest<T>(
-    mut exact: Vec<T>,
-    rows: Vec<T>,
-    in_path: &impl Fn(i64) -> bool,
-    want: usize,
-    ids: impl Fn(&T) -> (Option<i64>, i64),
-) -> (Vec<T>, usize) {
-    let prefetched = rows.len();
-    let seen: std::collections::HashSet<_> = exact.iter().map(|row| ids(row).0).collect();
-    exact.extend(rows.into_iter().filter(|row| {
-        let (id, file_id) = ids(row);
-        in_path(file_id) && !seen.contains(&id)
-    }));
-    exact.truncate(want);
-    (exact, prefetched)
+/// `id` страницы: точные имена, за ними ранжированные записи под путём без повторов.
+#[allow(clippy::too_many_arguments)]
+fn page_ids(
+    storage: &crate::storage::Storage,
+    kind: crate::storage::RankedKind,
+    query: &str,
+    glob: &str,
+    (offset, want): (usize, usize),
+    language: Option<&str>,
+    mut ids: Vec<i64>,
+    in_path: &impl Fn(&str) -> bool,
+) -> anyhow::Result<(Vec<i64>, usize, bool)> {
+    let need = offset.saturating_add(want);
+    let (mut scanned, mut complete) = (0, false);
+    if ids.len() < need {
+        let seen: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let rest = need - ids.len();
+        let (ranked, looked, all) =
+            storage.ranked_ids_in_path(kind, query, glob, rest, language, &seen, &in_path)?;
+        ids.extend(ranked);
+        (scanned, complete) = (looked, all);
+    }
+    ids.truncate(need);
+    ids.drain(..offset.min(ids.len()));
+    // Страница набрана: предел обхода её не задел.
+    let complete = complete || ids.len() >= want;
+    Ok((ids, scanned, complete))
 }
 
 pub async fn search_class(
     entry: &RepoEntry,
     query: String,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     bail_if_fts_building!(storage);
+    let Window { limit, offset } = window.into();
     let want = limit.unwrap_or(20);
     let sql_limit = if path_glob.is_some() {
         (want.saturating_mul(5)).min(500)
@@ -1233,15 +1272,17 @@ pub async fn search_class(
     match find_classes(
         &storage,
         &query,
-        sql_limit,
+        offset,
         want.saturating_add(1),
         language.as_deref(),
         in_path,
     ) {
         // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
-        Ok((mut r, prefetched)) => {
-            let truncated = r.len() > want;
-            r.truncate(want);
+        Ok((mut r, prefetched, exhausted)) => {
+            let page = page::cut(&mut r, offset, want);
+            let truncated = page.has_more;
+            // Просмотрено всё подходящее — ответ полон, сколько бы ни было предвыборки.
+            let sql_limit = if exhausted { usize::MAX } else { sql_limit };
             let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             let extra = search_extra(
                 &storage,
@@ -1255,7 +1296,7 @@ pub async fn search_class(
                 sql_limit,
                 r.len(),
             );
-            let extra = with_truncated(extra, truncated, want);
+            let extra = page.put_extra(with_truncated(extra, truncated, want));
             // Поисковая выдача БЕЗ тел классов: имя/путь/строки/базы + обрезанный
             // docstring. Тело — get_class/read_file.
             let hits: Vec<serde_json::Value> = r
@@ -1328,10 +1369,11 @@ pub async fn get_function(
     name: String,
     path_glob: Option<String>,
     language: Option<String>,
+    offset: usize,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_function_with(
+    get_function_page(
         &storage,
         entry.local_root(),
         name,
@@ -1339,6 +1381,7 @@ pub async fn get_function(
         language.as_deref(),
         entry.language.as_deref() == Some("bsl"),
         entry.processor.as_deref(),
+        offset,
     )
 }
 
@@ -1447,6 +1490,22 @@ pub fn get_function_with(
     bsl: bool,
     processor: Option<&dyn crate::extension::LanguageProcessor>,
 ) -> String {
+    get_function_page(storage, root, name, path_glob, language, bsl, processor, 0)
+}
+
+/// [`get_function_with`] со смещения `offset`: страницами идёт список одноимённых
+/// определений, когда их больше порога.
+#[allow(clippy::too_many_arguments)]
+pub fn get_function_page(
+    storage: &crate::storage::Storage,
+    root: &Path,
+    name: String,
+    path_glob: Option<String>,
+    language: Option<&str>,
+    bsl: bool,
+    processor: Option<&dyn crate::extension::LanguageProcessor>,
+    offset: usize,
+) -> String {
     let name = indexed_symbol(storage, name);
     // Тело функции и метаданные файла должны относиться к одному снимку SQLite.
     let _snapshot = match storage.conn().unchecked_transaction() {
@@ -1493,10 +1552,10 @@ pub fn get_function_with(
             // Горячее имя (много одноимённых определений): тела опускаем — иначе ответ
             // раздувается телами всех совпадений до сотен K токенов. Возвращаем локации.
             if r.len() > MULTI_DEF_THRESHOLD {
-                let total = r.len();
+                let page = page::slice(&mut r, offset, LOCATION_CAP);
+                let total = page.total.unwrap_or_default();
                 let hits: Vec<serde_json::Value> = r
                     .iter()
-                    .take(LOCATION_CAP)
                     .map(|fr| {
                         let path = fr.path.as_deref().unwrap_or_default();
                         with_freshness(function_search_hit(fr, path), path)
@@ -1506,16 +1565,18 @@ pub fn get_function_with(
                     "hint": HINT_GET_MULTI,
                     "total": total,
                     "shown": hits.len(),
-                    "truncated": total > hits.len(),
+                    "truncated": page.has_more,
                 });
-                return wrap_with_meta_extra(storage, &hits, deps, Some(extra));
+                return wrap_with_meta_extra(storage, &hits, deps, page.put_extra(Some(extra)));
             }
-            if r.is_empty() {
-                if let Some(hint) = empty_index_hint(storage) {
-                    return wrap_with_meta_hint(storage, &r, deps, Some(hint));
-                }
-                if let Some(hint) = other_language {
-                    return wrap_with_meta_hint(storage, &r, deps, Some(&hint));
+            // Определений немного: страница несёт те же записи с телами.
+            let found = !r.is_empty();
+            let page = (offset > 0).then(|| page::slice(&mut r, offset, usize::MAX));
+            if !found {
+                let hint = empty_index_hint(storage).map(String::from);
+                if let Some(hint) = hint.or(other_language) {
+                    let extra = with_page(page, serde_json::json!({ "hint": hint }));
+                    return wrap_with_meta_extra(storage, &r, deps, extra);
                 }
                 // 0 после точного и ci-поиска → did_you_mean с похожими именами
                 // (префикс-LIKE + FTS, ранжирование Левенштейном). Экономит модели
@@ -1536,7 +1597,7 @@ pub fn get_function_with(
                     extra["hint"] = serde_json::json!(HINT_GET_LOST);
                     extra["parse_incomplete"] = serde_json::Value::Array(lost);
                 }
-                return wrap_with_meta_extra(storage, &r, deps, Some(extra));
+                return wrap_with_meta_extra(storage, &r, deps, with_page(page, extra));
             }
             // Навигационный кап оверсайз-тел (защита от disk-offload у клиента).
             let records: Vec<serde_json::Value> = r
@@ -1568,7 +1629,8 @@ pub fn get_function_with(
                     with_freshness(record, path)
                 })
                 .collect();
-            wrap_with_meta_hint(storage, &records, deps, None)
+            let extra = page.and_then(|page| page.put_extra(None));
+            wrap_with_meta_extra(storage, &records, deps, extra)
         }
         Err(e) => error_json(format_args!("get_function: {e}")),
     }
@@ -1579,15 +1641,17 @@ pub async fn get_class(
     name: String,
     path_glob: Option<String>,
     language: Option<String>,
+    offset: usize,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_class_with(
+    get_class_page(
         &storage,
         name,
         path_glob,
         language.as_deref(),
         entry.language.as_deref() == Some("bsl"),
+        offset,
     )
 }
 
@@ -1598,6 +1662,18 @@ pub fn get_class_with(
     path_glob: Option<String>,
     language: Option<&str>,
     bsl: bool,
+) -> String {
+    get_class_page(storage, name, path_glob, language, bsl, 0)
+}
+
+/// [`get_class_with`] со смещения `offset`, как у [`get_function_page`].
+pub fn get_class_page(
+    storage: &crate::storage::Storage,
+    name: String,
+    path_glob: Option<String>,
+    language: Option<&str>,
+    bsl: bool,
+    offset: usize,
 ) -> String {
     match storage.get_class_by_name(&name) {
         Ok(mut r) => {
@@ -1621,23 +1697,27 @@ pub fn get_class_with(
                 cr.path = Some(lookup_path(storage, cr.file_id));
             }
             if r.len() > MULTI_DEF_THRESHOLD {
-                let total = r.len();
+                let page = page::slice(&mut r, offset, LOCATION_CAP);
+                let total = page.total.unwrap_or_default();
                 let hits: Vec<serde_json::Value> = r
                     .iter()
-                    .take(LOCATION_CAP)
                     .map(|cr| class_search_hit(cr, &lookup_path(storage, cr.file_id)))
                     .collect();
                 let extra = serde_json::json!({
                     "hint": HINT_GET_MULTI,
                     "total": total,
                     "shown": hits.len(),
-                    "truncated": total > hits.len(),
+                    "truncated": page.has_more,
                 });
-                return wrap_with_meta_extra(storage, &hits, deps, Some(extra));
+                return wrap_with_meta_extra(storage, &hits, deps, page.put_extra(Some(extra)));
             }
-            if r.is_empty() {
+            // Определений немного: страница несёт те же записи с телами.
+            let found = !r.is_empty();
+            let page = (offset > 0).then(|| page::slice(&mut r, offset, usize::MAX));
+            if !found {
                 if let Some(hint) = other_language {
-                    return wrap_with_meta_hint(storage, &r, deps, Some(&hint));
+                    let extra = with_page(page, serde_json::json!({ "hint": hint }));
+                    return wrap_with_meta_extra(storage, &r, deps, extra);
                 }
                 // did_you_mean — зеркало get_function_with.
                 let sugg = storage.suggest_class_names(&name, 5).unwrap_or_default();
@@ -1645,7 +1725,7 @@ pub fn get_class_with(
                 if !sugg.is_empty() {
                     extra["did_you_mean"] = serde_json::json!(sugg);
                 }
-                return wrap_with_meta_extra(storage, &r, deps, Some(extra));
+                return wrap_with_meta_extra(storage, &r, deps, with_page(page, extra));
             }
             // Навигационный кап оверсайз-тел (защита от disk-offload у клиента).
             let records: Vec<serde_json::Value> = r
@@ -1660,7 +1740,8 @@ pub fn get_class_with(
                     )
                 })
                 .collect();
-            wrap_with_meta_hint(storage, &records, deps, None)
+            let extra = page.and_then(|page| page.put_extra(None));
+            wrap_with_meta_extra(storage, &records, deps, extra)
         }
         Err(e) => error_json(format_args!("get_class: {e}")),
     }
@@ -1974,6 +2055,7 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
         language,
         limit,
         path_glob,
+        offset,
         ..
     } = params.function;
     let function_name = indexed_symbol(&storage, function_name);
@@ -2049,9 +2131,15 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
                     p.add_event_xml(&storage, &mut declarative);
                 }
             }
+            // Код и декларативные привязки — один список: смещение идёт по нему.
             let total = r.len() + declarative.len();
-            let truncated = total > cap;
-            r.truncate(cap);
+            let skip = offset.unwrap_or(0);
+            let in_code = r.len();
+            page::slice(&mut r, skip, cap);
+            declarative.drain(..skip.saturating_sub(in_code).min(declarative.len()));
+            let shown = r.len() + declarative.len().min(cap - r.len());
+            let page = PageInfo::of_total(skip, shown, total);
+            let truncated = page.has_more;
             let mut deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             // Обогащаем каждую запись путём файла-источника (file_id → path):
             // различает одноимённые функции из разных модулей.
@@ -2079,6 +2167,7 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
             enriched.extend(declarative);
 
             let mut extra = serde_json::Map::new();
+            page.put(&mut extra);
             if truncated {
                 extra.insert("truncated".into(), serde_json::json!(true));
                 extra.insert("total".into(), serde_json::json!(total));
@@ -2151,11 +2240,11 @@ pub async fn get_callees(
     entry: &RepoEntry,
     function_name: String,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     path_glob: Option<String>,
 ) -> String {
     bail_if_not_ready!(entry);
-    get_callees_ready(entry, function_name, language, limit, path_glob).await
+    get_callees_ready(entry, function_name, language, window.into(), path_glob).await
 }
 
 /// Тело [`get_callees`] после проверки готовности репозитория.
@@ -2163,19 +2252,17 @@ async fn get_callees_ready(
     entry: &RepoEntry,
     function_name: String,
     language: Option<String>,
-    limit: Option<usize>,
+    window: Window,
     path_glob: Option<String>,
 ) -> String {
     let storage = acquire_storage!(entry);
     let function_name = indexed_symbol(&storage, function_name);
     match storage.get_callees_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
         Ok(mut r) => {
-            let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
+            let cap = window.limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
             let total = r.len();
-            let truncated = total > cap;
-            if truncated {
-                r.truncate(cap);
-            }
+            let page = page::slice(&mut r, window.offset, cap);
+            let truncated = page.has_more;
             let mut deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             // Место ОПРЕДЕЛЕНИЯ вызываемой процедуры. Без него модель добирала
             // его отдельным поиском на каждое имя: в замере 28.08.2026 один
@@ -2263,11 +2350,8 @@ async fn get_callees_ready(
                         // файле, куда указал граф. Не нашлась — путь всё
                         // равно ставим, а строку не выдумываем.
                         let def_line = storage
-                            .get_function_by_name(&def_name)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .find(|f| lookup_path(&storage, f.file_id) == def_path)
-                            .map(|f| f.line_start);
+                            .definition_line(&def_name, &def_path)
+                            .unwrap_or_default();
                         obj.insert("callee_path".into(), serde_json::json!(def_path));
                         if let Some(def_line) = def_line {
                             obj.insert("callee_line".into(), serde_json::json!(def_line));
@@ -2290,6 +2374,7 @@ async fn get_callees_ready(
                 enriched.push(rec);
             }
             let mut extra = serde_json::Map::new();
+            page.put(&mut extra);
             if truncated {
                 extra.insert("truncated".into(), serde_json::json!(true));
                 extra.insert("total".into(), serde_json::json!(total));
@@ -2545,6 +2630,7 @@ pub(crate) struct CallTreeOptions {
     pub max_nodes: Option<i64>,
     pub language: Option<String>,
     pub max_response_bytes: Option<usize>,
+    pub offset: usize,
 }
 
 pub(crate) async fn get_call_tree(
@@ -2566,11 +2652,17 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
         max_nodes,
         language,
         max_response_bytes,
+        offset,
     } = options;
     // direction: callees|down (что вызывает root, вглубь) | callers|up (кто вызывает root).
     let down = !matches!(direction.as_deref(), Some("callers") | Some("up"));
     let depth = max_depth.unwrap_or(3);
     let cap = max_nodes.unwrap_or(200);
+    // Рёбра идут уровнями в полном порядке, поэтому больший обход начинается с
+    // меньшего, и страница — его продолжение.
+    let walk = cap
+        .clamp(1, 5000)
+        .saturating_add(i64::try_from(offset).unwrap_or(i64::MAX));
     let storage = acquire_storage!(entry);
     let root = indexed_symbol(&storage, root);
     // Для 1С дерево строит обход по уровням: вверх добавляет вызовы с
@@ -2587,7 +2679,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
             &root,
             down,
             depth,
-            cap,
+            walk,
             &|name, file| {
                 // Вверх «вызыватели» — это не только вызовы из кода: у
                 // платформенных точек входа (событие формы, подписка, перехват
@@ -2621,10 +2713,11 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
             },
         )
     } else {
-        storage.get_call_tree(&root, down, depth, cap, language.as_deref())
+        storage.get_call_tree(&root, down, depth, walk, language.as_deref())
     };
     match tree {
-        Ok((edges, truncated)) => {
+        Ok((mut edges, truncated)) => {
+            page::slice(&mut edges, offset, usize::MAX);
             // Бюджет ответа — своя константа у get_call_tree (см. call_tree_budget),
             // подсказка бюджет поднять не предлагает. Дальние рёбра, не уместившиеся
             // в бюджет, отбрасываются; дерево отдаётся только в целом ответе.
@@ -2633,8 +2726,17 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
             // Сколько уровней реально пришло: у горячей процедуры max_nodes
             // кончается на первом уровне, и совет «меньше уровней» там пуст.
             let levels = edges.iter().map(|e| e.depth).max().unwrap_or(1);
-            let (edges, tree) = fit_call_tree_to_budget(&root, down, bsl_bound, edges, budget);
+            let (edges, mut tree) = fit_call_tree_to_budget(&root, down, bsl_bound, edges, budget);
             let size_cut = edges.len() < edges_total;
+            // Продолжение начинается с середины дерева: собрать его не из чего.
+            if offset > 0 {
+                tree = None;
+            }
+            let page = PageInfo::open(
+                offset,
+                edges.len(),
+                !edges.is_empty() && (size_cut || truncated),
+            );
             // Признак берём до того, как дерево переместится в result: опущенное
             // дерево отмечаем в ответе, даже если рёбер осталось столько же.
             let tree_omitted = tree.is_none();
@@ -2671,7 +2773,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
                     ));
                 }
                 Some(o)
-            } else if tree_omitted {
+            } else if tree_omitted && offset == 0 {
                 if truncated {
                     Some(serde_json::json!({
                         "truncated": true,
@@ -2688,6 +2790,11 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
                         "hint": CALL_TREE_OMITTED_HINT,
                     }))
                 }
+            } else if truncated && empty && offset > 0 {
+                Some(serde_json::json!({
+                    "truncated": true,
+                    "hint": "Дальше дерево не листается: обход ограничен 50000 рёбер. Уменьшите max_depth или возьмите корнем одну из ветвей.",
+                }))
             } else if truncated {
                 Some(serde_json::json!({
                     "truncated": true,
@@ -2718,7 +2825,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
                 }
                 None => extra,
             };
-            wrap_with_meta_extra(&storage, &result, deps, extra)
+            wrap_with_meta_extra(&storage, &result, deps, page.put_extra(extra))
         }
         Err(e) => error_json(format_args!("get_call_tree: {e}")),
     }
@@ -2926,13 +3033,15 @@ pub async fn find_symbol(
     name: String,
     language: Option<String>,
     path_glob: Option<String>,
+    window: impl Into<Window>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    find_symbol_with(entry, storage, name, language, path_glob)
+    find_symbol_page(entry, storage, name, language, path_glob, window.into())
 }
 
 /// Sync-ядро find_symbol на уже взятом соединении: тестам не нужен демон.
+#[cfg(test)]
 fn find_symbol_with(
     entry: &RepoEntry,
     storage: crate::storage::PooledStorage,
@@ -2940,6 +3049,28 @@ fn find_symbol_with(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
+    find_symbol_page(
+        entry,
+        storage,
+        name,
+        language,
+        path_glob,
+        Window::new(None, None),
+    )
+}
+
+/// Тело [`find_symbol`]. Смещение действует в каждой категории отдельно: страница —
+/// это очередные `limit` (без него [`LOCATION_CAP`]) функций, классов, переменных и
+/// импортов.
+fn find_symbol_page(
+    entry: &RepoEntry,
+    storage: crate::storage::PooledStorage,
+    name: String,
+    language: Option<String>,
+    path_glob: Option<String>,
+    window: Window,
+) -> String {
+    let Window { limit, offset } = window;
     let name = indexed_symbol(&storage, name);
     let search_limit = crate::storage::search_support::search_limit();
     let bsl = language.as_deref() == Some("bsl")
@@ -3034,7 +3165,22 @@ fn find_symbol_with(
                     limit.saturating_sub(r.functions.len() + r.classes.len() + r.variables.len()),
                 );
             }
-            let location_cap = search_limit.unwrap_or(LOCATION_CAP);
+            let location_cap = search_limit
+                .or(limit.map(|limit| limit.clamp(1, 500)))
+                .unwrap_or(LOCATION_CAP);
+            let counts = [
+                r.functions.len(),
+                r.classes.len(),
+                r.variables.len(),
+                r.imports.len(),
+            ];
+            page::slice(&mut r.functions, offset, usize::MAX);
+            page::slice(&mut r.classes, offset, usize::MAX);
+            page::slice(&mut r.variables, offset, usize::MAX);
+            page::slice(&mut r.imports, offset, usize::MAX);
+            let largest = counts.into_iter().max().unwrap_or(0);
+            let shown = largest.saturating_sub(offset).min(location_cap);
+            let page = PageInfo::of_total(offset, shown, largest);
             let file_ids = |cap| {
                 r.functions
                     .iter()
@@ -3088,12 +3234,7 @@ fn find_symbol_with(
             // раздувался телами всех совпадений (десятки-сотни K токенов).
             // Cap на ЧИСЛО локаций по каждой категории: на сверхгорячем имени
             // даже локации без тел раздувают ответ. Показываем первые LOCATION_CAP.
-            let (f_total, c_total, v_total, i_total) = (
-                r.functions.len(),
-                r.classes.len(),
-                r.variables.len(),
-                r.imports.len(),
-            );
+            let [f_total, c_total, v_total, i_total] = counts;
             let functions: Vec<serde_json::Value> = r
                 .functions
                 .iter()
@@ -3128,10 +3269,7 @@ fn find_symbol_with(
                     value
                 })
                 .collect();
-            let truncated = f_total > location_cap
-                || c_total > location_cap
-                || v_total > location_cap
-                || i_total > location_cap
+            let truncated = page.has_more
                 || search_limit.is_some_and(|n| f_total + c_total + v_total + i_total >= n);
             let mut payload = serde_json::Map::new();
             payload.insert("functions".into(), serde_json::Value::Array(functions));
@@ -3178,7 +3316,7 @@ fn find_symbol_with(
             } else {
                 None
             };
-            wrap_with_meta_extra(&storage, &payload, deps, extra)
+            wrap_with_meta_extra(&storage, &payload, deps, page.put_extra(extra))
         }
         Err(e) => error_json(format_args!("find_symbol: {e}")),
     }
@@ -3189,23 +3327,25 @@ pub async fn get_imports(
     file_id: Option<i64>,
     module: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    let Window { limit, offset } = window.into();
     let cap = limit.unwrap_or(IMPORTS_DEFAULT_LIMIT);
-    let cap_extra = |total: usize| {
-        (total > cap)
-            .then(|| serde_json::json!({ "truncated": true, "total": total, "limit": cap }))
+    let cap_extra = |page: PageInfo| {
+        let extra = page
+            .has_more
+            .then(|| serde_json::json!({ "truncated": true, "total": page.total, "limit": cap }));
+        page.put_extra(extra)
     };
     if let Some(fid) = file_id {
         return match storage.get_imports_by_file(fid) {
             Ok(mut r) => {
-                let extra = cap_extra(r.len()).or_else(|| {
-                    r.is_empty()
-                        .then(|| serde_json::json!({ "hint": HINT_IMPORTS_FILE_EMPTY }))
+                let empty = r.is_empty();
+                let extra = cap_extra(page::slice(&mut r, offset, cap)).or_else(|| {
+                    empty.then(|| serde_json::json!({ "hint": HINT_IMPORTS_FILE_EMPTY }))
                 });
-                r.truncate(cap);
                 let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
                 wrap_with_meta_extra(&storage, &r, deps, extra)
             }
@@ -3215,11 +3355,10 @@ pub async fn get_imports(
     if let Some(ref m) = module {
         return match storage.get_imports_by_module(m, language.as_deref()) {
             Ok(mut r) => {
-                let extra = cap_extra(r.len()).or_else(|| {
-                    r.is_empty()
-                        .then(|| serde_json::json!({ "hint": HINT_IMPORTS_MODULE_EMPTY }))
+                let empty = r.is_empty();
+                let extra = cap_extra(page::slice(&mut r, offset, cap)).or_else(|| {
+                    empty.then(|| serde_json::json!({ "hint": HINT_IMPORTS_MODULE_EMPTY }))
                 });
-                r.truncate(cap);
                 let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
                 wrap_with_meta_extra(&storage, &r, deps, extra)
             }
@@ -3268,13 +3407,34 @@ fn lost_function_files(
         .collect()
 }
 
-pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
+pub async fn get_file_summary(
+    entry: &RepoEntry,
+    path: String,
+    list: bool,
+    offset: usize,
+) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    explain_missing_file(entry, &path, get_file_summary_with(&storage, &path))
+    explain_missing_file(
+        entry,
+        &path,
+        get_file_summary_page(&storage, &path, list || offset > 0, offset),
+    )
 }
 
+#[cfg(test)]
 fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> String {
+    get_file_summary_page(storage, path, false, 0)
+}
+
+/// Тело [`get_file_summary`]. `list` — карта плоским списком, страницами: функции,
+/// классы, импорты и переменные записями с полем `kind`.
+fn get_file_summary_page(
+    storage: &crate::storage::Storage,
+    path: &str,
+    list: bool,
+    offset: usize,
+) -> String {
     match storage.get_file_summary(path) {
         Ok(Some(s)) => {
             let indexed_path = s.file.path.clone();
@@ -3374,8 +3534,34 @@ fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> Strin
             // до бюджета [mcp].max_response_bytes: остаётся sample + `<ключ>_total`
             // (исходное число) + `<ключ>_truncated`. Полный перечень не нужен —
             // конкретную функцию бери get_function(name) / grep_body.
-            let (payload, _capped) =
-                crate::mcp::cap::cap_response(payload, crate::mcp::cap::response_cap());
+            let budget = crate::mcp::cap::response_cap();
+            if list {
+                let mut items = Vec::new();
+                for (key, kind) in [
+                    ("functions", "function"),
+                    ("classes", "class"),
+                    ("imports", "import"),
+                    ("variables", "variable"),
+                ] {
+                    for mut item in payload[key]
+                        .as_array_mut()
+                        .map(std::mem::take)
+                        .unwrap_or_default()
+                    {
+                        item["kind"] = serde_json::json!(kind);
+                        items.push(item);
+                    }
+                    if let Some(map) = payload.as_object_mut() {
+                        map.remove(key);
+                    }
+                }
+                let payload = page::list_page(payload, items, offset, budget);
+                return wrap_with_meta(storage, &payload, vec![indexed_path]);
+            }
+            let (mut payload, capped) = crate::mcp::cap::cap_response(payload, budget);
+            if capped {
+                payload["page"] = page::first(None, serde_json::json!({"list": true}));
+            }
             wrap_with_meta(storage, &payload, vec![indexed_path])
         }
         Ok(None) => {
@@ -3841,42 +4027,40 @@ pub async fn get_stats(server: &CodeIndexServer, repo: Option<String>) -> String
 pub async fn search_text(
     entry: &RepoEntry,
     query: String,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
     bail_if_text_not_ready!(entry);
-    search_text_ready(entry, query, limit, language, path_glob).await
+    search_text_ready(entry, query, window.into(), language, path_glob).await
 }
 
 async fn search_text_ready(
     entry: &RepoEntry,
     query: String,
-    limit: Option<usize>,
+    window: Window,
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
     let storage = acquire_storage!(entry);
     bail_if_fts_building!(storage);
+    let Window { limit, offset } = window;
     let want = limit.unwrap_or(20);
-    let sql_limit = if path_glob.is_some() {
-        (want.saturating_mul(5)).min(500)
-    } else {
-        want
+    let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+        Ok(m) => m,
+        Err(e) => return error_json(format_args!("path_glob: {e}")),
     };
-    match storage.search_text_page(&query, sql_limit, language.as_deref()) {
-        Ok((mut results, mut truncated)) => {
-            // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
-            let prefetched = results.len();
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return error_json(format_args!("path_glob: {e}")),
-                };
-                results.retain(|(p, _)| matches_with(&matcher, p));
-                truncated = results.len() > want;
-                results.truncate(want);
-            }
+    let found = match &matcher {
+        Some(m) => {
+            storage.search_text_in_path(&query, want, offset, language.as_deref(), &|path| {
+                matches_with(m, path)
+            })
+        }
+        None => storage.search_text_page(&query, want, offset, language.as_deref()),
+    };
+    match found {
+        Ok((results, truncated)) => {
+            let page = PageInfo::open(offset, results.len(), truncated);
             let deps: Vec<String> = results.iter().map(|(p, _)| p.clone()).collect();
             let items: Vec<serde_json::Value> = results
                 .into_iter()
@@ -3885,12 +4069,12 @@ async fn search_text_ready(
             let mut extra = search_extra(
                 &storage,
                 HINT_SEARCH_TEXT_EMPTY,
-                path_glob.is_some(),
-                prefetched,
-                sql_limit,
+                false,
+                items.len(),
+                usize::MAX,
                 items.len(),
             );
-            extra = with_truncated(extra, truncated, want);
+            extra = page.put_extra(with_truncated(extra, truncated, want));
             // #35: пометки производных файлов по исходным путям находок.
             extra = collect_derived_annotations(
                 &storage,
@@ -3909,7 +4093,7 @@ pub async fn grep_body(
     pattern: Option<String>,
     regex: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     path_glob: Option<String>,
     context_lines: Option<usize>,
 ) -> String {
@@ -3920,19 +4104,21 @@ pub async fn grep_body(
     // CHANGELOG / тестами; там байтового потолка нет, поэтому truncated выводим из
     // того, что выборка упёрлась в limit.
     let ctx = context_lines.unwrap_or(0);
+    let Window { limit, offset } = window.into();
     let want = limit.unwrap_or(30);
     // Проверяем отбор до чтения тел. Для пустого отбора LIMIT 0 оставляет
     // обычную валидацию pattern/regex и избавляет от прохода по телам.
     let no_files_selected =
         grep_body_selects_no_files(&storage, path_glob.as_deref(), language.as_deref());
     let scan_limit = if no_files_selected { 0 } else { want };
-    let result = if path_glob.is_some() || ctx > 0 {
+    let result = if path_glob.is_some() || ctx > 0 || offset > 0 {
         storage.grep_body_with_options(crate::storage::GrepBodyOptions {
             pattern: pattern.as_deref(),
             regex_pattern: regex.as_deref(),
             language: language.as_deref(),
             path_glob: path_glob.as_deref(),
             limit: scan_limit,
+            offset,
             context_lines: ctx,
             max_total_bytes: GREP_TOTAL_BYTES_CAP,
         })
@@ -3967,6 +4153,11 @@ pub async fn grep_body(
                 "limit": want,
                 "truncated": truncated,
             });
+            if let Some(payload) = payload.as_object_mut() {
+                PageInfo::open(offset, shown, truncated)
+                    .oversize(want > 0)
+                    .put(payload);
+            }
             annotate_derived_files(
                 &mut payload,
                 &storage,
@@ -4117,11 +4308,11 @@ pub async fn list_files(
     pattern: Option<String>,
     path_prefix: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    list_files_with(&storage, pattern, path_prefix, language, limit)
+    list_files_with(&storage, pattern, path_prefix, language, window.into())
 }
 
 fn list_files_with(
@@ -4129,8 +4320,9 @@ fn list_files_with(
     pattern: Option<String>,
     path_prefix: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: Window,
 ) -> String {
+    let Window { limit, offset } = window;
     let want = limit.unwrap_or(LIST_FILES_DEFAULT_LIMIT);
     if let Some(scope_limit) = crate::storage::search_support::search_limit() {
         use crate::storage::search_support::{
@@ -4179,6 +4371,9 @@ fn list_files_with(
                     "reason": reason,
                     "search_usage": result.usage.to_json(),
                 });
+                if let Some(extra) = extra.as_object_mut() {
+                    PageInfo::open(0, result.files.len(), !result.complete).put(extra);
+                }
                 if result.complete && result.files.is_empty() {
                     extra["hint"] = serde_json::json!(list_files_empty_hint(storage));
                 }
@@ -4195,6 +4390,7 @@ fn list_files_with(
         path_prefix.as_deref(),
         language.as_deref(),
         want,
+        offset,
     ) {
         Ok(r) => {
             let deps: Vec<String> = r.iter().map(|lf| lf.path.clone()).collect();
@@ -4213,6 +4409,7 @@ fn list_files_with(
             // неполон. Узнаём, сколько файлов подходит под фильтры на самом деле,
             // и говорим об этом. Лишний проход по таблице делается ТОЛЬКО здесь:
             // если нашлось меньше потолка, ответ заведомо полон.
+            let mut page = PageInfo::open(offset, r.len(), false);
             let extra = if r.len() >= want {
                 let total = storage
                     .count_files_filtered(
@@ -4220,8 +4417,9 @@ fn list_files_with(
                         path_prefix.as_deref(),
                         language.as_deref(),
                     )
-                    .unwrap_or(r.len());
-                (total > r.len()).then(|| {
+                    .unwrap_or(offset + r.len());
+                page = PageInfo::of_total(offset, r.len(), total);
+                page.has_more.then(|| {
                     serde_json::json!({
                         "truncated": true,
                         "total": total,
@@ -4244,6 +4442,7 @@ fn list_files_with(
             } else {
                 None
             };
+            let extra = page.put_extra(extra);
             // #35: пометки производных файлов по исходным путям (и code-, и
             // text-файлы: list_files не делит их по категориям).
             let extra =
@@ -4313,7 +4512,19 @@ pub async fn read_file(
                     r.lines_total
                 ));
             }
-            wrap_with_meta(&storage, &r, vec![path])
+            // Продолжение — со следующей строки. Строка длиннее предела ответа
+            // пропускается, иначе чтение стояло бы на месте.
+            let extra = r.truncated.then(|| {
+                let next = line_start.unwrap_or(1).max(1) + r.lines_returned.max(1);
+                serde_json::json!({"page": {
+                    "lines_shown": r.lines_returned,
+                    "lines_total": r.lines_total,
+                    "has_more": true,
+                    "next_line": next,
+                    "pin": {"line_start": next},
+                }})
+            });
+            wrap_with_meta_extra(&storage, &r, vec![path], extra)
         }
         Ok(None) => explain_missing_file(
             entry,
@@ -4367,16 +4578,24 @@ fn filter_hint(scope: &str) -> String {
     )
 }
 
+/// Поиск остановила находка больше предела ответа. В наборе репозиториев предел — лишь
+/// доля общего, и одиночный вызов ту же находку отдаст.
+fn oversize_match(usage: &crate::storage::search_support::SearchUsage) -> bool {
+    use crate::storage::search_support::{search_limit, SearchStop};
+    usage.stopped == Some(SearchStop::ResponseBytes) && search_limit().is_none()
+}
+
 pub async fn grep_text(
     entry: &RepoEntry,
     regex: String,
     path_glob: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     context_lines: Option<usize>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry, path_glob.as_deref());
+    let Window { limit, offset } = window.into();
     let want = limit.unwrap_or_else(|| {
         // Без path_glob и language full-scan может быть тяжёлым — занижаем default.
         if path_glob.is_none() && language.is_none() {
@@ -4393,6 +4612,7 @@ pub async fn grep_text(
         context_lines.unwrap_or(0),
         crate::storage::search_support::search_response_bytes(GREP_TOTAL_BYTES_CAP),
         crate::storage::search_support::SearchBudget::UNLIMITED,
+        offset,
     ) {
         Ok((matches, truncated, unreadable, usage)) => {
             let mut deps = usage.dependent_files.clone();
@@ -4408,6 +4628,10 @@ pub async fn grep_text(
                 "complete": usage.complete() && !truncated,
                 "search_usage": usage.to_json(),
             });
+            let page = PageInfo::open(offset, shown, truncated).oversize(oversize_match(&usage));
+            if let Some(payload) = payload.as_object_mut() {
+                page.put(payload);
+            }
             annotate_unreadable(&mut payload, unreadable);
             annotate_derived_files(
                 &mut payload,
@@ -4561,12 +4785,13 @@ pub async fn grep_code(
     regex: String,
     path_glob: Option<String>,
     language: Option<String>,
-    limit: Option<usize>,
+    window: impl Into<Window>,
     context_lines: Option<usize>,
     empty_hint: Option<String>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry, path_glob.as_deref());
+    let Window { limit, offset } = window.into();
     let want = limit.unwrap_or(GREP_CODE_DEFAULT_LIMIT);
     match storage.grep_code_filtered_budgeted(
         &regex,
@@ -4576,6 +4801,7 @@ pub async fn grep_code(
         context_lines.unwrap_or(0),
         crate::storage::search_support::search_response_bytes(GREP_TOTAL_BYTES_CAP),
         crate::storage::search_support::SearchBudget::UNLIMITED,
+        offset,
     ) {
         Ok((matches, truncated, unreadable, usage)) => {
             let mut deps = usage.dependent_files.clone();
@@ -4591,6 +4817,10 @@ pub async fn grep_code(
                 "complete": usage.complete() && !truncated,
                 "search_usage": usage.to_json(),
             });
+            let page = PageInfo::open(offset, shown, truncated).oversize(oversize_match(&usage));
+            if let Some(payload) = payload.as_object_mut() {
+                page.put(payload);
+            }
             annotate_unreadable(&mut payload, unreadable);
             annotate_derived_files(
                 &mut payload,
@@ -4688,6 +4918,7 @@ fn probe_other_category(
             0,
             budget.max_uncompressed_bytes,
             budget,
+            0,
         ),
         IndexedCategory::Text => storage.grep_text_filtered_budgeted(
             regex,
@@ -4697,6 +4928,7 @@ fn probe_other_category(
             0,
             budget.max_uncompressed_bytes,
             budget,
+            0,
         ),
     };
     // Невалидный regex уже отвергнут основным поиском — здесь молча выходим.
@@ -5134,7 +5366,7 @@ mod tests {
             Some(pattern.into()),
             None,
             None,
-            Some(limit),
+            Some(limit).into(),
         ))
         .unwrap()
     }
@@ -6287,8 +6519,8 @@ mod tests {
             move |path: &str| matches_with(&matcher, path)
         };
 
-        let (plain, prefetched) =
-            find_functions(&storage, "Отключить", 5, 5, None, no_path).unwrap();
+        let (plain, prefetched, _) =
+            find_functions(&storage, "Отключить", 0, 5, None, no_path).unwrap();
         assert_eq!(
             (names(&plain), prefetched),
             (vec!["Отключить".to_string(); 5], 5)
@@ -6308,9 +6540,10 @@ mod tests {
         let any_dir = format!("{{**/{target_path},**/{neighbour}}}");
         for glob in [two_files.as_str(), any_dir.as_str()] {
             let in_path = Some((glob, by_glob(glob)));
-            let (found, prefetched) =
-                find_functions(&storage, "Отключить", 25, 5, None, in_path).unwrap();
-            assert_eq!(prefetched, 25, "{glob}");
+            let (found, _, complete) =
+                find_functions(&storage, "Отключить", 0, 5, None, in_path).unwrap();
+            // Просмотрено всё, а не только предвыборка из 25 записей.
+            assert!(complete, "{glob}");
             assert_eq!(
                 names(&found),
                 ["Отключить".to_string(), by_rank[0].name.clone()],
@@ -6319,24 +6552,24 @@ mod tests {
             assert_eq!(found[0].file_id, target, "{glob}");
         }
         let in_path = || Some((two_files.as_str(), by_glob(&two_files)));
-        let (one, _) = find_functions(&storage, "отключить", 25, 1, None, in_path()).unwrap();
+        let (one, ..) = find_functions(&storage, "отключить", 0, 1, None, in_path()).unwrap();
         assert_eq!(names(&one), ["Отключить"]);
-        // Каталога нет: пусто, предвыборка та же.
-        let (none, prefetched) = find_functions(
+        // Каталога нет: пусто, и это не из-за предвыборки.
+        let (none, _, complete) = find_functions(
             &storage,
             "Отключить",
-            25,
+            0,
             5,
             None,
             Some(("нет/**", by_glob("нет/**"))),
         )
         .unwrap();
-        assert_eq!((none.len(), prefetched), (0, 25));
-        // Фраза точного имени не даёт: только предвыборка под путём.
-        let (phrase, _) =
-            find_functions(&storage, "Отключить обработчик", 25, 5, None, in_path()).unwrap();
+        assert_eq!((none.len(), complete), (0, true));
+        // Фраза точного имени не даёт: первым идёт лучшее по релевантности.
+        let (phrase, ..) =
+            find_functions(&storage, "Отключить обработчик", 0, 5, None, in_path()).unwrap();
         assert!(
-            phrase.iter().all(|f| f.name != "Отключить"),
+            phrase.first().is_some_and(|f| f.name != "Отключить"),
             "{:?}",
             names(&phrase)
         );
@@ -6357,10 +6590,10 @@ mod tests {
             format!("{{src/Kiosk29.bsl,{neighbour}}}"),
             format!("{{**/src/Kiosk29.bsl,**/{neighbour}}}"),
         ] {
-            let (found, _) = find_functions(
+            let (found, ..) = find_functions(
                 &storage,
                 "Отключить",
-                25,
+                0,
                 5,
                 None,
                 Some((&glob, by_glob(&glob))),
@@ -6403,29 +6636,29 @@ mod tests {
             ["SectionCatalogs"]
         );
         // Предвыборка из двух строк уже содержит `Section`: повтора нет.
-        let (by_path, prefetched) = find_classes(
+        let (by_path, _, complete) = find_classes(
             &storage,
             "section",
-            2,
+            0,
             3,
             Some("bsl"),
             Some(("**", by_glob("**"))),
         )
         .unwrap();
         assert_eq!(
-            (class_names(by_path), prefetched),
-            (vec!["Section".to_string(), "SectionCatalogs".into()], 2)
+            (class_names(by_path), complete),
+            (vec!["Section".to_string(), "SectionCatalogs".into()], true)
         );
         // Под путь подходит только сосед: предвыборка в порядке bm25 его сохраняет.
         let catalogs_path = lookup_path(&storage, catalogs_file);
         let catalogs = Some((catalogs_path.as_str(), by_glob(&catalogs_path)));
-        let (only, _) = find_classes(&storage, "section", 1, 1, None, catalogs).unwrap();
+        let (only, ..) = find_classes(&storage, "section", 0, 1, None, catalogs).unwrap();
         assert_eq!(class_names(only), ["SectionCatalogs"]);
         // Тот же каталог, имя `Section` в нём: находится перебором файлов каталога.
-        let (dir, _) = find_classes(
+        let (dir, ..) = find_classes(
             &storage,
             "section",
-            1,
+            0,
             1,
             None,
             Some(("src/Разделы/*", by_glob("src/Разделы/*"))),
@@ -6433,7 +6666,7 @@ mod tests {
         .unwrap();
         assert_eq!(class_names(dir), ["Section"]);
         let no_path: Option<PathFilter> = None;
-        let (plain, _) = find_classes(&storage, "section", 1, 1, None, no_path).unwrap();
+        let (plain, ..) = find_classes(&storage, "section", 0, 1, None, no_path).unwrap();
         assert_eq!(class_names(plain), ["Section"]);
     }
 
@@ -6537,7 +6770,7 @@ mod tests {
             let raw = search_text_ready(
                 &entry,
                 "needle".into(),
-                Some(limit),
+                Some(limit).into(),
                 None,
                 glob.map(str::to_string),
             )
@@ -6727,6 +6960,7 @@ mod tests {
         let function: crate::mcp::CallerParams =
             serde_json::from_value(serde_json::json!({"repo": "r", "function_name": "a"})).unwrap();
         let options = CallTreeOptions {
+            offset: 0,
             root: "a".into(),
             direction: None,
             max_depth: None,
@@ -6932,7 +7166,7 @@ mod tests {
         let run = |name: &str| {
             let (entry, name) = (&entry, name.to_string());
             async move {
-                let raw = get_callees_ready(entry, name, None, None, None).await;
+                let raw = get_callees_ready(entry, name, None, None.into(), None).await;
                 serde_json::from_str::<serde_json::Value>(&raw).unwrap()
             }
         };
@@ -7073,6 +7307,7 @@ mod tests {
         let entry = namesake_repo();
         let run = |root: &str, direction: &str, depth: i64| {
             let options = CallTreeOptions {
+                offset: 0,
                 root: root.to_string(),
                 direction: Some(direction.to_string()),
                 max_depth: Some(depth),
@@ -7210,6 +7445,7 @@ mod tests {
         let mut found = 0;
         for from in &names {
             let options = CallTreeOptions {
+                offset: 0,
                 root: from.to_string(),
                 direction: None,
                 max_depth: Some(8),

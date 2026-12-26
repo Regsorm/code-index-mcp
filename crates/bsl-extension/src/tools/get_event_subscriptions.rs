@@ -14,6 +14,7 @@
 // массивов в `cap_response`: тот делил массив вдвое и оставлял 48 записей из 97
 // при счётчике `count: 97` — второго способа получить остаток не было.
 
+use code_index_core::mcp::page;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -271,7 +272,7 @@ impl IndexTool for GetEventSubscriptionsTool {
             };
             let mut warnings = BTreeSet::new();
             let built = code_index_core::storage::schema::index_data_version(conn);
-            if built < code_index_core::storage::schema::INDEX_DATA_VERSION {
+            if built < code_index_core::storage::schema::ROLES_AND_EVENTS_SINCE {
                 warnings.insert("reindex_required: source sets, configuration owners and subscriptions adopted by extensions may be missing; rebuild the index with index --force".to_string());
             }
 
@@ -528,7 +529,8 @@ impl IndexTool for GetEventSubscriptionsTool {
             // Keep explicit sources authoritative for extension-only exports.
             let has_exact_match = out.iter().any(|entry| entry["matched_via"] == "exact");
             if let Some((resolver, source)) = resolver.as_ref().zip(source.as_deref()) {
-                if built >= code_index_core::storage::schema::INDEX_DATA_VERSION && !has_exact_match
+                if built >= code_index_core::storage::schema::ROLES_AND_EVENTS_SINCE
+                    && !has_exact_match
                 {
                     match resolver.missing_qualified_object(conn) {
                         Ok(true) => {
@@ -656,6 +658,12 @@ impl IndexTool for GetEventSubscriptionsTool {
                 });
             if let Some(obj) = result.as_object_mut() {
                 page.annotate(obj, "subscriptions");
+                if next_offset.is_some() || offset > 0 {
+                    obj.insert(
+                        "page".into(),
+                        page::block(offset, shown, Some(page.total), next_offset, json!({})),
+                    );
+                }
                 if budget.requested.is_some() {
                     obj.insert("response_budget_applied".to_string(), json!(budget.applied));
                 }

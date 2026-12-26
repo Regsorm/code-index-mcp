@@ -12171,7 +12171,7 @@ fn synonym_translations_xml_full_and_incremental_converge() {
         "вложенная подсистема получает подписи"
     );
     let (found, _) =
-        crate::tools::expand_object_criterion_matched(conn, "peripherals", None, 50).unwrap();
+        crate::tools::expand_object_criterion_matched(conn, "peripherals", None, 0, 50).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, "CommonModule.ОборудованиеПовтИсп");
     assert_eq!(found[0].1.tokens(), vec!["synonym:en".to_string()]);
@@ -12208,7 +12208,7 @@ fn synonym_translations_xml_full_and_incremental_converge() {
         Some(r#"{"ru":"Подключаемое оборудование"}"#)
     );
     let (found, _) =
-        crate::tools::expand_object_criterion_matched(storage.conn(), "peripherals", None, 50)
+        crate::tools::expand_object_criterion_matched(storage.conn(), "peripherals", None, 0, 50)
             .unwrap();
     assert!(found.is_empty(), "удалённый перевод больше не находится");
 
@@ -12277,7 +12277,7 @@ fn synonym_translations_edt_full_and_incremental_converge() {
         )
     );
     let (found, _) =
-        crate::tools::expand_object_criterion_matched(storage.conn(), "good", None, 50).unwrap();
+        crate::tools::expand_object_criterion_matched(storage.conn(), "good", None, 0, 50).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].1.tokens(), vec!["synonym:en".to_string()]);
 
@@ -12318,7 +12318,7 @@ fn synonym_translations_after_migrating_old_index() {
         )
         .unwrap();
     let (found, _) =
-        crate::tools::expand_object_criterion_matched(storage.conn(), "Подключаемое", None, 50)
+        crate::tools::expand_object_criterion_matched(storage.conn(), "Подключаемое", None, 0, 50)
             .unwrap();
     assert_eq!(
         found.len(),

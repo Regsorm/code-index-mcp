@@ -272,7 +272,14 @@ async fn handle_search_function(
     };
     annotated_json(
         &entry,
-        tools::search_function(&entry, p.query, p.limit, p.language, p.path_glob).await,
+        tools::search_function(
+            &entry,
+            p.query,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await,
     )
     .await
 }
@@ -287,7 +294,14 @@ async fn handle_search_class(
     };
     annotated_json(
         &entry,
-        tools::search_class(&entry, p.query, p.limit, p.language, p.path_glob).await,
+        tools::search_class(
+            &entry,
+            p.query,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await,
     )
     .await
 }
@@ -302,7 +316,14 @@ async fn handle_get_function(
     };
     annotated_json(
         &entry,
-        tools::get_function(&entry, p.name, p.path_glob, p.language).await,
+        tools::get_function(
+            &entry,
+            p.name,
+            p.path_glob,
+            p.language,
+            p.offset.unwrap_or(0),
+        )
+        .await,
     )
     .await
 }
@@ -317,7 +338,14 @@ async fn handle_get_class(
     };
     annotated_json(
         &entry,
-        tools::get_class(&entry, p.name, p.path_glob, p.language).await,
+        tools::get_class(
+            &entry,
+            p.name,
+            p.path_glob,
+            p.language,
+            p.offset.unwrap_or(0),
+        )
+        .await,
     )
     .await
 }
@@ -343,7 +371,14 @@ async fn handle_get_callees(
     };
     annotated_json(
         &entry,
-        tools::get_callees(&entry, p.function_name, p.language, p.limit, p.path_glob).await,
+        tools::get_callees(
+            &entry,
+            p.function_name,
+            p.language,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+            p.path_glob,
+        )
+        .await,
     )
     .await
 }
@@ -382,6 +417,7 @@ async fn handle_get_call_tree(
                 max_nodes: p.max_nodes,
                 language: p.language,
                 max_response_bytes: p.max_response_bytes,
+                offset: p.offset.unwrap_or(0),
             },
             &p.repo,
         )
@@ -400,7 +436,14 @@ async fn handle_find_symbol(
     };
     annotated_json(
         &entry,
-        tools::find_symbol(&entry, p.name, p.language, p.path_glob).await,
+        tools::find_symbol(
+            &entry,
+            p.name,
+            p.language,
+            p.path_glob,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+        )
+        .await,
     )
     .await
 }
@@ -415,7 +458,14 @@ async fn handle_get_imports(
     };
     annotated_json(
         &entry,
-        tools::get_imports(&entry, p.file_id, p.module, p.language, p.limit).await,
+        tools::get_imports(
+            &entry,
+            p.file_id,
+            p.module,
+            p.language,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+        )
+        .await,
     )
     .await
 }
@@ -428,7 +478,17 @@ async fn handle_get_file_summary(
         Ok(e) => e,
         Err(r) => return *r,
     };
-    annotated_json(&entry, tools::get_file_summary(&entry, p.path).await).await
+    annotated_json(
+        &entry,
+        tools::get_file_summary(
+            &entry,
+            p.path,
+            p.list.unwrap_or(false),
+            p.offset.unwrap_or(0),
+        )
+        .await,
+    )
+    .await
 }
 
 async fn handle_get_stats(
@@ -495,7 +555,14 @@ async fn handle_search_text(
     };
     annotated_json(
         &entry,
-        tools::search_text(&entry, p.query, p.limit, p.language, p.path_glob).await,
+        tools::search_text(
+            &entry,
+            p.query,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await,
     )
     .await
 }
@@ -517,7 +584,7 @@ async fn handle_grep_body(
             p.pattern,
             regex,
             p.language,
-            p.limit,
+            crate::mcp::page::Window::new(p.limit, p.offset),
             p.path_glob,
             p.context_lines,
         )
@@ -548,7 +615,16 @@ async fn handle_list_files(
         Err(r) => return *r,
     };
     let p = p.normalize_pattern_alias();
-    ok_json(tools::list_files(&entry, p.pattern, p.path_prefix, p.language, p.limit).await)
+    ok_json(
+        tools::list_files(
+            &entry,
+            p.pattern,
+            p.path_prefix,
+            p.language,
+            crate::mcp::page::Window::new(p.limit, p.offset),
+        )
+        .await,
+    )
 }
 
 async fn handle_read_file(
@@ -658,7 +734,7 @@ async fn handle_grep_text(
             regex,
             p.path_glob,
             p.language,
-            p.limit,
+            crate::mcp::page::Window::new(p.limit, p.offset),
             p.context_lines,
         )
         .await,
@@ -692,7 +768,7 @@ async fn handle_grep_code(
             regex,
             p.path_glob,
             p.language,
-            p.limit,
+            crate::mcp::page::Window::new(p.limit, p.offset),
             p.context_lines,
             // Узел-приёмник не знает, каким ключом звал вызывающий: свою
             // подсказку про `pattern=` строит сторона-источник.

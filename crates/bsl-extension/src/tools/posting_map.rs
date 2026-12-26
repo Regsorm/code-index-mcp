@@ -51,6 +51,7 @@ use std::pin::Pin;
 
 use code_index_core::extension::{IndexTool, ToolContext};
 use code_index_core::mcp::cap::{next_call_hint, page_by_bytes, resolve_request_budget};
+use code_index_core::mcp::page;
 use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -210,10 +211,12 @@ impl IndexTool for PostingMapTool {
                     "minimum": 0,
                     "description": "Смещение страницы записей. При указании возвращается только writes. Начало — 0, продолжение — writes.next_offset"
                 },
+                "list": crate::tools::list_schema(),
+                "offset": crate::tools::offset_schema(),
                 "max_response_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Байтовый бюджет страницы writes при указанном writes_offset"
+                    "description": "Байтовый бюджет страницы writes при указанном writes_offset либо страницы items при list=true"
                 }
             },
             "required": ["repo", "object"]
@@ -258,6 +261,10 @@ impl IndexTool for PostingMapTool {
                 .filter(|n| *n > 0)
                 .unwrap_or(CAP_MENTIONS)
                 .min(CAP_MENTIONS);
+            let list_offset = crate::tools::offset_arg(&args);
+            let list = list_offset > 0 || args.get("list").and_then(Value::as_bool) == Some(true);
+            // Список отдаёт упоминания целиком: размер ответа держит страница.
+            let limit = if list { i64::from(u32::MAX) } else { limit };
             let writes_offset = args
                 .get("writes_offset")
                 .and_then(Value::as_u64)
@@ -410,6 +417,53 @@ impl IndexTool for PostingMapTool {
             let procs_truncated = procs_count > CAP_PATH;
             let writes_total = writes.rows.len();
             let mentions_count = mentions.rows.len();
+            let mentions_json: Vec<Value> = mentions.rows.into_iter().map(mention_json).collect();
+            if list {
+                let mut items = Vec::new();
+                let mut push = |section: &str, rows: Vec<Value>| {
+                    items.extend(rows.into_iter().map(|row| match row {
+                        Value::Object(mut row) => {
+                            row.insert("section".into(), json!(section));
+                            Value::Object(row)
+                        }
+                        name => json!({"section": section, "value": name}),
+                    }));
+                };
+                push("declared", declared.iter().map(|r| json!(r)).collect());
+                push("path.files", reach_files.iter().map(|f| json!(f)).collect());
+                push(
+                    "path.procedures",
+                    reach_procs.iter().map(|p| json!(p)).collect(),
+                );
+                push("writes", writes.rows.into_iter().map(write_json).collect());
+                push("mentions", mentions_json);
+                push(
+                    "registers_without_code",
+                    untouched.iter().map(|r| json!(r)).collect(),
+                );
+                let head = json!({
+                    "object": object,
+                    "depth": depth,
+                    "scope": if heuristic { "heuristic" } else { "call_graph" },
+                    "entry_point": entry,
+                    "heuristic": heuristic,
+                    "declared_count": declared_count,
+                    "files_count": files_count,
+                    "procedures_count": procs_count,
+                    "writes_total": writes_total,
+                    "writes_complete": writes_complete,
+                    "mentions_count": mentions_count,
+                    "registers_without_code_complete": code_complete,
+                    "warnings": warnings,
+                });
+                let budget = resolve_request_budget(
+                    args.get("max_response_bytes")
+                        .and_then(Value::as_u64)
+                        .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                );
+                let answer = page::list_page(head, items, list_offset, budget.applied);
+                return crate::tools::wrap_with_meta_structural(answer, Vec::new(), false);
+            }
 
             let writes_json = writes
                 .rows
@@ -417,20 +471,6 @@ impl IndexTool for PostingMapTool {
                 .take(CAP_WRITES)
                 .map(write_json)
                 .collect();
-            let mentions_json: Vec<Value> = mentions
-                .rows
-                .into_iter()
-                .map(|r| {
-                    json!({
-                        "register": r.register,
-                        "procedure": r.procedure,
-                        "file": r.file,
-                        "hits": r.hits,
-                        "first_line": r.first_line,
-                    })
-                })
-                .collect();
-
             let mut response = crate::tools::wrap_with_meta(
                 "posting_map",
                 json!({
@@ -466,9 +506,36 @@ impl IndexTool for PostingMapTool {
             );
             // Общий байтовый страж может дополнительно укоротить видимый префикс.
             set_write_cursor(&mut response["result"]["writes"], 0, writes_total);
+            let writes = &response["result"]["writes"];
+            if declared_truncated
+                || files_truncated
+                || procs_truncated
+                || mentions.truncated
+                || response["response_truncated"] == true
+            {
+                // Срезаны не только записи: продолжение — список всех разделов.
+                let pin = json!({"list": true, "limit": null});
+                response["result"]["page"] = page::first(None, pin);
+            } else if writes["has_more"] == true {
+                let page = json!({
+                    "offset": 0, "shown": writes["count"], "total": writes_total,
+                    "has_more": true, "pin": {"writes_offset": writes["next_offset"]},
+                });
+                response["result"]["page"] = page;
+            }
             response
         })
     }
+}
+
+fn mention_json(row: MentionRow) -> Value {
+    json!({
+        "register": row.register,
+        "procedure": row.procedure,
+        "file": row.file,
+        "hits": row.hits,
+        "first_line": row.first_line,
+    })
 }
 
 fn write_json(row: WriteRow) -> Value {
@@ -560,6 +627,10 @@ fn write_page(
             args.push(("max_response_bytes", json!(requested)));
         }
         result["hint"] = json!(next_call_hint("posting_map", &args));
+        result["page"] = json!({
+            "offset": offset, "shown": result["writes"]["count"], "total": total,
+            "has_more": true, "pin": {"writes_offset": next},
+        });
     }
     let response = crate::tools::wrap_with_meta_structural(result, Vec::new(), false);
     if budget.applied != 0 && response.to_string().len() > budget.applied {

@@ -22,6 +22,7 @@
 // и НЕ следует (`WHERE repo='ut'` вернёт пусто). Маршрутизация по alias делается
 // MCP-слоем через параметр `repo` самого tool-call, а не SQL-фильтром.
 
+use code_index_core::mcp::page::PageInfo;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -189,6 +190,7 @@ impl IndexTool for BslSqlTool {
                     "description": "Потолок строк в ответе (default 500, max 5000). Лишние строки обрезаются с truncated=true.",
                     "minimum": 1
                 },
+                "offset": crate::tools::offset_schema(),
                 "params": {
                     "type": "array",
                     "description": "Опциональные позиционные параметры для ?1, ?2, … Только скаляры: null/bool/number/string.",
@@ -249,6 +251,8 @@ impl IndexTool for BslSqlTool {
                 .map(|n| n.clamp(1, MAX_LIMIT))
                 .unwrap_or(DEFAULT_LIMIT);
 
+            let offset = crate::tools::offset_arg(&args);
+
             // Опциональные позиционные параметры (?1, ?2, …).
             let mut bound = match parse_params(args.get("params")) {
                 Ok(b) => b,
@@ -283,7 +287,7 @@ impl IndexTool for BslSqlTool {
                     conn,
                     sql,
                     bound,
-                    limit,
+                    (offset, limit),
                     &normalized_literals,
                     &namesakes,
                     Duration::from_secs(QUERY_TIMEOUT_SECS),
@@ -361,7 +365,7 @@ fn run_sql(
     conn: &rusqlite::Connection,
     sql: &str,
     bound: Vec<SqlValue>,
-    limit: u64,
+    (offset, limit): (usize, u64),
     normalized_literals: &[(String, String)],
     namesakes: &[String],
     timeout: Duration,
@@ -396,7 +400,7 @@ fn run_sql(
         })
         .collect();
 
-    let result = collect_rows(&mut stmt, bound, limit);
+    let result = collect_rows(&mut stmt, bound, offset, limit);
     drop(stmt);
 
     let payload = match result {
@@ -409,6 +413,17 @@ fn run_sql(
                 "truncated": truncated,
                 "limit": limit,
             });
+            if let Some(map) = payload.as_object_mut() {
+                PageInfo::open(offset, row_count, truncated).put(map);
+            }
+            // Без сортировки порядок строк выбирает SQLite: страницы сойдутся, только
+            // пока индекс не менялся.
+            if truncated && !sql.to_lowercase().contains("order by") {
+                payload["page"]["note"] = json!(
+                    "в запросе нет ORDER BY: чтобы страницы точно не пересеклись, добавьте \
+                     сортировку по уникальному набору столбцов"
+                );
+            }
             if !normalized_literals.is_empty() {
                 payload["normalized_literals"] = normalized_literals
                     .iter()
@@ -989,6 +1004,7 @@ fn enrich_prepare_error(conn: &rusqlite::Connection, sql: &str, err: &str) -> Va
 fn collect_rows(
     stmt: &mut rusqlite::Statement<'_>,
     bound: Vec<SqlValue>,
+    offset: usize,
     limit: u64,
 ) -> rusqlite::Result<(Vec<String>, Vec<Value>, bool)> {
     let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
@@ -998,7 +1014,13 @@ fn collect_rows(
     let mut out: Vec<Value> = Vec::new();
     let mut truncated = false;
 
+    let mut skip = offset;
     while let Some(row) = rows.next()? {
+        // Прежние страницы.
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         if out.len() as u64 >= limit {
             // Есть ещё хотя бы одна строка сверх лимита — отмечаем обрезку.
             truncated = true;
@@ -1075,7 +1097,7 @@ mod tests {
                 &conn,
                 ENDLESS,
                 Vec::new(),
-                10,
+                (0, 10),
                 &[],
                 &[],
                 Duration::from_millis(150),
@@ -1094,7 +1116,7 @@ mod tests {
             &conn,
             "SELECT 1",
             Vec::new(),
-            10,
+            (0, 10),
             &[],
             &[],
             Duration::from_millis(150),
@@ -1112,7 +1134,7 @@ mod tests {
                 &conn,
                 "SELECT full_name FROM metadata_objects",
                 Vec::new(),
-                10,
+                (0, 10),
                 &[],
                 &[],
                 Duration::from_millis(50),
@@ -1138,7 +1160,7 @@ mod tests {
                         &conn,
                         ENDLESS,
                         Vec::new(),
-                        10,
+                        (0, 10),
                         &[],
                         &[],
                         Duration::from_millis(1500),
@@ -1244,7 +1266,7 @@ mod tests {
             .prepare("SELECT full_name, meta_type FROM metadata_objects ORDER BY full_name")
             .unwrap();
         assert!(stmt.readonly());
-        let (cols, rows, truncated) = collect_rows(&mut stmt, Vec::new(), 100).unwrap();
+        let (cols, rows, truncated) = collect_rows(&mut stmt, Vec::new(), 0, 100).unwrap();
         assert_eq!(cols, vec!["full_name".to_string(), "meta_type".to_string()]);
         assert_eq!(rows.len(), 2);
         assert!(!truncated);
@@ -1259,7 +1281,7 @@ mod tests {
         let mut stmt = conn
             .prepare("SELECT full_name FROM metadata_objects")
             .unwrap();
-        let (_, rows, truncated) = collect_rows(&mut stmt, Vec::new(), 1).unwrap();
+        let (_, rows, truncated) = collect_rows(&mut stmt, Vec::new(), 0, 1).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(
             truncated,
@@ -1274,7 +1296,7 @@ mod tests {
             .prepare("SELECT full_name FROM metadata_objects WHERE meta_type = ?1")
             .unwrap();
         let (_, rows, _) =
-            collect_rows(&mut stmt, vec![SqlValue::Text("Document".into())], 100).unwrap();
+            collect_rows(&mut stmt, vec![SqlValue::Text("Document".into())], 0, 100).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], json!("Document.Реализация"));
     }

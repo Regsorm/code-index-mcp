@@ -17,6 +17,7 @@
 // `meta_type_to_folder` для запросов к формам/модулям, а к metadata_objects и
 // data_links идёт как есть.
 
+use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -77,6 +78,8 @@ impl IndexTool for GetObjectProfileTool {
                     "items": { "type": "string", "enum": ["forms.handlers", "modules.list"] },
                     "description": "Что вернуть подробно, а не перечнем. 'forms.handlers' — обработчики всех форм объекта; 'modules.list' — полный список модулей с UUID (object_id/property_id для точек останова). На крупном объекте каждая из этих секций — сотни килобайт, поэтому берите их по одной и вместе с sections=['forms'|'modules']. Не путать с sections: sections отвечает, КАКИЕ разделы вернуть, expand — насколько подробно."
                 },
+                "list": crate::tools::list_schema(),
+                "offset": crate::tools::offset_schema(),
                 "max_response_bytes": {
                     "type": "integer",
                     "description": "Бюджет размера ЭТОГО ответа в байтах — перекрывает серверный [cap].max_response_bytes на один вызов. Применяй, когда обработчики форм пришли перечнем, а нужны полностью: повтори тот же вызов с большим значением. Запрос сверх серверного потолка зажимается до потолка; фактически применённое возвращается полем response_budget_applied."
@@ -137,6 +140,9 @@ impl IndexTool for GetObjectProfileTool {
                     .map(|a| a.iter().any(|x| x.as_str() == Some(what)))
                     .unwrap_or(false)
             };
+            let offset = crate::tools::offset_arg(&args);
+            let list = (offset > 0 || args.get("list").and_then(Value::as_bool) == Some(true))
+                .then_some(offset);
             let expand_handlers = expand_of("forms.handlers");
             let expand_modules = expand_of("modules.list");
             // Бюджет размера этого ответа: клиентский max_response_bytes поверх
@@ -187,7 +193,8 @@ impl IndexTool for GetObjectProfileTool {
                     sections: &sections,
                     expand_handlers,
                     expand_modules,
-                    budget: budget.applied,
+                    // Список режет страница, а не свёртка разделов.
+                    budget: if list.is_some() { 0 } else { budget.applied },
                 },
             );
             timer.abort();
@@ -201,6 +208,12 @@ impl IndexTool for GetObjectProfileTool {
                 }
             };
             crate::tools::note_namesakes(&mut value, &namesakes);
+            if let Some(offset) = list {
+                let mut items = Vec::new();
+                flatten_profile(&mut value, &mut items);
+                let answer = page::list_page(value, items, offset, budget.applied);
+                return crate::tools::wrap_with_meta_structural(answer, Vec::new(), false);
+            }
             if value["found"].as_bool() == Some(true) {
                 crate::tools::add_descriptor_freshness(&storage, ctx.root_path, &mut value);
             } else if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
@@ -218,6 +231,9 @@ impl IndexTool for GetObjectProfileTool {
             let paths = crate::tools::descriptor_paths(&value);
             let mut out = crate::tools::wrap_with_meta_structural(value, paths, omitted);
             if let Some(obj) = out.as_object_mut() {
+                if folded.is_some() || omitted {
+                    obj.insert("page".into(), page::first(None, json!({"list": true})));
+                }
                 if let Some(info) = folded.as_ref() {
                     obj.insert(
                         "sections_folded_hint".to_string(),
@@ -241,6 +257,63 @@ fn effective_budget(budget: usize, expand_handlers: bool, expand_modules: bool) 
         budget
     } else {
         budget.max(code_index_core::mcp::cap::response_cap_hard())
+    }
+}
+
+/// Паспорт плоским списком: обработчики форм, модули, строки структуры и связи —
+/// записями с полем `section`. В `value` остаются имя объекта и счётчики.
+fn flatten_profile(value: &mut Value, items: &mut Vec<Value>) {
+    let mut push = |section: String, item: Value| {
+        items.push(match item {
+            Value::Object(mut map) => {
+                map.insert("section".into(), json!(section));
+                Value::Object(map)
+            }
+            other => json!({"section": section, "value": other}),
+        });
+    };
+    for form in value["forms"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+    {
+        let handlers = form["handlers"].as_array().cloned().unwrap_or_default();
+        if handlers.is_empty() {
+            push(
+                "forms".into(),
+                json!({"form_name": form["form_name"], "handlers_count": 0}),
+            );
+        }
+        for mut handler in handlers {
+            handler["form_name"] = form["form_name"].clone();
+            push("forms".into(), handler);
+        }
+    }
+    for module in value["modules"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+    {
+        push("modules".into(), module);
+    }
+    for section in ["structure", "data_links"] {
+        let Some(map) = value[section].as_object_mut() else {
+            continue;
+        };
+        for (key, list) in map.iter_mut().filter(|(_, list)| list.is_array()) {
+            for item in list.as_array_mut().map(std::mem::take).unwrap_or_default() {
+                push(format!("{section}.{key}"), item);
+            }
+        }
+    }
+    if let Some(map) = value.as_object_mut() {
+        map.remove("forms");
+        map.remove("modules");
+        for section in ["structure", "data_links"] {
+            if let Some(map) = map.get_mut(section).and_then(Value::as_object_mut) {
+                map.retain(|_, value| !value.is_array());
+            }
+        }
     }
 }
 

@@ -269,7 +269,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 use super::{
-    cap, tools, CodeIndexServer, GrepCodeParams, GrepTextParams, ListFilesParams, NameParams,
+    cap, page, tools, CodeIndexServer, GrepCodeParams, GrepTextParams, ListFilesParams, NameParams,
     RepoEntry,
 };
 use crate::federation::client::NodeState;
@@ -337,7 +337,8 @@ pub(crate) fn search_incomplete(value: &Value) -> bool {
                 || (key == "complete" && value == &json!(false))
                 || ((key == "truncated"
                     || key.ends_with("_truncated")
-                    || key.ends_with("_omitted"))
+                    || key.ends_with("_omitted")
+                    || key.ends_with("_shortened"))
                     && value == &json!(true))
                 || (key == "files_unreadable" && value.as_u64().unwrap_or(0) > 0)
                 || (key == "status" && value.as_str().is_some_and(|s| !matches!(s, "ok" | "ready")))
@@ -400,7 +401,7 @@ impl CodeIndexServer {
                             regex,
                             glob,
                             p.language,
-                            p.limit,
+                            super::page::Window::new(p.limit, p.offset),
                             p.context_lines,
                             hint,
                         )
@@ -429,8 +430,15 @@ impl CodeIndexServer {
                 let glob = super::path_glob_from_params(p.path_glob.clone(), p.glob.clone());
                 if entry.is_local {
                     return decode(
-                        tools::grep_text(entry, regex, glob, p.language, p.limit, p.context_lines)
-                            .await,
+                        tools::grep_text(
+                            entry,
+                            regex,
+                            glob,
+                            p.language,
+                            super::page::Window::new(p.limit, p.offset),
+                            p.context_lines,
+                        )
+                        .await,
                     );
                 }
                 args["regex"] = json!(regex);
@@ -446,8 +454,14 @@ impl CodeIndexServer {
                 };
                 if entry.is_local {
                     return decode(
-                        tools::list_files(entry, p.pattern, p.path_prefix, p.language, p.limit)
-                            .await,
+                        tools::list_files(
+                            entry,
+                            p.pattern,
+                            p.path_prefix,
+                            p.language,
+                            super::page::Window::new(p.limit, p.offset),
+                        )
+                        .await,
                     );
                 }
                 args["pattern"] = json!(p.pattern);
@@ -463,7 +477,14 @@ impl CodeIndexServer {
                 };
                 if entry.is_local {
                     return decode(
-                        tools::find_symbol(entry, p.name, p.language, p.path_glob).await,
+                        tools::find_symbol(
+                            entry,
+                            p.name,
+                            p.language,
+                            p.path_glob,
+                            page::Window::new(p.limit, p.offset),
+                        )
+                        .await,
                     );
                 }
                 args["name"] = json!(p.name);
@@ -724,6 +745,7 @@ fn effective_response_bytes(applied: usize) -> usize {
 pub(crate) fn fit_multi_response(
     response: &mut Value,
     tool: &str,
+    args: &serde_json::Map<String, Value>,
     bytes: usize,
 ) -> Result<(), String> {
     *response = tools::map_response_payload(response.take(), |mut value| {
@@ -736,9 +758,28 @@ pub(crate) fn fit_multi_response(
         .len()
         > bytes
     {
+        // Первым уступает пояснение об индексе прежней версии: оно одинаково у всех
+        // репозиториев и длиннее самих строк. Отметка остаётся.
+        let mut shortened = false;
+        *response = tools::map_response_payload(response.take(), |mut value| {
+            shortened |= shorten_stale_notices(&mut value);
+            value
+        });
+        if shortened {
+            continue;
+        }
+        // Продолжения уступают место данным: без них ответ такой же, как до страниц.
+        let bare = tools::map_response_payload(response.clone(), |mut value| {
+            drop_continuations(&mut value);
+            value
+        });
+        if serde_json::to_vec(&bare).is_ok_and(|body| body.len() <= bytes) {
+            *response = bare;
+            break;
+        }
         let mut reduced = false;
         *response = tools::map_response_payload(response.take(), |mut value| {
-            reduced = trim_multi_response(&mut value, tool);
+            reduced = trim_multi_response(&mut value, tool, args);
             update_multi_shown(&mut value, tool);
             value
         });
@@ -751,7 +792,55 @@ pub(crate) fn fit_multi_response(
     Ok(())
 }
 
-fn trim_multi_response(value: &mut Value, tool: &str) -> bool {
+/// Оставить от пояснений об индексе прежней версии отметку `data_version_stale` и
+/// номера версий. `true` — было что сокращать.
+fn shorten_stale_notices(value: &mut Value) -> bool {
+    let mut shortened = false;
+    let groups = value["result"]["repos"].as_array_mut();
+    for group in groups.into_iter().flatten() {
+        for place in ["payload", "warnings"] {
+            let Some(payload) = group.get_mut(place).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if payload.get("data_version_stale") != Some(&json!(true)) {
+                continue;
+            }
+            shortened |= payload.remove("data_version_hint").is_some();
+            if let Some(version) = payload
+                .get_mut("data_version")
+                .and_then(Value::as_object_mut)
+            {
+                shortened |= version.remove("message").is_some();
+                shortened |= version.remove("command").is_some();
+            }
+            if let Some(result) = payload.get_mut("result").and_then(Value::as_object_mut) {
+                shortened |= result.remove("stale_index").is_some();
+            }
+        }
+    }
+    shortened
+}
+
+/// Убрать вызовы продолжения и блоки страниц у всех репозиториев набора.
+fn drop_continuations(value: &mut Value) {
+    let groups = value["result"]["repos"].as_array_mut();
+    for group in groups.into_iter().flatten() {
+        if let Some(group) = group.as_object_mut() {
+            group.remove("next_call");
+        }
+        for place in ["/payload", "/payload/result"] {
+            if let Some(map) = group.pointer_mut(place).and_then(Value::as_object_mut) {
+                map.remove("page");
+            }
+        }
+    }
+}
+
+fn trim_multi_response(
+    value: &mut Value,
+    tool: &str,
+    args: &serde_json::Map<String, Value>,
+) -> bool {
     let Some(groups) = value["result"]["repos"].as_array_mut() else {
         return false;
     };
@@ -762,6 +851,8 @@ fn trim_multi_response(value: &mut Value, tool: &str) -> bool {
     let omitted = search_shown(tool, &payload);
     // Удаляем находки целиком; диагностические строки и причины не сокращаем.
     if let Some(obj) = payload.as_object_mut() {
+        // Страница срезана вместе с находками.
+        obj.remove("page");
         let result = obj.remove("result").unwrap_or(Value::Null);
         let mut summary = serde_json::Map::new();
         if let Some(result) = result.as_object() {
@@ -808,6 +899,7 @@ fn trim_multi_response(value: &mut Value, tool: &str) -> bool {
         obj.insert("reason".into(), json!("response_bytes"));
         obj.insert("warnings".into(), payload);
     }
+    super::page::restart_group(group, tool, args);
     value["result"]["complete"] = json!(false);
     value["result"]["truncated"] = json!(true);
     true
@@ -859,7 +951,7 @@ mod tests {
             "unknown_params": ["outer_unknown"],
             "unknown_params_note": warning
         }));
-        fit_multi_response(&mut response, "list_files", 5000).unwrap();
+        fit_multi_response(&mut response, "list_files", &no_args(), 5000).unwrap();
         assert!(serde_json::to_vec(&response).unwrap().len() <= 5000);
         assert_equal_payload_forms(&response);
         let payload = &response["structuredContent"];
@@ -891,11 +983,11 @@ mod tests {
         let mut exact = multi_envelope(payload.clone());
         let bytes = serde_json::to_vec(&exact).unwrap().len();
         assert!(bytes > payload.to_string().len() * 2);
-        fit_multi_response(&mut exact, "list_files", bytes).unwrap();
+        fit_multi_response(&mut exact, "list_files", &no_args(), bytes).unwrap();
         assert_eq!(exact["structuredContent"]["result"]["shown"], 1);
         assert_equal_payload_forms(&exact);
         let mut clipped = multi_envelope(payload);
-        fit_multi_response(&mut clipped, "list_files", bytes - 1).unwrap();
+        fit_multi_response(&mut clipped, "list_files", &no_args(), bytes - 1).unwrap();
         assert!(serde_json::to_vec(&clipped).unwrap().len() < bytes);
         assert_eq!(clipped["structuredContent"]["result"]["shown"], 0);
         assert_eq!(clipped["structuredContent"]["result"]["complete"], false);
@@ -909,13 +1001,13 @@ mod tests {
             "result": {"repos": [{"repo": "repo", "status": "skipped", "reason": "limit"}], "shown": 0},
             "unknown_params": [huge], "unknown_params_note": "полное предупреждение"
         }));
-        let error = fit_multi_response(&mut response, "list_files", 48000).unwrap_err();
+        let error = fit_multi_response(&mut response, "list_files", &no_args(), 48000).unwrap_err();
         assert!(error.contains("диагностики неизвестных параметров"));
         assert!(error.len() < 1000);
         assert_eq!(response["structuredContent"]["unknown_params"][0], huge);
         assert_equal_payload_forms(&response);
         let mut tiny = multi_envelope(json!({"result": {"repos": [{"repo": "repo"}]}}));
-        assert!(fit_multi_response(&mut tiny, "list_files", 1).is_err());
+        assert!(fit_multi_response(&mut tiny, "list_files", &no_args(), 1).is_err());
     }
 
     #[test]
@@ -927,7 +1019,7 @@ mod tests {
             "repos": [{"repo": "repo", "payload": {"result": ["x".repeat(bytes * 2)]}}],
             "complete": true, "shown": 1
         }}));
-        fit_multi_response(&mut response, "list_files", bytes).unwrap();
+        fit_multi_response(&mut response, "list_files", &no_args(), bytes).unwrap();
         assert!(serde_json::to_vec(&response).unwrap().len() <= bytes);
         assert_eq!(response["structuredContent"]["result"]["complete"], false);
     }
@@ -950,6 +1042,83 @@ mod tests {
                 .await
                 .is_err());
         }
+    }
+
+    fn no_args() -> serde_json::Map<String, Value> {
+        serde_json::Map::new()
+    }
+
+    /// Список, сокращённый под размер ответа, — не полный ответ репозитория.
+    #[test]
+    fn shortened_list_is_partial() {
+        let rows = json!({"results": [{"full_name": "Catalog.A"}], "matched": 50});
+        assert!(!search_incomplete(&json!({"result": rows})));
+        assert!(search_incomplete(
+            &json!({"result": rows, "response_results_shortened": true})
+        ));
+    }
+
+    /// После обновления программы индекс прежней версии несёт длинное пояснение у каждого
+    /// репозитория. Строки из-за него не пропадают: сокращается пояснение, отметка остаётся.
+    #[test]
+    fn stale_notice_gives_way_to_rows() {
+        let version = json!({"built": 1, "current": 2, "message": "m".repeat(900), "command": "c".repeat(200)});
+        let group = |repo: &str| {
+            json!({"repo": repo, "status": "ok", "payload": {
+                "result": {"results": [{"full_name": "Catalog.A"}], "stale_index": version},
+                "data_version_stale": true, "data_version": version,
+                "data_version_hint": "h".repeat(500),
+            }})
+        };
+        let whole = multi_envelope(
+            json!({"result": {"repos": [group("a"), group("b")], "shown": 2, "complete": true}}),
+        );
+        let mut answer = whole.clone();
+        fit_multi_response(&mut answer, "get_object_structure", &no_args(), 2000).unwrap();
+        assert!(answer.to_string().len() <= 2000);
+        for group in answer["structuredContent"]["result"]["repos"]
+            .as_array()
+            .unwrap()
+        {
+            let payload = &group["payload"];
+            assert_eq!(payload["result"]["results"][0]["full_name"], "Catalog.A");
+            assert_eq!(payload["data_version_stale"], true);
+            assert_eq!(payload["data_version"], json!({"built": 1, "current": 2}));
+        }
+        // Место есть — пояснение целиком.
+        let mut roomy = whole.clone();
+        fit_multi_response(&mut roomy, "get_object_structure", &no_args(), 50_000).unwrap();
+        assert_eq!(roomy, whole);
+    }
+
+    /// Срезанный ответ репозитория ведёт к его началу, но вызов не занимает место,
+    /// нужное обязательным сведениям.
+    #[test]
+    fn trimmed_repo_keeps_a_way_to_its_rows() {
+        let envelope = |first: usize| {
+            multi_envelope(json!({"result": {"repos": [
+                {"repo": "a", "status": "ok", "payload": {"result": ["x".repeat(first)]}},
+                {"repo": "b", "status": "ok", "payload": {"result": ["y".repeat(5000)], "page": {"has_more": true}}},
+            ], "shown": 2, "complete": true}}))
+        };
+        let call = args(json!({"repos": ["a", "b"], "pattern": "**/*.md", "limit": 7}));
+        let mut roomy = envelope(1);
+        fit_multi_response(&mut roomy, "list_files", &call, 3000).unwrap();
+        let groups = &roomy["structuredContent"]["result"]["repos"];
+        assert_eq!(
+            groups[1]["next_call"],
+            "list_files(repo='b', limit=7, pattern='**/*.md')"
+        );
+        assert!(groups[1]["warnings"].get("page").is_none());
+        assert!(groups[0].get("next_call").is_none());
+        // На самом малом рабочем бюджете вызовов нет, чуть больше — есть.
+        let fit = |bytes: usize| {
+            let mut answer = envelope(5000);
+            fit_multi_response(&mut answer, "list_files", &call, bytes).map(|()| answer.to_string())
+        };
+        let least = (1..5000).find(|bytes| fit(*bytes).is_ok()).unwrap();
+        assert!(!fit(least).unwrap().contains("next_call"));
+        assert!(fit(least + 500).unwrap().contains("next_call"));
     }
 
     fn aliases() -> Vec<String> {
@@ -1032,5 +1201,48 @@ mod tests {
         assert!(resolve_repo_selector(&args(json!({ "repos": list })), &many).is_err());
         let eight: Vec<Value> = many[..8].iter().map(|a| json!(a)).collect();
         assert!(resolve_repo_selector(&args(json!({ "repos": eight })), &many).is_ok());
+    }
+
+    /// Отказ узла в наборе объясняет причину: соединения нет либо узел завис.
+    #[tokio::test]
+    async fn failed_node_is_explained_in_a_set() {
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ports = [&closed, &hung].map(|l| l.local_addr().unwrap().port());
+        drop(closed);
+        let entry = |port| RepoEntry {
+            root_path: None,
+            storage: None,
+            ip: "127.0.0.1".into(),
+            port,
+            is_local: false,
+            language: None,
+            processor: None,
+            git_config: Default::default(),
+        };
+        let repos: BTreeMap<String, RepoEntry> = [
+            ("closed".to_string(), entry(ports[0])),
+            ("hung".to_string(), entry(ports[1])),
+        ]
+        .into();
+        let mut server = CodeIndexServer::with_repos(repos.clone());
+        server.tool_timeout = Some(Duration::from_secs(8));
+        let answer = server
+            .execute_multi_repo(
+                "grep_code",
+                json!({"regex": "x", "repos": ["closed", "hung"]}),
+                vec!["closed".into(), "hung".into()],
+                Arc::new(repos),
+                20_000,
+            )
+            .await
+            .unwrap();
+        let groups = &answer["result"]["repos"];
+        for (i, node) in ["unreachable", "not_responding"].into_iter().enumerate() {
+            assert_eq!(groups[i]["status"], "error", "{answer}");
+            assert_eq!(groups[i]["payload"]["reason"], "remote_error", "{answer}");
+            assert_eq!(groups[i]["payload"]["node"], node, "{answer}");
+            assert!(groups[i]["payload"]["hint"].is_string(), "{answer}");
+        }
     }
 }

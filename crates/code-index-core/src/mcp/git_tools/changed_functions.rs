@@ -16,10 +16,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::{
-    collect_changed_files, empty_range, ok_json, positive_limit, resolve_range, GitContext,
-    GitError,
+    collect_changed_files, empty_range, ok_json, pinned_range, positive_limit, put_page,
+    resolve_range, GitContext, GitError,
 };
 use crate::extension::LanguageProcessor;
+use crate::mcp::page::PageInfo;
 use crate::mcp::RepoEntry;
 use crate::parser::ParserRegistry;
 use crate::storage::Storage;
@@ -33,7 +34,7 @@ const WALK_NODE_CAP: usize = 500;
 const WALK_START_CAP: usize = 100;
 /// Сколько изменённых файлов разбирается за один запрос: на файл уходит до
 /// трёх запусков git и два разбора, а диапазон бывает в тысячи модулей.
-const MAX_FILES: usize = 300;
+const MAX_FILES: usize = if cfg!(test) { 8 } else { 300 };
 const ENTRY_POINTS_SHOWN: usize = 50;
 const EXAMPLES_SHOWN: usize = 20;
 
@@ -270,6 +271,7 @@ pub async fn git_changed_functions(
         Err(e) => return e.to_json(),
     };
     let from_rev = from_rev.unwrap_or_else(|| to_rev.clone());
+    let pin = pinned_range(&from_rev, &to_rev);
     let mut response = json!({
         "repo": ctx.alias,
         "from": from_rev,
@@ -282,6 +284,7 @@ pub async fn git_changed_functions(
     let mut skipped: Vec<Value> = Vec::new();
     let mut files_examined = 0usize;
     let mut files_total = 0usize;
+    let files_offset = params.files_offset.unwrap_or(0);
     if !empty_range(&from_rev, &to_rev) {
         let files =
             match collect_changed_files(&ctx, &from_rev.resolved_hash, &to_rev.resolved_hash).await
@@ -305,7 +308,7 @@ pub async fn git_changed_functions(
             .filter(|file| matcher.as_ref().is_none_or(|m| m.is_match(&file.path)))
             .collect();
         files_total = files.len();
-        for file in files.into_iter().take(MAX_FILES) {
+        for file in files.into_iter().skip(files_offset).take(MAX_FILES) {
             files_examined += 1;
             let ext = std::path::Path::new(&file.path)
                 .extension()
@@ -406,14 +409,21 @@ pub async fn git_changed_functions(
         *by_change.entry(f.change).or_default() += 1;
     }
     let total = functions.len();
-    let truncated = total > limit;
+    let offset = params.offset.unwrap_or(0);
     let starts: Vec<(String, String)> = functions
         .iter()
         .filter(|f| f.change != "deleted")
         .map(|f| (f.path.clone(), f.name.clone()))
         .collect();
-    let shown: Vec<ChangedFunction> = functions.into_iter().take(limit).collect();
-    let files_truncated = files_total > files_examined;
+    let shown: Vec<ChangedFunction> = functions.into_iter().skip(offset).take(limit).collect();
+    let files_seen = files_offset.saturating_add(files_examined);
+    let files_truncated = files_total > files_seen;
+    let mut page = PageInfo::of_total(offset, shown.len(), total);
+    let truncated = page.has_more;
+    if files_offset > 0 || files_truncated {
+        // Счёт процедур относится только к файлам этого вызова.
+        page.total = None;
+    }
     response["files_total"] = files_total.into();
     response["files_examined"] = files_examined.into();
     response["files_truncated"] = files_truncated.into();
@@ -426,10 +436,23 @@ pub async fn git_changed_functions(
     response["files_skipped_total"] = skipped.len().into();
     skipped.truncate(EXAMPLES_SHOWN);
     response["files_skipped"] = json!(skipped);
+    if files_truncated && !truncated {
+        // Процедуры этих файлов кончились, дальше — следующие файлы. Смещение за концом
+        // переходит к ним остатком.
+        let mut pin = pin;
+        pin["files_offset"] = files_seen.into();
+        let rest = offset.saturating_sub(total);
+        response["page"] = crate::mcp::page::block(offset, shown.len(), None, Some(rest), pin);
+    } else {
+        if files_offset > 0 && !truncated && offset == 0 {
+            response["page"] = crate::mcp::page::block(offset, shown.len(), None, None, json!({}));
+        }
+        put_page(&mut response, page, pin);
+    }
     if files_truncated {
         response["hint"] = format!(
-            "разобраны первые {MAX_FILES} изменённых файлов из {files_total}: functions_total и by_change \
-             относятся только к ним; сузьте path_glob или диапазон"
+            "разобрано {files_examined} изменённых файлов из {files_total}: functions_total и by_change \
+             относятся только к ним; остальные — по page.next_call, либо сузьте path_glob или диапазон"
         )
         .into();
     } else if truncated {
@@ -864,6 +887,8 @@ mod tests {
 
     fn params(from: Option<&str>, entry_points: bool) -> GitChangedFunctionsParams {
         GitChangedFunctionsParams {
+            offset: None,
+            files_offset: None,
             repo: "demo".into(),
             from: from.map(str::to_string),
             to: None,
@@ -873,6 +898,78 @@ mod tests {
             max_depth: None,
             max_nodes: None,
             tz: None,
+        }
+    }
+
+    /// Изменённых файлов больше предела разбора: страницы переходят к следующим файлам и
+    /// вместе дают все процедуры, при любом размере страницы.
+    #[tokio::test]
+    async fn pages_go_on_to_the_next_files() {
+        if !git_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-b", "main"]);
+        write(&dir.join("start.txt"), "x\n");
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-m", "первый"]);
+        let files = MAX_FILES * 2 + 3;
+        for i in 0..files {
+            let text = format!("def a{i:02}():\n    pass\n\n\ndef b{i:02}():\n    pass\n");
+            write(&dir.join(format!("m{i:02}.py")), &text);
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-m", "второй"]);
+        let entry = RepoEntry {
+            root_path: Some(dir.to_path_buf()),
+            storage: None,
+            ip: "127.0.0.1".into(),
+            port: 8011,
+            is_local: true,
+            language: Some("python".into()),
+            processor: None,
+            git_config: RepoGitConfig {
+                enabled: true,
+                git_path: None,
+            },
+        };
+        let all: Vec<String> = (0..files)
+            .flat_map(|i| [format!("a{i:02}"), format!("b{i:02}")])
+            .collect();
+        for (limit, start) in [
+            (1000, 0),
+            (16, 0),
+            (5, 0),
+            (5, 7),
+            (5, 16),
+            (5, 37),
+            (5, 500),
+        ] {
+            let (mut names, mut offset, mut files_offset) = (Vec::new(), start, 0);
+            for _ in 0..files * 2 {
+                let mut call = params(Some("HEAD~1"), false);
+                call.limit = Some(limit);
+                call.offset = Some(offset);
+                call.files_offset = Some(files_offset);
+                let reply: Value =
+                    serde_json::from_str(&git_changed_functions(&entry, call).await).unwrap();
+                let rows = reply["functions"].as_array().unwrap();
+                names.extend(rows.iter().map(|f| f["name"].as_str().unwrap().to_string()));
+                let page = &reply["page"];
+                if page["has_more"] != true {
+                    break;
+                }
+                offset = page["next_offset"].as_u64().unwrap() as usize;
+                if let Some(next) = page["pin"]["files_offset"].as_u64() {
+                    files_offset = next as usize;
+                }
+            }
+            assert_eq!(
+                names,
+                all[start.min(all.len())..],
+                "limit {limit}, offset {start}"
+            );
         }
     }
 

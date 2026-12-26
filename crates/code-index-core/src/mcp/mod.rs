@@ -36,6 +36,7 @@ pub mod cap;
 pub mod config_watch;
 pub mod git_tools;
 pub mod multi_repo;
+pub mod page;
 pub mod tools;
 pub(crate) mod update_notice;
 
@@ -136,6 +137,10 @@ pub struct SearchParams {
     pub repo: String,
     pub query: String,
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
     pub language: Option<String>,
     /// Glob по path для сужения поиска (Phase 1, post-filter в MCP-слое).
     /// Например `src/**/*.py` или `Documents/**`.
@@ -160,6 +165,13 @@ pub struct NameParams {
     /// а ответ выглядел исправным (issue #23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Сколько записей каждого вида вернуть (default 50, предел 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 /// Параметры для get_function/get_class с поддержкой МАССОВОГО режима:
@@ -182,6 +194,10 @@ pub struct MultiNameParams {
     /// Синоним `path_glob` — см. `NameParams::path` (issue #23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 impl NameParams {
@@ -223,6 +239,10 @@ pub struct FunctionNameParams {
     /// Cap на число рёбер графа вызовов (default 200). При обрезке в ответе —
     /// {truncated, total, limit}. Защищает от мегабайтных ответов на «горячих» функциях.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
     /// Glob по ПУТИ ФАЙЛА-ИСТОЧНИКА вызова (SQL-pushdown). Нужен там, где имя
     /// неоднозначно: у `Dispose`, `RunAsync`, `new` вызовы разных классов
     /// ложатся в один список, а класса (типа приёмника) в ребре графа нет —
@@ -282,6 +302,10 @@ pub struct CallTreeParams {
     /// Не уместившиеся дальние рёбра отбрасываются — в ответе truncated,
     /// edges_total, edges_shown и hint.
     pub max_response_bytes: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -294,6 +318,10 @@ pub struct ImportParams {
     pub language: Option<String>,
     /// Cap на число импортов в ответе (default 200). При обрезке — {truncated, total, limit}.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -302,6 +330,14 @@ pub struct FilePathParams {
     /// Без него вызов не пройдёт. Список доступных алиасов — get_stats.
     pub repo: String,
     pub path: String,
+    /// Отдать карту плоским списком items, страницами по размеру ответа. Нужен для
+    /// большого модуля: готовый вызов — в `page.next_call`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<bool>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -320,6 +356,10 @@ pub struct GrepBodyParams {
     pub language: Option<String>,
     /// Максимум находок в ответе. Default 30. При обрезке — `truncated=true`.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
     /// Glob по path для сужения поиска. SQL-pushdown.
     pub path_glob: Option<String>,
     /// Алиас для `path_glob` — как у `grep_code`/`grep_text`: одно имя не должно
@@ -378,6 +418,10 @@ pub struct ListFilesParams {
     /// Максимум файлов в ответе. Default 500. При обрезке в ответе —
     /// {truncated, total, shown, limit}.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 impl ListFilesParams {
@@ -408,6 +452,10 @@ pub struct GitLogParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -426,6 +474,10 @@ pub struct GitChangedFilesParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -440,9 +492,13 @@ pub struct GitChangedFunctionsParams {
     /// Glob по индексному пути, сужающий список файлов.
     pub path_glob: Option<String>,
     /// Максимум процедур в ответе (default 100). `functions_total` и
-    /// `by_change` считаются до обрезки по разобранным файлам (не больше 300,
-    /// иначе `files_truncated`).
+    /// `by_change` считаются до обрезки по разобранным файлам (не больше 300 за вызов,
+    /// иначе `files_truncated`; остальные — по `page.next_call`).
     pub limit: Option<usize>,
+    /// С какого изменённого файла продолжать, когда их больше 300. Значение берётся из
+    /// `page.next_call`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_offset: Option<usize>,
     /// Добавить обход вверх к подтверждённым точкам входа (только 1С).
     pub include_entry_points: Option<bool>,
     /// Глубина обхода к точкам входа (default 3, не больше 6).
@@ -452,6 +508,10 @@ pub struct GitChangedFunctionsParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -470,6 +530,10 @@ pub struct GitChangesByObjectParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -489,6 +553,10 @@ pub struct GitDiffParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько знаков текста пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -508,6 +576,10 @@ pub struct GitShowFileParams {
     /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
     /// локальный пояс исполняющей машины.
     pub tz: Option<String>,
+    /// Сколько знаков текста пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -663,6 +735,10 @@ pub struct GrepTextParams {
     pub language: Option<String>,
     /// Максимум находок в ответе (default 100; при заданном path_glob/language — 500). При обрезке — `truncated=true`.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
     /// Сколько строк до/после совпадения возвращать в `context`. 0 — без контекста.
     pub context_lines: Option<usize>,
 }
@@ -692,6 +768,10 @@ pub struct GrepCodeParams {
     pub language: Option<String>,
     /// Максимум совпадений в ответе. Default 100. При достижении — `truncated=true`.
     pub limit: Option<usize>,
+    /// Сколько записей пропустить. Для следующей страницы бери готовый вызов из
+    /// `page.next_call` ответа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
     /// Сколько строк до/после совпадения возвращать в `context`. 0 — без контекста.
     pub context_lines: Option<usize>,
 }
@@ -947,7 +1027,7 @@ impl CodeIndexServer {
     pub fn open_readonly_multi(entries: Vec<(String, PathBuf, PathBuf)>) -> anyhow::Result<Self> {
         let mut map = BTreeMap::new();
         for (alias, root_path, db_path) in entries {
-            let storage = StoragePool::open_file_readonly(&db_path, PoolConfig::default())?;
+            let storage = StoragePool::open_or_defer(&db_path, PoolConfig::default());
             map.insert(
                 alias,
                 RepoEntry {
@@ -1483,7 +1563,13 @@ pub(crate) fn build_federated_repo_map(
                             drop(storage);
                         }
                     }
-                    StoragePool::open_file_readonly(&db_path, pool_cfg)?
+                    // Перечитка принимает новый список целиком или никак, а при запуске
+                    // одна неисправная база не должна останавливать остальные.
+                    if previous.is_some() {
+                        StoragePool::open_file_readonly(&db_path, pool_cfg)?
+                    } else {
+                        StoragePool::open_or_defer(&db_path, pool_cfg)
+                    }
                 }
             };
             RepoEntry {
@@ -1612,7 +1698,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::search_function(&entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_function(
+            &entry,
+            p.query,
+            page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await
     }
 
     #[tool(
@@ -1633,7 +1726,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::search_class(&entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_class(
+            &entry,
+            p.query,
+            page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await
     }
 
     #[tool(
@@ -1686,7 +1786,10 @@ impl CodeIndexServer {
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_function(&entry, nm, p.path_glob, p.language).await,
+            Some(nm) => {
+                tools::get_function(&entry, nm, p.path_glob, p.language, p.offset.unwrap_or(0))
+                    .await
+            }
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -1732,7 +1835,9 @@ impl CodeIndexServer {
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_class(&entry, nm, p.path_glob, p.language).await,
+            Some(nm) => {
+                tools::get_class(&entry, nm, p.path_glob, p.language, p.offset.unwrap_or(0)).await
+            }
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -1779,7 +1884,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::get_callees(&entry, p.function_name, p.language, p.limit, p.path_glob).await
+        tools::get_callees(
+            &entry,
+            p.function_name,
+            p.language,
+            page::Window::new(p.limit, p.offset),
+            p.path_glob,
+        )
+        .await
     }
 
     #[tool(
@@ -1834,6 +1946,7 @@ impl CodeIndexServer {
             max_nodes: p.max_nodes,
             language: p.language,
             max_response_bytes: p.max_response_bytes,
+            offset: p.offset.unwrap_or(0),
         };
         tools::get_call_tree(&entry, options, &repo).await
     }
@@ -1857,7 +1970,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::find_symbol(&entry, p.name, p.language, p.path_glob).await
+        tools::find_symbol(
+            &entry,
+            p.name,
+            p.language,
+            p.path_glob,
+            page::Window::new(p.limit, p.offset),
+        )
+        .await
     }
 
     #[tool(
@@ -1878,7 +1998,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::get_imports(&entry, p.file_id, p.module, p.language, p.limit).await
+        tools::get_imports(
+            &entry,
+            p.file_id,
+            p.module,
+            p.language,
+            page::Window::new(p.limit, p.offset),
+        )
+        .await
     }
 
     #[tool(
@@ -1899,7 +2026,13 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::get_file_summary(&entry, p.path).await
+        tools::get_file_summary(
+            &entry,
+            p.path,
+            p.list.unwrap_or(false),
+            p.offset.unwrap_or(0),
+        )
+        .await
     }
 
     #[tool(
@@ -1950,7 +2083,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::search_text(&entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_text(
+            &entry,
+            p.query,
+            page::Window::new(p.limit, p.offset),
+            p.language,
+            p.path_glob,
+        )
+        .await
     }
 
     #[tool(
@@ -1986,7 +2126,7 @@ impl CodeIndexServer {
             p.pattern,
             regex,
             p.language,
-            p.limit,
+            page::Window::new(p.limit, p.offset),
             path_glob,
             p.context_lines,
         )
@@ -2033,7 +2173,14 @@ impl CodeIndexServer {
             )
             .await;
         }
-        tools::list_files(&entry, p.pattern, p.path_prefix, p.language, p.limit).await
+        tools::list_files(
+            &entry,
+            p.pattern,
+            p.path_prefix,
+            p.language,
+            page::Window::new(p.limit, p.offset),
+        )
+        .await
     }
 
     #[tool(
@@ -2105,7 +2252,7 @@ impl CodeIndexServer {
             regex,
             path_glob,
             p.language,
-            p.limit,
+            page::Window::new(p.limit, p.offset),
             p.context_lines,
         )
         .await
@@ -2157,7 +2304,7 @@ impl CodeIndexServer {
             regex,
             path_glob,
             p.language,
-            p.limit,
+            page::Window::new(p.limit, p.offset),
             p.context_lines,
             pattern_hint,
         )
@@ -2351,12 +2498,13 @@ const DEPLESS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Статусы служебных отказов `ToolUnavailable`. Отдаются как ОБЫЧНАЯ успешная
 /// строка (в теле ответа), поэтому по `is_error` их не отличить.
-const TRANSIENT_STATUSES: [&str; 5] = [
+const TRANSIENT_STATUSES: [&str; 6] = [
     "not_started",
     "indexing",
     "error",
     "daemon_offline",
     "unknown_repo",
+    "federation_error",
 ];
 
 /// Достать содержательную часть ответа из сериализованного `CallToolResult`.
@@ -2534,9 +2682,20 @@ struct ParamDiagnostics {
     search_conflict: Option<serde_json::Value>,
     /// Подсказка о языке, которого в репозитории нет.
     unknown_language: Option<String>,
+    /// Инструмент и аргументы вызова: из них собирается вызов следующей страницы.
+    call: Option<(String, serde_json::Map<String, serde_json::Value>)>,
+    /// Репозиторий лежит на другом узле.
+    remote: bool,
 }
 
 impl ParamDiagnostics {
+    /// Запомнить вызов для `page.next_call`. Ключей, которых инструмент не знает,
+    /// в нём быть не должно: на ответ они не влияют, а предупреждение повторяли бы.
+    fn remember_call(&mut self, tool: &str, mut args: serde_json::Map<String, serde_json::Value>) {
+        args.retain(|key, _| !self.names.contains(key));
+        self.call = Some((tool.to_string(), args));
+    }
+
     fn allowed_note(&self) -> String {
         if self.allowed.is_empty() {
             "Инструмент не принимает параметров.".to_string()
@@ -2642,6 +2801,38 @@ fn grep_search_conflict(
             used_key, ignored.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", "),
         ),
     }))
+}
+
+/// Дописать в блок `page` готовый вызов следующей страницы и проверить, что смещение
+/// применено: удалённый узел прежней версии параметра не знает и вернул бы первую
+/// страницу ещё раз, а клиент ходил бы по кругу.
+fn annotate_page(mut result: CallToolResult, unknown: &ParamDiagnostics) -> CallToolResult {
+    let Some((tool, args)) = &unknown.call else {
+        return result;
+    };
+    // Ответ без страниц и наборов не разбирается: на больших ответах это заметно.
+    let moved = page::requested_offset(Some(args)) > 0;
+    for block in &mut result.content {
+        let ContentBlock::Text(text) = block else {
+            continue;
+        };
+        if !(moved || text.text.contains("\"page\"") || text.text.contains("\"repos\"")) {
+            continue;
+        }
+        if let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&text.text) {
+            if page::finish(&mut payload, tool, args, unknown.remote) {
+                text.text = payload.to_string();
+            }
+        }
+    }
+    if let Some(payload) = result
+        .structured_content
+        .as_mut()
+        .filter(|payload| payload.is_object())
+    {
+        page::finish(payload, tool, args, unknown.remote);
+    }
+    result
 }
 
 /// Дописать в готовый ответ неизвестные ключи и конфликт критериев поиска.
@@ -2917,9 +3108,9 @@ impl CodeIndexServer {
             }));
             if let Some(limit) = properties.get_mut("limit").and_then(|v| v.as_object_mut()) {
                 limit.insert("description".into(), serde_json::json!(if is_object {
-                    "Multi-repo: общий лимит объектов 1–50, default 50."
+                    "Размер страницы списка объектов 1–50, default 50; для набора repo — общий лимит."
                 } else {
-                    "Multi-repo: общий лимит находок 1–500, default 100. В одиночном repo действуют прежние пределы инструмента."
+                    "Multi-repo: общий лимит находок 1–500, default 100. В одиночном repo — размер страницы, умолчание и предел у инструмента свои."
                 }));
             }
         }
@@ -2986,6 +3177,8 @@ impl CodeIndexServer {
             allowed,
             search_conflict,
             unknown_language: None,
+            call: None,
+            remote: false,
         }
     }
 
@@ -3078,10 +3271,21 @@ impl CodeIndexServer {
         };
         // Нераспознанные ключи дописываем ДО дедупа и среза `_meta`: ответ на
         // повторный вызов тоже должен их нести.
-        let annotated = annotate_param_diagnostics(res, unknown);
+        let annotated = annotate_param_diagnostics(annotate_page(res, unknown), unknown);
         let mut delivery = None;
         let mut preparation_error = None;
-        if let Ok(value) = serde_json::to_value(&annotated) {
+        // Ответ одного репозитория наборов не несёт и здесь не разбирается.
+        let sets = annotated
+            .structured_content
+            .as_ref()
+            .is_some_and(|value| value["result"].get("repos").is_some())
+            || annotated.content.iter().any(
+                |block| matches!(block, ContentBlock::Text(text) if text.text.contains("\"repos\"")),
+            );
+        if let Some(value) = sets
+            .then(|| serde_json::to_value(&annotated).ok())
+            .flatten()
+        {
             let value = tools::map_response_payload(value, |mut payload| {
                 if let Some(groups) = payload
                     .get_mut("result")
@@ -3123,8 +3327,14 @@ impl CodeIndexServer {
                 }
                 let mut value = value;
                 if let Some(bytes) = multi_budget {
-                    multi_repo::fit_multi_response(&mut value, dedup_scope, bytes)
-                        .map_err(|e| ErrorData::invalid_params(e, None))?;
+                    let args = unknown.call.as_ref().map(|(_, args)| args.clone());
+                    multi_repo::fit_multi_response(
+                        &mut value,
+                        dedup_scope,
+                        &args.unwrap_or_default(),
+                        bytes,
+                    )
+                    .map_err(|e| ErrorData::invalid_params(e, None))?;
                 }
                 let scopes: Vec<String> = value["structuredContent"]["result"]["repos"]
                     .as_array()
@@ -3150,7 +3360,9 @@ impl CodeIndexServer {
         };
         // 1. Сессионный дедуп ре-доставки (опустить уже отданные в этой сессии
         //    строки табличного результата). Выключен → проходим без изменений.
-        let (s, elided) = if self.dedup.enabled() {
+        //    Продолжение списка отдаётся целиком: из страницы строки не убираем.
+        let continued = page::requested_offset(unknown.call.as_ref().map(|(_, args)| args)) > 0;
+        let (s, elided) = if self.dedup.enabled() && !continued {
             self.dedup.process(session_id.as_deref(), dedup_scope, &s)
         } else {
             (s, 0)
@@ -3411,6 +3623,15 @@ impl ServerHandler for CodeIndexServer {
                         .get_or_insert_with(Default::default)
                         .insert("repo".to_string(), serde_json::json!(selected.repos[0]));
                 } else {
+                    if page::requested_offset(Some(&selector_args)) > 0 {
+                        return Err(ErrorData::invalid_params(
+                            "offset не применяется к набору репозиториев: у каждого своё \
+                             продолжение. Возьмите next_call нужной группы (в её page или рядом \
+                             с repo) или передайте один repo",
+                            None,
+                        ));
+                    }
+                    unknown.remember_call(&request.name, selector_args.clone());
                     let bytes = multi_repo::resolve_response_bytes(&selector_args)
                         .map_err(|e| ErrorData::invalid_params(e, None))?;
                     let value = self
@@ -3470,6 +3691,14 @@ impl ServerHandler for CodeIndexServer {
             .clone()
             .map(serde_json::Value::Object)
             .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        if let Some(arguments) = request.arguments.clone() {
+            unknown.remote = arguments
+                .get("repo")
+                .and_then(|repo| repo.as_str())
+                .and_then(|repo| search_snapshot.get(repo))
+                .is_some_and(|entry| !entry.is_local);
+            unknown.remember_call(&request.name, arguments);
+        }
         // Имя репо (если есть) — для per-file свежести кэша и обратного индекса.
         let repo_opt = args_val
             .get("repo")
@@ -5575,6 +5804,26 @@ mod unknown_params_tests {
         assert_eq!(before, after);
     }
 
+    // Готовый вызов следующей страницы повторяет только действующие параметры.
+    #[test]
+    fn next_call_drops_unknown_keys() {
+        let mut unknown = ParamDiagnostics {
+            names: vec!["junk".to_string()],
+            ..Default::default()
+        };
+        let args = serde_json::json!({"repo": "r", "query": "q", "junk": "x"});
+        unknown.remember_call("search_text", args.as_object().unwrap().clone());
+        let page = serde_json::json!({
+            "result": [1],
+            "page": {"offset": 0, "shown": 1, "has_more": true, "next_offset": 1},
+        });
+        let answer = annotate_page(CallToolResult::structured(page), &unknown);
+        assert_eq!(
+            answer.structured_content.unwrap()["page"]["next_call"],
+            "search_text(repo='r', query='q', offset=1)"
+        );
+    }
+
     // Ответ не в форме JSON (или вообще текст) правкой не ломается.
     #[test]
     fn не_json_ответ_проходит_без_изменений() {
@@ -6267,6 +6516,7 @@ mod issue23_tests {
 
     fn grep_params(pattern: Option<&str>, regex: Option<&str>) -> GrepCodeParams {
         GrepCodeParams {
+            offset: None,
             repo: "r".into(),
             regex: regex.map(str::to_string),
             query: None,
@@ -6346,6 +6596,8 @@ mod issue23_tests {
     #[test]
     fn name_params_treat_path_as_path_glob() {
         let p = NameParams {
+            limit: None,
+            offset: None,
             repo: "r".into(),
             name: "F".into(),
             language: None,
@@ -6365,6 +6617,7 @@ mod issue23_tests {
     #[test]
     fn normalized_path_is_not_serialized() {
         let p = MultiNameParams {
+            offset: None,
             repo: "r".into(),
             name: Some("F".into()),
             names: None,
@@ -6393,6 +6646,7 @@ mod issue23_tests {
     #[test]
     fn path_glob_wins_over_path_alias() {
         let p = MultiNameParams {
+            offset: None,
             repo: "r".into(),
             name: Some("F".into()),
             names: None,

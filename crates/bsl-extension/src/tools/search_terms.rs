@@ -16,6 +16,7 @@
 // (на VM RAG, где enrichment мог отрабатывать на другой машине, а
 // здесь только индекс с готовыми termами).
 
+use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -92,7 +93,8 @@ impl IndexTool for SearchTermsTool {
                     "default": 20,
                     "minimum": 1,
                     "maximum": 200
-                }
+                },
+                "offset": crate::tools::offset_schema()
             },
             "required": ["repo", "query"]
         })
@@ -177,7 +179,7 @@ impl IndexTool for SearchTermsTool {
                 FROM fts_procedure_enrichment fts
                 JOIN procedure_enrichment pe ON pe.id = fts.rowid
                 WHERE pe.repo = ?1 AND fts.terms MATCH ?2
-                ORDER BY fts.rank
+                ORDER BY fts.rank, pe.id
                 LIMIT ?3
             ";
 
@@ -191,10 +193,14 @@ impl IndexTool for SearchTermsTool {
             };
             // Репо-колонка в per-repo БД всегда 'default' (см. index_extras::REPO_DEFAULT);
             // ctx.repo — алиас маршрутизации, в данных его нет (как во всех BSL-tools).
+            // Пересортировка идёт порциями по `RERANK_POOL` строк, поэтому порядок не
+            // зависит от того, какую страницу просят.
+            let offset = crate::tools::offset_arg(&args);
+            let need = i64::try_from(offset).unwrap_or(i64::MAX / 4) + limit + 1;
             let pool = if words.is_empty() {
-                limit + 1
+                need
             } else {
-                (limit + 1).max(RERANK_POOL)
+                (need / RERANK_POOL + 1) * RERANK_POOL
             };
             let rows_iter = stmt.query_map(params!["default", &fts_query, pool], |r| {
                 let proc_key: String = r.get(0)?;
@@ -243,10 +249,18 @@ impl IndexTool for SearchTermsTool {
             }
 
             // Сортировка устойчивая: при равенстве остаётся порядок BM25.
-            found.sort_by_key(|(relevance, _)| *relevance);
-            let truncated = found.len() > limit as usize;
+            for portion in found.chunks_mut(RERANK_POOL as usize) {
+                portion.sort_by_key(|(relevance, _)| *relevance);
+            }
+            let page = page::PageInfo::open(
+                offset,
+                found.len().saturating_sub(offset).min(limit as usize),
+                found.len() > offset.saturating_add(limit as usize),
+            );
+            let truncated = page.has_more;
             let rows: Vec<Value> = found
                 .into_iter()
+                .skip(offset)
                 .take(limit as usize)
                 .map(|(_, row)| row)
                 .collect();
@@ -255,6 +269,9 @@ impl IndexTool for SearchTermsTool {
             // запрос был переписан (OR-семантика), и может скорректироваться.
             let no_results = rows.is_empty();
             let mut result = json!({ "query": query, "fts_query": fts_query, "results": rows });
+            if let Some(result) = result.as_object_mut() {
+                page.put(result);
+            }
             if truncated {
                 result["truncated"] = json!(true);
                 result["limit"] = json!(limit);

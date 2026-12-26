@@ -707,6 +707,10 @@ pub fn next_call_hint(tool: &str, args: &[(&str, Value)]) -> String {
     let parts: Vec<String> = args
         .iter()
         .map(|(k, v)| match v {
+            // Значение пишется как есть, в том числе `\w` у regex. Апостроф внутри —
+            // тогда кавычки двойные.
+            Value::String(s) if s.contains('\'') && !s.contains('"') => format!("{}=\"{}\"", k, s),
+            Value::String(s) if s.contains('\'') => format!("{}={}", k, v),
             Value::String(s) => format!("{}='{}'", k, s),
             other => format!("{}={}", k, other),
         })

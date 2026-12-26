@@ -24,6 +24,7 @@ use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use serde::Serialize;
 
+use super::page::PageInfo;
 use super::RepoEntry;
 
 mod changed_functions;
@@ -1033,16 +1034,33 @@ fn make_stat(added: &str, deleted: &str) -> FileStat {
 
 // ── Вспомогательное ────────────────────────────────────────────────────────
 
-/// Обрезка по Unicode-символам: граница не рвёт UTF-8.
-fn truncate_chars(text: &str, max: usize) -> (String, bool) {
-    let mut out = String::new();
-    for (count, ch) in text.chars().enumerate() {
-        if count >= max {
-            return (out, true);
-        }
-        out.push(ch);
+/// Страница текста в знаках Unicode: `max` знаков со смещения `offset`, граница не рвёт
+/// UTF-8.
+fn text_page(text: &str, offset: usize, max: usize) -> (String, PageInfo) {
+    let page: String = text.chars().skip(offset).take(max).collect();
+    let info = PageInfo::of_total(offset, page.chars().count(), text.chars().count());
+    (page, info)
+}
+
+fn put_page(response: &mut serde_json::Value, page: PageInfo, pin: serde_json::Value) {
+    if let Some(response) = response.as_object_mut() {
+        page.put_pinned(response, pin);
     }
-    (out, false)
+}
+
+/// Ответ без строк: показывать нечего, но смещение подтверждается и здесь, иначе
+/// соседний узел принял бы этот за прежнюю версию.
+fn empty_json(mut response: serde_json::Value, offset: Option<usize>) -> String {
+    let page = PageInfo::of_total(offset.unwrap_or(0), 0, 0);
+    if let Some(response) = response.as_object_mut() {
+        page.put(response);
+    }
+    ok_json(response)
+}
+
+/// Диапазон, закреплённый за коммитами: следующая страница смотрит те же снимки.
+fn pinned_range(from: &ResolvedRevision, to: &ResolvedRevision) -> serde_json::Value {
+    serde_json::json!({"from": from.resolved_hash, "to": to.resolved_hash})
 }
 
 fn positive_limit(
@@ -1120,11 +1138,12 @@ pub async fn git_log(entry: &RepoEntry, params: super::GitLogParams) -> String {
         Err(e) => return e.to_json(),
     };
 
+    let offset = params.offset.unwrap_or(0);
     let mut commits = Vec::new();
     let mut total = 0usize;
     for line in out.text().lines().filter(|l| !l.is_empty()) {
         total += 1;
-        if commits.len() >= limit {
+        if total <= offset || commits.len() >= limit {
             continue;
         }
         let mut fields = line.splitn(5, '\u{1f}');
@@ -1141,8 +1160,9 @@ pub async fn git_log(entry: &RepoEntry, params: super::GitLogParams) -> String {
             subject,
         });
     }
-    let truncated = total > commits.len();
     let shown = commits.len();
+    let page = PageInfo::of_total(offset, shown, total);
+    let truncated = page.has_more;
     let mut response = serde_json::json!({
         "repo": ctx.alias,
         "rev": rev,
@@ -1152,6 +1172,12 @@ pub async fn git_log(entry: &RepoEntry, params: super::GitLogParams) -> String {
         "limit": limit,
         "truncated": truncated,
     });
+    // `HEAD` за время листания мог уйти вперёд — страницы держатся за коммит.
+    put_page(
+        &mut response,
+        page,
+        serde_json::json!({"rev": rev.resolved_hash}),
+    );
     if truncated {
         response["hint"] = serde_json::Value::String(
             "история обрезана по limit: увеличьте limit или сузьте path/rev".to_string(),
@@ -1195,19 +1221,22 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
         None => to_rev.clone(),
     };
     if empty_range(&from_rev, &to_rev) {
-        return ok_json(serde_json::json!({
-            "repo": ctx.alias,
-            "from": from_rev,
-            "to": to_rev,
-            "empty_range": true,
-            "files": [],
-            "files_changed": 0,
-            "insertions": 0,
-            "deletions": 0,
-            "shown": 0,
-            "limit": limit,
-            "truncated": false,
-        }));
+        return empty_json(
+            serde_json::json!({
+                "repo": ctx.alias,
+                "from": from_rev,
+                "to": to_rev,
+                "empty_range": true,
+                "files": [],
+                "files_changed": 0,
+                "insertions": 0,
+                "deletions": 0,
+                "shown": 0,
+                "limit": limit,
+                "truncated": false,
+            }),
+            params.offset,
+        );
     }
     let files =
         match collect_changed_files(&ctx, &from_rev.resolved_hash, &to_rev.resolved_hash).await {
@@ -1233,9 +1262,12 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
     let files_changed = filtered.len();
     let insertions: u64 = filtered.iter().map(|f| f.insertions).sum();
     let deletions: u64 = filtered.iter().map(|f| f.deletions).sum();
-    let truncated = files_changed > limit;
-    let shown_files: Vec<ChangedFile> = filtered.into_iter().take(limit).collect();
+    let offset = params.offset.unwrap_or(0);
+    let shown_files: Vec<ChangedFile> = filtered.into_iter().skip(offset).take(limit).collect();
     let shown = shown_files.len();
+    let page = PageInfo::of_total(offset, shown, files_changed);
+    let truncated = page.has_more;
+    let pin = pinned_range(&from_rev, &to_rev);
     let mut response = serde_json::json!({
         "repo": ctx.alias,
         "from": from_rev,
@@ -1249,6 +1281,7 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
         "limit": limit,
         "truncated": truncated,
     });
+    put_page(&mut response, page, pin);
     if truncated {
         response["hint"] = serde_json::Value::String(
             "список обрезан по limit: увеличьте limit или сузьте path_glob/диапазон".to_string(),
@@ -1382,19 +1415,22 @@ pub async fn git_changes_by_object(
         None => to_rev.clone(),
     };
     if empty_range(&from_rev, &to_rev) {
-        return ok_json(serde_json::json!({
-            "repo": ctx.alias,
-            "from": from_rev,
-            "to": to_rev,
-            "empty_range": true,
-            "objects": [],
-            "objects_total": 0,
-            "ungrouped": {"files_changed": 0, "insertions": 0, "deletions": 0},
-            "totals": {"files_changed": 0, "insertions": 0, "deletions": 0, "objects_total": 0},
-            "shown": 0,
-            "limit": limit,
-            "truncated": false,
-        }));
+        return empty_json(
+            serde_json::json!({
+                "repo": ctx.alias,
+                "from": from_rev,
+                "to": to_rev,
+                "empty_range": true,
+                "objects": [],
+                "objects_total": 0,
+                "ungrouped": {"files_changed": 0, "insertions": 0, "deletions": 0},
+                "totals": {"files_changed": 0, "insertions": 0, "deletions": 0, "objects_total": 0},
+                "shown": 0,
+                "limit": limit,
+                "truncated": false,
+            }),
+            params.offset,
+        );
     }
     let files =
         match collect_changed_files(&ctx, &from_rev.resolved_hash, &to_rev.resolved_hash).await {
@@ -1443,10 +1479,11 @@ pub async fn git_changes_by_object(
     let ungrouped_deletions: u64 = ungrouped_files.iter().map(|f| f.deletions).sum();
 
     let objects_total = groups.len();
-    let truncated = objects_total > limit;
+    let offset = params.offset.unwrap_or(0);
+    let pin = pinned_range(&from_rev, &to_rev);
     let mut objects = Vec::new();
     let mut paths_truncated = false;
-    for acc in groups.into_values().take(limit) {
+    for acc in groups.into_values().skip(offset).take(limit) {
         let object_files = acc.files.len();
         let insertions: u64 = acc.files.iter().map(|f| f.insertions).sum();
         let deletions: u64 = acc.files.iter().map(|f| f.deletions).sum();
@@ -1473,8 +1510,9 @@ pub async fn git_changes_by_object(
         }
         objects.push(object);
     }
-    let any_truncated = truncated || paths_truncated;
     let shown = objects.len();
+    let page = PageInfo::of_total(offset, shown, objects_total);
+    let any_truncated = page.has_more || paths_truncated;
     let mut response = serde_json::json!({
         "repo": ctx.alias,
         "from": from_rev,
@@ -1497,9 +1535,11 @@ pub async fn git_changes_by_object(
         "limit": limit,
         "truncated": any_truncated,
     });
+    put_page(&mut response, page, pin);
     if any_truncated {
         response["hint"] = serde_json::Value::String(
-            "выдача обрезана: увеличьте limit, сузьте диапазон или запросите include_files=false"
+            "выдача обрезана: увеличьте limit, сузьте диапазон или запросите include_files=false; \
+             все пути одного объекта — git_changed_files с path_glob"
                 .to_string(),
         );
     }
@@ -1585,31 +1625,37 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
     });
 
     if let Some(file) = matched.filter(|file| file.binary) {
-        return ok_json(serde_json::json!({
-            "repo": ctx.alias,
-            "from": from_rev,
-            "to": to_rev,
-            "path": params.path,
-            "status": file.status.clone(),
-            "insertions": file.insertions,
-            "deletions": file.deletions,
-            "binary": true,
-            "patch": "",
-            "truncated": false,
-        }));
+        return empty_json(
+            serde_json::json!({
+                "repo": ctx.alias,
+                "from": from_rev,
+                "to": to_rev,
+                "path": params.path,
+                "status": file.status.clone(),
+                "insertions": file.insertions,
+                "deletions": file.deletions,
+                "binary": true,
+                "patch": "",
+                "truncated": false,
+            }),
+            params.offset,
+        );
     } else if empty_range(&from_rev, &to_rev) {
-        return ok_json(serde_json::json!({
-            "repo": ctx.alias,
-            "from": from_rev,
-            "to": to_rev,
-            "path": params.path,
-            "status": "unchanged",
-            "insertions": 0,
-            "deletions": 0,
-            "binary": false,
-            "patch": "",
-            "truncated": false,
-        }));
+        return empty_json(
+            serde_json::json!({
+                "repo": ctx.alias,
+                "from": from_rev,
+                "to": to_rev,
+                "path": params.path,
+                "status": "unchanged",
+                "insertions": 0,
+                "deletions": 0,
+                "binary": false,
+                "patch": "",
+                "truncated": false,
+            }),
+            params.offset,
+        );
     }
 
     let mut args = vec![
@@ -1639,7 +1685,9 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
         // Недекодируемое содержимое не выдаём как текст.
         String::from_utf8(out.stdout).unwrap_or_default()
     };
-    let (patch, truncated) = truncate_chars(&raw, max_chars);
+    let (patch, page) = text_page(&raw, params.offset.unwrap_or(0), max_chars);
+    let truncated = page.has_more;
+    let pin = pinned_range(&from_rev, &to_rev);
     let status = matched
         .map(|f| f.status.clone())
         .unwrap_or_else(|| "unchanged".into());
@@ -1658,6 +1706,7 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
         "max_chars": max_chars,
         "truncated": truncated,
     });
+    put_page(&mut response, page, pin);
     if truncated {
         response["hint"] = serde_json::Value::String(
             "патч обрезан по max_chars: уменьшите context_lines или увеличьте max_chars"
@@ -1843,7 +1892,9 @@ async fn show_file_up_to(
         }
     };
     let (lines_total, lines_returned, selected) = select_lines(&content, line_start, line_end);
-    let (text, truncated) = truncate_chars(selected, max_chars);
+    let (text, page) = text_page(selected, params.offset.unwrap_or(0), max_chars);
+    let truncated = page.has_more;
+    let pin = serde_json::json!({"rev": rev.resolved_hash});
     let mut response = serde_json::json!({
         "repo": ctx.alias,
         "rev": rev,
@@ -1856,6 +1907,7 @@ async fn show_file_up_to(
         "max_chars": max_chars,
         "truncated": truncated,
     });
+    put_page(&mut response, page, pin);
     if truncated {
         response["hint"] = serde_json::Value::String(
             "содержимое обрезано по max_chars: сузьте диапазон строк или увеличьте max_chars"
@@ -2078,6 +2130,7 @@ mod tests {
 
     fn log_params() -> GitLogParams {
         GitLogParams {
+            offset: None,
             repo: "demo".to_string(),
             rev: None,
             path: None,
@@ -2088,6 +2141,7 @@ mod tests {
 
     fn changed(from: &str, to: &str) -> GitChangedFilesParams {
         GitChangedFilesParams {
+            offset: None,
             repo: "demo".to_string(),
             from: Some(from.to_string()),
             to: Some(to.to_string()),
@@ -2225,6 +2279,7 @@ mod tests {
             &git_show_file(
                 &entry(&index_root, true),
                 GitShowFileParams {
+                    offset: None,
                     repo: "demo".to_string(),
                     path: "x.bsl".to_string(),
                     rev: Some("HEAD".to_string()),
@@ -2256,6 +2311,7 @@ mod tests {
             &git_log(
                 &entry(dir.path(), true),
                 GitLogParams {
+                    offset: None,
                     repo: "demo".to_string(),
                     rev: Some("2020-01-02".to_string()),
                     path: None,
@@ -2284,6 +2340,7 @@ mod tests {
             &git_log(
                 &entry(dir.path(), true),
                 GitLogParams {
+                    offset: None,
                     repo: "demo".to_string(),
                     rev: Some("2010-01-01".to_string()),
                     path: None,
@@ -2341,6 +2398,7 @@ mod tests {
             &git_changes_by_object(
                 &entry(dir.path(), true),
                 GitChangesByObjectParams {
+                    offset: None,
                     repo: "demo".to_string(),
                     from: Some("HEAD~1".to_string()),
                     to: Some("HEAD".to_string()),
@@ -2424,6 +2482,7 @@ mod tests {
             &git_changed_files(
                 &entry(dir.path(), true),
                 GitChangedFilesParams {
+                    offset: None,
                     repo: "demo".to_string(),
                     from: Some("HEAD~1".to_string()),
                     to: Some("HEAD".to_string()),
@@ -2472,6 +2531,7 @@ mod tests {
         commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
         let entry = entry(dir.path(), true);
         let params = || GitShowFileParams {
+            offset: None,
             repo: "demo".to_string(),
             path: "a.txt".to_string(),
             rev: None,
@@ -2498,6 +2558,7 @@ mod tests {
         commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
 
         let show = |start: Option<usize>, end: Option<usize>| GitShowFileParams {
+            offset: None,
             repo: "demo".to_string(),
             path: "a.txt".to_string(),
             rev: None,
@@ -2533,6 +2594,7 @@ mod tests {
         commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
         let entry = entry(dir.path(), true);
         let show = |path: &str| GitShowFileParams {
+            offset: None,
             repo: "demo".to_string(),
             path: path.to_string(),
             rev: None,
@@ -2626,6 +2688,7 @@ mod tests {
             return;
         };
         let params = GitShowFileParams {
+            offset: None,
             repo: "demo".to_string(),
             path: "sample.txt".to_string(),
             rev: Some(rev),
@@ -2658,6 +2721,7 @@ mod tests {
         commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
 
         let show = |start: Option<usize>, end: Option<usize>| GitShowFileParams {
+            offset: None,
             repo: "demo".to_string(),
             path: "Module.bsl".to_string(),
             rev: None,
@@ -2697,6 +2761,7 @@ mod tests {
         commit_at(dir.path(), "второй", "2020-01-02T10:00:00+03:00");
 
         let diff = |path: &str| GitDiffParams {
+            offset: None,
             repo: "demo".to_string(),
             path: path.to_string(),
             from: Some("HEAD~1".to_string()),
@@ -2718,6 +2783,17 @@ mod tests {
         let binary = parse(&git_diff(&entry(dir.path(), true), diff("bin.dat")).await);
         assert_eq!(binary["binary"].as_bool(), Some(true), "{binary}");
         assert_eq!(binary["patch"].as_str(), Some(""), "{binary}");
+
+        // Показывать нечего, но смещение подтверждено: по нему узел узнают соседние.
+        let mut beyond = diff("bin.dat");
+        beyond.offset = Some(3);
+        let beyond = parse(&git_diff(&entry(dir.path(), true), beyond).await);
+        assert_eq!(beyond["page"]["offset"], 3, "{beyond}");
+        assert_eq!(beyond["page"]["has_more"], false, "{beyond}");
+        let mut same = diff("a.bsl");
+        (same.from, same.offset) = (Some("HEAD".to_string()), Some(3));
+        let same = parse(&git_diff(&entry(dir.path(), true), same).await);
+        assert_eq!(same["page"]["offset"], 3, "{same}");
 
         let missing = parse(&git_diff(&entry(dir.path(), true), diff("нет-такого.bsl")).await);
         assert!(
@@ -2757,6 +2833,7 @@ mod tests {
         commit_at(dir.path(), "ночной", "2020-01-02T02:00:00+03:00");
 
         let log = |tz: Option<&str>| GitLogParams {
+            offset: None,
             repo: "demo".to_string(),
             rev: Some("2020-01-01".to_string()),
             path: None,

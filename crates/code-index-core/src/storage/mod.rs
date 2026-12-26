@@ -193,6 +193,8 @@ pub struct GrepBodyOptions<'a> {
     pub language: Option<&'a str>,
     pub path_glob: Option<&'a str>,
     pub limit: usize,
+    /// Сколько записей пропустить: они отданы прежними страницами.
+    pub offset: usize,
     pub context_lines: usize,
     pub max_total_bytes: usize,
 }
@@ -737,6 +739,38 @@ fn called_without_receiver(source: Option<&str>, line: i64, name: &str) -> bool 
 
 fn normalize_grep_line_endings(text: String) -> String {
     text.replace("\r\n", "\n")
+}
+
+/// Сколько рёбер дерева вызовов можно пролистать. На одну страницу — не больше 5000.
+const CALL_TREE_MAX_EDGES: i64 = 50_000;
+
+/// Сколько записей по релевантности просматривает поиск с отбором по пути.
+const RANKED_SCAN_CAP: usize = 50_000;
+
+/// После скольких проверок пути ранжированный поиск переходит к записям файлов под ним
+/// ([`Storage::ranked_ids_in_path`]).
+const RANKED_CHECKS: usize = if cfg!(test) { 5 } else { 500 };
+
+/// Число для SQL: `usize::MAX` не становится отрицательным.
+fn sql_int(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Что ранжирует [`Storage::ranked_ids_in_path`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RankedKind {
+    Functions,
+    Classes,
+}
+
+impl RankedKind {
+    /// Полнотекстовый индекс, веса его столбцов и таблица со столбцом `file_id`.
+    fn parts(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Functions => ("fts_functions", "10.0, 5.0, 2.0, 1.0", "functions"),
+            Self::Classes => ("fts_classes", "10.0, 2.0, 1.0", "classes"),
+        }
+    }
 }
 
 impl Storage {
@@ -1847,6 +1881,7 @@ impl Storage {
             context_lines,
             max_total_bytes,
             crate::storage::search_support::SearchBudget::UNLIMITED,
+            0,
         )
         .map(|(matches, truncated, unreadable, _)| (matches, truncated, unreadable))
     }
@@ -1869,6 +1904,7 @@ impl Storage {
         context_lines: usize,
         max_total_bytes: usize,
         budget: crate::storage::search_support::SearchBudget,
+        skip: usize,
     ) -> Result<(
         Vec<GrepTextMatch>,
         bool,
@@ -1940,6 +1976,7 @@ impl Storage {
         let max_decoded = Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES.saturating_add(1);
         let mut results = Vec::new();
         let mut total_bytes = 0usize;
+        let mut to_skip = skip;
         let mut usage = SearchUsage::new();
         usage.trigram_prefilter = candidates.is_some();
         let mut chunk_cap = 64usize;
@@ -2107,6 +2144,11 @@ impl Storage {
                         if !compiled.is_match(line) {
                             continue;
                         }
+                        // Прежние страницы: совпадение не отдаётся и предел не тратит.
+                        if to_skip > 0 {
+                            to_skip -= 1;
+                            continue;
+                        }
                         let context: Vec<ContextLine> = if context_lines == 0 {
                             Vec::new()
                         } else {
@@ -2165,6 +2207,7 @@ impl Storage {
         context_lines: usize,
         max_total_bytes: usize,
         budget: crate::storage::search_support::SearchBudget,
+        skip: usize,
     ) -> Result<(
         Vec<GrepTextMatch>,
         bool,
@@ -2182,6 +2225,7 @@ impl Storage {
             context_lines,
             max_total_bytes,
             budget,
+            skip,
         )
     }
 
@@ -2196,6 +2240,7 @@ impl Storage {
         context_lines: usize,
         max_total_bytes: usize,
         budget: crate::storage::search_support::SearchBudget,
+        skip: usize,
     ) -> Result<(
         Vec<GrepTextMatch>,
         bool,
@@ -2213,6 +2258,7 @@ impl Storage {
             context_lines,
             max_total_bytes,
             budget,
+            skip,
         )
     }
 
@@ -2255,13 +2301,25 @@ impl Storage {
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<FunctionRecord>> {
-        self.search_functions_ordered(query, limit, language, true)
+        self.search_functions_page(query, limit, 0, language)
+    }
+
+    /// Выдача [`search_functions`](Self::search_functions) со смещения `offset`.
+    pub(crate) fn search_functions_page(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<FunctionRecord>> {
+        self.search_functions_ordered(query, limit, offset, language, true)
     }
 
     /// Выдача [`search_functions`](Self::search_functions) в чистом порядке
     /// `bm25` — предвыборка для сужения по пути: точные совпадения вне пути не
     /// должны вытеснять из неё остальные. Без фильтра языка ранжирует один
     /// полнотекстовый индекс ([`fts_ranked_ids`](Self::fts_ranked_ids)).
+    #[cfg(test)]
     pub(crate) fn search_functions_by_rank(
         &self,
         query: &str,
@@ -2278,7 +2336,7 @@ impl Storage {
                 return Ok(rows);
             }
         }
-        self.search_functions_ordered(query, limit, language, false)
+        self.search_functions_ordered(query, limit, 0, language, false)
     }
 
     /// `rowid` первых `limit` строк полнотекстового индекса `fts` по `bm25` с
@@ -2287,6 +2345,7 @@ impl Storage {
     /// кандидатов тысячи, и поиск строки таблицы ради каждого из них — основная
     /// цена такого запроса; полные записи дочитываются только для попавших в
     /// предел ([`load_in_order`](Self::load_in_order)).
+    #[cfg(test)]
     fn fts_ranked_ids(
         &self,
         fts: &str,
@@ -2295,10 +2354,10 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT rowid FROM {fts} WHERE {fts} MATCH ?1 ORDER BY bm25({fts}, {weights}) LIMIT ?2"
+            "SELECT rowid FROM {fts} WHERE {fts} MATCH ?1 ORDER BY bm25({fts}, {weights}), rowid LIMIT ?2"
         ))?;
         let ids = stmt
-            .query_map(params![build_fts_or_query(query), limit as i64], |r| {
+            .query_map(params![build_fts_or_query(query), sql_int(limit)], |r| {
                 r.get(0)
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -2309,6 +2368,7 @@ impl Storage {
     /// если какой-то записи нет: индекс отстал от таблицы (при пакетном
     /// обновлении он перестраивается в конце), и вызывающий берёт запрос с
     /// соединением, который такие строки отбрасывает.
+    #[cfg(test)]
     fn load_in_order<T>(
         &self,
         sql: &str,
@@ -2490,6 +2550,7 @@ impl Storage {
         &self,
         query: &str,
         limit: usize,
+        offset: usize,
         language: Option<&str>,
         exact_first: bool,
     ) -> Result<Vec<FunctionRecord>> {
@@ -2506,12 +2567,20 @@ impl Storage {
                      WHERE fts_functions MATCH ?1 AND fi.language = ?2
                      ORDER BY CASE WHEN length(f.name) BETWEEN ?5 AND ?6
                                    THEN lower(unicode_nfc(f.name)) = ?4 ELSE 0 END DESC,
-                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
-                     LIMIT ?3",
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0), f.id
+                     LIMIT ?3 OFFSET ?7",
                     function_columns("f.")
                 ))?;
                 let rows = stmt.query_map(
-                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    params![
+                        safe_query,
+                        lang,
+                        sql_int(limit),
+                        key,
+                        min_len,
+                        max_len,
+                        sql_int(offset)
+                    ],
                     row_to_function,
                 )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
@@ -2524,12 +2593,19 @@ impl Storage {
                      WHERE fts_functions MATCH ?1
                      ORDER BY CASE WHEN length(f.name) BETWEEN ?4 AND ?5
                                    THEN lower(unicode_nfc(f.name)) = ?3 ELSE 0 END DESC,
-                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
-                     LIMIT ?2",
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0), f.id
+                     LIMIT ?2 OFFSET ?6",
                     function_columns("f.")
                 ))?;
                 let rows = stmt.query_map(
-                    params![safe_query, limit as i64, key, min_len, max_len],
+                    params![
+                        safe_query,
+                        sql_int(limit),
+                        key,
+                        min_len,
+                        max_len,
+                        sql_int(offset)
+                    ],
                     row_to_function,
                 )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
@@ -2546,11 +2622,168 @@ impl Storage {
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<ClassRecord>> {
-        self.search_classes_ordered(query, limit, language, true)
+        self.search_classes_page(query, limit, 0, language)
+    }
+
+    /// Выдача [`search_classes`](Self::search_classes) со смещения `offset`.
+    pub(crate) fn search_classes_page(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<ClassRecord>> {
+        self.search_classes_ordered(query, limit, offset, language, true)
+    }
+
+    /// `id` записей по `bm25` в файлах, чей путь пропускает `keep`, кроме `seen`, —
+    /// не больше `want`; второе — просмотрено записей, третье — просмотрены ли все.
+    ///
+    /// Совпадения ранжируются одним проходом, тела не читаются. Путь узнаётся по
+    /// порядку, пока страница не набрана. Не набралась за [`RANKED_CHECKS`] — путь,
+    /// видимо, редкий: дальше отбор идёт по записям файлов под ним, если этих файлов
+    /// меньше, чем оставшихся совпадений. Иначе проверка по одной ограничена
+    /// [`RANKED_SCAN_CAP`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ranked_ids_in_path(
+        &self,
+        kind: RankedKind,
+        query: &str,
+        glob: &str,
+        want: usize,
+        language: Option<&str>,
+        seen: &std::collections::HashSet<i64>,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<i64>, usize, bool)> {
+        let (fts, weights, table) = kind.parts();
+        let mut ranked = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT bm25({fts}, {weights}), rowid FROM {fts} WHERE {fts} MATCH ?1"
+            ))?
+            .query_map(params![build_fts_or_query(query)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(f64, i64)>>>()?;
+        ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut path_of = self.conn.prepare_cached(&format!(
+            "SELECT fi.path FROM {table} t JOIN files fi ON fi.id = t.file_id \
+             WHERE t.id = ?1 AND (?2 IS NULL OR fi.language = ?2)"
+        ))?;
+        let mut scope: Option<std::collections::HashSet<i64>> = None;
+        let (mut out, mut checks) = (Vec::new(), 0);
+        for (scanned, (_, id)) in ranked.iter().enumerate() {
+            if out.len() >= want || checks == RANKED_SCAN_CAP {
+                return Ok((out, scanned, false));
+            }
+            if checks == RANKED_CHECKS && scope.is_none() {
+                scope = self.ids_in_path(table, glob, ranked.len() - scanned, keep)?;
+            }
+            if seen.contains(id) || scope.as_ref().is_some_and(|scope| !scope.contains(id)) {
+                continue;
+            }
+            checks += 1;
+            let path: Option<String> = path_of
+                .query_row(params![id, language], |r| r.get(0))
+                .optional()?;
+            if path.is_some_and(|path| keep(&path)) {
+                out.push(*id);
+            }
+        }
+        Ok((out, ranked.len(), true))
+    }
+
+    /// Записи `table` в файлах, чей путь пропускает `keep`. `None` — отбор по файлам не
+    /// окупится: под буквальным началом образца их больше `cap`, а без начала пришлось
+    /// бы просмотреть пути всех файлов ради меньшего числа совпадений.
+    fn ids_in_path(
+        &self,
+        table: &str,
+        glob: &str,
+        cap: usize,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<std::collections::HashSet<i64>>> {
+        let files = match self.files_under_glob(glob, cap, keep)? {
+            Some(files) => files,
+            None if glob_prefixes(glob).is_some() => return Ok(None),
+            None => {
+                let total: i64 = self
+                    .conn
+                    .query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+                if usize::try_from(total).unwrap_or(usize::MAX) / 8 > cap {
+                    return Ok(None);
+                }
+                let Some(files) = self.files_kept(cap, keep)? else {
+                    return Ok(None);
+                };
+                files
+            }
+        };
+        let mut in_file = self
+            .conn
+            .prepare_cached(&format!("SELECT id FROM {table} WHERE file_id = ?1"))?;
+        let mut ids = std::collections::HashSet::new();
+        for file in files {
+            for id in in_file.query_map(params![file], |r| r.get::<_, i64>(0))? {
+                ids.insert(id?);
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Файлы, чей путь пропускает `keep`; `None` — их больше `cap`.
+    fn files_kept(&self, cap: usize, keep: &dyn Fn(&str) -> bool) -> Result<Option<Vec<i64>>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, path FROM files")?;
+        let mut rows = stmt.query([])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            if keep(row.get_ref(1)?.as_str()?) {
+                if ids.len() == cap {
+                    return Ok(None);
+                }
+                ids.push(row.get(0)?);
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Строка определения `name` в файле `path`. Тела одноимённых не читаются.
+    pub(crate) fn definition_line(&self, name: &str, path: &str) -> Result<Option<usize>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.line_start FROM files f JOIN functions p ON p.file_id = f.id \
+             WHERE f.path = ?1 AND p.name = ?2 ORDER BY p.id LIMIT 1",
+        )?;
+        let line: Option<i64> = stmt
+            .query_row(params![path, name], |r| r.get(0))
+            .optional()?;
+        Ok(line.and_then(|line| usize::try_from(line).ok()))
+    }
+
+    /// Функции по `id` в их порядке.
+    pub(crate) fn functions_by_ids(&self, ids: &[i64]) -> Result<Vec<FunctionRecord>> {
+        let mut one = self.conn.prepare(&format!(
+            "SELECT {} FROM functions f WHERE f.id = ?1",
+            function_columns("f.")
+        ))?;
+        ids.iter()
+            .map(|id| {
+                one.query_row(params![id], row_to_function)
+                    .map_err(Into::into)
+            })
+            .collect()
+    }
+
+    /// Классы по `id` в их порядке.
+    pub(crate) fn classes_by_ids(&self, ids: &[i64]) -> Result<Vec<ClassRecord>> {
+        let mut one = self.conn.prepare(CLASS_BY_ID_SQL)?;
+        ids.iter()
+            .map(|id| one.query_row(params![id], row_to_class).map_err(Into::into))
+            .collect()
     }
 
     /// Выдача [`search_classes`](Self::search_classes) в чистом порядке `bm25` —
     /// зеркало [`search_functions_by_rank`](Self::search_functions_by_rank).
+    #[cfg(test)]
     pub(crate) fn search_classes_by_rank(
         &self,
         query: &str,
@@ -2563,7 +2796,7 @@ impl Storage {
                 return Ok(rows);
             }
         }
-        self.search_classes_ordered(query, limit, language, false)
+        self.search_classes_ordered(query, limit, 0, language, false)
     }
 
     /// Классы с точным именем запроса — зеркало
@@ -2598,6 +2831,7 @@ impl Storage {
         &self,
         query: &str,
         limit: usize,
+        offset: usize,
         language: Option<&str>,
         exact_first: bool,
     ) -> Result<Vec<ClassRecord>> {
@@ -2615,11 +2849,19 @@ impl Storage {
                      WHERE fts_classes MATCH ?1 AND fi.language = ?2
                      ORDER BY CASE WHEN length(c.name) BETWEEN ?5 AND ?6
                                    THEN lower(unicode_nfc(c.name)) = ?4 ELSE 0 END DESC,
-                              bm25(fts_classes, 10.0, 2.0, 1.0)
-                     LIMIT ?3",
+                              bm25(fts_classes, 10.0, 2.0, 1.0), c.id
+                     LIMIT ?3 OFFSET ?7",
                 )?;
                 let rows = stmt.query_map(
-                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    params![
+                        safe_query,
+                        lang,
+                        sql_int(limit),
+                        key,
+                        min_len,
+                        max_len,
+                        sql_int(offset)
+                    ],
                     row_to_class,
                 )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
@@ -2633,11 +2875,18 @@ impl Storage {
                      WHERE fts_classes MATCH ?1
                      ORDER BY CASE WHEN length(c.name) BETWEEN ?4 AND ?5
                                    THEN lower(unicode_nfc(c.name)) = ?3 ELSE 0 END DESC,
-                              bm25(fts_classes, 10.0, 2.0, 1.0)
-                     LIMIT ?2",
+                              bm25(fts_classes, 10.0, 2.0, 1.0), c.id
+                     LIMIT ?2 OFFSET ?6",
                 )?;
                 let rows = stmt.query_map(
-                    params![safe_query, limit as i64, key, min_len, max_len],
+                    params![
+                        safe_query,
+                        sql_int(limit),
+                        key,
+                        min_len,
+                        max_len,
+                        sql_int(offset)
+                    ],
                     row_to_class,
                 )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
@@ -2696,7 +2945,7 @@ impl Storage {
         limit: usize,
         language: Option<&str>,
     ) -> Result<Vec<(String, String)>> {
-        Ok(self.search_text_page(query, limit, language)?.0)
+        Ok(self.search_text_page(query, limit, 0, language)?.0)
     }
 
     /// Выдача [`search_text`](Self::search_text) и признак, что совпадений больше
@@ -2705,10 +2954,11 @@ impl Storage {
         &self,
         query: &str,
         limit: usize,
+        offset: usize,
         language: Option<&str>,
     ) -> Result<(Vec<(String, String)>, bool)> {
         let safe_query = build_fts_or_query(query);
-        let probe = limit.saturating_add(1) as i64;
+        let probe = sql_int(limit.saturating_add(1));
         let mut hits: Vec<(i64, String)> = match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
@@ -2716,12 +2966,13 @@ impl Storage {
                      FROM fts_text_files ft
                      JOIN files fi ON fi.id = ft.rowid
                      WHERE fts_text_files MATCH ?1 AND fi.language = ?2
-                     ORDER BY rank
-                     LIMIT ?3",
+                     ORDER BY rank, ft.rowid
+                     LIMIT ?3 OFFSET ?4",
                 )?;
-                let rows = stmt.query_map(params![safe_query, lang, probe], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?;
+                let rows = stmt
+                    .query_map(params![safe_query, lang, probe, sql_int(offset)], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?;
                 rows.map(|r| r.map_err(Into::into))
                     .collect::<Result<Vec<_>>>()?
             }
@@ -2731,10 +2982,10 @@ impl Storage {
                      FROM fts_text_files ft
                      JOIN files fi ON fi.id = ft.rowid
                      WHERE fts_text_files MATCH ?1
-                     ORDER BY rank
-                     LIMIT ?2",
+                     ORDER BY rank, ft.rowid
+                     LIMIT ?2 OFFSET ?3",
                 )?;
-                let rows = stmt.query_map(params![safe_query, probe], |row| {
+                let rows = stmt.query_map(params![safe_query, probe, sql_int(offset)], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
                 rows.map(|r| r.map_err(Into::into))
@@ -2743,6 +2994,50 @@ impl Storage {
         };
         let more = hits.len() > limit;
         hits.truncate(limit);
+        Ok((self.text_snippets(hits, query)?, more))
+    }
+
+    /// Выдача [`search_text`](Self::search_text) по файлам, чей путь пропускает
+    /// `keep`: `limit` записей со смещения `offset` и признак, что есть ещё.
+    /// Содержимое читается только у отданных файлов.
+    pub(crate) fn search_text_in_path(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        language: Option<&str>,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<(Vec<(String, String)>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ft.rowid, fi.path
+             FROM fts_text_files ft
+             JOIN files fi ON fi.id = ft.rowid
+             WHERE fts_text_files MATCH ?1 AND (?2 IS NULL OR fi.language = ?2)
+             ORDER BY rank, ft.rowid",
+        )?;
+        let mut rows = stmt.query(params![build_fts_or_query(query), language])?;
+        let (mut skipped, mut hits) = (0, Vec::new());
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(1)?;
+            if !keep(&path) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+            } else if hits.len() < limit {
+                hits.push((row.get(0)?, path));
+            } else {
+                return Ok((self.text_snippets(hits, query)?, true));
+            }
+        }
+        Ok((self.text_snippets(hits, query)?, false))
+    }
+
+    fn text_snippets(
+        &self,
+        hits: Vec<(i64, String)>,
+        query: &str,
+    ) -> Result<Vec<(String, String)>> {
         let mut out: Vec<(String, String)> = Vec::with_capacity(hits.len());
         for (file_id, path) in hits {
             let snippet = match self.read_text_content(file_id)? {
@@ -2751,7 +3046,7 @@ impl Storage {
             };
             out.push((path, snippet));
         }
-        Ok((out, more))
+        Ok(out)
     }
 
     /// Поиск подстроки или regex в телах функций и классов.
@@ -2783,7 +3078,7 @@ impl Storage {
                  FROM classes c
                  JOIN files fi ON fi.id = c.file_id
                  WHERE c.{cond} AND fi.language = ?2
-                 ORDER BY 1, 4
+                 ORDER BY 1, 4, 3, 2, 5
                  LIMIT ?3",
                 cond = body_condition
             ),
@@ -2797,7 +3092,7 @@ impl Storage {
                  FROM classes c
                  JOIN files fi ON fi.id = c.file_id
                  WHERE c.{cond}
-                 ORDER BY 1, 4
+                 ORDER BY 1, 4, 3, 2, 5
                  LIMIT ?2",
                 cond = body_condition
             ),
@@ -2884,7 +3179,7 @@ impl Storage {
     /// Найти функции по точному имени
     pub fn get_function_by_name(&self, name: &str) -> Result<Vec<FunctionRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {} FROM functions WHERE name = ?1",
+            "SELECT {} FROM functions WHERE name = ?1 ORDER BY id",
             function_columns("")
         ))?;
         let rows = stmt.query_map(params![name], row_to_function)?;
@@ -2894,7 +3189,7 @@ impl Storage {
         }
         let normalized: String = name.nfc().collect();
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {} FROM functions WHERE unicode_nfc(name) = ?1",
+            "SELECT {} FROM functions WHERE unicode_nfc(name) = ?1 ORDER BY id",
             function_columns("")
         ))?;
         let rows = stmt.query_map(params![normalized], row_to_function)?;
@@ -2906,7 +3201,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_id, name, line_start, line_end,
                     bases, docstring, body, node_hash
-             FROM classes WHERE name = ?1",
+             FROM classes WHERE name = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![name], row_to_class)?;
         let exact: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
@@ -2917,7 +3212,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_id, name, line_start, line_end,
                     bases, docstring, body, node_hash
-             FROM classes WHERE unicode_nfc(name) = ?1",
+             FROM classes WHERE unicode_nfc(name) = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![normalized], row_to_class)?;
         rows.map(|r| r.map_err(Into::into)).collect()
@@ -2944,7 +3239,8 @@ impl Storage {
             "SELECT {}
              FROM fts_functions ft
              JOIN functions f ON f.id = ft.rowid
-             WHERE fts_functions MATCH ?1",
+             WHERE fts_functions MATCH ?1
+             ORDER BY ft.rowid",
             function_columns("f.")
         ))?;
         let rows = stmt.query_map(params![phrase], row_to_function)?;
@@ -2970,7 +3266,8 @@ impl Storage {
                     c.bases, c.docstring, c.body, c.node_hash
              FROM fts_classes ft
              JOIN classes c ON c.id = ft.rowid
-             WHERE fts_classes MATCH ?1",
+             WHERE fts_classes MATCH ?1
+             ORDER BY ft.rowid",
         )?;
         let rows = stmt.query_map(params![phrase], row_to_class)?;
         let mut found = Vec::new();
@@ -3256,7 +3553,7 @@ impl Storage {
         }
         let sql = format!(
             "SELECT c.id, c.file_id, c.caller, c.callee, c.line FROM calls c \
-             JOIN files fi ON fi.id = c.file_id WHERE {}",
+             JOIN files fi ON fi.id = c.file_id WHERE {} ORDER BY c.id",
             conds.join(" AND ")
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -3623,7 +3920,7 @@ impl Storage {
         language: Option<&str>,
     ) -> Result<(Vec<CallTreeEdge>, bool)> {
         let depth = max_depth.clamp(1, 10);
-        let cap = max_nodes.clamp(1, 5000);
+        let cap = max_nodes.clamp(1, CALL_TREE_MAX_EDGES);
         // Берём cap+1 строк, чтобы понять, обрезали ли результат.
         let fetch = cap + 1;
         // node — следующая вершина обхода; стартовая колонка и направление
@@ -3658,7 +3955,7 @@ impl Storage {
                  WHERE t.depth < ?2
             )
             SELECT caller, callee, line, depth, file_id FROM tree
-            ORDER BY depth, caller, callee LIMIT ?3
+            ORDER BY depth, caller, callee, line, file_id LIMIT ?3
             "
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -3724,7 +4021,7 @@ impl Storage {
         type Node = (String, Option<i64>);
         type Row = (String, String, i64, i64, Option<String>, Option<i64>);
         let depth = max_depth.clamp(1, 10);
-        let cap = max_nodes.clamp(1, 5000);
+        let cap = max_nodes.clamp(1, CALL_TREE_MAX_EDGES);
         let mut frontier: Vec<Node> = vec![(root.to_string(), None)];
         let mut visited: HashSet<Node> = HashSet::new();
         let mut file_ids: HashMap<String, Option<i64>> = HashMap::new();
@@ -3903,7 +4200,8 @@ impl Storage {
                     let mut stmt = self.conn.prepare(&format!(
                         "SELECT {}
                          FROM functions f JOIN files fi ON fi.id = f.file_id
-                         WHERE (f.name = ?1 OR f.qualified_name = ?1) AND fi.language = ?2",
+                         WHERE (f.name = ?1 OR f.qualified_name = ?1) AND fi.language = ?2
+                         ORDER BY f.id",
                         function_columns("f.")
                     ))?;
                     let rows = stmt.query_map(params![name, lang], row_to_function)?;
@@ -3912,7 +4210,7 @@ impl Storage {
                 }
                 None => {
                     let mut stmt = self.conn.prepare(&format!(
-                        "SELECT {} FROM functions WHERE name = ?1 OR qualified_name = ?1",
+                        "SELECT {} FROM functions WHERE name = ?1 OR qualified_name = ?1 ORDER BY id",
                         function_columns("")
                     ))?;
                     let rows = stmt.query_map(params![name], row_to_function)?;
@@ -3929,7 +4227,7 @@ impl Storage {
                         "SELECT c.id, c.file_id, c.name, c.line_start, c.line_end,
                                 c.bases, c.docstring, c.body, c.node_hash
                          FROM classes c JOIN files fi ON fi.id = c.file_id
-                         WHERE c.name = ?1 AND fi.language = ?2",
+                         WHERE c.name = ?1 AND fi.language = ?2 ORDER BY c.id",
                     )?;
                     let rows = stmt.query_map(params![name, lang], row_to_class)?;
                     rows.map(|r| r.map_err(Into::into))
@@ -3939,7 +4237,7 @@ impl Storage {
                     let mut stmt = self.conn.prepare(
                         "SELECT id, file_id, name, line_start, line_end,
                                 bases, docstring, body, node_hash
-                         FROM classes WHERE name = ?1",
+                         FROM classes WHERE name = ?1 ORDER BY id",
                     )?;
                     let rows = stmt.query_map(params![name], row_to_class)?;
                     rows.map(|r| r.map_err(Into::into))
@@ -3952,7 +4250,7 @@ impl Storage {
             let mut stmt = self.conn.prepare(
                 "SELECT v.id, v.file_id, v.name, v.value, v.line FROM variables v
                  JOIN files fi ON fi.id = v.file_id
-                 WHERE v.name = ?1 AND (?2 IS NULL OR fi.language = ?2)",
+                 WHERE v.name = ?1 AND (?2 IS NULL OR fi.language = ?2) ORDER BY v.id",
             )?;
             let rows = stmt.query_map(params![name, language], row_to_variable)?;
             rows.map(|r| r.map_err(Into::into))
@@ -3965,7 +4263,7 @@ impl Storage {
                     let mut stmt = self.conn.prepare(
                         "SELECT i.id, i.file_id, i.module, i.name, i.alias, i.line, i.kind
                          FROM imports i JOIN files fi ON fi.id = i.file_id
-                         WHERE (i.name = ?1 OR i.alias = ?1) AND fi.language = ?2",
+                         WHERE (i.name = ?1 OR i.alias = ?1) AND fi.language = ?2 ORDER BY i.id",
                     )?;
                     let rows = stmt.query_map(params![name, lang], row_to_import)?;
                     rows.map(|r| r.map_err(Into::into))
@@ -3974,7 +4272,7 @@ impl Storage {
                 None => {
                     let mut stmt = self.conn.prepare(
                         "SELECT id, file_id, module, name, alias, line, kind
-                         FROM imports WHERE name = ?1 OR alias = ?1",
+                         FROM imports WHERE name = ?1 OR alias = ?1 ORDER BY id",
                     )?;
                     let rows = stmt.query_map(params![name], row_to_import)?;
                     rows.map(|r| r.map_err(Into::into))
@@ -4017,7 +4315,7 @@ impl Storage {
                 sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
             }
             values.push((remaining as i64).into());
-            sql.push_str(&format!(" ORDER BY fi.path, s.id LIMIT ?{}", values.len()));
+            sql.push_str(&format!(" ORDER BY s.id LIMIT ?{}", values.len()));
             (sql, values)
         };
         // Тело в выдачу локаций не идёт — из базы его не читаем.
@@ -4081,7 +4379,7 @@ impl Storage {
     pub fn get_imports_by_file(&self, file_id: i64) -> Result<Vec<ImportRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_id, module, name, alias, line, kind
-             FROM imports WHERE file_id = ?1 ORDER BY line",
+             FROM imports WHERE file_id = ?1 ORDER BY line, id",
         )?;
         let rows = stmt.query_map(params![file_id], row_to_import)?;
         rows.map(|r| r.map_err(Into::into)).collect()
@@ -4507,15 +4805,17 @@ impl Storage {
         path_prefix: Option<&str>,
         language: Option<&str>,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<ListedFile>> {
         let (where_clause, mut params_dyn) =
             Self::files_filter_clause(pattern, path_prefix, language);
         let sql = format!(
             "SELECT path, language, lines_total, file_size, mtime
-             FROM files {} ORDER BY path LIMIT ?",
+             FROM files {} ORDER BY path LIMIT ? OFFSET ?",
             where_clause
         );
-        params_dyn.push(Box::new(limit as i64));
+        params_dyn.push(Box::new(sql_int(limit)));
+        params_dyn.push(Box::new(sql_int(offset)));
         let params_refs: Vec<&dyn rusqlite::ToSql> = params_dyn
             .iter()
             .map(|b| &**b as &dyn rusqlite::ToSql)
@@ -4737,6 +5037,7 @@ impl Storage {
             context_lines,
             max_total_bytes,
             crate::storage::search_support::SearchBudget::UNLIMITED,
+            0,
         )
         .map(|(matches, truncated, unreadable, _)| (matches, truncated, unreadable))
     }
@@ -4755,6 +5056,7 @@ impl Storage {
             language,
             path_glob,
             limit,
+            offset,
             context_lines,
             max_total_bytes,
         } = options;
@@ -4806,6 +5108,7 @@ impl Storage {
         }
         let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         full_params.push(Box::new(fetch_limit));
+        full_params.push(Box::new(sql_int(offset)));
 
         let sql = format!(
             "SELECT fi.path, fn.name, 'function' as kind, fn.line_start, fn.line_end, fn.body
@@ -4815,8 +5118,8 @@ impl Storage {
              SELECT fi.path, c.name, 'class' as kind, c.line_start, c.line_end, c.body
              FROM classes c JOIN files fi ON fi.id = c.file_id
              WHERE c.{cond}{extra}
-             ORDER BY 1, 4
-             LIMIT ?",
+             ORDER BY 1, 4, 3, 2, 5
+             LIMIT ? OFFSET ?",
             cond = body_condition,
             extra = extra_clause_str
         );
@@ -6821,7 +7124,7 @@ mod tests {
         let joined = |limit| {
             functions(
                 storage
-                    .search_functions_ordered("отключить", limit, None, false)
+                    .search_functions_ordered("отключить", limit, 0, None, false)
                     .unwrap(),
             )
         };
@@ -6840,7 +7143,7 @@ mod tests {
                 ),
                 classes(
                     storage
-                        .search_classes_ordered("section", limit, None, false)
+                        .search_classes_ordered("section", limit, 0, None, false)
                         .unwrap()
                 ),
                 "{limit}"
@@ -7021,6 +7324,96 @@ mod tests {
             })
             .unwrap();
         assert_eq!((found[0].id, calls.get()), (all[0].id, 1));
+    }
+
+    /// Ранжированный поиск под путём даёт те же записи в том же порядке, идёт он от файлов
+    /// (буквальное начало образца или мало файлов) или от совпадений.
+    #[test]
+    fn ranked_search_in_path_keeps_the_order() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 40);
+        let (fts, weights, _) = RankedKind::Functions.parts();
+        let all = storage
+            .fts_ranked_ids(fts, weights, "отключить", usize::MAX)
+            .unwrap();
+        let path = |id: i64| {
+            let file: i64 = storage
+                .conn
+                .query_row("SELECT file_id FROM functions WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            storage.get_path_by_file_id(file).unwrap().unwrap()
+        };
+        assert!(all.len() > 40, "{}", all.len());
+        let seen: std::collections::HashSet<i64> = all.iter().copied().step_by(7).collect();
+        let odd = |p: &str| p.chars().filter(char::is_ascii_digit).count() % 2 == 1;
+        let nothing = |_: &str| false;
+        let near = |p: &str| p.starts_with("/src/ОтключитьСоседи1");
+        // Файлов под последним образцом меньше, чем совпадений: отбор идёт по ним.
+        let (wide, narrow) = (
+            ["/src/**", "**/*"],
+            ["/src/ОтключитьСоседи1*", "**/*Соседи1*"],
+        );
+        type Case<'a> = (&'a dyn Fn(&str) -> bool, [&'a str; 2]);
+        let cases: [Case; 4] = [
+            (&odd, wide),
+            (&|_| true, wide),
+            (&nothing, wide),
+            (&near, narrow),
+        ];
+        for (keep, globs) in cases {
+            let whole: Vec<i64> = all
+                .iter()
+                .copied()
+                .filter(|id| keep(&path(*id)) && !seen.contains(id))
+                .collect();
+            for glob in globs {
+                for want in [1, 5, 1000] {
+                    let (ids, scanned, complete) = storage
+                        .ranked_ids_in_path(
+                            RankedKind::Functions,
+                            "отключить",
+                            glob,
+                            want,
+                            None,
+                            &seen,
+                            keep,
+                        )
+                        .unwrap();
+                    assert_eq!(ids, whole[..want.min(whole.len())], "{glob} {want}");
+                    assert!(complete || ids.len() == want, "{glob} {want}");
+                    assert!(scanned <= all.len());
+                }
+            }
+            // Язык проверяется в обеих ветвях.
+            let none = storage
+                .ranked_ids_in_path(
+                    RankedKind::Functions,
+                    "отключить",
+                    globs[0],
+                    5,
+                    Some("нет"),
+                    &seen,
+                    keep,
+                )
+                .unwrap();
+            assert!(none.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn definition_line_reads_the_named_file() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        for found in storage.get_function_by_name("Отключить").unwrap() {
+            let path = storage.get_path_by_file_id(found.file_id).unwrap().unwrap();
+            assert_eq!(
+                storage.definition_line("Отключить", &path).unwrap(),
+                Some(found.line_start)
+            );
+        }
+        assert_eq!(storage.definition_line("Отключить", "нет").unwrap(), None);
     }
 
     #[test]
@@ -7361,6 +7754,30 @@ mod tests {
         assert_eq!(result.variables.len(), 1, "должна найтись 1 переменная");
         assert!(result.classes.is_empty());
         assert!(result.imports.is_empty());
+    }
+
+    /// Продолжение из набора репозиториев листает список одной базы: порядок строк
+    /// обязан совпадать, даже когда файлы записаны не по алфавиту.
+    #[test]
+    fn limited_symbol_search_keeps_the_order_of_the_full_one() {
+        let storage = Storage::open_in_memory().unwrap();
+        for path in ["/z.py", "/a.py", "/m.py"] {
+            let file_id = storage.upsert_file(&make_file(path)).unwrap();
+            storage
+                .insert_functions(&[make_function(file_id, "compute")])
+                .unwrap();
+        }
+        let ids = |found: SymbolSearchResult| -> Vec<_> {
+            found.functions.into_iter().map(|f| f.id).collect()
+        };
+        let full = ids(storage.find_symbol("compute", None).unwrap());
+        let limited = |limit| {
+            ids(storage
+                .find_symbol_limited("compute", None, None, limit)
+                .unwrap())
+        };
+        assert_eq!(limited(10), full);
+        assert_eq!(limited(2), full[..2]);
     }
 
     /// Другие написания имени отбираются по языку и пути до общего лимита.
@@ -8926,7 +9343,7 @@ mod tests {
             (None, None, None),
         ] {
             let single = storage
-                .list_files_filtered(pattern, prefix, language, 20)
+                .list_files_filtered(pattern, prefix, language, 20, 0)
                 .unwrap();
             let bounded = storage
                 .list_files_filtered_budgeted(
@@ -8960,7 +9377,7 @@ mod tests {
             .unwrap();
 
         let py = storage
-            .list_files_filtered(Some("**/*.py"), None, None, 100)
+            .list_files_filtered(Some("**/*.py"), None, None, 100, 0)
             .unwrap();
         assert_eq!(py.len(), 2);
         for f in &py {
@@ -8968,7 +9385,7 @@ mod tests {
         }
 
         let auth = storage
-            .list_files_filtered(Some("/src/auth/*"), None, None, 100)
+            .list_files_filtered(Some("/src/auth/*"), None, None, 100, 0)
             .unwrap();
         assert_eq!(auth.len(), 1);
         assert_eq!(auth[0].path, "/src/auth/login.py");
@@ -8994,7 +9411,7 @@ mod tests {
 
         // Потолок выборки урезает список, счётчик — нет.
         let shown = storage
-            .list_files_filtered(Some("**/*.py"), None, None, 2)
+            .list_files_filtered(Some("**/*.py"), None, None, 2, 0)
             .unwrap();
         assert_eq!(shown.len(), 2, "выборка упёрлась в потолок");
         assert_eq!(
@@ -9042,7 +9459,7 @@ mod tests {
             .unwrap();
 
         let r = storage
-            .list_files_filtered(None, Some("/src/"), None, 100)
+            .list_files_filtered(None, Some("/src/"), None, 100, 0)
             .unwrap();
         assert_eq!(r.len(), 2);
         for f in &r {
@@ -9067,7 +9484,7 @@ mod tests {
             .unwrap();
 
         let r = storage
-            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100)
+            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100, 0)
             .unwrap();
         assert_eq!(r.len(), 2, "путь с подчёркиванием обязан находиться");
 
@@ -9076,7 +9493,7 @@ mod tests {
             .upsert_file(&make_file_full("/src/daemonXcore/other.rs", "rust", 1))
             .unwrap();
         let r2 = storage
-            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100)
+            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100, 0)
             .unwrap();
         assert_eq!(r2.len(), 2, "подчёркивание не должно работать как шаблон");
 
@@ -9085,7 +9502,7 @@ mod tests {
             .upsert_file(&make_file_full("/src/100%done/x.rs", "rust", 1))
             .unwrap();
         let r3 = storage
-            .list_files_filtered(None, Some("/src/100%done/"), None, 100)
+            .list_files_filtered(None, Some("/src/100%done/"), None, 100, 0)
             .unwrap();
         assert_eq!(r3.len(), 1, "путь с процентом обязан находиться");
     }
@@ -9104,7 +9521,7 @@ mod tests {
             .unwrap();
 
         let r = storage
-            .list_files_filtered(None, None, Some("rust"), 100)
+            .list_files_filtered(None, None, Some("rust"), 100, 0)
             .unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].language, "rust");
@@ -9321,7 +9738,7 @@ mod tests {
             .unwrap();
         let grep = |storage: &Storage, pattern, budget| {
             storage
-                .grep_code_filtered_budgeted(pattern, None, None, 50, 1, 1 << 20, budget)
+                .grep_code_filtered_budgeted(pattern, None, None, 50, 1, 1 << 20, budget, 0)
                 .unwrap()
         };
         let hits = |matches: &[GrepTextMatch]| {
@@ -9398,6 +9815,7 @@ mod tests {
                     0,
                     1 << 20,
                     SearchBudget::UNLIMITED,
+                    0,
                 )
                 .unwrap()
         };
@@ -9487,6 +9905,7 @@ mod tests {
                 0,
                 1 << 20,
                 search_support::SearchBudget::UNLIMITED,
+                0,
             )
             .unwrap();
         assert!(usage.trigram_prefilter);
@@ -9537,7 +9956,7 @@ mod tests {
         }
         let grep = |limit: usize, budget: SearchBudget| {
             storage
-                .grep_code_filtered_budgeted("needle", None, None, limit, 0, 1 << 20, budget)
+                .grep_code_filtered_budgeted("needle", None, None, limit, 0, 1 << 20, budget, 0)
                 .unwrap()
         };
         let lines = |found: &[GrepTextMatch]| -> Vec<String> {
@@ -9565,6 +9984,7 @@ mod tests {
                 0,
                 1 << 20,
                 SearchBudget::UNLIMITED,
+                0,
             )
             .unwrap();
         assert_eq!(
@@ -9636,6 +10056,7 @@ mod tests {
                 0,
                 1 << 20,
                 SearchBudget::new(usize::MAX, usize::MAX, 1, usize::MAX),
+                0,
             )
             .unwrap();
         assert!(found.is_empty());
@@ -9662,7 +10083,7 @@ mod tests {
                 .unwrap();
         }
         let grep = |budget: SearchBudget| {
-            storage.grep_code_filtered_budgeted("needle", None, None, 10, 0, 1 << 20, budget)
+            storage.grep_code_filtered_budgeted("needle", None, None, 10, 0, 1 << 20, budget, 0)
         };
         let files = |n: usize| SearchBudget::new(n, usize::MAX, usize::MAX, usize::MAX);
         let a_compressed = grep(files(1)).unwrap().3.compressed_bytes;
@@ -9740,6 +10161,7 @@ mod tests {
                         0,
                         1 << 20,
                         SearchBudget::UNLIMITED,
+                        0,
                     )
                 },
             )
@@ -10065,6 +10487,7 @@ mod tests {
                 language: None,
                 path_glob: None,
                 limit: 1,
+                offset: 0,
                 context_lines: 1,
                 max_total_bytes: 1_000_000,
             })
@@ -10098,6 +10521,7 @@ mod tests {
                     language: None,
                     path_glob,
                     limit: 1,
+                    offset: 0,
                     context_lines: 0,
                     max_total_bytes,
                 })

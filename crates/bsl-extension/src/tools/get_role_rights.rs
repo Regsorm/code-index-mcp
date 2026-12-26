@@ -176,7 +176,8 @@ impl IndexTool for GetRoleRightsTool {
                     |row| row.get::<_, bool>(0),
                 )
                 .unwrap_or(false)
-                && !storage.data_version_status().stale;
+                && storage.data_version()
+                    >= code_index_core::storage::schema::ROLES_AND_EVENTS_SINCE;
 
             // Ключ объекта, если вместе с ролью задан и он: права роли тогда
             // отбираются по нему (#170).
@@ -191,12 +192,23 @@ impl IndexTool for GetRoleRightsTool {
                 let obj = resolved.clone().unwrap_or(obj);
                 let object_key = obj.to_lowercase();
                 only_object.clone_from(&object_key);
-                let rows = match select_pairs(
+                // Вместе с ролью смещение относится к её объектам.
+                let rights_offset = if page.is_none() {
+                    crate::tools::offset_arg(&args)
+                } else {
+                    0
+                };
+                // Смещение считается ролями: страница не разрезает права одной роли.
+                let mut rows = match select_pairs(
                     conn,
                     "SELECT role_name, right_name FROM role_rights \
-                     WHERE repo = ?1 AND object_name_key = ?2 \
-                     GROUP BY role_name, right_name ORDER BY role_name, right_name LIMIT ?3",
-                    params!["default", object_key, CAP + 1],
+                     WHERE repo = ?1 AND object_name_key = ?2 AND (?4 = 0 OR role_name IN ( \
+                         SELECT DISTINCT role_name FROM role_rights \
+                         WHERE repo = ?1 AND object_name_key = ?2 \
+                         ORDER BY role_name LIMIT -1 OFFSET ?4)) \
+                     GROUP BY role_name, right_name ORDER BY role_name, right_name \
+                     LIMIT ?3",
+                    params!["default", object_key, CAP + 1, rights_offset as i64],
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -218,6 +230,13 @@ impl IndexTool for GetRoleRightsTool {
                     }));
                 }
                 let truncated = rows.len() as i64 > CAP;
+                if truncated {
+                    // Роль, чьи права оборвал предел, целиком придёт со следующей страницей.
+                    let cut = rows[CAP as usize].0.clone();
+                    if rows[0].0 != cut {
+                        rows.retain(|(role, _)| *role != cut);
+                    }
+                }
                 // Подчинённое имя (`Catalog.X.Attribute.Y`) проверяется по
                 // владельцу: строки перечня у реквизита нет, а явных прав может
                 // не быть вовсе.
@@ -276,10 +295,21 @@ impl IndexTool for GetRoleRightsTool {
                     Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
                 };
                 payload.insert("object".into(), json!(obj));
-                payload.insert("roles_count".into(), json!(roles.len()));
+                let roles_shown = roles.len();
+                payload.insert("roles_count".into(), json!(roles_shown));
                 payload.insert("roles".into(), json!(roles));
                 if truncated {
                     payload.insert("roles_truncated".into(), json!(true));
+                    payload.insert(
+                        "page".into(),
+                        page_block(
+                            rights_offset,
+                            roles_shown,
+                            Some(rights_offset + roles_shown),
+                        ),
+                    );
+                } else if rights_offset > 0 {
+                    payload.insert("page".into(), page_block(rights_offset, roles_shown, None));
                 }
                 // Права этого объекта могли остаться в роли, файл прав которой
                 // разобран не до конца (#138): список ролей выше тогда неполон.
@@ -388,8 +418,25 @@ impl IndexTool for GetRoleRightsTool {
                 payload.insert("objects_count".into(), json!(summary.objects.len()));
                 if summary.truncated {
                     payload.insert("objects_truncated".into(), json!(true));
+                    if page.is_none() {
+                        // Последний объект мог попасть в ответ не со всеми правами,
+                        // поэтому страницы начинаются сначала.
+                        payload.insert(
+                            "page".into(),
+                            code_index_core::mcp::page::first(
+                                None,
+                                json!({"limit": MAX_PAGE_SIZE}),
+                            ),
+                        );
+                    }
                 }
                 if let Some(page) = page {
+                    let shown = summary.objects.len();
+                    let offset = page.offset.max(0) as usize;
+                    if summary.has_more || offset > 0 {
+                        let next = summary.has_more.then_some(offset + shown);
+                        payload.insert("page".into(), page_block(offset, shown, next));
+                    }
                     payload.insert("objects_has_more".into(), json!(summary.has_more));
                     if summary.has_more {
                         let next_offset = page.offset.saturating_add(summary.objects.len() as i64);
@@ -521,6 +568,10 @@ fn canonical_role_name(conn: &Connection, role: &str) -> String {
         .unwrap_or_else(|| role.to_string())
 }
 
+fn page_block(offset: usize, shown: usize, next: Option<usize>) -> Value {
+    code_index_core::mcp::page::block(offset, shown, None, next, json!({}))
+}
+
 #[derive(Clone, Copy)]
 struct RolePage {
     limit: i64,
@@ -528,13 +579,19 @@ struct RolePage {
 }
 
 fn role_page_args(args: &Value, by_role: bool) -> Result<Option<RolePage>, &'static str> {
-    let limit = args.get("limit");
-    let offset = args.get("offset");
+    // Клиент присылает `null` вместо отсутствующего параметра.
+    let given = |name: &str| args.get(name).filter(|value| !value.is_null());
+    let (limit, offset) = (given("limit"), given("offset"));
     if limit.is_none() && offset.is_none() {
         return Ok(None);
     }
     if !by_role {
-        return Err("Параметры limit и offset применяются только при запросе по role.");
+        // По объекту листается список ролей, размер страницы у него постоянный.
+        return if limit.is_some() {
+            Err("Параметр limit применяется только при запросе по role.")
+        } else {
+            Ok(None)
+        };
     }
     let limit = limit
         .map(|value| {
@@ -908,6 +965,10 @@ mod tests {
             assert!(role_page_args(&invalid, true).is_err());
         }
         assert!(role_page_args(&json!({ "limit": 1 }), false).is_err());
+        // `null` — то же, что отсутствие параметра, и для роли, и для объекта.
+        let empty = json!({"limit": null, "offset": null});
+        assert!(role_page_args(&empty, true).unwrap().is_none());
+        assert!(role_page_args(&empty, false).unwrap().is_none());
     }
 
     #[test]

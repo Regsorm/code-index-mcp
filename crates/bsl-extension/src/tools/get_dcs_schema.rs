@@ -21,6 +21,7 @@
 // `metadata_property` (`from_path = MainDataCompositionSchema`) ведёт от отчёта
 // к его макету СКД.
 
+use code_index_core::mcp::page;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -88,6 +89,8 @@ impl IndexTool for GetDcsSchemaTool {
                     "type": "boolean",
                     "description": "Отдавать ли тексты запросов наборов (по умолчанию true). false → у каждого набора только 'query_length' (число символов): дешёвый способ узнать объём запросов, не забирая их текст."
                 },
+                "list": crate::tools::list_schema(),
+                "offset": crate::tools::offset_schema(),
                 "max_response_bytes": {
                     "type": "integer",
                     "description": "Бюджет размера ЭТОГО ответа в байтах — перекрывает серверный [cap].max_response_bytes на один вызов. Применяй, когда ответ пришёл ужатым и нужны полные тексты запросов/поля: повтори тот же вызов с большим значением. Запрос сверх серверного потолка не отклоняется, а зажимается; фактически применённое значение возвращается полем response_budget_applied. Ноль (снять ограничение) на вызов не разрешён."
@@ -191,11 +194,23 @@ impl IndexTool for GetDcsSchemaTool {
 
             // Урезание по бюджету: сначала тексты запросов, затем поля наборов,
             // затем секции целиком. Опознание и счётчики не трогаются никогда.
+            let offset = crate::tools::offset_arg(&args);
+            if offset > 0 || args.get("list").and_then(Value::as_bool) == Some(true) {
+                let schemas = payload["schemas"].take();
+                if let Some(map) = payload.as_object_mut() {
+                    map.remove("schemas");
+                }
+                let mut items = Vec::new();
+                flatten_schemas(&schemas, &mut items);
+                let answer = page::list_page(payload, items, offset, budget.applied);
+                return crate::tools::wrap_with_meta_structural(answer, Vec::new(), false);
+            }
             let full_bytes = payload_size(&payload);
             let (payload, shrink) = shrink(payload, budget.applied);
             let mut payload = payload;
             if shrink.any() {
                 if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("page".into(), page::first(None, json!({"list": true})));
                     obj.insert(
                         "hint".to_string(),
                         json!(shrink_hint(full_bytes, budget.applied)),
@@ -211,6 +226,46 @@ impl IndexTool for GetDcsSchemaTool {
             }
             out
         })
+    }
+}
+
+/// Схемы плоским списком: запись на саму схему, каждый набор, поле, запрос, параметр и
+/// вариант. `at` — место записи в полном ответе, по нему список собирается обратно.
+fn flatten_schemas(schemas: &Value, out: &mut Vec<Value>) {
+    for (i, schema) in schemas.as_array().into_iter().flatten().enumerate() {
+        flatten_node(&format!("schemas[{i}]"), schema, out);
+    }
+}
+
+/// Объект отдаётся записью из своих простых полей, а тексты запросов и вложенные
+/// списки — следующими записями.
+fn flatten_node(at: &str, node: &Value, out: &mut Vec<Value>) {
+    let Some(map) = node.as_object() else {
+        out.push(json!({"at": at, "value": node}));
+        return;
+    };
+    let mut own = serde_json::Map::new();
+    let mut nested = Vec::new();
+    for (key, value) in map {
+        match value {
+            Value::Array(list) if list.iter().any(Value::is_object) => nested.push((key, value)),
+            Value::String(_) if key == "query" => nested.push((key, value)),
+            _ => {
+                own.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    own.insert("at".into(), json!(at));
+    out.push(Value::Object(own));
+    for (key, value) in nested {
+        match value.as_array() {
+            Some(list) => {
+                for (i, item) in list.iter().enumerate() {
+                    flatten_node(&format!("{at}.{key}[{i}]"), item, out);
+                }
+            }
+            None => out.push(json!({"at": format!("{at}.{key}"), "value": value})),
+        }
     }
 }
 

@@ -42,6 +42,7 @@
 // выдаче остаётся более специфичный вид (см. [`SITE_RANK_SQL`]); счётчики
 // секции при этом остаются по строкам индекса (Требование: не менять числа).
 
+use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -128,7 +129,7 @@ impl IndexTool for FindReferencesTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Потолок примеров (sample) на секцию (default 20, max 200). На счётчики total не влияет.",
+                    "description": "Потолок примеров (sample) на секцию (default 20, max 200). На счётчики total не влияет. С section не действует: там размер страницы задаёт max_response_bytes.",
                     "minimum": 1
                 },
                 "section": {
@@ -249,6 +250,20 @@ impl IndexTool for FindReferencesTool {
                         }
                         if let Some(obj) = out.as_object_mut() {
                             page.annotate(obj, "items");
+                            if next.is_some() || offset > 0 {
+                                obj.insert(
+                                    "page".into(),
+                                    page::block(
+                                        offset,
+                                        page.shown,
+                                        // Обращения считаются строками индекса, а показаны местами
+                                        // в коде: на одно место бывает несколько строк.
+                                        (section != "code_usages").then_some(page.total),
+                                        next,
+                                        json!({}),
+                                    ),
+                                );
+                            }
                             if let Some(next) = next {
                                 let call = code_index_core::mcp::cap::next_call_hint(
                                     "find_references",
@@ -271,7 +286,10 @@ impl IndexTool for FindReferencesTool {
                         if section == "data_refs" && !object.starts_with('*') {
                             super::warn_collapsed_refs(conn, &mut out);
                         }
-                        crate::tools::wrap_with_meta("find_references", out, Vec::new())
+                        // Страница уже набрана по размеру. Общий предел срезал бы её ещё раз, а
+                        // продолжение у `code_usages` считается по строкам индекса, а не по
+                        // показанным: места на стыке страниц повторялись бы.
+                        crate::tools::wrap_with_meta_structural(out, Vec::new(), false)
                     }
                     Ok(None) => crate::tools::wrap_error(json!({
                         "error": format!("unknown section '{}'", section),
@@ -437,7 +455,7 @@ fn query_code_usages_section(
     let sql = format!(
         "SELECT file_path, line, usage_kind, member_path, raw_pos FROM ( \
              SELECT file_path, line, usage_kind, member_path, \
-                ROW_NUMBER() OVER (ORDER BY usage_kind, file_path, line) AS raw_pos, \
+                ROW_NUMBER() OVER (ORDER BY usage_kind, file_path, line, member_path, id) AS raw_pos, \
                 ROW_NUMBER() OVER (PARTITION BY file_path, line ORDER BY {SITE_RANK_SQL}) \
                     AS site_rank \
              FROM metadata_code_usages WHERE repo = ?1 AND object_ref_key = ?2 \
@@ -1240,6 +1258,23 @@ mod tests {
                 )
                 .unwrap();
             }
+            // Обращений больше, чем помещается в общий предел ответа; у каждого
+            // десятого места две строки индекса.
+            for line in 1..=1500 {
+                for kind in ["common_picture", "picture"] {
+                    if kind == "picture" && line % 10 != 0 {
+                        continue;
+                    }
+                    conn.execute(
+                        "INSERT INTO metadata_code_usages \
+                         (repo, object_ref, object_ref_key, usage_kind, file_path, line) \
+                         VALUES ('default', 'Report.Продажи', 'report.продажи', ?1, \
+                                 'CommonModules/ОбщийМодульПродаж/Ext/Module.bsl', ?2)",
+                        params![kind, line],
+                    )
+                    .unwrap();
+                }
+            }
         }
         let pool = code_index_core::storage::StoragePool::single(storage);
         let call = |args: Value| {
@@ -1286,6 +1321,28 @@ mod tests {
             ],
             "{res}"
         );
+
+        // Список обращений одинаков при любом размере страницы, в том числе больше
+        // общего предела: места не теряются и на стыках не повторяются.
+        for budget in [3_000, 20_000, 60_000, 190_000] {
+            let (mut offset, mut lines) = (0, Vec::new());
+            loop {
+                let page = call(json!({
+                    "repo": "default", "object": "Report.Продажи", "section": "code_usages",
+                    "max_response_bytes": budget, "offset": offset,
+                }))
+                .await;
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(page["items_shown"], json!(items.len()));
+                lines.extend(items.iter().map(|item| item["line"].as_i64().unwrap()));
+                match page["page"]["next_offset"].as_u64() {
+                    Some(next) => offset = next,
+                    None => break,
+                }
+            }
+            lines.sort_unstable();
+            assert_eq!(lines, (1..=1500).collect::<Vec<i64>>(), "размер {budget}");
+        }
 
         // Имя вида без объекта: объекта нет, ссылок нет, есть подсказка.
         let res = call(json!({"repo": "default", "object": "Report"})).await;

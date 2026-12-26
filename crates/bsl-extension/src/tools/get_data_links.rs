@@ -24,6 +24,7 @@
 // видам связи и полное число. Потолок числа рёбер сам по себе от переполнения
 // не спасал — 1 000 рёбер это порядка 540 КБ.
 
+use code_index_core::mcp::page;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -269,6 +270,18 @@ impl IndexTool for GetDataLinksTool {
                     obj.insert(format!("{}_truncated", key), json!(page.has_more));
                     if total_partial {
                         obj.insert(format!("{}_total_partial", key), json!(true));
+                    }
+                }
+                if page.has_more || offset > 0 {
+                    let next = page.next_offset();
+                    let block =
+                        page::block(offset, shown, Some(total), next, json!({"direction": key}));
+                    let free = result["page"]["has_more"] != true;
+                    if result.get("page").is_none() || (free && page.has_more) {
+                        result["page"] = block;
+                    } else if page.has_more {
+                        // Обе стороны не поместились: у второй своё продолжение.
+                        result["page"]["also"] = block;
                     }
                 }
                 if page.has_more {

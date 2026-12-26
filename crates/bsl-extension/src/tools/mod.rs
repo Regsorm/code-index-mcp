@@ -318,6 +318,27 @@ fn take_descriptor_paths(object: &mut Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Описание параметра `offset` в схемах инструментов.
+pub(crate) fn offset_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Сколько записей пропустить. Для следующей страницы бери готовый вызов из page.next_call ответа."
+    })
+}
+
+/// Описание параметра `list` в схемах сводных инструментов.
+pub(crate) fn list_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Отдать содержимое плоским списком items, страницами по размеру ответа. Нужен, когда сводка не поместилась и пришли счётчики: готовый вызов — в page.next_call."
+    })
+}
+
+pub(crate) fn offset_arg(args: &Value) -> usize {
+    args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
 /// Завернуть результат BSL-tool'а в `{result, _meta: {dependent_files: [...]}}`
 /// для cache-ci event-based invalidation (Phase 2). Инструменты без
 /// известного файла-источника передают пустой массив.
@@ -327,7 +348,7 @@ pub(crate) fn wrap_with_meta(tool: &str, result: Value, dependent_files: Vec<Str
     // Иначе ответ как есть. Серверная нода ужимает ДО federation-провода и клиента
     // (не давая harness'у сбросить громадный tool_result на диск).
     let (result, truncated) = if code_index_core::mcp::cap::cap_applies(tool) {
-        code_index_core::mcp::cap::cap_response(result, code_index_core::mcp::cap::response_cap())
+        cap_page(tool, result, code_index_core::mcp::cap::response_cap())
     } else {
         (result, false)
     };
@@ -345,6 +366,92 @@ pub(crate) fn wrap_with_meta(tool: &str, result: Value, dependent_files: Vec<Str
         }
     }
     out
+}
+
+/// Списки, которые инструмент листает: смещение страницы считается по ним.
+fn paged_lists(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "bsl_sql" => &["rows"],
+        "search_terms" => &["results"],
+        "find_references" | "get_form_handlers" => &["items"],
+        "get_event_subscriptions" => &["subscriptions"],
+        "get_data_links" => &["in", "out"],
+        "get_register_writers" => &["writers", "writes_to"],
+        "get_role_rights" => &["roles", "objects"],
+        _ => &[],
+    }
+}
+
+/// `cap_response` с поправкой страницы. Предел размера режет список уже после того,
+/// как посчитано продолжение: без поправки следующая страница начиналась бы за
+/// срезанными строками, и они терялись бы.
+fn cap_page(tool: &str, mut result: Value, budget: usize) -> (Value, bool) {
+    use code_index_core::mcp::{cap::cap_response, page};
+    let count = |value: &Value, key: &str| value[key].as_array().map_or(0, Vec::len);
+    let lists = paged_lists(tool);
+    let before: Vec<usize> = lists.iter().map(|key| count(&result, key)).collect();
+    let fits = |value: &Value| budget == 0 || value.to_string().len() <= budget;
+    let mut truncated = false;
+    if tool == "get_register_writers" && !fits(&result) {
+        // Смещение у сторон общее, поэтому и режутся они одинаково.
+        let cut = |n: usize| {
+            let mut value = result.clone();
+            for (key, len) in lists.iter().zip(&before).filter(|(_, len)| **len > n) {
+                if let Some(list) = value[key].as_array_mut() {
+                    list.truncate(n);
+                }
+                value[format!("{key}_total")] = json!(len);
+                value[format!("{key}_truncated")] = json!(true);
+            }
+            value
+        };
+        let (mut low, mut high) = (1, before.iter().copied().max().unwrap_or(1).max(1));
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            if fits(&cut(middle)) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        result = cut(low);
+        truncated = true;
+    }
+    let (mut result, capped) = cap_response(result, budget);
+    if !(truncated || capped) {
+        return (result, false);
+    }
+    let known = result["page"].clone();
+    let offset = known["offset"].as_u64().unwrap_or(0) as usize;
+    let mut pages = Vec::new();
+    for (key, len) in lists.iter().zip(&before) {
+        let shown = count(&result, key);
+        if shown == *len {
+            continue;
+        }
+        let total = known["total"].as_u64().map(|total| total as usize);
+        let total = total.or_else(|| (known["has_more"] != true).then_some(offset + len));
+        let pin = match tool {
+            "get_data_links" => json!({"direction": key}),
+            _ => known.get("pin").cloned().unwrap_or(json!({})),
+        };
+        pages.push(page::block(offset, shown, total, Some(offset + shown), pin));
+    }
+    // У сторон с общим смещением продолжение одно.
+    if tool == "get_register_writers" {
+        pages.truncate(1);
+    }
+    let mut pages = pages.into_iter();
+    if let Some(mut first) = pages.next() {
+        if let Some(note) = known.get("note") {
+            first["note"] = note.clone();
+        }
+        if let Some(second) = pages.next() {
+            first["also"] = second;
+        }
+        result["page"] = first;
+    }
+    (result, true)
 }
 
 /// Обёртка для СТРУКТУРНЫХ инструментов (get_object_structure и др. из
@@ -491,7 +598,7 @@ pub(crate) fn expand_object_criterion(
     meta_type: Option<&str>,
     cap: usize,
 ) -> rusqlite::Result<(Vec<String>, bool)> {
-    let (rows, truncated) = expand_object_criterion_matched(conn, name_like, meta_type, cap)?;
+    let (rows, truncated) = expand_object_criterion_matched(conn, name_like, meta_type, 0, cap)?;
     Ok((rows.into_iter().map(|(fqn, _)| fqn).collect(), truncated))
 }
 
@@ -603,6 +710,7 @@ pub(crate) fn expand_object_criterion_matched(
     conn: &rusqlite::Connection,
     name_like: &str,
     meta_type: Option<&str>,
+    mut skip: usize,
     cap: usize,
 ) -> rusqlite::Result<(Vec<(String, MatchedBy)>, bool)> {
     // meta_type канонизируем (RU→EN, как resolve_one); неизвестный тип оставляем
@@ -670,6 +778,10 @@ pub(crate) fn expand_object_criterion_matched(
             }
         }
         if matched_by.is_empty() {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
         if out.len() >= cap {
@@ -1404,8 +1516,56 @@ mod tests {
         conn
     }
 
+    /// Предел размера срезал список — продолжение начинается со срезанной строки.
+    #[test]
+    fn size_cap_moves_the_next_page_back() {
+        let row = |i: usize| json!([format!("Документ{i:04}")]);
+        for (page, start) in [
+            (Value::Null, 0),
+            (
+                json!({"offset": 0, "shown": 400, "has_more": true, "next_offset": 400}),
+                0,
+            ),
+            (json!({"offset": 400, "shown": 400, "has_more": false}), 400),
+        ] {
+            let mut result = json!({"rows": (start..start + 400).map(row).collect::<Vec<_>>()});
+            if !page.is_null() {
+                result["page"] = page;
+            }
+            let (whole, cut) = cap_page("bsl_sql", result.clone(), 1_000_000);
+            assert!(!cut && whole == result);
+            let (part, cut) = cap_page("bsl_sql", result, 3_000);
+            let shown = part["rows"].as_array().unwrap().len();
+            assert!(cut && shown < 400);
+            assert_eq!(part["page"]["shown"], shown);
+            assert_eq!(part["page"]["has_more"], true);
+            assert_eq!(part["page"]["next_offset"], start + shown);
+        }
+        // Стороны с общим смещением режутся поровну.
+        let names = |n: usize| {
+            (0..n)
+                .map(|i| format!("Document.Д{i:03}"))
+                .collect::<Vec<_>>()
+        };
+        let both = json!({"writers": names(300), "writes_to": names(40)});
+        let (part, _) = cap_page("get_register_writers", both, 2_000);
+        let count = |key: &str| part[key].as_array().unwrap().len();
+        assert!(count("writes_to") == count("writers").min(40));
+        assert_eq!(part["page"]["next_offset"], count("writers"));
+        assert!(part.to_string().len() <= 2_200);
+        // Направления листаются каждое своим вызовом.
+        let links = json!({"in": names(200), "out": names(200)});
+        let (part, _) = cap_page("get_data_links", links, 2_000);
+        assert_eq!(part["page"]["pin"]["direction"], "in");
+        assert_eq!(part["page"]["also"]["pin"]["direction"], "out");
+        assert_eq!(
+            part["page"]["also"]["next_offset"],
+            part["out"].as_array().unwrap().len()
+        );
+    }
+
     fn matched(conn: &Connection, like: &str, cap: usize) -> (Vec<(String, Vec<String>)>, bool) {
-        let (rows, truncated) = expand_object_criterion_matched(conn, like, None, cap).unwrap();
+        let (rows, truncated) = expand_object_criterion_matched(conn, like, None, 0, cap).unwrap();
         (
             rows.into_iter().map(|(f, by)| (f, by.tokens())).collect(),
             truncated,

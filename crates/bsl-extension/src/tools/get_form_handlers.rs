@@ -12,6 +12,7 @@
 // ветки ужимаются одинаково: не влезли — отдаём перечень с числами и готовый
 // вызов за нужным куском.
 
+use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -61,6 +62,8 @@ impl IndexTool for GetFormHandlersTool {
                     "description": "Необязательный фильтр по элементу формы: имя элемента ('СуммаДокумента') — только его обработчики; пустая строка — только обработчики самой формы. Без параметра возвращаются все. Работает вместе с form_name."
                 },
                 "include_event_xml": {"type":"boolean","description":"Добавить исходное имя события из индексированного Form.xml"},
+                "list": crate::tools::list_schema(),
+                "offset": crate::tools::offset_schema(),
                 "max_response_bytes": {
                     "type": "integer",
                     "description": "Бюджет размера ЭТОГО ответа в байтах — перекрывает серверный на один вызов. Применяй, когда пришёл перечень вместо обработчиков: повтори тот же вызов с большим значением. Запрос сверх серверного потолка зажимается до потолка."
@@ -95,6 +98,9 @@ impl IndexTool for GetFormHandlersTool {
                 .get("form_name")
                 .and_then(|v| v.as_str())
                 .map(|s| s.nfc().collect::<String>());
+            let offset = crate::tools::offset_arg(&args);
+            let list = (offset > 0 || args.get("list").and_then(Value::as_bool) == Some(true))
+                .then_some(offset);
             let budget = resolve_request_budget(
                 args.get("max_response_bytes")
                     .and_then(|v| v.as_u64())
@@ -149,9 +155,17 @@ impl IndexTool for GetFormHandlersTool {
                     let mut forms: Vec<_> = forms.into_iter().map(|f| (f.name, f.rows)).collect();
                     let mut value = if form_name.is_some() && forms[0].1.is_array() {
                         let (name, rows) = forms.remove(0);
-                        one_form_response(&first, &name, rows, element, budget.applied, ctx.repo)
+                        one_form_response(
+                            &first,
+                            &name,
+                            rows,
+                            element,
+                            budget.applied,
+                            ctx.repo,
+                            list,
+                        )
                     } else {
-                        all_forms_response(&first, forms, budget.applied, ctx.repo)
+                        all_forms_response(&first, forms, budget.applied, ctx.repo, list)
                     };
                     crate::tools::note_namesakes(&mut value, &namesakes);
                     return crate::tools::wrap_with_meta("get_form_handlers", value, Vec::new());
@@ -183,7 +197,8 @@ impl IndexTool for GetFormHandlersTool {
                         enrich(&matched_owner, form, rows);
                     }
                 }
-                let mut value = all_forms_response(&matched_owner, forms, budget.applied, ctx.repo);
+                let mut value =
+                    all_forms_response(&matched_owner, forms, budget.applied, ctx.repo, list);
                 if args.get("element").and_then(Value::as_str).is_some() {
                     value["warning"] = json!(
                         "element не применён: отбор по элементу работает только вместе с form_name"
@@ -247,6 +262,7 @@ impl IndexTool for GetFormHandlersTool {
                         element_filter,
                         budget.applied,
                         ctx.repo,
+                        list,
                     )
                 }
                 None => {
@@ -475,11 +491,34 @@ fn canonical_owner(owner: &str) -> String {
     }
     owner.to_owned()
 }
+/// Обработчики форм плоским списком. Форма без обработчиков и форма, чьи обработчики
+/// не прочитаны, тоже дают запись: иначе список не отличал бы их от отсутствующих.
+fn handler_items(forms: &[(String, Value)]) -> Vec<Value> {
+    let mut items = Vec::new();
+    for (name, handlers) in forms {
+        match handlers.as_array() {
+            Some(rows) if !rows.is_empty() => items.extend(rows.iter().map(|row| {
+                let mut row = row.clone();
+                row["form_name"] = json!(name);
+                row
+            })),
+            Some(_) => items.push(json!({"form_name": name, "handlers_count": 0})),
+            None => {
+                let mut diagnostics = handlers.clone();
+                diagnostics["form_name"] = json!(name);
+                items.push(diagnostics);
+            }
+        }
+    }
+    items
+}
+
 fn all_forms_response(
     owner: &str,
     forms: Vec<(String, Value)>,
     budget: usize,
     repo: &str,
+    list: Option<usize>,
 ) -> Value {
     let handlers_total: usize = forms.iter().map(|(_, h)| len_of(h)).sum();
     let top_form = forms
@@ -488,6 +527,15 @@ fn all_forms_response(
         .max_by_key(|(_, h)| len_of(h))
         .map(|(n, _)| n.clone())
         .unwrap_or_default();
+    if let Some(offset) = list {
+        let head = json!({
+            "owner_full_name": owner,
+            "canonical_owner_full_name": canonical_owner(owner),
+            "forms_total": forms.len(),
+            "handlers_total": handlers_total,
+        });
+        return page::list_page(head, handler_items(&forms), offset, budget);
+    }
     let forms_complete = forms.iter().all(|(_, handlers)| handlers.is_array());
     let format_form = |name: &str, value: &Value, full: bool| {
         if value.is_object() {
@@ -518,6 +566,9 @@ fn all_forms_response(
     };
     let full_bytes = serde_json::to_string(&full).map(|s| s.len()).unwrap_or(0);
     let (mut value, folded) = fold_to_budget(head(full, true), head(map, false), budget);
+    if folded {
+        value["page"] = page::first(None, json!({"list": true}));
+    }
     if folded && !top_form.is_empty() {
         let call = next_call_hint(
             "get_form_handlers",
@@ -548,6 +599,7 @@ fn one_form_response(
     element_filter: Option<&str>,
     budget: usize,
     repo: &str,
+    list: Option<usize>,
 ) -> Value {
     let total = len_of(&handlers);
     let handlers = match (element_filter, handlers) {
@@ -566,6 +618,16 @@ fn one_form_response(
         (_, other) => other,
     };
     let shown = len_of(&handlers);
+    if let Some(offset) = list {
+        let head = json!({
+            "owner_full_name": owner,
+            "canonical_owner_full_name": canonical_owner(owner),
+            "form_name": form_name,
+            "handlers_total": total,
+        });
+        let forms = [(form_name.to_string(), handlers)];
+        return page::list_page(head, handler_items(&forms), offset, budget);
+    }
 
     // Счётчики по элементам формы: ключ "" — обработчики самой формы.
     let mut by_element = serde_json::Map::new();
@@ -609,6 +671,7 @@ fn one_form_response(
         budget,
     );
     if folded {
+        value["page"] = page::first(Some(shown), json!({"list": true}));
         let call = next_call_hint(
             "get_form_handlers",
             &[
@@ -651,7 +714,7 @@ mod tests {
             ("ФормаСписка".to_string(), json!(handlers(2, "Список"))),
             ("ФормаДокумента".to_string(), json!(handlers(5, "Сумма"))),
         ];
-        let v = all_forms_response("Documents.Реализация", forms, 48_000, "ut");
+        let v = all_forms_response("Documents.Реализация", forms, 48_000, "ut", None);
         assert_eq!(v["handlers_included"], json!(true));
         assert_eq!(v["forms_total"], json!(2));
         assert_eq!(v["handlers_total"], json!(7));
@@ -674,7 +737,7 @@ mod tests {
             ]
         };
         for budget in [200, 48_000] {
-            let result = all_forms_response("Documents.Invoice", forms(), budget, "ut");
+            let result = all_forms_response("Documents.Invoice", forms(), budget, "ut", None);
             assert_eq!(result["handlers_included"], false);
             assert_eq!(result["handlers_total"], 5);
             assert_eq!(result["forms"][1]["form_xml_errors"][0]["path"], "Form.xml");
@@ -704,7 +767,7 @@ mod tests {
             ("ФормаСписка".to_string(), json!(handlers(2, "Список"))),
             ("ФормаДокумента".to_string(), json!(handlers(40, "Сумма"))),
         ];
-        let v = all_forms_response("Documents.Реализация", forms, 500, "ut");
+        let v = all_forms_response("Documents.Реализация", forms, 500, "ut", None);
         assert_eq!(v["handlers_included"], json!(false));
         assert_eq!(v["forms"][1]["handlers_count"], json!(40));
         assert!(v["forms"][1].get("handlers").is_none());
@@ -726,6 +789,7 @@ mod tests {
             None,
             500,
             "ut",
+            None,
         );
         assert_eq!(v["handlers_included"], json!(false));
         assert_eq!(v["handlers_total"], json!(33));
@@ -749,6 +813,7 @@ mod tests {
             Some("Список"),
             48_000,
             "ut",
+            None,
         );
         assert_eq!(v["handlers_included"], json!(true));
         assert_eq!(v["handlers_total"], json!(5), "всего до фильтра");

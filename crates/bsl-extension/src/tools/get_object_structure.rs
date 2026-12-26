@@ -11,6 +11,7 @@
 // `attributes` в ответе = распарсенный `attributes_json` (Null, если объект
 // без полей либо его XML не найден — например, для типов вне OBJECT_FOLDERS).
 
+use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -228,9 +229,11 @@ impl IndexTool for GetObjectStructureTool {
                         storage.conn(),
                         name_like,
                         meta_type,
+                        crate::tools::offset_arg(&args),
                         code_index_core::storage::search_support::search_limit()
+                            .or_else(|| args.get("limit")?.as_u64().map(|limit| limit as usize))
                             .unwrap_or(NAME_LIKE_CAP)
-                            .min(NAME_LIKE_CAP),
+                            .clamp(1, NAME_LIKE_CAP),
                     )
                     .map(|(objects, truncated)| {
                         let hint = if objects.is_empty() {
@@ -392,7 +395,15 @@ impl IndexTool for GetObjectStructureTool {
                 // Маркеры ставим свои: общий OMIT_HINT здесь не годится (советует
                 // grep_code/grep_body и не называет ни размера, ни ручки).
                 // Источники только тех объектов, что остались в ответе.
-                paths.truncate(result_value["results"].as_array().map_or(0, Vec::len));
+                let shown = result_value["results"].as_array().map_or(0, Vec::len);
+                paths.truncate(shown);
+                let mut result_value = result_value;
+                result_value["page"] = search_page(&args, &result_value, shown);
+                if result_value["page"].is_null() {
+                    if let Some(map) = result_value.as_object_mut() {
+                        map.remove("page");
+                    }
+                }
                 let mut out =
                     crate::tools::wrap_with_meta_structural(result_value, paths.concat(), false);
                 if let Some(obj) = out.as_object_mut() {
@@ -627,6 +638,33 @@ fn apply_sections(value: Value, sections: Option<&[String]>) -> Value {
     }
 }
 
+/// Страница списка объектов: по критерию — следующие объекты, по списку имён — те
+/// имена, что не поместились.
+fn search_page(args: &Value, result: &Value, shown: usize) -> Value {
+    if let Some(names) = args.get("full_names").and_then(Value::as_array) {
+        if shown == 0 || shown >= names.len() {
+            return Value::Null;
+        }
+        return json!({
+            "offset": 0, "shown": shown, "total": names.len(), "has_more": true,
+            "pin": {"full_names": names[shown..]},
+        });
+    }
+    let offset = crate::tools::offset_arg(args);
+    let matched = result["matched"].as_u64().unwrap_or(0) as usize;
+    let more = shown > 0 && (shown < matched || result["truncated"] == true);
+    if !more && offset == 0 {
+        return Value::Null;
+    }
+    page::block(
+        offset,
+        shown,
+        None,
+        more.then_some(offset + shown),
+        json!({}),
+    )
+}
+
 fn page_section(
     value: &mut Value,
     repo: &str,
@@ -649,6 +687,18 @@ fn page_section(
         return;
     };
     page.annotate(obj, key);
+    if page.has_more || offset > 0 {
+        obj.insert(
+            "page".into(),
+            page::block(
+                offset,
+                page.shown,
+                Some(page.total),
+                page.next_offset(),
+                json!({}),
+            ),
+        );
+    }
     if let Some(next) = page.next_offset() {
         let mut params = vec![
             ("repo", json!(repo)),

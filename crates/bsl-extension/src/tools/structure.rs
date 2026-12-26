@@ -20,6 +20,7 @@
 // модулей, поэтому у `query_call_sites` сужение обязательно, а число
 // разобранных модулей ограничено и возвращается в ответе.
 
+use code_index_core::mcp::page;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -77,7 +78,9 @@ fn read_module(
     }
     let root = root?;
     let full = root.join(path);
-    std::fs::read_to_string(full).ok().map(|c| (c, "disk"))
+    code_index_core::indexer::hasher::module_text(&full)
+        .ok()
+        .map(|c| (c, "disk"))
 }
 
 /// Строки файла, в которых встречается процедура: границы из таблицы
@@ -131,6 +134,7 @@ fn files_calling(
     storage: &code_index_core::storage::Storage,
     callee: &str,
     limit: usize,
+    skip: usize,
 ) -> (Vec<String>, usize) {
     let prefix = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
     let expression_calls = if callee.contains('.') {
@@ -146,6 +150,7 @@ fn files_calling(
         ),
         callee,
         limit,
+        skip,
     )
 }
 
@@ -194,13 +199,16 @@ fn paths_for_name(
     paths_sql: &str,
     name: &str,
     limit: usize,
+    skip: usize,
 ) -> (Vec<String>, usize) {
-    let sql = format!("SELECT path, COUNT(*) OVER () FROM ({paths_sql}) ORDER BY path LIMIT ?2");
+    let sql = format!(
+        "SELECT path, COUNT(*) OVER () FROM ({paths_sql}) ORDER BY path LIMIT ?2 OFFSET ?3"
+    );
     let conn = storage.conn();
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return (Vec::new(), 0);
     };
-    let rows = stmt.query_map(params![name, limit as i64], |r| {
+    let rows = stmt.query_map(params![name, limit as i64, skip as i64], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
     });
     let mut paths = Vec::new();
@@ -219,6 +227,7 @@ fn files_defining(
     storage: &code_index_core::storage::Storage,
     name: &str,
     limit: usize,
+    skip: usize,
 ) -> (Vec<String>, usize) {
     paths_for_name(
         storage,
@@ -226,6 +235,7 @@ fn files_defining(
          WHERE fn.name = ?1",
         name,
         limit,
+        skip,
     )
 }
 
@@ -296,7 +306,9 @@ impl IndexTool for QueryCallSitesTool {
                     "type": "integer",
                     "description": "Минимальная глубина вложенности блоков (0 — любой уровень)"
                 },
-                "limit": { "type": "integer", "minimum": 1, "description": "Потолок строк выдачи (по умолчанию 50, максимум 500)" }
+                "limit": { "type": "integer", "minimum": 1, "description": "Потолок строк выдачи (по умолчанию 50, максимум 500)" },
+                "offset": crate::tools::offset_schema(),
+                "files_offset": { "type": "integer", "minimum": 0, "description": "С какого модуля-кандидата продолжать, когда их больше 50. Значение берётся из page.next_call." }
             },
             "required": ["repo"]
         })
@@ -328,6 +340,11 @@ impl IndexTool for QueryCallSitesTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(u64::from(u8::MAX)) as u8;
+            let offset = crate::tools::offset_arg(&args);
+            let files_offset = args
+                .get("files_offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
             let limit = limit_of(&args);
 
             let storage = match ctx.storage.get().await {
@@ -339,8 +356,10 @@ impl IndexTool for QueryCallSitesTool {
             // MAX_FILES_PER_CALL и полное их число.
             let (candidates, candidates_total) = match (path, caller, callee) {
                 (Some(p), _, _) => (vec![p.to_string()], 1),
-                (None, Some(c), _) => files_defining(&storage, c, MAX_FILES_PER_CALL),
-                (None, None, Some(callee)) => files_calling(&storage, callee, MAX_FILES_PER_CALL),
+                (None, Some(c), _) => files_defining(&storage, c, MAX_FILES_PER_CALL, files_offset),
+                (None, None, Some(callee)) => {
+                    files_calling(&storage, callee, MAX_FILES_PER_CALL, files_offset)
+                }
                 _ => (Vec::new(), 0),
             };
 
@@ -348,6 +367,7 @@ impl IndexTool for QueryCallSitesTool {
             let mut cache = StructureCache::default();
             let mut scanned = 0usize;
             let mut truncated = false;
+            let mut to_skip = offset;
             let mut sources: HashMap<&'static str, usize> = HashMap::new();
 
             'outer: for file in candidates.iter().take(MAX_FILES_PER_CALL) {
@@ -358,10 +378,6 @@ impl IndexTool for QueryCallSitesTool {
                 scanned += 1;
                 let structure = cache.get(file, &source);
                 for call in &structure.calls {
-                    if rows.len() >= limit {
-                        truncated = true;
-                        break 'outer;
-                    }
                     if let Some(c) = callee {
                         let method_on_result = !c.contains('.')
                             && call
@@ -393,6 +409,14 @@ impl IndexTool for QueryCallSitesTool {
                     if call.depth < min_depth {
                         continue;
                     }
+                    if to_skip > 0 {
+                        to_skip -= 1;
+                        continue;
+                    }
+                    if rows.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
                     rows.push(json!({
                         "path": file,
                         "caller": call.caller,
@@ -405,6 +429,7 @@ impl IndexTool for QueryCallSitesTool {
                 }
             }
 
+            let rows_shown = rows.len();
             let mut out = json!({
                 "calls": rows,
                 "count": rows.len(),
@@ -416,7 +441,31 @@ impl IndexTool for QueryCallSitesTool {
             if truncated {
                 out["truncated"] = json!(true);
             }
-            if candidates_total > MAX_FILES_PER_CALL {
+            // Сначала совпадения этих модулей, затем следующие модули-кандидаты.
+            let files_seen = files_offset + candidates.len();
+            if truncated {
+                out["page"] = page::block(
+                    offset,
+                    rows_shown,
+                    None,
+                    Some(offset + rows_shown),
+                    json!({}),
+                );
+            } else if files_seen < candidates_total {
+                out["page"] = json!({
+                    "offset": offset,
+                    "shown": rows_shown,
+                    "has_more": true,
+                    "pin": {"files_offset": files_seen},
+                });
+                // Эти модули пропущены целиком: остаток смещения — по следующим.
+                if to_skip > 0 {
+                    out["page"]["next_offset"] = json!(to_skip);
+                }
+            } else if offset > 0 || files_offset > 0 {
+                out["page"] = page::block(offset, rows_shown, None, None, json!({}));
+            }
+            if files_seen < candidates_total {
                 out["candidates_truncated"] = json!(true);
                 out["hint"] = json!(
                     "Кандидатов больше потолка разбора: сузьте запрос (например, добавьте path \
@@ -469,7 +518,8 @@ impl IndexTool for GetNodeStructureTool {
                 "name": { "type": "string", "description": "Имя процедуры или функции" },
                 "path": { "type": "string", "description": "Путь модуля, если имя неоднозначно" },
                 "max_depth": { "type": "integer", "description": "Предел глубины блоков (по умолчанию 3)" },
-                "limit": { "type": "integer", "minimum": 1, "description": "Потолок числа блоков в ответе (по умолчанию 50)" }
+                "limit": { "type": "integer", "minimum": 1, "description": "Потолок числа блоков в ответе (по умолчанию 50)" },
+                "offset": crate::tools::offset_schema()
             },
             "required": ["repo", "name"]
         })
@@ -490,6 +540,7 @@ impl IndexTool for GetNodeStructureTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3)
                 .clamp(1, 32) as u8;
+            let offset = crate::tools::offset_arg(&args);
             let limit = limit_of(&args);
 
             let storage = match ctx.storage.get().await {
@@ -499,7 +550,7 @@ impl IndexTool for GetNodeStructureTool {
 
             let files = match explicit_path {
                 Some(p) => vec![p.to_string()],
-                None => files_defining(&storage, name, MAX_FILES_PER_CALL).0,
+                None => files_defining(&storage, name, MAX_FILES_PER_CALL, 0).0,
             };
             let mut found: Option<(String, usize, usize, Arc<BslStructure>, &'static str)> = None;
             for file in &files {
@@ -533,7 +584,7 @@ impl IndexTool for GetNodeStructureTool {
                     continue;
                 }
                 blocks_total += 1;
-                if blocks.len() >= limit {
+                if blocks_total <= offset || blocks.len() >= limit {
                     continue;
                 }
                 blocks.push(json!({
@@ -551,6 +602,7 @@ impl IndexTool for GetNodeStructureTool {
                 .variables
                 .iter()
                 .filter(|v| v.caller == name)
+                .skip(offset)
                 .take(limit)
                 .map(|v| json!({ "name": v.name, "line": v.line }))
                 .collect();
@@ -558,6 +610,7 @@ impl IndexTool for GetNodeStructureTool {
                 .variables
                 .iter()
                 .filter(|v| v.caller == "<module>")
+                .skip(offset)
                 .take(limit)
                 .map(|v| json!({ "name": v.name, "line": v.line }))
                 .collect();
@@ -590,7 +643,16 @@ impl IndexTool for GetNodeStructureTool {
                 let variables = structure.variables.iter();
                 variables.filter(|v| v.caller == owner).count()
             };
-            if blocks_total > limit || count_of(name) > limit || count_of("<module>") > limit {
+            let largest = blocks_total.max(count_of(name)).max(count_of("<module>"));
+            let page = page::PageInfo::of_total(
+                offset,
+                largest.saturating_sub(offset).min(limit),
+                largest,
+            );
+            if let Some(out) = out.as_object_mut() {
+                page.put(out);
+            }
+            if page.has_more {
                 out["truncated"] = json!(true);
                 out["limit"] = json!(limit);
                 out["module_variables_count"] = json!(count_of("<module>"));
@@ -767,7 +829,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = "base/Documents/X/Ext/ObjectModule.bsl";
         let storage = storage_with_file(&tmp, path);
-        assert_eq!(files_calling(&storage, "Вызываемая", 50), (Vec::new(), 0));
+        assert_eq!(
+            files_calling(&storage, "Вызываемая", 50, 0),
+            (Vec::new(), 0)
+        );
         storage
             .conn()
             .execute(
@@ -776,7 +841,7 @@ mod tests {
                 params![path],
             )
             .unwrap();
-        let (files, total) = files_calling(&storage, "Вызываемая", 50);
+        let (files, total) = files_calling(&storage, "Вызываемая", 50, 0);
         assert_eq!(
             files,
             vec!["base/Documents/X/Ext/ObjectModule.bsl".to_string()],
@@ -800,11 +865,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            files_calling(&storage, "ЗаписьЖурналаРегистрации", 50),
+            files_calling(&storage, "ЗаписьЖурналаРегистрации", 50, 0),
             (vec![path.to_string()], 1)
         );
         assert_eq!(
-            files_calling(&storage, "НетТакогоВызова", 50),
+            files_calling(&storage, "НетТакогоВызова", 50, 0),
             (Vec::new(), 0)
         );
     }
@@ -815,7 +880,7 @@ mod tests {
         let path = "base/Documents/X/Ext/ObjectModule.bsl";
         let storage = storage_with_file(&tmp, path);
         assert_eq!(
-            files_defining(&storage, "Тест", 50),
+            files_defining(&storage, "Тест", 50, 0),
             (vec![path.to_string()], 1)
         );
         assert_eq!(procedure_range(&storage, path, "Тест"), Some((1, 3)));
