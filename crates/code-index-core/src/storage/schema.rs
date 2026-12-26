@@ -449,7 +449,13 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
 /// Rust и Swift, у классов TypeScript и Java верны `bases`, а операции C++ записаны под
 /// своими именами (#194). База версии 25 читается, новые сведения появятся после
 /// `index --force`.
-pub const INDEX_DATA_VERSION: u32 = 26;
+///
+/// 27 — подпись табличной части выгрузки Конфигуратора записана в индекс, подписи
+/// реквизитов и макетов EDT и описание объекта взяты на русском (#220). Генераторы
+/// JavaScript и TypeScript и строки после `#define` с пробелом в конце разобраны, имя
+/// операции C++ записано в одном виде (#221). База версии 26 читается, новые сведения
+/// появятся после `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 27;
 
 /// Ключ номера версии данных в таблице `index_state`.
 pub const DATA_VERSION_KEY: &str = "index_data_version";
