@@ -456,10 +456,7 @@ fn pages_join_into_the_whole_list() {
         let (reference, _) = walk(&mut server, tool, &whole, key);
         assert_eq!(reference.len(), count, "{tool} {base}: {reference:?}");
         let unique: std::collections::HashSet<_> = reference.iter().collect();
-        // Одинаковыми бывают только строки, различимые лишь в индексе (импорты).
-        if tool != "get_imports" {
-            assert_eq!(unique.len(), count, "{tool} {base}: повторы");
-        }
+        assert_eq!(unique.len(), count, "{tool} {base}: повторы");
         for limit in [1, 2, 7, 23] {
             let mut paged = args(base.clone());
             paged.insert("limit".into(), json!(limit));

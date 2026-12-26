@@ -103,7 +103,7 @@ get_function(repo="X", name="inline_script_42")           # body of <script> at 
 search_function(repo="X", query="inline_script", language="html")
 find_symbol(repo="X", name="form_login")                  # exact-name lookup across all 4 tables
 find_symbol(repo="X", name="class:htmx-indicator")        # CSS class usage
-get_imports(repo="X", module="https://unpkg.com/htmx.org@1.9.12")  # who depends on this CDN
+get_imports(repo="X", module="https://unpkg.com/htmx.org@1.9.12")  # who depends on this CDN: file_path and line in every row
 get_file_summary(repo="X", path="src/templates/base.html")         # full map (functions/classes/imports/variables)
 
 # === Body-level grep (works on inline_script bodies) ===
@@ -400,7 +400,7 @@ If indexing cannot parse a `Form.xml` file, `get_form_handlers` returns `form_xm
 | `find_path` | **(v0.23.0)** Shortest path in the call graph between two functions `from`→`to` (iterative cycle-safe BFS over unique `calls` nodes, `max_depth=5`, any language). Returns path edges `[{caller, callee, line}]`. **v0.57.0:** an empty answer carries walk cut-off flags `walk_depth_exhausted` / `walk_nodes_capped`, and the hint distinguishes «hit the node cap», «ran out of depth» and «exhausted the reachable subgraph» — all three used to look like «no path». **v1.2.0:** in 1C the path continues through a call with a receiver — with the procedure the call graph bound it to. `from_found` and `to_found` indicate whether the endpoints are known. If a name is missing, the hint asks you to check that name. |
 | `get_call_tree` | **(v0.23.0)** Call tree from a `root` function up to `max_depth` (default 3). `direction`: `callees`/`down` (downstream) or `callers`/`up`. Flat edge list `[{caller, callee, line, depth, path}]` (**(v0.35.0)** `path` = source file of each edge) + nested `{name, children}` tree; `max_nodes` cap. **v1.2.0:** in 1C qualified calls are added upwards (as in `get_callers`), and downwards a call with a receiver continues with the bound procedure; tree nodes are procedure names. **v1.24.1:** same-named procedures of different 1C modules are separate nodes, `callee_path` in an edge is the file of the definition when it is not the file of the call; a call without a confirmed address is not expanded, an ambiguous root name is reported in `ambiguous_name`. **v1.2.2:** the response is size-limited (48 KB by default): the farthest edges are dropped, there is no `tree` field, the response carries `truncated`, `edges_total`, `edges_shown` and a hint on how to get the rest; `max_response_bytes` — the budget for one call. **v1.13.0:** `depth` is accepted as a synonym of `max_depth`. In empty `get_call_tree`, `get_callers`, and `get_callees` replies, `found` indicates whether the repository index defines the unqualified function name, regardless of edge filters |
 | `find_symbol` | Search everywhere (functions, classes, variables, imports) |
-| `get_imports` | Imports by module or file |
+| `get_imports` | Imports of a file (`path`) or every place that imports a module (`module`); each row names its file |
 | `get_file_summary` | Complete file map without reading source |
 | `get_stats` | Index statistics |
 | `search_text` | Full-text search across text files |

@@ -229,3 +229,18 @@ fn negative_numbers_are_refused() {
         );
     }
 }
+
+/// #232: `path` принимается как у соседних инструментов, а файл, которого нет, назван
+/// в ошибке — пустой ответ читался бы как «импортов нет».
+#[test]
+fn imports_of_a_missing_file_are_refused() {
+    let ws = Workspace::new("imports");
+    let known = call_json(&ws, "get_imports", json!({"repo": "py", "path": "a.py"}));
+    assert_eq!(known["result"], json!([]), "{known}");
+    assert!(known.get("unknown_params").is_none(), "{known}");
+    let missing = call_json(&ws, "get_imports", json!({"repo": "py", "path": "b.py"}));
+    assert!(
+        missing["error"].as_str().unwrap().contains("b.py"),
+        "{missing}"
+    );
+}

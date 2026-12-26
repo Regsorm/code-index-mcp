@@ -785,6 +785,17 @@ impl Storage {
         self.resolve_indexed_path(&path.replace('\\', "/"))
     }
 
+    /// Номер файла по пути в том виде, как его присылают инструменты.
+    pub fn file_id_by_user_path(&self, path: &str) -> Result<Option<i64>> {
+        let Some(path) = self.resolve_user_path(path)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))
+            .optional()?)
+    }
+
     fn resolve_indexed_path(&self, path: &str) -> Result<Option<String>> {
         let exact: Option<String> = self
             .conn

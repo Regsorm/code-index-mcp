@@ -333,6 +333,13 @@ pub fn finish(payload: &mut Value, tool: &str, args: &Map<String, Value>, remote
         )});
         return true;
     }
+    if remote && asks_import_path(tool, args) && ignores_path(payload) {
+        *payload = json!({"error":
+            "get_imports: узел, на котором лежит репозиторий, не принимает path (версия до \
+             1.29.0). Обновите узел или возьмите импорты файла из get_file_summary(path)"
+        });
+        return true;
+    }
     let applied = page_of(payload).map(|page| (page["shown"] == 0, page["has_more"] == true));
     if offset > 0 && applied == Some((true, false)) && payload["truncated"] != true {
         payload["hint"] = json!("Смещение за концом набора: предыдущая страница была последней.");
@@ -351,6 +358,20 @@ pub fn finish(payload: &mut Value, tool: &str, args: &Map<String, Value>, remote
         }
     }
     had_page || offset > 0
+}
+
+/// Вызов, ответ которого с чужого узла надо разобрать, даже если страниц в нём нет.
+pub fn asks_import_path(tool: &str, args: &Map<String, Value>) -> bool {
+    tool == "get_imports" && args.get("path").is_some_and(Value::is_string)
+}
+
+/// Узел прежней версии отбросил `path` в `get_imports`: без `module` он просит
+/// `file_id`, а с `module` отдаёт строки всех файлов, и путь в них не назван.
+fn ignores_path(payload: &Value) -> bool {
+    let unnamed = payload["result"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row.get("file_path").is_none()));
+    unnamed || payload["error"] == "Укажите file_id или module"
 }
 
 /// Ответ несёт данные, но не подтверждает смещение. Отказ, ответ о готовности
@@ -405,6 +426,35 @@ mod tests {
         let beyond = PageInfo::of_total(9, 0, 5).put_extra(None).unwrap();
         assert_eq!(beyond["page"]["has_more"], false);
         assert!(beyond["page"].get("next_offset").is_none());
+    }
+
+    /// #232: прежний узел молча отбросил бы `path` и показал импорты всех файлов.
+    #[test]
+    fn imports_path_is_refused_when_the_node_ignores_it() {
+        let both = args(json!({"repo": "r", "module": "json", "path": "a.py"}));
+        let named = json!({"result": [{"module": "json", "line": 1, "file_path": "a.py"}]});
+        let unnamed = json!({"result": [{"module": "json", "line": 1}]});
+        let asks_id = json!({"error": "Укажите file_id или module"});
+        for answer in [&unnamed, &asks_id] {
+            let mut answer = answer.clone();
+            assert!(finish(&mut answer, "get_imports", &both, true));
+            assert!(answer["error"].as_str().unwrap().contains("1.29.0"));
+        }
+        for (answer, args, remote) in [
+            (&named, &both, true),
+            (&json!({"result": []}), &both, true),
+            (&unnamed, &both, false),
+            // Без `path` ответ прежнего узла верен.
+            (
+                &unnamed,
+                &args(json!({"repo": "r", "module": "json"})),
+                true,
+            ),
+        ] {
+            let mut same = answer.clone();
+            finish(&mut same, "get_imports", args, remote);
+            assert_eq!(&same, answer);
+        }
     }
 
     #[test]

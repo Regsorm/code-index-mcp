@@ -111,14 +111,14 @@ pub(crate) const HINT_LIST_FILES_EMPTY: &str = "0 файлов. pattern — glob
 (например '**/*.bsl', '**/Documents/**'). Проверьте path_prefix=/language=; \
 файлы без расширения не индексируются.";
 
-/// get_imports(file_id=…): у файла нет import-конструкций.
+/// get_imports(path=…): у файла нет import-конструкций.
 pub(crate) const HINT_IMPORTS_FILE_EMPTY: &str = "0 импортов: в файле нет import-конструкций. \
 Для BSL это норма — в языке нет импортов; зависимости кода — get_callers/get_callees/get_file_summary.";
 
 /// get_imports(module=…): никто не импортирует модуль с таким именем.
 pub(crate) const HINT_IMPORTS_MODULE_EMPTY: &str = "0 импортов. module — ИМЯ импортируемого \
 модуля как в import-операторе ('os', 'serde_json'), НЕ путь к файлу. Импорты внутри \
-конкретного файла — get_imports(file_id=…) или get_file_summary(path). Для BSL импортов \
+конкретного файла — get_imports(path=…) или get_file_summary(path). Для BSL импортов \
 нет в принципе — зависимости через get_callers/get_callees.";
 
 /// get_function/get_class: совпадений больше порога MULTI_DEF_THRESHOLD — тела опущены
@@ -3322,50 +3322,99 @@ fn find_symbol_page(
     }
 }
 
+/// Импорты файла (`path` или `file_id`) либо все места, где импортируют `module`.
+/// `path` вместе с `module` — импорты этого модуля в одном файле.
 pub async fn get_imports(
     entry: &RepoEntry,
     file_id: Option<i64>,
+    path: Option<String>,
     module: Option<String>,
     language: Option<String>,
     window: impl Into<Window>,
 ) -> String {
     bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    let Window { limit, offset } = window.into();
+    let answer = get_imports_with(
+        &storage,
+        file_id,
+        path.as_deref(),
+        module.as_deref(),
+        language.as_deref(),
+        window.into(),
+    );
+    match path {
+        Some(path) => explain_missing_file(entry, &path, answer),
+        None => answer,
+    }
+}
+
+fn get_imports_with(
+    storage: &crate::storage::Storage,
+    file_id: Option<i64>,
+    path: Option<&str>,
+    module: Option<&str>,
+    language: Option<&str>,
+    window: Window,
+) -> String {
+    let Window { limit, offset } = window;
     let cap = limit.unwrap_or(IMPORTS_DEFAULT_LIMIT);
-    let cap_extra = |page: PageInfo| {
-        let extra = page
-            .has_more
-            .then(|| serde_json::json!({ "truncated": true, "total": page.total, "limit": cap }));
-        page.put_extra(extra)
+    let path_file = match path {
+        Some(path) => match storage.file_id_by_user_path(path) {
+            Ok(Some(id)) => Some(id),
+            Ok(None) => {
+                let mut value = serde_json::json!({"error": format!("Файл '{path}' не найден")});
+                if let Some(hint) = empty_index_hint(storage) {
+                    value["hint"] = serde_json::json!(hint);
+                }
+                return value.to_string();
+            }
+            Err(e) => return error_json(format_args!("get_imports: {e}")),
+        },
+        None => None,
     };
-    if let Some(fid) = file_id {
-        return match storage.get_imports_by_file(fid) {
-            Ok(mut r) => {
-                let empty = r.is_empty();
-                let extra = cap_extra(page::slice(&mut r, offset, cap)).or_else(|| {
-                    empty.then(|| serde_json::json!({ "hint": HINT_IMPORTS_FILE_EMPTY }))
-                });
-                let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
-                wrap_with_meta_extra(&storage, &r, deps, extra)
-            }
-            Err(e) => error_json(format_args!("get_imports_by_file: {e}")),
-        };
-    }
-    if let Some(ref m) = module {
-        return match storage.get_imports_by_module(m, language.as_deref()) {
-            Ok(mut r) => {
-                let empty = r.is_empty();
-                let extra = cap_extra(page::slice(&mut r, offset, cap)).or_else(|| {
-                    empty.then(|| serde_json::json!({ "hint": HINT_IMPORTS_MODULE_EMPTY }))
-                });
-                let deps = collect_paths_via(&storage, &r, |ir| ir.file_id);
-                wrap_with_meta_extra(&storage, &r, deps, extra)
-            }
-            Err(e) => error_json(format_args!("get_imports_by_module: {e}")),
-        };
-    }
-    "{\"error\": \"Укажите file_id или module\"}".to_string()
+    let (found, empty_hint) = match (path_file.or(file_id), module) {
+        // `file_id` вместе с `module` всегда отдавал все импорты файла.
+        (Some(id), module) if path_file.is_none() || module.is_none() => {
+            (storage.get_imports_by_file(id), HINT_IMPORTS_FILE_EMPTY)
+        }
+        (file, Some(module)) => (
+            storage
+                .get_imports_by_module(module, language)
+                .map(|mut rows| {
+                    rows.retain(|row| file.is_none_or(|id| row.file_id == id));
+                    rows
+                }),
+            HINT_IMPORTS_MODULE_EMPTY,
+        ),
+        _ => return error_json("Укажите path (или file_id) либо module"),
+    };
+    let mut rows = match found {
+        Ok(rows) => rows,
+        Err(e) => return error_json(format_args!("get_imports: {e}")),
+    };
+    let empty = rows.is_empty();
+    let page = page::slice(&mut rows, offset, cap);
+    let truncated = page
+        .has_more
+        .then(|| serde_json::json!({ "truncated": true, "total": page.total, "limit": cap }));
+    let extra = page
+        .put_extra(truncated)
+        .or_else(|| empty.then(|| serde_json::json!({ "hint": empty_hint })));
+    let deps = collect_paths_via(storage, &rows, |row| row.file_id);
+    // Без пути строка не говорит, какой файл импортирует модуль (#232).
+    let mut paths = std::collections::HashMap::new();
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let path = paths
+                .entry(row.file_id)
+                .or_insert_with(|| lookup_path(storage, row.file_id));
+            let mut value = serde_json::to_value(row).unwrap_or_default();
+            value["file_path"] = serde_json::json!(path);
+            value
+        })
+        .collect();
+    wrap_with_meta_extra(storage, &rows, deps, extra)
 }
 
 /// Признак неполного разбора файла в ответе инструмента (#138).
@@ -7626,6 +7675,77 @@ mod tests {
             record_paths(&entry, "imports", "OrderedDict", None, Some("**/store.py")).await,
             ["tools/store.py"]
         );
+    }
+
+    /// #232: строка называет файл, а путь принимается и сам по себе, и вместе с модулем.
+    #[tokio::test]
+    async fn get_imports_names_the_file_and_takes_a_path() {
+        let entry = variables_repo(&[
+            ("api/reader.py", "python", "reader"),
+            ("web/writer.py", "python", "writer"),
+        ]);
+        let mut ids = Vec::new();
+        {
+            let storage = entry.storage_pool().get().await.unwrap();
+            for path in ["api/reader.py", "web/writer.py"] {
+                let file_id = storage.file_id_by_user_path(path).unwrap().unwrap();
+                ids.push(file_id);
+                for (line, module) in [(1, "json"), (2, "os")] {
+                    storage
+                        .insert_imports(&[crate::storage::models::ImportRecord {
+                            id: None,
+                            file_id,
+                            module: Some(module.to_string()),
+                            name: None,
+                            alias: None,
+                            line,
+                            kind: "import".to_string(),
+                        }])
+                        .unwrap();
+                }
+            }
+        }
+        let storage = entry.storage_pool().get().await.unwrap();
+        let ask = |id: Option<i64>, path: Option<&str>, module: Option<&str>, window: Window| {
+            let answer = get_imports_with(&storage, id, path, module, None, window);
+            serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+        };
+        let rows = |answer: &serde_json::Value| -> Vec<(String, String)> {
+            let field = |row: &serde_json::Value, key: &str| row[key].as_str().unwrap().to_string();
+            answer["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (field(row, "file_path"), field(row, "module")))
+                .collect()
+        };
+        let row = |path: &str, module: &str| (path.to_string(), module.to_string());
+        let all = Window::new(None, None);
+
+        let who = ask(None, None, Some("json"), all);
+        assert_eq!(
+            rows(&who),
+            [row("api/reader.py", "json"), row("web/writer.py", "json")]
+        );
+        let writer = [row("web/writer.py", "json"), row("web/writer.py", "os")];
+        for path in ["web/writer.py", "./web/writer.py", "web\\writer.py"] {
+            assert_eq!(rows(&ask(None, Some(path), None, all)), writer, "{path}");
+        }
+        // Прежний вызов по номеру файла отвечает так же, в том числе вместе с module.
+        assert_eq!(rows(&ask(Some(ids[1]), None, None, all)), writer);
+        assert_eq!(rows(&ask(Some(ids[1]), None, Some("os"), all)), writer);
+        assert_eq!(
+            rows(&ask(None, Some("api/reader.py"), Some("os"), all)),
+            [row("api/reader.py", "os")]
+        );
+        let next = ask(None, None, Some("json"), Window::new(Some(1), Some(1)));
+        assert_eq!(rows(&next), [row("web/writer.py", "json")]);
+        let missing = ask(None, Some("api/none.py"), None, all);
+        assert!(missing["error"].as_str().unwrap().contains("api/none.py"));
+        assert!(ask(None, None, None, all)["error"]
+            .as_str()
+            .unwrap()
+            .contains("path"));
     }
 
     /// Имена 1С не различают регистр, и подсказка пустого ответа это обещает:

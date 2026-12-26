@@ -313,7 +313,13 @@ pub struct ImportParams {
     /// ОБЯЗАТЕЛЕН. Алиас репозитория (из --path alias=dir при запуске сервера).
     /// Без него вызов не пройдёт. Список доступных алиасов — get_stats.
     pub repo: String,
+    /// Внутренний номер файла. Инструменты его не показывают — указывай `path`.
     pub file_id: Option<i64>,
+    /// Путь файла в индексе: импорты этого файла. Вместе с `module` — только импорты
+    /// этого модуля.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Имя модуля, как в import-операторе: все места, где его импортируют.
     pub module: Option<String>,
     pub language: Option<String>,
     /// Cap на число импортов в ответе (default 200). При обрезке — {truncated, total, limit}.
@@ -1981,7 +1987,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Импорты файла (file_id) или модуля (module) в указанном репо. limit — cap (default 200); при обрезке {truncated,total,limit}. Возвращает JSON-массив ImportRecord."
+        description = "Импорты файла (path) или все места, где импортируют модуль (module), в указанном репо; path вместе с module — импорты этого модуля в одном файле. В каждой строке file_path, line, module, name, alias, kind. limit — cap (default 200); при обрезке {truncated,total,limit}."
     )]
     async fn get_imports(&self, Parameters(p): Parameters<ImportParams>) -> String {
         let entry = match self.resolve_repo(&p.repo) {
@@ -2001,6 +2007,7 @@ impl CodeIndexServer {
         tools::get_imports(
             &entry,
             p.file_id,
+            p.path,
             p.module,
             p.language,
             page::Window::new(p.limit, p.offset),
@@ -2811,7 +2818,8 @@ fn annotate_page(mut result: CallToolResult, unknown: &ParamDiagnostics) -> Call
         return result;
     };
     // Ответ без страниц и наборов не разбирается: на больших ответах это заметно.
-    let moved = page::requested_offset(Some(args)) > 0;
+    let moved = page::requested_offset(Some(args)) > 0
+        || unknown.remote && page::asks_import_path(tool, args);
     for block in &mut result.content {
         let ContentBlock::Text(text) = block else {
             continue;
@@ -5822,6 +5830,28 @@ mod unknown_params_tests {
             answer.structured_content.unwrap()["page"]["next_call"],
             "search_text(repo='r', query='q', offset=1)"
         );
+    }
+
+    // #232: ответ узла 1.28.0 без страниц и без offset всё равно проверяется на path.
+    #[test]
+    fn imports_path_ignored_by_an_older_node_is_refused() {
+        let rows = r#"{"result":[{"module":"json","line":1}]}"#;
+        let answer = |args: serde_json::Value, remote: bool| {
+            let mut unknown = ParamDiagnostics {
+                remote,
+                ..Default::default()
+            };
+            unknown.remember_call("get_imports", args.as_object().unwrap().clone());
+            let sent = CallToolResult::success(vec![ContentBlock::text(rows)]);
+            let value = serde_json::to_value(annotate_page(sent, &unknown)).unwrap();
+            value["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let both = serde_json::json!({"repo": "r", "module": "json", "path": "a.py"});
+        let refused = answer(both.clone(), true);
+        assert!(refused.contains("1.29.0"), "{refused}");
+        assert_eq!(answer(both, false), rows);
+        let module = serde_json::json!({"repo": "r", "module": "json"});
+        assert_eq!(answer(module, true), rows);
     }
 
     // Ответ не в форме JSON (или вообще текст) правкой не ломается.

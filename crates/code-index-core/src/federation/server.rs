@@ -461,6 +461,7 @@ async fn handle_get_imports(
         tools::get_imports(
             &entry,
             p.file_id,
+            p.path,
             p.module,
             p.language,
             crate::mcp::page::Window::new(p.limit, p.offset),
