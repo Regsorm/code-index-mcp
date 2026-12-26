@@ -174,12 +174,24 @@ impl IndexTool for SearchTermsTool {
             // ORDER BY rank — стандартное FTS5-ранжирование (BM25). Меньше
             // — лучше; в выводе отдаём как `score` для прозрачности LLM.
             // Обычный запрос берёт с запасом и пересортировывает (`relevance`).
+            // При равных оценках порядок задаёт proc_key: номера строк зависят от
+            // того, какой поток раньше закончил разбор, и меняются с каждой перестройкой.
+            // Совпадений бывают десятки тысяч, поэтому имя достаётся только строкам,
+            // которые проходят по оценке: `edge` — оценка последней из них.
             let sql = "
-                SELECT pe.proc_key, pe.terms, pe.signature, fts.rank
-                FROM fts_procedure_enrichment fts
-                JOIN procedure_enrichment pe ON pe.id = fts.rowid
-                WHERE pe.repo = ?1 AND fts.terms MATCH ?2
-                ORDER BY fts.rank, pe.id
+                WITH hit AS MATERIALIZED (
+                    SELECT rowid AS id, rank AS score
+                    FROM fts_procedure_enrichment
+                    WHERE terms MATCH ?2
+                ), edge AS MATERIALIZED (
+                    SELECT max(score) AS score
+                    FROM (SELECT score FROM hit ORDER BY score LIMIT ?3)
+                )
+                SELECT pe.proc_key, pe.terms, pe.signature, hit.score
+                FROM hit
+                JOIN procedure_enrichment pe ON pe.id = hit.id
+                WHERE pe.repo = ?1 AND hit.score <= (SELECT score FROM edge)
+                ORDER BY hit.score, pe.proc_key
                 LIMIT ?3
             ";
 

@@ -415,3 +415,68 @@ async fn search_terms_prefers_words_in_the_name() {
     assert_eq!(names("отправ", 20).await.len(), 3);
     assert!(names("отправка", 20).await.is_empty());
 }
+
+/// При равных оценках порядок не зависит от номеров строк: их раздаёт порядок, в котором
+/// потоки закончили разбор, и после перестройки того же индекса он другой.
+#[tokio::test]
+async fn search_terms_orders_equal_scores_by_key() {
+    let modules = ["Альфа", "Бета", "Гамма", "Дельта"];
+    let children: String = modules
+        .iter()
+        .map(|m| format!("<CommonModule>{m}</CommonModule>"))
+        .collect();
+    let mut files = vec![(
+        "Configuration.xml".to_string(),
+        format!(
+            "<MetaDataObject><Configuration><ChildObjects>{children}</ChildObjects>\
+             </Configuration></MetaDataObject>"
+        ),
+    )];
+    for m in modules {
+        files.push((
+            format!("CommonModules/{m}/Ext/Module.bsl"),
+            "Процедура НапечататьЧек() Экспорт\nКонецПроцедуры\n".to_string(),
+        ));
+    }
+    let files: Vec<(&str, String)> = files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+    let (_dir, storage) = index(&files);
+    let renumber = |order: &'static str| {
+        let storage = &storage;
+        async move {
+            let db = storage.get().await.unwrap();
+            db.conn()
+                .execute_batch(&format!(
+                    "CREATE TEMP TABLE kept AS SELECT repo, proc_key, signature, updated_at \
+                     FROM procedure_enrichment;
+                     DELETE FROM procedure_enrichment;
+                     INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) \
+                     SELECT repo, proc_key, 'напечатать чек', signature, updated_at FROM kept \
+                     ORDER BY proc_key {order};
+                     DROP TABLE kept;"
+                ))
+                .unwrap();
+        }
+    };
+    let keys = |offset: u32, limit: u32| {
+        let storage = &storage;
+        async move {
+            let args = json!({"repo": "default", "query": "чек", "limit": limit, "offset": offset});
+            let answer = ask(&SearchTermsTool, storage, args).await;
+            let rows = answer["results"].as_array().unwrap();
+            rows.iter()
+                .map(|r| r["proc_key"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut expected: Vec<String> = modules
+        .iter()
+        .map(|m| format!("CommonModules/{m}/Ext/Module.bsl::НапечататьЧек"))
+        .collect();
+    expected.sort();
+    for order in ["ASC", "DESC"] {
+        renumber(order).await;
+        assert_eq!(keys(0, 20).await, expected, "{order}");
+        assert_eq!(keys(0, 2).await, expected[..2], "{order}");
+        assert_eq!(keys(2, 2).await, expected[2..], "{order}");
+    }
+}
