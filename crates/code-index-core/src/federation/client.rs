@@ -23,10 +23,34 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// конфигурировать per-host (`ServePathEntry::port`).
 pub const DEFAULT_REMOTE_PORT: u16 = 8011;
 
+/// Сколько ждать ответа на проверочный запрос к узлу, не уложившемуся в таймаут.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Что показала проверка узла, от которого не пришёл ответ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeState {
+    /// HTTP-сервер отвечает: не уложился сам запрос.
+    Answers,
+    /// Соединение принимается, но HTTP-ответа нет.
+    Silent,
+    /// Соединение не устанавливается.
+    Unreachable,
+}
+
+/// Неудача запроса к узлу. `node` пуст, если узел ответил ошибкой или
+/// оборвал соединение: проверять его незачем.
+#[derive(Debug)]
+pub struct CallFailure {
+    pub message: String,
+    pub node: Option<NodeState>,
+}
+
 /// Клиент к одному конкретному удалённому serve.
 pub struct RemoteServeClient {
     http: reqwest::Client,
     base_url: String,
+    address: (String, u16),
+    timeout: Duration,
 }
 
 impl RemoteServeClient {
@@ -40,27 +64,66 @@ impl RemoteServeClient {
         Ok(Self {
             http,
             base_url: format!("http://{}:{}", ip, port),
+            address: (ip.to_string(), port),
+            timeout,
         })
+    }
+
+    /// Предел ожидания ответа узла.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Узел завис, недоступен или просто не успел? Ответом считается любой
+    /// HTTP-статус: узлы прежних версий этого пути не знают и вернут 404.
+    pub(crate) async fn probe(&self) -> NodeState {
+        let ping = self
+            .http
+            .get(format!("{}/federate/ping", self.base_url))
+            .timeout(PROBE_TIMEOUT)
+            .send();
+        let address = (self.address.0.as_str(), self.address.1);
+        let connect = tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(address));
+        match tokio::join!(ping, connect) {
+            (Ok(_), _) => NodeState::Answers,
+            (Err(_), Ok(Ok(_))) => NodeState::Silent,
+            _ => NodeState::Unreachable,
+        }
+    }
+
+    async fn failure(&self, message: String, error: &reqwest::Error) -> CallFailure {
+        let node = if error.is_timeout() {
+            Some(self.probe().await)
+        } else {
+            error.is_connect().then_some(NodeState::Unreachable)
+        };
+        CallFailure { message, node }
     }
 
     /// POST `/federate/<tool>` с JSON-телом `params`. Возвращает строку ответа
     /// (то же, что вернул бы tool-handler удалённого serve).
-    pub async fn call_federated(&self, tool: &str, params: Value) -> anyhow::Result<String> {
+    pub async fn call_federated(&self, tool: &str, params: &Value) -> Result<String, CallFailure> {
         let url = format!("{}/federate/{}", self.base_url, tool);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&params)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("HTTP-запрос к {} упал: {}", url, e))?;
+        let resp = match self.http.post(&url).json(params).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let message = format!("HTTP-запрос к {} упал: {}", url, e);
+                return Err(self.failure(message, &e).await);
+            }
+        };
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| anyhow::anyhow!("Не удалось прочитать тело ответа от {}: {}", url, e))?;
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                let message = format!("Не удалось прочитать тело ответа от {}: {}", url, e);
+                return Err(self.failure(message, &e).await);
+            }
+        };
         if !status.is_success() {
-            anyhow::bail!("{} вернул статус {}: {}", url, status, text);
+            return Err(CallFailure {
+                message: format!("{} вернул статус {}: {}", url, status, text),
+                node: None,
+            });
         }
         Ok(text)
     }
@@ -236,7 +299,7 @@ mod tests {
         // должен либо вернуть ошибку (нет сервера), либо непустой ответ —
         // нам важно, что он не зависает дольше таймаута.
         let _ = client
-            .call_federated("nonexistent_tool", serde_json::json!({}))
+            .call_federated("nonexistent_tool", &serde_json::json!({}))
             .await;
         // Тест проходит, если функция вернулась (success или error) до таймаута.
     }

@@ -272,6 +272,7 @@ use super::{
     cap, tools, CodeIndexServer, GrepCodeParams, GrepTextParams, ListFilesParams, NameParams,
     RepoEntry,
 };
+use crate::federation::client::NodeState;
 use crate::storage::search_support::{self, SearchBudget, SearchUsage};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -526,18 +527,20 @@ impl CodeIndexServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(cap::DEFAULT_MAX_RESPONSE_BYTES as u64)
                     as usize,
-                timeout_ms: search_support::remaining_timeout().as_millis().min(30_000) as u64,
+                // Секунда с запасом остаётся на проверку узла, если он не ответит.
+                timeout_ms: match search_support::remaining_timeout().as_millis().min(30_000) as u64
+                {
+                    left if left > 3_000 => left - 1_200,
+                    left => left,
+                },
             };
+            let timeout = Duration::from_millis(request.timeout_ms);
             let client = match self.clients.get_or_create(&entry.ip, entry.port).await {
                 Ok(client) => client,
                 Err(e) => return json!({"error": e.to_string()}),
             };
             return match client
-                .call_bounded_search(
-                    &request,
-                    request.max_response_bytes,
-                    Duration::from_millis(request.timeout_ms),
-                )
+                .call_bounded_search(&request, request.max_response_bytes, timeout)
                 .await
             {
                 Ok(response) => {
@@ -560,8 +563,25 @@ impl CodeIndexServer {
                     if !unsupported && !not_connected {
                         search_support::mark_remote_usage_unknown();
                     }
-                    json!({"error": format!("bounded_search: {e}"),
-                        "reason": if unsupported { "unsupported_remote" } else { "remote_error" }})
+                    let mut refusal = json!({"error": format!("bounded_search: {e}"),
+                        "reason": if unsupported { "unsupported_remote" } else { "remote_error" }});
+                    let node = if not_connected {
+                        Some(NodeState::Unreachable)
+                    } else if e.to_string() == "bounded_search timeout"
+                        || e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout)
+                    {
+                        Some(client.probe().await)
+                    } else {
+                        None
+                    };
+                    if let Some(node) = node {
+                        let (state, hint) =
+                            crate::federation::dispatcher::advice(node, tool, timeout);
+                        refusal["node"] = state.into();
+                        refusal["hint"] = hint.into();
+                    }
+                    refusal
                 }
             };
         }

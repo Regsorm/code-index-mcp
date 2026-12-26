@@ -35,7 +35,7 @@ type Server = Arc<CodeIndexServer>;
 /// Собрать роутер `/federate/<tool>`. Вызывается в `serve_http` при наличии
 /// `serve.toml` и ставится `merge` рядом с `/mcp`.
 pub fn federate_router(server: CodeIndexServer) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/federate/bounded_search", post(handle_bounded_search))
         .route("/federate/search_function", post(handle_search_function))
         .route("/federate/search_class", post(handle_search_class))
@@ -79,7 +79,41 @@ pub fn federate_router(server: CodeIndexServer) -> Router {
         // будущих расширений). Один route на все extension-tools, чтобы
         // не плодить per-tool маршруты при добавлении нового language-процессора.
         .route("/federate/extension", post(handle_extension_tool))
-        .with_state(Arc::new(server))
+        .with_state(Arc::new(server));
+    off_worker(router)
+}
+
+/// Запрос к базе выполняется синхронно. На потоке соединения он останавливал
+/// приём: по уже открытому соединению задачу берёт поток, который ждал сеть, и
+/// узел до конца запроса не отвечал никому. Поэтому обработчик идёт отдельной
+/// задачей, а его поток уступается остальным. Клиент ушёл — ожидание прекращается.
+fn off_worker(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let (client, gone) = tokio::sync::oneshot::channel::<()>();
+            let run = async move {
+                tokio::select! {
+                    response = next.run(request) => response,
+                    _ = gone => StatusCode::REQUEST_TIMEOUT.into_response(),
+                }
+            };
+            let task = tokio::spawn(async move {
+                let handle = tokio::runtime::Handle::current();
+                match handle.runtime_flavor() {
+                    tokio::runtime::RuntimeFlavor::MultiThread => {
+                        tokio::task::block_in_place(|| handle.block_on(run))
+                    }
+                    _ => run.await,
+                }
+            });
+            let response = task.await;
+            drop(client);
+            match response {
+                Ok(response) => response,
+                Err(e) => std::panic::resume_unwind(e.into_panic()),
+            }
+        },
+    ))
 }
 
 // ── Хелперы ─────────────────────────────────────────────────────────────────
@@ -764,4 +798,49 @@ async fn handle_extension_tool(
         federation_error(&p.tool_name, &server.own_ip, format!("serialize: {}", e))
     });
     ok_json(body)
+}
+
+#[cfg(test)]
+mod off_worker_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Тяжёлый запрос по уже открытому соединению не мешает узлу отвечать другим,
+    /// даже если рабочий поток один. Тело запроса при этом доходит целиком.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn heavy_request_does_not_silence_the_node() {
+        let heavy = |body: String| async move {
+            if !body.is_empty() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            body.len().to_string()
+        };
+        let router = off_worker(Router::new().route("/federate/heavy", post(heavy)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/federate", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        // Клиенты — в своей среде: иначе занятый поток остановил бы и их.
+        let clients = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let kept = reqwest::Client::new();
+                let send = |body: String| {
+                    let request = kept.post(format!("{url}/heavy")).body(body).send();
+                    async { request.await.unwrap().text().await.unwrap() }
+                };
+                assert_eq!(send(String::new()).await, "0");
+                let answer = tokio::spawn(send("x".repeat(1_000_000)));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let started = Instant::now();
+                let ping = reqwest::Client::new().get(format!("{url}/ping")).send();
+                assert_eq!(ping.await.unwrap().status(), StatusCode::NOT_FOUND);
+                assert!(started.elapsed() < Duration::from_secs(1));
+                assert_eq!(answer.await.unwrap(), "1000000");
+            });
+        });
+        tokio::task::spawn_blocking(move || clients.join().unwrap())
+            .await
+            .unwrap();
+    }
 }
