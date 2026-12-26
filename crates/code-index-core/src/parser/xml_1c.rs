@@ -132,6 +132,17 @@ fn is_1c_xml(source: &str) -> bool {
     probe.contains("<MetaDataObject")
 }
 
+/// Подписи объекта, кроме основной. Лежат в тексте записи, чтобы `search_class` находил
+/// объект по подписи на любом языке, а не только на русском.
+fn other_labels(labels: &[String], main: Option<&str>) -> String {
+    let other: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| Some(*label) != main)
+        .collect();
+    other.join("\n")
+}
+
 // Для проверки Properties/Name и языка подписи важны только эти имена и глубина.
 #[derive(Debug, PartialEq, Eq)]
 enum Tag {
@@ -170,6 +181,8 @@ struct ParseContext {
     form_name: Option<String>,
     /// Флаг: мы внутри <Synonym> самого объекта
     in_synonym: bool,
+    /// Подписи объекта на всех языках, по одной в строке
+    object_labels: Vec<String>,
     /// Язык подписи, которая сейчас читается (из <v8:lang>)
     synonym_lang: String,
     /// Флаг: мы ищем content синонима (следующий <v8:content>)
@@ -221,6 +234,7 @@ fn apply_element_text(
     } else if ctx.in_synonym && ctx.tag_stack.last() == Some(&Tag::Lang) {
         ctx.synonym_lang = text.to_string();
     } else if ctx.reading_synonym {
+        ctx.object_labels.push(text.to_string());
         // Русская подпись главнее, иначе первая непустая.
         if ctx.object_synonym.is_none() || ctx.synonym_lang == "ru" {
             ctx.object_synonym = Some(text.to_string());
@@ -476,8 +490,8 @@ fn parse_xml_1c(source: &str, _file_path: &str) -> Result<ParseResult> {
                     line_start: 1,
                     line_end: lines_total,
                     bases: Some(obj_type),
+                    body: other_labels(&ctx.object_labels, ctx.object_synonym.as_deref()),
                     docstring: ctx.object_synonym,
-                    body: String::new(),
                     node_hash: node_hash.clone(),
                 },
             );
@@ -650,19 +664,21 @@ mod tests {
             let result = Xml1CParser::new()
                 .parse(&source, "Catalogs/Товары.xml")
                 .unwrap();
-            result.classes[0].docstring.clone()
+            let object = &result.classes[0];
+            (object.docstring.clone(), object.body.clone())
         };
+        let found = |text: &str, other: &str| (Some(text.to_string()), other.to_string());
         let (en, ru, de) = (
             label("en", "Goods"),
             label("ru", "Товары и услуги"),
             label("de", "Waren"),
         );
         assert_eq!(
-            docstring(&format!("{en}{ru}{de}")).as_deref(),
-            Some("Товары и услуги")
+            docstring(&format!("{en}{ru}{de}")),
+            found("Товары и услуги", "Goods\nWaren")
         );
-        assert_eq!(docstring(&en).as_deref(), Some("Goods"));
-        assert_eq!(docstring(""), None);
+        assert_eq!(docstring(&en), found("Goods", ""));
+        assert_eq!(docstring(""), (None, String::new()));
     }
 
     #[test]
