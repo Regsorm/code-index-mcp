@@ -131,9 +131,13 @@ impl StoragePool {
     pub fn open_file_readonly(db_path: &Path, cfg: PoolConfig) -> Result<Arc<Self>> {
         let cfg = cfg.sanitized();
         let first = open_conn(db_path, &cfg)?;
-        Ok(Arc::new(Self {
+        Ok(Self::with_connections(db_path, cfg, vec![first]))
+    }
+
+    fn with_connections(db_path: &Path, cfg: PoolConfig, idle: Vec<Storage>) -> Arc<Self> {
+        Arc::new(Self {
             db_path: Some(db_path.to_path_buf()),
-            idle: Mutex::new(vec![first]),
+            idle: Mutex::new(idle),
             checkouts: Mutex::new(HashMap::new()),
             next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(cfg.max_size)),
@@ -142,7 +146,17 @@ impl StoragePool {
             state_conn: AsyncMutex::new(None),
             state_conn_id: AtomicU64::new(0),
             cfg,
-        }))
+        })
+    }
+
+    /// То же, но без отказа: если база не открывается, пул создаётся пустым и каждое
+    /// обращение пробует открыть её снова. Повреждённый индекс или отсутствующая
+    /// папка так не мешают остальным базам, а после починки перезапуск не нужен (#231).
+    pub fn open_or_defer(db_path: &Path, cfg: PoolConfig) -> Arc<Self> {
+        Self::open_file_readonly(db_path, cfg).unwrap_or_else(|error| {
+            tracing::error!("{error:#}. Остальные базы работают, эта отвечает ошибкой");
+            Self::with_connections(db_path, cfg.sanitized(), Vec::new())
+        })
     }
 
     /// Единственное предзагруженное соединение (in-memory/тесты): `max_size=1`,
@@ -519,7 +533,19 @@ fn next_state_conn_id() -> u64 {
 /// Открыть read-only соединение с настройками пула: переопределить `cache_size`
 /// (initialize_readonly ставит -64000) и выставить `busy_timeout`.
 fn open_conn(db_path: &Path, cfg: &PoolConfig) -> Result<Storage> {
-    let storage = Storage::open_file_readonly(db_path)?;
+    let storage = Storage::open_file_readonly(db_path).map_err(|error| {
+        let root = db_path.parent().and_then(Path::parent);
+        match root.filter(|root| !root.is_dir()) {
+            Some(root) => anyhow!(
+                "папки {} нет или она недоступна: проверьте path в daemon.toml",
+                root.display()
+            ),
+            None => anyhow!(
+                "база индекса {} не открывается: {error:#}",
+                db_path.display()
+            ),
+        }
+    })?;
     storage
         .conn()
         .execute_batch(&format!(
@@ -1052,5 +1078,26 @@ mod tests {
 
         let single = StoragePool::single(Storage::open_in_memory().unwrap());
         assert_eq!(single.change_mark().await, None);
+    }
+
+    /// Повреждённая база не мешает собрать пул, ошибка называет файл, а после починки
+    /// тот же пул отвечает без перезапуска (#231).
+    #[tokio::test]
+    async fn damaged_base_is_deferred_until_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo/.code-index/index.db");
+        let pool = StoragePool::open_or_defer(&path, PoolConfig::default());
+        let error = pool.get().await.err().unwrap().to_string();
+        assert!(error.contains("daemon.toml"), "{error}");
+        assert!(!dir.path().join("repo").exists(), "папка не создаётся");
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        let error = pool.get().await.err().unwrap().to_string();
+        assert!(error.contains("index.db"), "{error}");
+
+        std::fs::remove_file(&path).unwrap();
+        drop(Storage::open_file(&path).unwrap());
+        assert!(pool.get().await.is_ok());
     }
 }

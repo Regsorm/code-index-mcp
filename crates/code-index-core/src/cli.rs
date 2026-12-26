@@ -397,19 +397,37 @@ fn build_repo_entries(
             .unwrap_or_else(|_| PathBuf::from(&dir));
         let db_path = root.join(".code-index").join("index.db");
 
-        // Если БД ещё нет — создаём пустую со схемой, чтобы сервер мог стартовать.
-        // Данные появятся, когда демон проиндексирует путь.
-        if !db_path.exists() {
-            std::fs::create_dir_all(db_path.parent().unwrap())?;
-            let storage = Storage::open_file(&db_path)?;
-            drop(storage);
-        }
+        create_empty_index(&root, &db_path);
 
         tracing::info!("MCP repo: {} -> {}", alias, root.display());
         entries.push((alias, root, db_path));
     }
 
     Ok(entries)
+}
+
+/// Если базы ещё нет — создать пустую со схемой, чтобы сервер мог открыть её до
+/// индексации. Самой папки нет — ничего не создаём: иначе опечатка в пути стала бы
+/// готовой пустой базой (#231). Неудача с одной папкой не останавливает остальные.
+fn create_empty_index(root: &Path, db_path: &Path) {
+    if db_path.exists() {
+        return;
+    }
+    if !root.is_dir() {
+        tracing::error!(
+            "папки {} нет или она недоступна: проверьте path. Остальные базы работают",
+            root.display()
+        );
+        return;
+    }
+    let created = db_path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Storage::open_file(db_path).map(drop));
+    if let Err(error) = created {
+        tracing::error!("база {} не создана: {error:#}", db_path.display());
+    }
 }
 
 /// Язык записи одиночного режима. Записи взяты из `[[paths]]` конфигурации —
@@ -1022,11 +1040,7 @@ async fn cmd_serve(
                 .canonicalize()
                 .unwrap_or_else(|_| daemon_entry.path.clone());
             let db_path = root.join(".code-index").join("index.db");
-            if !db_path.exists() {
-                std::fs::create_dir_all(db_path.parent().unwrap())?;
-                let storage = Storage::open_file(&db_path)?;
-                drop(storage);
-            }
+            create_empty_index(&root, &db_path);
         }
 
         let repos = federation::repos::merge(&serve_cfg, &daemon_cfg)?;
@@ -1176,10 +1190,10 @@ async fn cmd_serve(
             let mut map = std::collections::BTreeMap::new();
             for (alias, root_path, db_path) in entries {
                 let language = mono_repo_language(&alias, &root_path, config_languages.as_ref());
-                let storage = crate::storage::StoragePool::open_file_readonly(
+                let storage = crate::storage::StoragePool::open_or_defer(
                     &db_path,
                     crate::storage::PoolConfig::default(),
-                )?;
+                );
                 map.insert(
                     alias,
                     crate::mcp::RepoEntry {

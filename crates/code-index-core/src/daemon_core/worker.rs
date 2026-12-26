@@ -5,6 +5,7 @@
 // tokio-миром только через `DaemonState` (асинхронный RwLock) и через
 // `shutdown_rx` (broadcast).
 
+use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -61,6 +62,54 @@ fn db_has_data(db_path: &std::path::Path) -> bool {
         })
         .map(|exists| exists != 0)
         .unwrap_or(false)
+}
+
+/// Базу, которую SQLite считает повреждённой, отложить в `index.db.damaged`: дальше
+/// индекс строится заново из исходников. Раньше папка оставалась в ошибке, пока
+/// `.code-index` не удалят вручную (#231).
+fn set_aside_damaged_base(db_path: &std::path::Path) -> anyhow::Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let read = Storage::open_file_readonly(db_path).and_then(|storage| {
+        storage
+            .conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(anyhow::Error::from)
+    });
+    let Err(error) = read else { return Ok(()) };
+    let damaged = error.chain().any(|cause| {
+        matches!(
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    });
+    // Занята, нет прав, ещё не создана до конца — не повод убирать файл.
+    if !damaged {
+        return Ok(());
+    }
+    let aside = db_path.with_extension("db.damaged");
+    std::fs::rename(db_path, &aside).with_context(|| {
+        format!(
+            "база {} повреждена, и отложить её не удалось: удалите папку .code-index",
+            db_path.display()
+        )
+    })?;
+    for tail in ["-wal", "-shm"] {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(tail);
+        let _ = std::fs::remove_file(name);
+    }
+    tracing::error!(
+        "база {} повреждена ({error:#}): отложена в {}, индекс строится заново",
+        db_path.display(),
+        aside.display()
+    );
+    Ok(())
 }
 
 /// Что делать циклу слежения после обработки пакета.
@@ -1136,7 +1185,11 @@ pub(crate) fn run_worker(
             fail_worker(
                 &state,
                 &entry.path,
-                format!("Не удалось разрешить путь: {}", e),
+                format!(
+                    "Не удалось разрешить путь: папки {} нет или она недоступна ({e}). \
+                     Проверьте path в daemon.toml",
+                    entry.path.display()
+                ),
             );
             return;
         }
@@ -1249,6 +1302,10 @@ pub(crate) fn run_worker(
     // сети сервер стартует ПОСЛЕ демона, на рабочей станции — раньше).
     // По этому признаку выбирается и режим хранилища, и слова в журнале —
     // иначе одна и та же папка ведёт себя на двух машинах по-разному.
+    if let Err(e) = set_aside_damaged_base(&db_path) {
+        fail_worker(&state, &path, format!("{e:#}"));
+        return;
+    }
     let db_has_rows = db_has_data(&db_path);
 
     // Паспорт папки: по присланному журналу должно быть видно, с чем работали
@@ -4130,11 +4187,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
             let mut ok = true;
             match category {
                 FileCategory::Code(language) => {
-                    let ext = abs
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
+                    let ext = crate::indexer::form_bin::parser_extension(abs);
                     if let Some(parser) = registry.get_parser(&ext) {
                         let parse_started = std::time::Instant::now();
                         let parsed = parser.parse_guarded(&content, &rel_path);
@@ -4553,5 +4606,25 @@ mod index_lock_tests {
             Some(true),
             "слой надстройки остался незавершённым"
         );
+    }
+
+    /// Повреждённая база откладывается, исправная и пустая остаются на месте (#231).
+    #[test]
+    fn damaged_base_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        set_aside_damaged_base(&db).unwrap();
+        drop(Storage::open_file(&db).unwrap());
+        set_aside_damaged_base(&db).unwrap();
+        assert!(db.exists());
+
+        let whole = std::fs::read(&db).unwrap();
+        for tail in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(format!("index.db{tail}")));
+        }
+        std::fs::write(&db, &whole[..8192]).unwrap();
+        set_aside_damaged_base(&db).unwrap();
+        assert!(!db.exists());
+        assert!(dir.path().join("index.db.damaged").exists());
     }
 }
