@@ -43,6 +43,15 @@ impl ModulesBefore {
         )?;
         let mut exports =
             conn.prepare("SELECT name FROM exported_procs WHERE repo = ?1 AND path = ?2")?;
+        // У кода на других языках слов нет. Прежние функции файла видны по его
+        // рёбрам: кто вызывал и на кого внутри файла указывали.
+        let mut callers = conn
+            .prepare("SELECT caller FROM direct_edge_files WHERE repo = ?1 AND source_file = ?2")?;
+        let mut callees = conn.prepare(
+            "SELECT callee_proc_key FROM proc_call_graph \
+             WHERE repo = ?1 AND caller_proc_key >= ?2 AND caller_proc_key < ?3 \
+               AND callee_proc_key IS NOT NULL",
+        )?;
         for path in batch {
             let prefix = format!("{path}::");
             let mut procs = HashSet::new();
@@ -55,6 +64,19 @@ impl ModulesBefore {
             let mut rows = exports.query(params![REPO_DEFAULT, path])?;
             while let Some(row) = rows.next()? {
                 procs.insert(row.get(0)?);
+            }
+            if !path.to_ascii_lowercase().ends_with(".bsl") {
+                let mut rows = callers.query(params![REPO_DEFAULT, path])?;
+                while let Some(row) = rows.next()? {
+                    procs.insert(row.get(0)?);
+                }
+                let mut rows =
+                    callees.query(params![REPO_DEFAULT, &prefix, format!("{path}:;")])?;
+                while let Some(row) = rows.next()? {
+                    if let Some(name) = row.get_ref(0)?.as_str()?.strip_prefix(&prefix) {
+                        procs.insert(name.to_owned());
+                    }
+                }
             }
             out.procs.insert(path.clone(), procs);
         }

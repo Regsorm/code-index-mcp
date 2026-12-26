@@ -478,6 +478,37 @@ fn refresh_batch_call_graph(
     Ok(false)
 }
 
+/// Файлы пачки на других языках, у которых есть или были вызовы и функции. Полный
+/// проход кладёт в граф вызовы всех языков, поэтому и правка такого файла в проекте 1С
+/// обязана обновить его рёбра.
+fn other_code_files(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    changed: &[std::path::PathBuf],
+    deleted: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
+    let mut has_code = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM direct_edge_files WHERE repo = ?1 AND source_file = ?2) \
+             OR EXISTS (SELECT 1 FROM files f JOIN calls c ON c.file_id = f.id WHERE f.path = ?2) \
+             OR EXISTS (SELECT 1 FROM files f JOIN functions p ON p.file_id = f.id WHERE f.path = ?2)",
+    )?;
+    let mut out = BTreeSet::new();
+    for p in changed.iter().chain(deleted) {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ["bsl", "xml", "mdo"]
+            .iter()
+            .any(|x| ext.eq_ignore_ascii_case(x))
+        {
+            continue;
+        }
+        let rel = rel_path(repo_root, p);
+        if has_code.query_row(params![REPO_DEFAULT, &rel], |r| r.get(0))? {
+            out.insert(rel);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 /// Имена модулей (`metadata_modules.full_name`) по путям `.bsl`.
 pub(crate) fn module_names(
     conn: &rusqlite::Connection,
@@ -686,6 +717,8 @@ pub fn run_incremental_extras(
     // Модули, чьи вызовы и адреса пересчитываются в конце: изменившиеся `.bsl` и
     // те, у кого правка XML сменила строку в перечне модулей.
     let mut modules: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
+    let other_code = other_code_files(repo_root, conn, changed, deleted)?;
+    modules.extend(other_code.iter().cloned());
     let mut before = ModulesBefore::load(conn, &modules)?;
     // Формы, у которых пересобираются рёбра обработчиков.
     let mut touched_forms: BTreeSet<(String, String)> = BTreeSet::new();
@@ -924,6 +957,9 @@ pub fn run_incremental_extras(
             per_file_graph.as_millis(),
             bsl_paths.len()
         );
+    }
+    for path in &other_code {
+        update_call_graph_direct_for_file(repo_root, conn, &repo_root.join(path))?;
     }
     // XML-выгрузка: ссылки в коде, живущие в формах/стилях/картинках
     // (`CommonPicture.X`, `style:X`). Тот же пофайловый разбор, что у .bsl.
@@ -1928,7 +1964,9 @@ fn run_edt_batch(
         .chain(bsl_deleted.iter())
         .map(|p| rel_path(repo_root, p))
         .collect();
-    let mut before = ModulesBefore::load(conn, &bsl_batch)?;
+    let other_code = other_code_files(repo_root, conn, changed, deleted)?;
+    let code_batch: Vec<String> = bsl_batch.iter().chain(&other_code).cloned().collect();
+    let mut before = ModulesBefore::load(conn, &code_batch)?;
 
     let in_primary = |path: &Path| {
         primary.is_none_or(|src| {
@@ -2098,6 +2136,10 @@ fn run_edt_batch(
         )?;
     }
 
+    for path in &other_code {
+        update_call_graph_direct_for_file(repo_root, conn, &repo_root.join(path))?;
+    }
+
     let in_batch: HashSet<&String> = bsl_batch.iter().collect();
     for module in renamed.iter().filter(|m| !in_batch.contains(m)) {
         update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
@@ -2107,7 +2149,7 @@ fn run_edt_batch(
         .filter(|m| !in_batch.contains(m))
         .cloned()
         .collect();
-    let mut modules = bsl_batch.clone();
+    let mut modules = code_batch;
     if !by_mdo.is_empty() {
         for module in &by_mdo {
             update_call_graph_direct_for_file(repo_root, conn, &repo_root.join(module))?;

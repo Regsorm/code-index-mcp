@@ -1019,6 +1019,38 @@ fn dump_info_edit_recomputes_calls_of_object_modules() {
     assert_eq!(p.count(resolved), 0);
 }
 
+/// Код на других языках в проекте 1С: его вызовы есть в графе после полного прохода,
+/// значит, правка и удаление файла обязаны их обновить.
+#[test]
+fn code_in_other_languages_updates_the_graph() {
+    let mut p = project();
+    p.edit(
+        "файлы появились",
+        &[
+            (
+                "tools/a.js",
+                Some("function h() {}\nfunction old() { h(); }\n"),
+            ),
+            (
+                "tools/b.py",
+                Some("def x():\n    y()\n\ndef y():\n    pass\n"),
+            ),
+        ],
+    );
+    let edges = "SELECT count(*) FROM proc_call_graph WHERE caller_proc_key LIKE 'tools/%'";
+    assert_eq!(p.count(edges), 2);
+    p.edit(
+        "функция исчезла, вызов переехал",
+        &[(
+            "tools/a.js",
+            Some("function h() {}\nfunction* g() { yield h(); }\nh();\n"),
+        )],
+    );
+    assert_eq!(p.count(edges), 3);
+    p.edit("файл удалён", &[("tools/b.py", None)]);
+    assert_eq!(p.count(edges), 2);
+}
+
 /// #164: вложенная подсистема, общий макет, идентификатор и синоним объекта,
 /// описание, сменившее вид файла.
 #[test]
