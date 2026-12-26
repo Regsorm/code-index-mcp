@@ -523,6 +523,37 @@ then restart `serve`. The fifth connection stays available to other requests.
 
 In federation mode `serve` watches `serve.toml` and `daemon.toml` itself: half a second after a save the repository table is rebuilt as a whole, and a new alias is served without a restart — MCP sessions that are already open see it right away. An edit is applied all or nothing: a parse error, a database that fails to open, or a local alias in `serve.toml` without an entry in `daemon.toml` keeps the previous table. For a new local alias, add a `[[paths]]` entry to both files. Set the path in `daemon.toml` and the alias and IP in `serve.toml`. To reload manually, send `POST /reload` to the `serve` HTTP port. The result appears in `config_reload` in the full `health` response. Changing `[me].ip`, `[pool]`, and also the `[mcp]`, `[tools]` and `[cap]` sections requires a restart of `serve`: they are read once, when the server is built, and a re-read names them in the `restart_required` field — previously an edit to `mass_mode_tools` looked applied, with "re-read without changes" in the log. A new directory starts being indexed when the daemon reloads `daemon.toml`. The daemon's `daemon reload` command controls indexing. The alias list is managed by `serve`. Outside federation mode, change `--path` or the configuration passed via `--config`, then restart `serve`. Both `health.aliases_note` and `unknown_repo` describe these steps.
 
+### Ordinary 1C forms (v1.29.0)
+
+Designer exports an ordinary (non-managed) form not as text but as an `Ext/Form.bin` file. The code inside is indexed like any `.bsl` module: the path in answers is `Form.bin` itself, line numbers count from the start of the form module. Form event handlers are read as well: events of the form itself have Russian names, events of controls are given by code. `git_show_file` returns the module text, `git_diff` and `git_changed_functions` compare the modules; layout changes are not shown. A protected module stays a binary file.
+
+### Pages of a long answer: `offset` and `page.next_call` (v1.29.0)
+
+Tools that return lists return them in pages. If an answer is incomplete, it has a `page` block: `offset`, `shown`, `has_more`, `total` when the size is known, and a ready call for the next page:
+
+```text
+"page": {"offset": 0, "shown": 20, "has_more": true, "next_offset": 20,
+         "next_call": "search_function(repo='ut', query='Заказ', offset=20)"}
+```
+
+- To continue, run `next_call` as is. Do not change the filters between pages.
+- `limit` sets the page size. Each tool has its own default and maximum.
+- In a search over several repositories (`repos`) each one continues on its own: `next_call` is in its group. A common `offset` for the set is not accepted.
+- Pages are not stored: each one is computed from the index at the time of the call. If files changed between pages, the list may have shifted: a record may be missed or shown twice. For an exact full list, start again from the beginning.
+- A remote node of an earlier version does not know `offset`. Instead of the first page passed off as the second you get an error asking to update the node.
+
+### A remote node did not answer: the `reason` field (v1.29.0)
+
+`serve` waits 5 seconds for a remote node. If no answer comes, it spends up to one more second checking the node itself and returns `"status": "federation_error"` with the cause in `reason` and advice in `hint`:
+
+| `reason` | What happened | What to do |
+|---|---|---|
+| `timeout` | the node works, but the request did not finish in time | narrow the request or use another tool, `hint` names the parameters |
+| `not_responding` | the connection is accepted but nothing answers: the node hangs or is busy with a heavy request (nodes before 1.29.0 go silent while it runs) | narrow the request; if a simple one fails too, check the `serve` service on that node |
+| `unreachable` | the connection cannot be established | check that the node is running, and its address and port in `serve.toml` |
+
+The remote node does not need an update for this. If it answered with an error itself, there is no `reason` and the error text is in `message`. In a search over several repositories at once (`repos`) the same cause is in the `node` field of the group's `payload`, next to `hint`.
+
 ### Which `Host` values `/mcp` accepts (v1.8.6)
 
 The `/mcp` route is protected against DNS rebinding: a request passes only with a `Host` header that is allowed explicitly. Before v1.8.6 the list was hard-wired to loopback (`localhost`, `127.0.0.1`, `::1`), so a node listening on a network address (`--host 0.0.0.0` or `[me].ip`) rejected every external MCP client — `403 Forbidden: Host header is not allowed` — while its own `/federate/*` kept working. Now the defaults are extended with:
