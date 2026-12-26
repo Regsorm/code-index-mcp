@@ -71,7 +71,8 @@ pub(super) fn check_negative(args: &Map<String, Value>, unknown: &[String]) -> R
     for (name, value) in args {
         if value.as_i64().is_some_and(|number| number < 0) && !unknown.contains(name) {
             return Err(format!(
-                "параметр '{name}' не может быть отрицательным, передано {value}"
+                "параметр '{name}' не может быть отрицательным, передано {value}. \
+                 Укажите число от 0 или не передавайте параметр: действует значение по умолчанию"
             ));
         }
     }
@@ -178,7 +179,11 @@ mod tests {
         let check = |value| check_negative(&args(value), &["чужой".to_string()]);
         assert_eq!(
             check(json!({"root": "f", "depth": -5})),
-            Err("параметр 'depth' не может быть отрицательным, передано -5".to_string())
+            Err(
+                "параметр 'depth' не может быть отрицательным, передано -5. Укажите число \
+                 от 0 или не передавайте параметр: действует значение по умолчанию"
+                    .to_string()
+            )
         );
         for ok in [
             json!({"depth": 0, "limit": 5, "file_id": null, "query": "-5"}),
