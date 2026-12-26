@@ -326,7 +326,7 @@ fn process_batch(
             ApplyOutcome::Busy => {
                 failed += 1;
                 busy.push(event.clone());
-                remember_stuck(&mut stuck_names, ctx.path, event, "занят");
+                remember_stuck(&mut stuck_names, ctx.path, event, "ждёт повтора");
             }
         }
         done += 1;
@@ -1016,12 +1016,29 @@ fn fail_worker(state: &DaemonState, path: &Path, reason: String) {
 /// Сбросить собранную в памяти базу на диск и открыть её там.
 ///
 /// Без удачного сброса открывать файл нельзя: в нём нет собранного, и папка стала бы
-/// готовой с пустым индексом.
-fn move_to_disk(storage: Storage, db_path: &Path) -> anyhow::Result<Storage> {
-    storage.flush_to_disk(db_path)?;
+/// готовой с пустым индексом. Собранное есть только в памяти, поэтому отказ сначала
+/// повторяем: файл могла держать чужая запись, место могло освободиться. `retry`
+/// получает ошибку и отвечает, пробовать ли ещё.
+fn move_to_disk(
+    storage: Storage,
+    db_path: &Path,
+    mut retry: impl FnMut(&anyhow::Error) -> bool,
+) -> anyhow::Result<Storage> {
+    while let Err(error) = storage.flush_to_disk(db_path) {
+        if !retry(&error) {
+            return Err(error);
+        }
+    }
     drop(storage);
     Storage::open_file(db_path)
 }
+
+/// Пауза между попытками сбросить собранную базу на диск.
+const FLUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Сколько ждать удачного сброса. Дольше минуты: тогда сторож не примет отказ за
+/// шторм перезапусков и папка поднимется сама, когда причина уйдёт.
+const FLUSH_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(70);
 
 /// Пауза между попытками занять базу, которую держит другой писатель.
 const INDEX_LOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1734,8 +1751,28 @@ pub(crate) fn run_worker(
     //    Если уже был disk — ничего делать не нужно, изменения уже на диске.
     let extras_stages = crate::logging::stages_take();
     let flush_started = std::time::Instant::now();
+    let mut stopped = false;
     if worked_in_memory {
-        storage = match move_to_disk(storage, &db_path) {
+        let retry = |error: &anyhow::Error| {
+            let reason = format!("Сброс базы из памяти на диск, идут повторы: {:#}", error);
+            tracing::warn!("[{}] {}", path.display(), reason);
+            tokio_block_on(async { state.set_error(&path, reason).await });
+            let next = std::time::Instant::now() + FLUSH_RETRY;
+            while std::time::Instant::now() < next {
+                if shutdown_received(&mut shutdown_rx, &stop) {
+                    stopped = true;
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            flush_started.elapsed() < FLUSH_RETRY_FOR
+        };
+        let moved = move_to_disk(storage, &db_path, retry);
+        if stopped {
+            tracing::info!("[{}] индексация остановлена по сигналу", path.display());
+            return;
+        }
+        storage = match moved {
             Ok(s) => s,
             Err(e) => {
                 fail_worker(
@@ -2149,8 +2186,8 @@ fn batch_outcome(
     }
     if waiting > 0 {
         return Err(format!(
-            "не прочитано файлов: {} — заняты другим процессом или закрыты правами, \
-             в индексе их прежняя версия. Идут повторы; через две-три минуты папка \
+            "не прочитано файлов: {} — заняты другим процессом, закрыты правами или \
+             не записаны в базу, в индексе их прежняя версия. Идут повторы; через две-три минуты папка \
              ответит и без этих файлов, их список — в get_stats, поле unread_files",
             waiting
         ));
@@ -2303,8 +2340,8 @@ fn note_busy_retries(
             .map(|&sec| std::time::Duration::from_secs(sec));
         if delay.is_none() && !released {
             tracing::warn!(
-                "[{}] файл {} не прочитан после {} попыток: занят другим процессом или закрыт \
-                 правами. В индексе осталась прежняя версия, папка отвечает без него; повтор — \
+                "[{}] файл {} не прочитан после {} попыток: занят другим процессом, закрыт \
+                 правами или не записан в базу. В индексе осталась прежняя версия, папка отвечает без него; повтор — \
                  раз в {} мин",
                 root.display(),
                 p.display(),
@@ -2684,8 +2721,8 @@ mod tests {
         ));
     }
 
-    /// Правка, которую не удалось записать, оставляет прежнюю запись целиком:
-    /// с новым хешем и без функций файл не перечитал бы и перезапуск.
+    /// Правка, которую не удалось записать, оставляет прежнюю запись целиком и
+    /// ждёт повтора: с новым хешем и без функций файл не перечитал бы и перезапуск.
     #[test]
     fn failed_write_keeps_the_previous_record() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2701,10 +2738,18 @@ mod tests {
             extra_text_extensions: &[],
             exclude_dirs: &[],
         };
+        let object = |label: &str| {
+            format!(
+                "<MetaDataObject><Catalog><Properties><Name>Товары</Name><Comment>{label}</Comment>\
+                 </Properties></Catalog></MetaDataObject>"
+            )
+        };
         let (code, text) = (root.join("a.py"), root.join("n.txt"));
+        let xml = root.join("Товары.xml");
+        std::fs::write(&xml, object("before")).unwrap();
         std::fs::write(&code, "def before():\n    pass\n").unwrap();
         std::fs::write(&text, "oldmarker").unwrap();
-        for file in [&code, &text] {
+        for file in [&code, &text, &xml] {
             let event = FileEvent::Created(file.clone());
             assert_eq!(
                 apply_event(&mut storage, &event, &ctx),
@@ -2712,7 +2757,7 @@ mod tests {
             );
         }
         let hashes = |storage: &Storage| {
-            ["a.py", "n.txt"].map(|path| {
+            ["a.py", "n.txt", "Товары.xml"].map(|path| {
                 let file = storage.get_file_by_path(path).unwrap().unwrap();
                 file.content_hash
             })
@@ -2723,26 +2768,42 @@ mod tests {
             .execute_batch(
                 "CREATE TRIGGER no_functions BEFORE INSERT ON functions
                  BEGIN SELECT RAISE(ABORT, 'нет записи'); END;
+                 CREATE TRIGGER no_classes BEFORE INSERT ON classes
+                 BEGIN SELECT RAISE(ABORT, 'нет записи'); END;
                  CREATE TRIGGER no_texts BEFORE INSERT ON text_contents
                  BEGIN SELECT RAISE(ABORT, 'нет записи'); END;",
             )
             .unwrap();
 
         std::fs::write(&code, "def after():\n    pass\n").unwrap();
-        std::fs::write(&text, "newmarker").unwrap();
+        std::fs::write(&text, "newer marker").unwrap();
+        std::fs::write(&xml, object("after")).unwrap();
         storage.begin_batch().unwrap();
-        for file in [&code, &text] {
+        for file in [&code, &text, &xml] {
             let event = FileEvent::Modified(file.clone());
-            assert_eq!(
-                apply_event(&mut storage, &event, &ctx),
-                ApplyOutcome::Failed
-            );
+            assert_eq!(apply_event(&mut storage, &event, &ctx), ApplyOutcome::Busy);
         }
         storage.commit_batch().unwrap();
 
         assert_eq!(hashes(&storage), previous);
         assert_eq!(storage.get_function_by_name("before").unwrap().len(), 1);
         assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+        // Описание объекта осталось описанием, а не стало простым текстом.
+        assert_eq!(storage.get_class_by_name("Товары").unwrap().len(), 1);
+        let file = storage.get_file_by_path("Товары.xml").unwrap().unwrap();
+        assert_eq!(file.language, "xml_1c");
+
+        // Полный проход такие файлы не теряет: они названы для повтора.
+        storage
+            .conn()
+            .execute_batch("DROP TRIGGER no_functions; DROP TRIGGER no_classes;")
+            .unwrap();
+        let result = Indexer::new(&mut storage)
+            .full_reindex(&root, false)
+            .unwrap();
+        assert_eq!(result.unreadable_paths, ["n.txt"], "{:?}", result.errors);
+        assert_eq!(storage.search_text("oldmarker", 10, None).unwrap().len(), 1);
+        assert_eq!(storage.get_function_by_name("after").unwrap().len(), 1);
     }
 
     /// Файл стал двоичным под демоном: прежний текст уходит (issue #195).
@@ -3617,11 +3678,26 @@ mod tests {
             )
             .unwrap();
         drop(Storage::open_file(&refused).unwrap());
-        assert!(move_to_disk(built(), &refused).is_err());
+        let mut left = 2;
+        let refusal = move_to_disk(built(), &refused, |_| {
+            left -= 1;
+            left > 0
+        });
+        assert!(refusal.is_err() && left == 0, "отказ повторён дважды");
 
         let db = tmp.path().join("index.db");
-        drop(move_to_disk(built(), &db).unwrap());
+        drop(move_to_disk(built(), &db, |_| false).unwrap());
         assert!(db_has_data(&db));
+
+        // Причина ушла между попытками: собранное записано без новой индексации.
+        let freed = move_to_disk(built(), &refused, |_| {
+            for tail in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(tmp.path().join(format!("refused.db{tail}")));
+            }
+            true
+        });
+        drop(freed.unwrap());
+        assert!(db_has_data(&refused));
     }
 
     /// Пустая база, созданная сервером выдачи заранее, не должна считаться
@@ -3861,11 +3937,13 @@ enum ApplyOutcome {
     /// Событие применено: индекс в этом месте догнал диск.
     Applied,
     /// Применить не удалось, и повтор ничего не изменит: файл не разобран
-    /// парсером, не записан в БД или не удалён из неё.
+    /// парсером.
     Failed,
     /// Файл не прочитан, потому что его держит другой процесс. На выгрузке
     /// конфигурации 1С это обычное дело: наблюдатель успевает дёрнуть файл,
-    /// пока выгрузка его ещё пишет. Причина временная — событие стоит повторить.
+    /// пока выгрузка его ещё пишет. Сюда же — отказ записи в базу (нет места,
+    /// ошибка диска): прежняя запись файла цела. Причина временная — событие
+    /// стоит повторить.
     Busy,
 }
 
@@ -3921,9 +3999,17 @@ fn drop_indexed_text(storage: &Storage, root: &Path, rel_path: &str, why: &str) 
                 rel_path,
                 error
             );
-            ApplyOutcome::Failed
+            ApplyOutcome::Busy
         }
     }
+}
+
+/// Файл прочитан, но база его не приняла: прежняя запись цела (`with_file_savepoint`),
+/// событие уходит на повтор. Без повтора файл оставался прежним до своей следующей
+/// правки или перезапуска, а папка после чужой правки снова была `ready`.
+fn unwritten(root: &Path, rel_path: &str, error: &anyhow::Error) -> ApplyOutcome {
+    tracing::debug!("[{}] запись {}: {:#}", root.display(), rel_path, error);
+    ApplyOutcome::Busy
 }
 
 /// Обработать одно событие файловой системы: пересчитать хеш, записать/удалить в БД.
@@ -4087,13 +4173,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                     content: ContentInput::Raw(content.as_str()),
                                     marks: FileMarks::of(&content, &language),
                                 }) {
-                                    tracing::debug!(
-                                        "[{}] запись кода {}: {}",
-                                        root.display(),
-                                        rel_path,
-                                        e
-                                    );
-                                    ok = false;
+                                    return unwritten(root, &rel_path, &e);
                                 }
                             }
                             Err(e) => {
@@ -4122,21 +4202,24 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                                         ..IndexConfig::default()
                                     },
                                 );
-                                indexer
-                                    .write_code_to_db(CodeWriteParams {
-                                        rel_path: &rel_path,
-                                        content_hash: &hash,
-                                        language: "xml_1c",
-                                        lines_total: pr.lines_total,
-                                        parse_result: pr,
-                                        skip_delete: false,
-                                        mtime,
-                                        file_size,
-                                        text_for_fts: None,
-                                        content: ContentInput::Raw(content.as_str()),
-                                        marks: FileMarks::of(&content, "xml_1c"),
-                                    })
-                                    .is_ok()
+                                // Отказ записи — не повод считать описание простым
+                                // текстом: структура пропала бы до следующей правки.
+                                if let Err(e) = indexer.write_code_to_db(CodeWriteParams {
+                                    rel_path: &rel_path,
+                                    content_hash: &hash,
+                                    language: "xml_1c",
+                                    lines_total: pr.lines_total,
+                                    parse_result: pr,
+                                    skip_delete: false,
+                                    mtime,
+                                    file_size,
+                                    text_for_fts: None,
+                                    content: ContentInput::Raw(content.as_str()),
+                                    marks: FileMarks::of(&content, "xml_1c"),
+                                }) {
+                                    return unwritten(root, &rel_path, &e);
+                                }
+                                true
                             } else {
                                 false
                             }
@@ -4158,13 +4241,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
                             mtime,
                             file_size,
                         }) {
-                            tracing::debug!(
-                                "[{}] запись текста {}: {}",
-                                root.display(),
-                                rel_path,
-                                e
-                            );
-                            ok = false;
+                            return unwritten(root, &rel_path, &e);
                         }
                     }
                     crate::logging::stage_add("запись в базу", text_started.elapsed());
@@ -4233,7 +4310,7 @@ fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>)
             if ok {
                 ApplyOutcome::Applied
             } else {
-                ApplyOutcome::Failed
+                ApplyOutcome::Busy
             }
         }
     }

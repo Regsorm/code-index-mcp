@@ -110,7 +110,8 @@ pub struct IndexResult {
     /// Относительные пути (файлы и каталоги), которые не удалось прочитать при
     /// обходе или чтении. Их записи в базе сохранены как есть — недоступное
     /// поддерево не считается удалённым; демон повторяет эти пути с
-    /// ограниченным числом попыток. Пустая строка — сам корень.
+    /// ограниченным числом попыток. Пустая строка — сам корень. Сюда же попадают
+    /// файлы, запись которых в базу не удалась: прежняя запись цела, нужен повтор.
     pub unreadable_paths: Vec<String>,
     /// Время работы в миллисекундах
     pub elapsed_ms: u64,
@@ -1986,6 +1987,8 @@ fn parse_candidates(
 struct ChunkWriteOutcome {
     files_indexed: usize,
     errors: Vec<(String, String)>,
+    /// Файлы из `errors`, которые прочитаны и разобраны, но не записаны в базу.
+    unwritten: Vec<String>,
     changed_paths: Vec<String>,
     paths_overflow: bool,
     /// Суммарное время порций в писателе. Копится здесь, потому что учёт
@@ -2013,6 +2016,7 @@ impl ChunkWriteOutcome {
     fn apply_to(self, result: &mut IndexResult) {
         result.files_indexed += self.files_indexed;
         result.errors.extend(self.errors);
+        result.unreadable_paths.extend(self.unwritten);
         if self.paths_overflow {
             result.paths_overflow = true;
             result.changed_paths.clear();
@@ -2161,6 +2165,7 @@ fn write_parsed_chunk(
                         batch_count += 1;
                     }
                     Err(e) => {
+                        outcome.unwritten.push(rel_path.clone());
                         outcome.errors.push((rel_path, e.to_string()));
                     }
                 }
@@ -2207,6 +2212,7 @@ fn write_parsed_chunk(
                         batch_count += 1;
                     }
                     Err(e) => {
+                        outcome.unwritten.push(rel_path.clone());
                         outcome.errors.push((rel_path, e.to_string()));
                     }
                 }
