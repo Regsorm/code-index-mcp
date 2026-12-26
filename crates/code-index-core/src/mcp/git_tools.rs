@@ -15,6 +15,7 @@
 // `?` было бы дороже, чем 200 байт в Err-ветке.
 #![allow(clippy::result_large_err)]
 
+use crate::indexer::form_bin::{form_module, is_form_bin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +29,7 @@ use super::page::PageInfo;
 use super::RepoEntry;
 
 mod changed_functions;
+mod form_diff;
 pub use changed_functions::git_changed_functions;
 
 /// Категории выгрузки 1С: папка (`object_name` в `metadata_modules` —
@@ -1624,6 +1626,45 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
         file.path == params.path || file.old_path.as_deref() == Some(params.path.as_str())
     });
 
+    let is_form = is_form_bin(Path::new(&params.path));
+    if let Some(file) = matched.filter(|file| file.binary && is_form) {
+        // Для git форма двоичная, но модуль в ней — текст: показываем его разницу.
+        let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+        let old = changed_functions::blob_text(&ctx, &from_rev.resolved_hash, old_path);
+        let new = changed_functions::blob_text(&ctx, &to_rev.resolved_hash, &file.path);
+        let old = if matches!(file.status.as_str(), "A" | "C") {
+            Ok(None)
+        } else {
+            old.await
+        };
+        let new = if file.status == "D" {
+            Ok(None)
+        } else {
+            new.await
+        };
+        let (old, new) = match (old, new) {
+            (Ok(old), Ok(new)) => (old.unwrap_or_default(), new.unwrap_or_default()),
+            (Err(e), _) | (_, Err(e)) => return e.to_json(),
+        };
+        let (raw, insertions, deletions) = form_diff::unified(&old, &new, context_lines);
+        let (patch, page) = text_page(&raw, params.offset.unwrap_or(0), max_chars);
+        let mut response = serde_json::json!({
+            "repo": ctx.alias,
+            "from": from_rev,
+            "to": to_rev,
+            "path": params.path,
+            "status": file.status.clone(),
+            "insertions": insertions,
+            "deletions": deletions,
+            "binary": true,
+            "patch": patch,
+            "max_chars": max_chars,
+            "truncated": page.has_more,
+            "note": "Обычная форма: в patch разница текста её модуля. Разметка формы двоичная, её изменения не показаны.",
+        });
+        put_page(&mut response, page, pinned_range(&from_rev, &to_rev));
+        return ok_json(response);
+    }
     if let Some(file) = matched.filter(|file| file.binary) {
         return empty_json(
             serde_json::json!({
@@ -1868,7 +1909,10 @@ async fn show_file_up_to(
         Ok(out) => out,
         Err(e) => return e.to_json(),
     };
-    let bytes = out.stdout;
+    let bytes = match is_form_bin(Path::new(&params.path)).then(|| form_module(&out.stdout)) {
+        Some(Some(module)) => module.into_bytes(),
+        _ => out.stdout,
+    };
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return GitError::new(
             &ctx.alias,

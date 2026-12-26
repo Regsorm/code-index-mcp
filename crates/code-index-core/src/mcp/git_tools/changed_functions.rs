@@ -10,6 +10,7 @@
 //! привязки платформы, которые знает процессор языка. Динамические вызовы в
 //! графе не видны, поэтому отсутствие пути недостижимости не доказывает.
 
+use crate::indexer::form_bin::{form_module, is_form_bin, parser_extension};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use serde::Serialize;
@@ -202,8 +203,9 @@ fn map_changes(
     (out, outside)
 }
 
-/// Текст blob ревизии; `None` — бинарное или недекодируемое содержимое.
-async fn blob_text(
+/// Текст blob ревизии, у обычной формы — её модуль; `None` — бинарное или
+/// недекодируемое содержимое.
+pub(super) async fn blob_text(
     ctx: &GitContext,
     rev: &str,
     index_path: &str,
@@ -215,6 +217,9 @@ async fn blob_text(
             format!("{rev}:{}", ctx.repo_path(index_path)),
         ])
         .await?;
+    if is_form_bin(std::path::Path::new(index_path)) {
+        return Ok(form_module(&out.stdout));
+    }
     if out.stdout.iter().take(8000).any(|b| *b == 0) {
         return Ok(None);
     }
@@ -310,16 +315,14 @@ pub async fn git_changed_functions(
         files_total = files.len();
         for file in files.into_iter().skip(files_offset).take(MAX_FILES) {
             files_examined += 1;
-            let ext = std::path::Path::new(&file.path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
+            let path = std::path::Path::new(&file.path);
+            let is_form = is_form_bin(path);
+            let ext = parser_extension(path);
             let Some(parser) = registry.get_parser(&ext) else {
                 skipped.push(json!({"path": file.path, "reason": "нет разборщика процедур"}));
                 continue;
             };
-            if file.binary {
+            if file.binary && !is_form {
                 skipped.push(json!({"path": file.path, "reason": "двоичное содержимое"}));
                 continue;
             }
@@ -363,6 +366,22 @@ pub async fn git_changed_functions(
                         end: lines,
                     }),
                 }]
+            } else if is_form {
+                let old: Vec<&str> = old_text.lines().collect();
+                let new: Vec<&str> = new_text.lines().collect();
+                let span = |range: std::ops::Range<usize>| {
+                    (!range.is_empty()).then(|| Span {
+                        start: range.start + 1,
+                        end: range.end,
+                    })
+                };
+                super::form_diff::changed_ranges(&old, &new)
+                    .into_iter()
+                    .map(|(old, new)| Hunk {
+                        old: span(old),
+                        new: span(new),
+                    })
+                    .collect()
             } else {
                 let mut args = vec![
                     "diff".to_string(),
