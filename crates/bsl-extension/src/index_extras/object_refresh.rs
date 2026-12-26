@@ -9,6 +9,7 @@
 use crate::xml::configuration::parse_configuration_file;
 use crate::xml::object_attributes::{parse_object_header_xml_labels, synonyms_json};
 use anyhow::Result;
+use code_index_core::indexer::form_bin::is_bsl_module;
 use rusqlite::{params, OptionalExtension};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
@@ -282,7 +283,7 @@ pub(crate) fn modules_under(conn: &rusqlite::Connection, dir: &str) -> Result<Ve
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(paths
         .into_iter()
-        .filter(|p| p.to_lowercase().ends_with(".bsl"))
+        .filter(|p| is_bsl_module(Path::new(p)))
         .collect())
 }
 

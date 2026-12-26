@@ -15,6 +15,7 @@
 // `index_extras` делает полный disk-rebuild как раньше. Watcher-инкремент
 // (`index_extras_for_files`) сборщик не использует.
 
+use code_index_core::indexer::form_bin::is_bsl_module;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -72,8 +73,8 @@ impl BslParseCollector {
 
 impl ParseExtrasCollector for BslParseCollector {
     fn on_parsed(&self, ctx: ParsedFileCtx) {
-        // Все слои сборщика извлекаются только из .bsl-модулей.
-        if !ctx.rel_path.to_ascii_lowercase().ends_with(".bsl") {
+        // Все слои сборщика извлекаются только из модулей BSL.
+        if !is_bsl_module(std::path::Path::new(ctx.rel_path)) {
             return;
         }
 

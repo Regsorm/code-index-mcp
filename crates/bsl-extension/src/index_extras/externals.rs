@@ -14,6 +14,7 @@
 //! После правки целиком пересобираются папки затронутых обработок и папки их тёзок,
 //! тем же кодом, что при полном проходе.
 
+use code_index_core::indexer::form_bin::is_bsl_module;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -656,7 +657,7 @@ pub(crate) fn externals_touched(
             continue;
         }
         let rel = rel_path(repo_root, path);
-        let is_code = name.to_ascii_lowercase().ends_with(".bsl");
+        let is_code = is_bsl_module(path);
         // `….obj.bsl` бывает только у разобранной обработки.
         if is_code && name.ends_with(".obj.bsl") {
             if name == UNPACKED_MODULE && path.is_file() != has_module(conn, &rel)? {

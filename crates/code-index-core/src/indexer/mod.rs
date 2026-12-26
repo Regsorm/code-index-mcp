@@ -1,6 +1,7 @@
 /// Модуль индексатора — обход директорий, определение типов файлов, хеширование
 pub mod config;
 pub mod file_types;
+pub mod form_bin;
 pub mod hasher;
 
 use std::collections::{HashMap, HashSet};
@@ -919,7 +920,7 @@ impl<'a> Indexer<'a> {
             self.storage.begin_batch()?;
             for (file_id, path) in &backfill_candidates {
                 let abs = root.join(path);
-                match std::fs::read_to_string(&abs) {
+                match hasher::module_text(&abs) {
                     Ok(content) => {
                         match self.storage.upsert_file_content(
                             *file_id,
@@ -1782,11 +1783,7 @@ fn parse_candidates(
             Some(match category {
                 FileCategory::Code(language) => {
                     // Определяем парсер по расширению файла
-                    let ext = Path::new(rel_path.as_str())
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_lowercase();
+                    let ext = form_bin::parser_extension(Path::new(rel_path.as_str()));
 
                     match registry.get_parser(&ext) {
                         Some(parser) => match parser.parse_guarded(&content, &rel_path) {

@@ -26,6 +26,8 @@ pub const BSL_FILE_MODULE_TYPE: &[(&str, &str)] = &[
     // Module.bsl лежит у CommonModule, HTTPService, WEBService —
     // тип одинаковый «Module» (см. property_id ниже).
     ("Module.bsl", "Module"),
+    // Обычная форма: модуль внутри контейнера, тип уточняет путь.
+    ("Form.bin", "Module"),
     ("ManagedApplicationModule.bsl", "ManagedApplicationModule"),
     ("SessionModule.bsl", "SessionModule"),
     ("ExternalConnectionModule.bsl", "ExternalConnectionModule"),

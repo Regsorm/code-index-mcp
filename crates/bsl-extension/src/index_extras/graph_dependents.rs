@@ -7,6 +7,7 @@
 //! запасом: точный ответ даёт само правило.
 
 use anyhow::Result;
+use code_index_core::indexer::form_bin::is_bsl_module;
 use code_index_core::storage::bsl_spellings;
 use rusqlite::params;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -65,7 +66,7 @@ impl ModulesBefore {
             while let Some(row) = rows.next()? {
                 procs.insert(row.get(0)?);
             }
-            if !path.to_ascii_lowercase().ends_with(".bsl") {
+            if !is_bsl_module(std::path::Path::new(path)) {
                 let mut rows = callers.query(params![REPO_DEFAULT, path])?;
                 while let Some(row) = rows.next()? {
                     procs.insert(row.get(0)?);

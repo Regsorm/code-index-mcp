@@ -317,6 +317,8 @@ fn insert_form_event_edges(
                     caller_key.push_str(descriptor);
                     let module_path = if let Some(dir) = descriptor.strip_suffix("Form.form") {
                         format!("{dir}Module.bsl")
+                    } else if descriptor.ends_with("/Form.bin") {
+                        descriptor.to_owned()
                     } else {
                         let dir = descriptor.strip_suffix("Form.xml").unwrap_or(descriptor);
                         format!("{dir}Form/Module.bsl")

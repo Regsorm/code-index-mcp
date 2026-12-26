@@ -7,6 +7,7 @@ use crate::xml::event_subscriptions::parse_event_subscription_file;
 use crate::xml::forms::parse_form_file;
 use crate::xml::object_attributes::{parse_object_attributes_file, synonyms_json};
 use anyhow::Result;
+use code_index_core::indexer::{form_bin::is_bsl_module, hasher::module_text};
 use code_index_core::storage::Storage;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeSet, HashSet};
@@ -198,7 +199,11 @@ pub(crate) fn update_metadata_forms_for_file(
             } else {
                 object.join("Forms").join(&form_name)
             };
-            for candidate in [dir.join("Form.xml"), dir.join("Ext/Form.xml")] {
+            for candidate in [
+                dir.join("Form.xml"),
+                dir.join("Ext/Form.xml"),
+                dir.join("Ext/Form.bin"),
+            ] {
                 if let Some(path) = equivalent_path(&candidate) {
                     if decode_form_path(repo_root, &path)
                         .is_some_and(|key| key.0 == owner_full && key.1 == form_name)
@@ -495,10 +500,7 @@ fn other_code_files(
     let mut out = BTreeSet::new();
     for p in changed.iter().chain(deleted) {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ["bsl", "xml", "mdo"]
-            .iter()
-            .any(|x| ext.eq_ignore_ascii_case(x))
-        {
+        if is_bsl_module(p) || ["xml", "mdo"].iter().any(|x| ext.eq_ignore_ascii_case(x)) {
             continue;
         }
         let rel = rel_path(repo_root, p);
@@ -639,8 +641,11 @@ pub fn run_incremental_extras(
         {
             refs_dirty = true;
         }
-        if ext.eq_ignore_ascii_case("bsl") {
+        if is_bsl_module(p) {
             bsl_paths.push(p);
+            if is_form_content_xml(p) {
+                form_xmls.push(p);
+            }
         } else if fname == "ConfigDumpInfo.xml" {
             // Опись выгрузки области — триггер сверки реестра config_manifest
             // (Фаза 3). Область = каталог описи (рядом с Configuration.xml).
@@ -1246,7 +1251,7 @@ pub(crate) fn update_code_usages_for_file(
         params![REPO_DEFAULT, &rel],
     )?;
     if bsl_path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(bsl_path) {
+        if let Ok(content) = module_text(bsl_path) {
             let usages = if is_xml {
                 crate::code_usages::extract_xml_usages(&content)
             } else {
@@ -1322,7 +1327,7 @@ pub(crate) fn update_procedure_terms_for_file(
             rows.flatten().collect()
         };
         if !procs.is_empty() {
-            let lines: Vec<String> = std::fs::read_to_string(bsl_path)
+            let lines: Vec<String> = module_text(bsl_path)
                 .map(|c| c.lines().map(String::from).collect())
                 .unwrap_or_default();
             let object = object_from_module_path(&rel);

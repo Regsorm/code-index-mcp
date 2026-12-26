@@ -270,6 +270,10 @@ pub fn categorize_file(path: &Path) -> FileCategory {
     if path.file_name().and_then(|n| n.to_str()) == Some("ConfigDumpInfo.xml") {
         return FileCategory::Binary;
     }
+    // Обычная форма 1С: код лежит внутри контейнера, его достаёт `form_bin`.
+    if super::form_bin::is_form_bin(path) {
+        return FileCategory::Code("bsl".to_string());
+    }
 
     let ext = path
         .extension()

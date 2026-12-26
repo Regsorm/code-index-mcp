@@ -17,6 +17,10 @@ use crate::xml::object_attributes::{
     ObjectStructure,
 };
 use anyhow::Result;
+use code_index_core::indexer::{
+    form_bin::{is_bsl_module, is_form_bin},
+    hasher::module_text,
+};
 use rusqlite::params;
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
@@ -748,21 +752,14 @@ pub(crate) fn index_metadata_code_usages(
         .into_iter()
         .filter_entry(|e| filter.allows(e))
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_type().is_file()
-                && e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("bsl"))
-                    == Some(true)
-        })
+        .filter(|e| e.file_type().is_file() && is_bsl_module(e.path()))
         .map(|e| e.path().to_path_buf())
         .collect();
 
     let parsed: Vec<(String, Vec<crate::code_usages::CodeUsage>)> = bsl_paths
         .par_iter()
         .filter_map(|path| {
-            let content = std::fs::read_to_string(path).ok()?; // не UTF-8 — пропуск
+            let content = module_text(path).ok()?; // не UTF-8 — пропуск
             let rel = rel_path(repo_root, path);
             let owner_ref = crate::code_usages::owner_ref_from_path(&rel);
             let usages = extract_code_usages_for_index(&content, owner_ref.as_deref());
@@ -1198,7 +1195,7 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
         let mut stmt = conn.prepare(
             "SELECT fl.path, f.name, COALESCE(f.line_start, 0) FROM functions f \
              JOIN files fl ON fl.id = f.file_id \
-             WHERE fl.path LIKE '%.bsl' ORDER BY fl.path, f.line_start",
+             WHERE fl.path LIKE '%.bsl' OR fl.path LIKE '%/Ext/Form.bin' ORDER BY fl.path, f.line_start",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1226,10 +1223,9 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
         .flat_map_iter(|&(start, end)| {
             let path = procs[start].0.as_str();
             // Один read на файл: строки нужны для комментария над процедурой.
-            let lines: Vec<String> =
-                std::fs::read_to_string(repo_root.join(path.replace('\\', "/")))
-                    .map(|c| c.lines().map(String::from).collect())
-                    .unwrap_or_default();
+            let lines: Vec<String> = module_text(&repo_root.join(path.replace('\\', "/")))
+                .map(|c| c.lines().map(String::from).collect())
+                .unwrap_or_default();
             let object = object_from_module_path(path);
             let synonym = object
                 .as_ref()
@@ -1529,7 +1525,10 @@ pub(crate) fn merged_form_handlers(
 ) -> Result<(String, String)> {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     sources.dedup_by(|a, b| a.0 == b.0);
-    let scoped = scope_single || sources.len() > 1;
+    // Модуль обычной формы — сам этот файл: путь в привязке ведёт прямо к нему.
+    let scoped = scope_single
+        || sources.len() > 1
+        || sources.iter().any(|(path, _)| is_form_bin(Path::new(path)));
     let handlers: Vec<_> = sources
         .iter()
         .flat_map(|(path, handlers)| {

@@ -11,6 +11,7 @@
 //! глубины. Основные области идут перед расширениями, сохраняя приоритет
 //! основной конфигурации при заимствовании объектов.
 
+use code_index_core::indexer::form_bin::{is_bsl_module, is_form_bin};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -42,7 +43,7 @@ pub(crate) struct RepoScan {
     pub(crate) functional_options: Vec<PathBuf>,
     /// `Roles/**/Rights.xml`.
     pub(crate) rights_files: Vec<PathBuf>,
-    /// Файлы с именем `Form.xml`.
+    /// Описания форм: `Form.xml` управляемых и `Form.bin` обычных.
     pub(crate) form_xmls: Vec<PathBuf>,
     /// Корни проектов EDT и описания их форм, собранные тем же обходом.
     pub(crate) edt_roots: HashSet<PathBuf>,
@@ -86,7 +87,7 @@ fn is_content_file(path: &Path) -> bool {
 /// Читает ли слой этот файл выгрузки Конфигуратора: такие файлы входят в отпечаток.
 pub(crate) fn is_layer_input(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("bsl") || is_content_file(path)
+    ext.eq_ignore_ascii_case("xml") || is_bsl_module(path) || is_content_file(path)
 }
 
 impl RepoScan {
@@ -135,7 +136,7 @@ impl RepoScan {
             }
             match path.extension().and_then(|e| e.to_str()) {
                 Some(ext) if ext.eq_ignore_ascii_case("xml") => xml_all.push(path.to_path_buf()),
-                Some(ext) if ext.eq_ignore_ascii_case("bsl") => bsl_files.push(path.to_path_buf()),
+                _ if is_bsl_module(path) => bsl_files.push(path.to_path_buf()),
                 _ => {}
             }
             if is_content_file(path) {
@@ -169,7 +170,12 @@ impl RepoScan {
             defined_types: Vec::new(),
             functional_options: Vec::new(),
             rights_files: Vec::new(),
-            form_xmls: Vec::new(),
+            // Обычная форма описана тем же файлом, где лежит её модуль.
+            form_xmls: bsl_files
+                .iter()
+                .filter(|path| is_form_bin(path))
+                .cloned()
+                .collect(),
             edt_roots,
             edt_forms,
             form_descriptors: Vec::new(),
@@ -272,8 +278,12 @@ impl RepoScan {
 /// Описание управляемой формы: `.../Forms/<Имя>/Ext/Form.xml` или
 /// `CommonForms/<Имя>/Ext/Form.xml`. Форма с именем `Form` (обычное имя в
 /// английских конфигурациях) даёт ещё и файл метаданных `.../Forms/Form.xml`
-/// рядом с папкой формы — это не описание формы.
+/// рядом с папкой формы — это не описание формы. У обычной формы описание —
+/// `Ext/Form.bin`.
 pub(crate) fn is_form_content_xml(path: &Path) -> bool {
+    if is_form_bin(path) {
+        return true;
+    }
     path.file_name().and_then(|n| n.to_str()) == Some("Form.xml")
         && !matches!(
             path.parent()

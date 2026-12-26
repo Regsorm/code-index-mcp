@@ -1,3 +1,4 @@
+use super::form_bin::{form_module, is_form_bin};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -13,18 +14,31 @@ pub fn content_hash(content: &[u8]) -> String {
 /// Возвращает кортеж (содержимое как строка, hex-хеш).
 /// Не-UTF8 байты заменяются символом замены U+FFFD. Текст UTF-16 с меткой
 /// порядка байтов декодируется (#138): иначе его байты NUL выдали бы его за
-/// двоичный файл, и XML выгрузки в UTF-16 не попал бы в индекс.
+/// двоичный файл, и XML выгрузки в UTF-16 не попал бы в индекс. От `Form.bin`
+/// обычной формы 1С берётся её модуль.
 pub fn file_hash(path: &Path) -> Result<(String, String, bool)> {
     let bytes = std::fs::read(path)?;
     let hash = content_hash(&bytes);
     if let Some(text) = decode_utf16_with_bom(&bytes) {
         return Ok((text, hash, false));
     }
+    if let Some(module) = is_form_bin(path).then(|| form_module(&bytes)).flatten() {
+        return Ok((module, hash, false));
+    }
     let is_binary = looks_binary(&bytes);
     // Потерянные байты заменяем — лучше частичный текст, чем ошибка
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok((text, hash, is_binary))
+}
+
+/// Текст модуля BSL с диска — тот же, что попадает в индекс.
+pub fn module_text(path: &Path) -> std::io::Result<String> {
+    if !is_form_bin(path) {
+        return std::fs::read_to_string(path);
+    }
+    form_module(&std::fs::read(path)?)
+        .ok_or_else(|| std::io::Error::other("в Form.bin нет текста модуля"))
 }
 
 /// Есть ли в тексте символ замены U+FFFD: файл не в UTF-8 и часть его байтов

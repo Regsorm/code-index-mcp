@@ -132,7 +132,10 @@ impl FormLocation {
         let parts: Vec<&str> = path.split('/').collect();
         let (dir, edt) = form_dir(&parts)?;
         let root = dir.join("/");
-        let descriptor_path = if edt {
+        let descriptor_path = if path.ends_with("/Ext/Form.bin") {
+            // У обычной формы модуль и описание — один файл.
+            path.to_string()
+        } else if edt {
             format!("{}/Form.form", root)
         } else {
             format!("{}/Ext/Form.xml", root)
@@ -194,7 +197,7 @@ impl FormLocation {
 /// `Forms` в путь искать нельзя — так называют и объекты, и папки над выгрузкой.
 pub(crate) fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
     let (dir, edt) = match parts {
-        [dir @ .., "Ext", "Form", "Module.bsl"] => (dir, false),
+        [dir @ .., "Ext", "Form", "Module.bsl"] | [dir @ .., "Ext", "Form.bin"] => (dir, false),
         // У формы EDT собственное имя тоже может быть `Ext`, а объект — называться
         // как вид: `src/Catalogs/Bots/Forms/Ext/Module.bsl`. Слева от объекта тогда
         // папка вида, а у модуля Конфигуратора — каталог выгрузки.

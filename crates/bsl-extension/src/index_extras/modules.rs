@@ -7,6 +7,7 @@ use crate::xml::object_uuid::{
     extract_command_uuid_from_file, extract_form_uuid_any_from_file, extract_object_uuid_from_file,
 };
 use anyhow::Result;
+use code_index_core::indexer::form_bin::is_bsl_module;
 use rusqlite::params;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -692,10 +693,7 @@ pub(crate) fn object_module_paths(
             .filter_entry(|e| filter.allows(e))
             .filter_map(|e| e.ok())
         {
-            let is_module = entry
-                .path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("bsl"));
+            let is_module = is_bsl_module(entry.path());
             if is_module && entry.file_type().is_file() {
                 modules.insert(rel_path(repo_root, entry.path()));
             }

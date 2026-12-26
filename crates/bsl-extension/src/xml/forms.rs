@@ -28,6 +28,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::{general_ref_text, BytesTextExt};
+use code_index_core::indexer::form_bin;
 
 /// Один обработчик события формы.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,9 +397,67 @@ pub fn parse_form_file(path: &Path) -> Result<Vec<FormHandler>> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
+    if form_bin::is_form_bin(path) {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
+        let layout =
+            form_bin::form_layout(&bytes).context("в Form.bin нет разметки обычной формы")?;
+        return Ok(parse_ordinary_form(&layout));
+    }
     let content = crate::xml::read_text(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
     parse_form_xml(&content)
+}
+
+/// Тип, под которым обычная форма хранит обработчик события.
+const ORDINARY_HANDLER: &str = "e1692cc2-605b-4535-84dd-28440238746c";
+
+/// События самой обычной формы по коду. Соответствие сверено по выгрузке, где
+/// процедуры названы именами событий: у каждого кода имя одно во всех формах.
+fn ordinary_form_event(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "70000" => "ПередОткрытием",
+        "70001" => "ПриОткрытии",
+        "70002" => "ПередЗакрытием",
+        "70003" => "ПриЗакрытии",
+        "70004" => "ОбработкаВыбора",
+        "70007" => "ОбработкаОповещения",
+        "70009" => "ОбновлениеОтображения",
+        "80000" => "ПередЗаписью",
+        "80001" => "ПриЗаписи",
+        "80002" => "ПослеЗаписи",
+        _ => return None,
+    })
+}
+
+/// Обработчики событий обычной формы из её разметки:
+/// `{<код события>,<тип>,{3,"<процедура>",…`. Код события элемента зависит от вида
+/// элемента, поэтому имя такого события не называется, остаётся код.
+pub fn parse_ordinary_form(layout: &str) -> Vec<FormHandler> {
+    let mut handlers = Vec::new();
+    for (at, _) in layout.match_indices(ORDINARY_HANDLER) {
+        let before = layout[..at].trim_end_matches(',');
+        let Some((_, code)) = before.rsplit_once('{') else {
+            continue;
+        };
+        let name = layout[at + ORDINARY_HANDLER.len()..]
+            .split('"')
+            .nth(1)
+            .unwrap_or("");
+        let is_number = !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit());
+        let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !is_number || !is_name {
+            continue;
+        }
+        handlers.push(FormHandler {
+            event: ordinary_form_event(code)
+                .map_or_else(|| format!("событие элемента, код {code}"), str::to_owned),
+            handler: name.to_owned(),
+            element: None,
+            kind: "event",
+        });
+    }
+    handlers
 }
 
 fn local_name(name: &[u8]) -> String {
@@ -412,6 +471,34 @@ fn local_name(name: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_form_handlers_are_read_from_the_layout() {
+        let one = |code: &str, name: &str| {
+            format!("{{{code},{ORDINARY_HANDLER},\r\n{{3,\"{name}\",\r\n{{1,\"{name}\",\r\n{{1,1}}}}}}}}")
+        };
+        let layout = format!(
+            "{{27,{{1,{}}},{{2,{},{}}}}},{{0,{ORDINARY_HANDLER}}}",
+            one("70001", "ПриОткрытии"),
+            one("47", "СписокПриВыводеСтроки"),
+            one("70000", "ПроверитьПрава"),
+        );
+        let got: Vec<_> = parse_ordinary_form(&layout)
+            .into_iter()
+            .map(|h| (h.event, h.handler))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("ПриОткрытии".to_string(), "ПриОткрытии".to_string()),
+                (
+                    "событие элемента, код 47".to_string(),
+                    "СписокПриВыводеСтроки".to_string()
+                ),
+                ("ПередОткрытием".to_string(), "ПроверитьПрава".to_string()),
+            ]
+        );
+    }
 
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Form>
