@@ -7,6 +7,41 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-12-27
+
+### Added
+
+- A long answer can be read page by page. List tools accept `offset`, and the `page` block of the answer carries `shown`, `has_more` and `next_call`, a ready call for the next page. Existing calls without `offset` work as before.
+- Ordinary 1C forms (`Ext/Form.bin`): the form module, its procedures and event handlers are indexed and included in the call graph. `git_show_file`, `git_diff` and `git_changed_functions` show the module text instead of a binary file.
+- `get_imports` names the file in every row (`file_path`) and accepts `path`, also together with `module` (#232).
+- A refusal from another federation node gives the cause in `reason`: `timeout` means the request exceeded the limit, `not_responding` means the node does not answer, `unreachable` means there is no connection. `hint` says what to do.
+
+### Changed
+
+- `search_terms` rows with equal scores have a fixed order. It used to change after every full reindex, and so did the rows at the `limit` boundary.
+- A negative number in a parameter of any tool is an error that names the parameter. It used to be replaced silently: `depth: -5` returned a tree of depth 1, `max_response_bytes: -1` applied the default limit. Omit the parameter to get the default (#219).
+
+### Fixed
+
+- A damaged index of one folder no longer stops `serve`: the others keep working, and the daemon moves it to `index.db.damaged` and builds it again. A folder with a mistyped path is no longer created, and the error names the path (#231).
+- A federation node answers other requests while it runs a heavy one.
+- `find_symbol` and `get_object_structure` apply `limit` to a single repository.
+- `search_text` reports `truncated` and `limit` when it has not shown everything (#219).
+- With mass mode off, parameter descriptions no longer suggest `names` and `full_names`, which the schema does not have (#219).
+- The label of a tabular section in a Designer dump is stored in the index, and `get_object_profile` shows it. Labels of EDT attributes, enum values, commands and templates, and the object description in `get_class`, are taken in Russian rather than in the first language. An object without a label no longer gets the label of a standard attribute (#220).
+- JavaScript and TypeScript generators and the calls inside them are indexed (#221).
+- In C and C++ the line after a `#define` with a trailing space is no longer lost (#221).
+- `operator <<` and `operator<<` in C++ are one name. Either spelling works in a query (#221).
+- In a 1C repository, editing a file in another language updates its calls in the graph. They used to change only on a full pass (#221).
+- If the database built in memory cannot be written to disk, the folder does not become `ready` with an empty index. The write is retried for over a minute, then indexing starts again (#222).
+- An edit the database refused no longer leaves the file without functions, and an object description does not turn into plain text. The previous record stays, and the daemon retries by itself (#222).
+- `daemon.toml` is not truncated when there is no room even for a temporary file (#222).
+- `code-index-guard` tells a `grep` or `rg` pattern from a path: `grep -rn /api src` is stopped, while `grep -e foo "/etc/hosts"` and `find -L "/srv/other"` pass (#223).
+
+### Index update
+
+The data version is 27 and a full reindex is required. Older indexes remain readable and are marked stale. The table structure has not changed. Until a full pass they lack the code of ordinary forms, generators, some `#include` lines and tabular section labels, and C++ operators written with a space are not found.
+
 ## [1.28.0] - 2026-12-25
 
 ### Added
