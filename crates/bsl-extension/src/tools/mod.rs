@@ -807,7 +807,8 @@ pub(crate) fn expand_object_criterion_matched(
 /// обход идёт по каноническим значениям, взятым из самой базы.
 ///
 /// Сначала точное совпадение (обычный путь, один seek по UNIQUE), затем поиск
-/// по ключу `full_name_key` (= lower(full_name), индекс `idx_mo_full_key`).
+/// по ключу `full_name_key` (= lower(full_name), индекс `idx_mo_full_key`), затем
+/// то же с переводом русских видов (`ОбщийМодуль.X` → `CommonModule.X`).
 pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> Option<String> {
     use rusqlite::OptionalExtension;
     use unicode_normalization::UnicodeNormalization;
@@ -840,13 +841,92 @@ pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> O
         // Имя без типа: объект определён, если такое имя в конфигурации одно (#170).
         // Для имени с типом перечень не просматриваем: это лишний полный проход.
         if input.contains('.') {
-            return None;
+            let english = with_english_kinds(&input)?;
+            return resolve_object_name(conn, &english);
         }
         match objects_named(conn, &input).as_slice() {
             [only] => Some(only.clone()),
             _ => None,
         }
     })
+}
+
+/// Русские имена видов, которых нет в `canonical_meta_type`: там только виды с
+/// менеджером в коде, и по той же таблице переводятся литералы `bsl_sql`, где
+/// `'Роль.Записать'` может быть вызовом метода переменной.
+const RU_KINDS: &[(&str, &str, &str)] = &[
+    ("ОбщийМодуль", "ОбщиеМодули", "CommonModule"),
+    ("Подсистема", "Подсистемы", "Subsystem"),
+    (
+        "ПодпискаНаСобытие",
+        "ПодпискиНаСобытия",
+        "EventSubscription",
+    ),
+    ("РегламентноеЗадание", "РегламентныеЗадания", "ScheduledJob"),
+    (
+        "ФункциональнаяОпция",
+        "ФункциональныеОпции",
+        "FunctionalOption",
+    ),
+    (
+        "ПараметрФункциональныхОпций",
+        "ПараметрыФункциональныхОпций",
+        "FunctionalOptionsParameter",
+    ),
+    ("ОпределяемыйТип", "ОпределяемыеТипы", "DefinedType"),
+    ("ОбщийРеквизит", "ОбщиеРеквизиты", "CommonAttribute"),
+    ("Роль", "Роли", "Role"),
+    ("ОбщаяФорма", "ОбщиеФормы", "CommonForm"),
+    ("ОбщаяКоманда", "ОбщиеКоманды", "CommonCommand"),
+    ("ГруппаКоманд", "ГруппыКоманд", "CommandGroup"),
+    ("ОбщийМакет", "ОбщиеМакеты", "CommonTemplate"),
+    ("ОбщаяКартинка", "ОбщиеКартинки", "CommonPicture"),
+    ("ПараметрСеанса", "ПараметрыСеанса", "SessionParameter"),
+    ("HTTPСервис", "HTTPСервисы", "HTTPService"),
+    ("WebСервис", "WebСервисы", "WebService"),
+    ("WSСсылка", "WSСсылки", "WSReference"),
+    ("ПакетXDTO", "ПакетыXDTO", "XDTOPackage"),
+    (
+        "НумераторДокументов",
+        "НумераторыДокументов",
+        "DocumentNumerator",
+    ),
+    ("ХранилищеНастроек", "ХранилищаНастроек", "SettingsStorage"),
+    ("ЭлементСтиля", "ЭлементыСтиля", "StyleItem"),
+    ("Стиль", "Стили", "Style"),
+    ("Язык", "Языки", "Language"),
+    ("Бот", "Боты", "Bot"),
+    ("Макет", "Макеты", "Template"),
+];
+
+/// Имя с переведёнными видами: `Подсистема.А.Подсистема.Б` →
+/// `Subsystem.А.Subsystem.Б`. Вид стоит на каждом втором месте, начиная с первого.
+/// `None` — переводить нечего.
+fn with_english_kinds(name: &str) -> Option<String> {
+    let mut translated = false;
+    let parts: Vec<&str> = name
+        .split('.')
+        .enumerate()
+        .map(|(at, part)| {
+            if at % 2 == 1 {
+                return part;
+            }
+            let key = part.to_lowercase();
+            let english = RU_KINDS
+                .iter()
+                .find(|(one, many, _)| one.to_lowercase() == key || many.to_lowercase() == key)
+                .map(|(_, _, english)| *english)
+                .or_else(|| crate::code_usages::canonical_meta_type(part));
+            match english {
+                Some(english) if english != part => {
+                    translated = true;
+                    english
+                }
+                _ => part,
+            }
+        })
+        .collect();
+    translated.then(|| parts.join("."))
 }
 
 /// Объекты любого типа с точно таким именем, без учёта регистра. Макеты объектов
@@ -1295,6 +1375,59 @@ mod tests {
             canonical_object_name(&conn, "*DefinedType.ЛюбаяСумма"),
             "*DefinedType.ЛюбаяСумма"
         );
+    }
+
+    /// Русское имя вида работает у всех объектов, а не только у тех, к которым
+    /// обращаются через менеджер (`Документ`, `Справочник`).
+    #[test]
+    fn resolve_object_name_accepts_russian_kinds() {
+        let conn = mem_db();
+        for name in [
+            "CommonModule.Общий",
+            "Role.Полная",
+            "DefinedType.Сумма",
+            "CommonModule.Роль",
+            "Subsystem.Продажи",
+            "Subsystem.Продажи.Subsystem.Опт",
+            "Report.Остатки.Template.Схема",
+        ] {
+            conn.execute(
+                "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+                 VALUES ('default', ?1, ?2, ?1)",
+                rusqlite::params![name, name.split('.').next()],
+            )
+            .unwrap();
+        }
+        crate::schema::backfill_metadata_object_keys(&conn).unwrap();
+        for (given, expected) in [
+            ("ОбщийМодуль.Общий", Some("CommonModule.Общий")),
+            ("общиемодули.ОБЩИЙ", Some("CommonModule.Общий")),
+            ("Роль.Полная", Some("Role.Полная")),
+            ("ОпределяемыйТип.Сумма", Some("DefinedType.Сумма")),
+            // Имя объекта, похожее на вид, не переводится.
+            ("ОбщийМодуль.Роль", Some("CommonModule.Роль")),
+            ("Подсистема.Продажи", Some("Subsystem.Продажи")),
+            (
+                "Подсистема.Продажи.Подсистема.Опт",
+                Some("Subsystem.Продажи.Subsystem.Опт"),
+            ),
+            (
+                "Отчет.Остатки.Макет.Схема",
+                Some("Report.Остатки.Template.Схема"),
+            ),
+            ("ОбщийМодуль.НетТакого", None),
+            ("Выдумка.Общий", None),
+        ] {
+            assert_eq!(
+                resolve_object_name(&conn, given).as_deref(),
+                expected,
+                "{given}"
+            );
+        }
+        // В тексте запроса `bsl_sql` те же слова остаются как есть: там это может
+        // быть вызов метода переменной.
+        let sql = "SELECT 1 FROM calls WHERE callee = 'Роль.Записать'";
+        assert_eq!(crate::code_usages::normalize_sql_object_refs(sql).0, sql);
     }
 
     /// Внешний отчёт отвечает и по имени объекта конфигурации, под которым его формы и

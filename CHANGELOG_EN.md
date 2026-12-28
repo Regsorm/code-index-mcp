@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- 1C tools accept the Russian kind name for any object: `ОбщийМодуль.X`, `Роль.X`, `Подсистема.X`, `ОпределяемыйТип.X` and others. Previously only objects with a manager were found this way, for example `Документ.X`, while for the rest `get_object_structure`, `get_object_profile`, `find_references` and `get_data_links` answered that there is no such object.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added
