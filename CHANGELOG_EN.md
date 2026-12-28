@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `query_call_sites` and `get_node_structure` ignore the case of names, as the 1C language does. Previously a call or a procedure written in a different case than in the request was not found.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added
