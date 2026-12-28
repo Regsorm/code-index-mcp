@@ -85,16 +85,18 @@ fn read_module(
 }
 
 /// Процедура файла по имени в любом регистре: объявленное имя и границы из
-/// таблицы `functions` (там же, где их берут остальные инструменты).
+/// таблицы `functions` (там же, где их берут остальные инструменты). Точное
+/// написание важнее совпавшего без учёта регистра.
 fn procedure_range(
     storage: &code_index_core::storage::Storage,
     path: &str,
     name: &str,
 ) -> Option<(String, usize, usize)> {
     let folded = name.to_lowercase();
-    procedures_of(storage, path)
-        .into_iter()
-        .find(|(declared, _, _)| declared.to_lowercase() == folded)
+    let mut found = procedures_of(storage, path);
+    found.retain(|(declared, _, _)| declared.to_lowercase() == folded);
+    let exact = found.iter().position(|(declared, _, _)| declared == name);
+    found.into_iter().nth(exact.unwrap_or(0))
 }
 
 /// Имена процедур, определённых в файле (для ответа «в какой процедуре строка»).
@@ -232,10 +234,21 @@ fn paths_for_name(
     (paths, total)
 }
 
-/// Файлы, где определена процедура с этим именем, и их полное число.
+/// Файлы, где определена процедура с этим именем в любом регистре, и их полное число.
 fn files_defining(
     storage: &code_index_core::storage::Storage,
     name: &str,
+    limit: usize,
+    skip: usize,
+) -> (Vec<String>, usize) {
+    let names = bsl_spellings(storage.conn(), "function", name).unwrap_or_default();
+    files_defining_any(storage, &names, limit, skip)
+}
+
+/// Файлы, где определена процедура с одним из этих имён, и их полное число.
+fn files_defining_any(
+    storage: &code_index_core::storage::Storage,
+    names: &[String],
     limit: usize,
     skip: usize,
 ) -> (Vec<String>, usize) {
@@ -243,7 +256,7 @@ fn files_defining(
         storage,
         "SELECT DISTINCT f.path FROM functions fn JOIN files f ON f.id = fn.file_id \
          WHERE fn.name IN (SELECT value FROM json_each(?1))",
-        &json!(bsl_spellings(storage.conn(), "function", name).unwrap_or_default()).to_string(),
+        &json!(names).to_string(),
         limit,
         skip,
     )
@@ -572,28 +585,23 @@ impl IndexTool for GetNodeStructureTool {
                 Err(e) => return json!({ "error": format!("хранилище недоступно: {e}") }),
             };
 
-            let files = match explicit_path {
-                Some(p) => vec![p.to_string()],
-                None => files_defining(&storage, name, MAX_FILES_PER_CALL, 0).0,
+            let find = |files: &[String]| -> Option<FoundProcedure> {
+                files.iter().find_map(|file| {
+                    let (source, from) = read_module(&storage, ctx.root_path, file)?;
+                    let (declared, start, end) = procedure_range(&storage, file, name)?;
+                    let structure = Arc::new(parse_structure(&source));
+                    Some((declared, file.clone(), start, end, structure, from))
+                })
             };
-            let mut found: Option<FoundProcedure> = None;
-            for file in &files {
-                let Some((source, from)) = read_module(&storage, ctx.root_path, file) else {
-                    continue;
-                };
-                let Some((declared, start, end)) = procedure_range(&storage, file, name) else {
-                    continue;
-                };
-                let structure = parse_structure(&source);
-                found = Some((
-                    declared,
-                    file.clone(),
-                    start,
-                    end,
-                    Arc::new(structure),
-                    from,
-                ));
-                break;
+            let mut files = match explicit_path {
+                Some(p) => vec![p.to_string()],
+                None => files_defining_any(&storage, &[name.to_string()], MAX_FILES_PER_CALL, 0).0,
+            };
+            let mut found = find(&files);
+            // Имя, записанное как в запросе, важнее отличающегося регистром.
+            if found.is_none() && explicit_path.is_none() {
+                files = files_defining(&storage, name, MAX_FILES_PER_CALL, 0).0;
+                found = find(&files);
             }
             let Some((declared, path, start, end, structure, from)) = found else {
                 return json!({
@@ -674,7 +682,9 @@ impl IndexTool for GetNodeStructureTool {
                 let variables = structure.variables.iter();
                 variables.filter(|v| v.caller == owner).count()
             };
-            let largest = blocks_total.max(count_of(name)).max(count_of("<module>"));
+            let largest = blocks_total
+                .max(count_of(&declared))
+                .max(count_of("<module>"));
             let page = page::PageInfo::of_total(
                 offset,
                 largest.saturating_sub(offset).min(limit),
@@ -1024,5 +1034,67 @@ mod tests {
             .await;
         assert_eq!(res["procedure"], "Тест", "{res}");
         assert_eq!(res["calls_count"], 2, "{res}");
+    }
+
+    /// Имя в другом регистре не меняет ни полных чисел, ни признака продолжения.
+    #[tokio::test]
+    async fn node_structure_pages_variables_for_any_case() {
+        let tmp = TempDir::new().unwrap();
+        let path = "base/Documents/X/Ext/ObjectModule.bsl";
+        let content = "Процедура Тест()\n    Перем А, Б, В;\nКонецПроцедуры\n";
+        let storage = storage_with_calls(&tmp, path, content, &[]);
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        let ask = |name: &'static str| {
+            let ctx = ToolContext {
+                repo: "default",
+                root_path: None,
+                language: Some("bsl"),
+                storage: &pool,
+            };
+            GetNodeStructureTool.execute(json!({ "name": name, "limit": 2 }), ctx)
+        };
+        let declared = ask("Тест").await;
+        assert_eq!(declared["variables_count"], 3, "{declared}");
+        assert_eq!(declared["truncated"], true, "{declared}");
+        assert_eq!(declared["page"]["has_more"], true, "{declared}");
+        assert_eq!(ask("ТЕСТ").await, declared);
+    }
+
+    /// Модуль с точным написанием имени важнее модуля, где оно отличается регистром.
+    #[tokio::test]
+    async fn node_structure_prefers_the_exact_spelling() {
+        let tmp = TempDir::new().unwrap();
+        let text = "Процедура Тест()\nКонецПроцедуры\n";
+        let first = "base/CommonModules/А/Ext/Module.bsl";
+        let second = "base/CommonModules/Б/Ext/Module.bsl";
+        let storage = storage_with_calls(&tmp, second, text, &[]);
+        let conn = storage.conn();
+        conn.execute(
+            "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h2', 'bsl')",
+            params![first],
+        )
+        .unwrap();
+        let file = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO functions (file_id, name, line_start, line_end) VALUES (?1, 'ТЕСТ', 1, 2)",
+            params![file],
+        )
+        .unwrap();
+        storage
+            .upsert_file_content(file, &text.replace("Тест", "ТЕСТ"), 5 * 1024 * 1024)
+            .unwrap();
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        for (name, path) in [("Тест", second), ("ТЕСТ", first), ("тест", first)] {
+            let ctx = ToolContext {
+                repo: "default",
+                root_path: None,
+                language: Some("bsl"),
+                storage: &pool,
+            };
+            let res = GetNodeStructureTool
+                .execute(json!({ "name": name }), ctx)
+                .await;
+            assert_eq!(res["path"], path, "{name}: {res}");
+        }
     }
 }
