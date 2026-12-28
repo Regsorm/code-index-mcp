@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In C and C++ the name from `typedef struct {…} Name;` is indexed, the same for `union` and `enum`. Previously `find_symbol` and `get_class` did not find such a type, and in C++ the methods of an unnamed struct were lost too.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added

@@ -216,6 +216,13 @@ fn visit_node(
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
             visit_record(node, ctx, depth);
         }
+        "type_definition" => {
+            visit_typedef(node, ctx, depth);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, depth + 1);
+            }
+        }
         "call_expression" => {
             visit_call(node, ctx, current_func);
             let mut cursor = node.walk();
@@ -390,6 +397,57 @@ fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     }
 }
 
+/// `typedef struct {…} Имя;` — имя типа стоит после тела, а сама запись часто
+/// безымянная. Указатели (`*ИмяPtr`) и `typedef` без тела не в счёт.
+fn visit_typedef(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
+    let source = ctx.source;
+    let Some(record) = node.child_by_field_name("type").filter(|n| {
+        matches!(
+            n.kind(),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+        )
+    }) else {
+        return;
+    };
+    let Some(record_body) = record.child_by_field_name("body") else {
+        return;
+    };
+    let tag = record
+        .child_by_field_name("name")
+        .map(|n| node_text(n, source));
+
+    let mut cursor = node.walk();
+    let names: Vec<&str> = node
+        .children_by_field_name("declarator", &mut cursor)
+        .filter(|n| n.kind() == "type_identifier")
+        .map(|n| node_text(n, source))
+        .filter(|name| Some(*name) != tag)
+        .collect();
+
+    let body = node_text(node, source);
+    for name in &names {
+        ctx.classes.push(ParsedClass {
+            name: name.to_string(),
+            line_start: node.start_position().row + 1,
+            line_end: node.end_position().row + 1,
+            bases: base_classes(record, source),
+            docstring: extract_doc(node, source),
+            body: body.to_string(),
+            node_hash: sha256_hex(body),
+        });
+    }
+
+    // Методы именованной записи обходит `visit_record`.
+    if ctx.is_cpp && tag.is_none() {
+        if let Some(name) = names.first() {
+            let mut cursor = record_body.walk();
+            for child in record_body.children(&mut cursor) {
+                visit_node(child, ctx, Some(name), None, depth + 1);
+            }
+        }
+    }
+}
+
 fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
     let source = ctx.source;
     let line = node.start_position().row + 1;
@@ -520,6 +578,48 @@ int add(int a, int b) {
         let result = parser.parse(source, "test.c").unwrap();
         assert_eq!(result.functions.len(), 1);
         assert_eq!(result.functions[0].name, "add");
+    }
+
+    /// Имя из `typedef struct {…} Имя;` — имя типа, как у `struct Имя {…}`.
+    #[test]
+    fn test_parse_c_typedef_record() {
+        let source = "/* Точка */\ntypedef struct {\n    int x;\n} Point;\n\
+                      typedef struct Tag { int c; } Named;\n\
+                      typedef struct Same { int c; } Same;\n\
+                      typedef enum { A, B } Kind;\n\
+                      typedef union { int i; float f; } Value, *ValuePtr;\n\
+                      typedef struct Later Later;\n\
+                      typedef int Number;\n\
+                      struct { int q; } variable;\n";
+        for parsed in [
+            parse_c(source, false).unwrap(),
+            parse_c(source, true).unwrap(),
+        ] {
+            let mut names: Vec<&str> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                ["Kind", "Later", "Named", "Point", "Same", "Tag", "Value"]
+            );
+            let point = parsed.classes.iter().find(|c| c.name == "Point").unwrap();
+            assert_eq!((point.line_start, point.line_end), (2, 4));
+            assert_eq!(point.docstring.as_deref(), Some("/* Точка */"));
+            assert!(point.body.ends_with("} Point;"), "{}", point.body);
+        }
+    }
+
+    /// Методы безымянной структуры C++ принадлежат имени из `typedef`.
+    #[test]
+    fn test_parse_cpp_typedef_record_methods() {
+        let source = "typedef struct {\n    int x;\n    int twice() { return dbl(x); }\n} Box;\n";
+        let parsed = parse_c(source, true).unwrap();
+        assert_eq!(parsed.functions.len(), 1);
+        assert_eq!(
+            parsed.functions[0].qualified_name.as_deref(),
+            Some("Box::twice")
+        );
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].caller, "twice");
     }
 
     /// P-5: в C комментарий перед объявлением раньше не извлекался вовсе.
