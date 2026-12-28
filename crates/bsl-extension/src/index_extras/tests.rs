@@ -13024,3 +13024,88 @@ fn dump_info_reconcile_keeps_configuration_links() {
     }
     assert_eq!(snapshot_dl(storage.conn()), full);
 }
+
+/// Встроенный язык регистр не различает: граф одного и того же кода, записанного
+/// другим регистром, тот же (#234). `add` на JavaScript остаётся отдельным именем.
+#[test]
+fn call_graph_does_not_depend_on_name_case() {
+    const MANAGER: &str = "Catalogs/Товары/Ext/ManagerModule.bsl";
+    const COMMON: &str = "CommonModules/Общий/Ext/Module.bsl";
+    let graph = |up: bool| {
+        let case = |name: &str| {
+            if up {
+                name.to_uppercase()
+            } else {
+                name.to_string()
+            }
+        };
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut st = fresh_storage(&tmp);
+        {
+            let conn = st.conn();
+            let object = ensure_file(conn, TEST_OBJ);
+            set_func(conn, object, "Метод", "() Экспорт");
+            let manager = ensure_file(conn, MANAGER);
+            set_func(conn, manager, "Найти", "() Экспорт");
+            let common = ensure_file(conn, COMMON);
+            set_func(conn, common, "Число", "() Экспорт");
+            let form = ensure_file(conn, TEST_FORM);
+            set_func_doc(
+                conn,
+                form,
+                "Клиент",
+                "()",
+                &format!("procedure {}", case("&НаКлиенте")),
+            );
+            let calls = [
+                ("Сервер", case("Справочники.Товары.Найти")),
+                ("Сервер", case("Справочники.Товары.ПустаяСсылка")),
+                ("Сервер", case("ОбработкаОбъект.Метод")),
+                ("Клиент", case("ОбработкаОбъект.Метод")),
+                ("Сервер", case("Общий.НетТакого")),
+                ("Сервер", case("Таблица.Колонка")),
+                ("Сервер", case("ЗаполнитьЗначенияСвойств")),
+                ("Сервер", case("ОписаниеТипов")),
+                ("Сервер", case("Число")),
+                ("Сервер", case("ТекущаяДата")),
+            ];
+            let calls: Vec<(&str, &str)> = calls.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            set_calls(conn, form, &calls);
+            conn.execute(
+                "INSERT INTO files (path, content_hash, language) VALUES ('web/a.js', 'h', 'javascript')",
+                [],
+            )
+            .unwrap();
+            let script = conn.last_insert_rowid();
+            set_calls(conn, script, &[("run", "add"), ("run", "Add")]);
+        }
+        run_index_extras(&repo, &mut st).unwrap();
+        let conn = st.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT caller_proc_key, callee_proc_name, IFNULL(callee_proc_key, ''), call_type \
+                 FROM proc_call_graph",
+            )
+            .unwrap();
+        let mut edges: Vec<[String; 4]> = stmt
+            .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for edge in edges.iter_mut().filter(|e| !e[0].contains("a.js")) {
+            edge[1] = edge[1].to_lowercase();
+        }
+        edges.sort();
+        edges
+    };
+    let edges = graph(false);
+    let text = format!("{edges:?}");
+    assert!(text.contains(&format!("{MANAGER}::Найти")), "{text}");
+    assert!(
+        text.contains("\"add\"") && !text.contains("\"Add\""),
+        "{text}"
+    );
+    assert_eq!(graph(true), edges);
+}

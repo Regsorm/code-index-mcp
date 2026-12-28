@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
+use code_index_core::indexer::form_bin::is_bsl_module;
 use code_index_core::parser::bsl::RESULT_CALL_PREFIX;
 use rayon::prelude::*;
 use rusqlite::params;
@@ -65,6 +66,36 @@ impl Edge {
         self.callee
             .split_once('.')
             .filter(|(_, m)| !m.contains('.') && !self.callee.starts_with(RESULT_CALL_PREFIX))
+    }
+}
+
+/// Перечень имён платформы или общих модулей. В модулях BSL регистр имени не важен;
+/// у кода на других языках в той же базе `add` и `Add` — разные имена.
+#[derive(Default)]
+struct NameSet {
+    exact: HashSet<String>,
+    folded: HashSet<String>,
+}
+
+impl NameSet {
+    fn of(names: &[&str]) -> Self {
+        let mut set = Self::default();
+        names.iter().for_each(|name| set.insert(name));
+        set
+    }
+
+    fn insert(&mut self, name: &str) {
+        self.folded.insert(name.to_lowercase());
+        self.exact.insert(name.to_owned());
+    }
+
+    /// Есть ли в перечне `name` из вызова `e`.
+    fn has(&self, e: &Edge, name: &str) -> bool {
+        if is_bsl_module(std::path::Path::new(&*e.path)) {
+            self.folded.contains(&name.to_lowercase())
+        } else {
+            self.exact.contains(name)
+        }
     }
 }
 
@@ -245,12 +276,12 @@ struct Lookups {
     unique: HashMap<String, Option<Box<str>>>,
     /// `<общий модуль>.<метод>` в нижнем регистре → адрес; `None` — их несколько.
     common: HashMap<String, Option<Box<str>>>,
-    /// `<папка>.<объект>.<метод>` → адрес в модуле менеджера.
+    /// `<папка>.<объект>.<метод>` в нижнем регистре → адрес в модуле менеджера.
     manager: HashMap<String, Box<str>>,
-    /// Адреса всех экспортных процедур.
-    exported: HashSet<Box<str>>,
+    /// Экспортные процедуры: `<путь>::<имя в нижнем регистре>` → адрес.
+    exported: HashMap<String, Box<str>>,
     /// Имена общих модулей из путей, в том числе без экспортных процедур.
-    common_modules: HashSet<String>,
+    common_modules: NameSet,
     /// Все процедуры `(модуль, имя)`; при точечном обновлении пуст.
     functions: Vec<(Arc<str>, Box<str>)>,
 }
@@ -289,7 +320,7 @@ impl Lookups {
             unique: HashMap::new(),
             common: HashMap::new(),
             manager: HashMap::new(),
-            exported: HashSet::new(),
+            exported: HashMap::new(),
             common_modules: common_modules(conn)?,
             functions: match scope {
                 EdgeScope::All => functions,
@@ -353,7 +384,7 @@ impl Lookups {
             }
             ("manager", Some(owner), Some(folder)) => {
                 self.manager
-                    .entry(format!("{folder}.{owner}.{name}"))
+                    .entry(format!("{folder}.{owner}.{name}").to_lowercase())
                     .and_modify(|target| {
                         if key < *target {
                             *target = key.clone();
@@ -363,11 +394,18 @@ impl Lookups {
             }
             _ => {}
         }
+        self.exported
+            .entry(format!("{path}::{folded}"))
+            .and_modify(|target| {
+                if key < *target {
+                    *target = key.clone();
+                }
+            })
+            .or_insert_with(|| key.clone());
         self.unique
             .entry(folded)
             .and_modify(|target| *target = None)
-            .or_insert_with(|| Some(key.clone()));
-        self.exported.insert(key);
+            .or_insert(Some(key));
         Ok(())
     }
 
@@ -390,7 +428,7 @@ impl Lookups {
     fn address(
         &self,
         e: &Edge,
-        collections: &HashMap<&'static str, Vec<&'static str>>,
+        collections: &HashMap<String, Vec<&'static str>>,
     ) -> Option<Box<str>> {
         let mut segments = e.callee.split('.');
         let first = segments.next()?;
@@ -408,9 +446,12 @@ impl Lookups {
             return None;
         }
         collections
-            .get(first)?
+            .get(&first.to_lowercase())?
             .iter()
-            .filter_map(|folder| self.manager.get(&format!("{folder}.{second}.{third}")))
+            .filter_map(|folder| {
+                let method = format!("{folder}.{second}.{third}").to_lowercase();
+                self.manager.get(&method)
+            })
             .min()
             .cloned()
     }
@@ -472,14 +513,14 @@ fn base_modules(conn: &rusqlite::Connection, scope: EdgeScope) -> Result<HashMap
     Ok(base)
 }
 
-fn common_modules(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
+fn common_modules(conn: &rusqlite::Connection) -> Result<NameSet> {
     let mut stmt =
         conn.prepare("SELECT path FROM files WHERE path LIKE '%CommonModules/%/Module.bsl'")?;
     let mut rows = stmt.query([])?;
-    let mut names = HashSet::new();
+    let mut names = NameSet::default();
     while let Some(row) = rows.next()? {
         if let Some(name) = common_module_name(row.get_ref(0)?.as_str()?) {
-            names.insert(name.to_owned());
+            names.insert(name);
         }
     }
     Ok(names)
@@ -523,9 +564,10 @@ pub(crate) fn resolve_and_prune_edges(
 }
 
 fn apply_exact_rules(lookups: &Lookups, edges: &mut [Edge]) {
-    let mut collections: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
+    let mut collections: HashMap<String, Vec<&'static str>> = HashMap::new();
     for (form, folder) in crate::code_usages::collection_folder_pairs() {
-        collections.entry(form).or_default().push(folder);
+        let folders = collections.entry(form.to_lowercase()).or_default();
+        folders.push(folder);
     }
     edges.par_iter_mut().filter(|e| e.open()).for_each(|e| {
         e.key = lookups.address(e, &collections);
@@ -611,7 +653,7 @@ fn resolve_by_form_owner(
     let with_exports: HashSet<&str> = match scope {
         EdgeScope::All => lookups
             .exported
-            .iter()
+            .keys()
             .filter_map(|key| key.split_once("::").map(|(path, _)| path))
             .collect(),
         EdgeScope::Batch => HashSet::new(),
@@ -627,7 +669,7 @@ fn resolve_by_form_owner(
     let mut client_of = conn.prepare(
         "SELECT fn.name FROM files f JOIN functions fn ON fn.file_id = f.id \
          WHERE f.path = ?1 \
-           AND ((' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &НаКлиенте %' \
+           AND (lower(' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &наклиенте %' \
              OR (' ' || IFNULL(fn.docstring, '') || ' ') LIKE '% &AtClient %')",
     )?;
     // Модуль формы → модуль объекта и клиентские процедуры формы.
@@ -650,12 +692,8 @@ fn resolve_by_form_owner(
     if forms.is_empty() {
         return Ok(());
     }
-    let modules: HashSet<String> = lookups
-        .common_modules
-        .iter()
-        .map(|m| m.to_lowercase())
-        .collect();
-    let collections: HashSet<&str> = METADATA_COLLECTIONS.iter().copied().collect();
+    let modules = &lookups.common_modules.folded;
+    let collections = NameSet::of(METADATA_COLLECTIONS);
     edges.par_iter_mut().filter(|e| e.open()).for_each(|e| {
         let Some((object, client)) = forms.get(&e.path) else {
             return;
@@ -673,15 +711,13 @@ fn resolve_by_form_owner(
         });
         if named_module
             || modules.contains(&folded)
-            || collections.contains(receiver)
+            || collections.folded.contains(&folded)
             || client.contains(&*e.caller)
         {
             return;
         }
-        let key: Box<str> = format!("{object}::{method}").into();
-        if lookups.exported.contains(&key) {
-            e.key = Some(key);
-        }
+        let method = format!("{object}::{}", method.to_lowercase());
+        e.key = lookups.exported.get(&method).cloned();
     });
     Ok(())
 }
@@ -778,7 +814,8 @@ fn resolve_by_unique_definition(
 ///
 /// Безопасность: имя уходит в платформенные ТОЛЬКО если в этой конфигурации у
 /// него нет ни одного определения. Иначе пользовательская `Функция Число(...)`
-/// потеряла бы входящие вызовы.
+/// потеряла бы входящие вызовы. Определение в модуле BSL считается в любом
+/// регистре, на другом языке — только точное.
 fn classify_platform_calls(
     conn: &rusqlite::Connection,
     scope: EdgeScope,
@@ -794,8 +831,15 @@ fn classify_platform_calls(
         .collect();
     if scope == EdgeScope::All {
         let defined: HashSet<&str> = lookups.functions.iter().map(|(_, n)| &**n).collect();
+        let defined_bsl: HashSet<String> = lookups
+            .functions
+            .par_iter()
+            .filter(|(path, _)| is_bsl_module(std::path::Path::new(&**path)))
+            .map(|(_, name)| name.to_lowercase())
+            .filter(|name| platform.contains(name))
+            .collect();
         for e in matched {
-            if !defined.contains(&*e.callee) {
+            if !defined.contains(&*e.callee) && !defined_bsl.contains(&e.callee.to_lowercase()) {
                 e.fate = Fate::Platform;
             }
         }
@@ -810,10 +854,27 @@ fn classify_platform_calls(
         "DELETE FROM proc_call_graph WHERE repo = ?1 AND caller_proc_key = ?2 \
            AND callee_proc_name = ?3 AND call_type = 'platform'",
     )?;
-    let mut defined = conn.prepare("SELECT EXISTS (SELECT 1 FROM functions WHERE name = ?1)")?;
+    let mut paths = conn.prepare(
+        "SELECT f.path FROM functions p JOIN files f ON f.id = p.file_id WHERE p.name = ?1",
+    )?;
+    let mut known: HashMap<String, bool> = HashMap::new();
     for e in &mut matched {
         stale.execute(params![REPO_DEFAULT, e.caller_key(), &*e.callee])?;
-        if !defined.query_row([&*e.callee], |r| r.get::<_, bool>(0))? {
+        if !known.contains_key(&*e.callee) {
+            let mut defined = false;
+            for name in code_index_core::storage::bsl_spellings(conn, "function", &e.callee)? {
+                let mut rows = paths.query([&name])?;
+                while let Some(row) = rows.next()? {
+                    let path = row.get_ref(0)?.as_str()?;
+                    if name == *e.callee || is_bsl_module(std::path::Path::new(path)) {
+                        defined = true;
+                        break;
+                    }
+                }
+            }
+            known.insert(e.callee.to_string(), defined);
+        }
+        if !known[&*e.callee] {
             e.fate = Fate::Platform;
         }
     }
@@ -833,27 +894,28 @@ fn prune_unresolved(
     lookups: &Lookups,
     edges: &mut [Edge],
 ) -> Result<()> {
-    let mut exported =
-        conn.prepare("SELECT EXISTS (SELECT 1 FROM exported_procs WHERE repo = ?1 AND name = ?2)")?;
-    let mut balast: HashSet<&str> = HashSet::new();
+    let mut balast = NameSet::default();
     for name in PLATFORM_BALAST {
-        if !exported.query_row(params![REPO_DEFAULT, name], |r| r.get::<_, bool>(0))? {
+        let exported = code_index_core::storage::bsl_spellings(conn, "export", name)?;
+        if exported.is_empty() {
             balast.insert(name);
+        } else if !exported.iter().any(|spelling| spelling == name) {
+            balast.exact.insert((*name).to_owned());
         }
     }
-    let collections: HashSet<&str> = METADATA_COLLECTIONS.iter().copied().collect();
+    let collections = NameSet::of(METADATA_COLLECTIONS);
     edges
         .par_iter_mut()
         .filter(|e| e.open() && !e.callee.starts_with(RESULT_CALL_PREFIX))
         .for_each(|e| {
             let dropped = match e.callee.split_once('.') {
-                None => balast.contains(&*e.callee),
+                None => balast.has(e, &e.callee),
                 Some((receiver, method)) => {
                     // Одна точка — `Объект.Метод`; больше — объектная цепочка или
                     // платформенный метод менеджера, не найденный правилом (г).
-                    let collection = !method.contains('.') && collections.contains(receiver);
-                    balast.contains(method)
-                        || !(collection || lookups.common_modules.contains(receiver))
+                    let collection = !method.contains('.') && collections.has(e, receiver);
+                    balast.has(e, method)
+                        || !(collection || lookups.common_modules.has(e, receiver))
                 }
             };
             if dropped {

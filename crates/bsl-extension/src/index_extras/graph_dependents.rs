@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use code_index_core::indexer::form_bin::is_bsl_module;
-use code_index_core::storage::bsl_spellings;
+use code_index_core::storage::{bsl_prefix_spellings, bsl_spellings};
 use rusqlite::params;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -126,6 +126,9 @@ fn definition_changes(
     Ok((delta, touched))
 }
 
+const COUNT_EXPORTS: &str =
+    "SELECT count(*) FROM exported_procs WHERE repo = 'default' AND name = ?1";
+
 /// Число определений имени без учёта регистра.
 fn count_named(conn: &rusqlite::Connection, column: &str, sql: &str, name: &str) -> Result<i64> {
     let mut stmt = conn.prepare_cached(sql)?;
@@ -157,12 +160,7 @@ fn bare_name_dependents(
     )?;
     for name in names {
         let many = |now: i64, change: i64| now >= 2 && now - change >= 2;
-        let exported = count_named(
-            conn,
-            "export",
-            "SELECT count(*) FROM exported_procs WHERE repo = 'default' AND name = ?1",
-            name,
-        )?;
+        let exported = count_named(conn, "export", COUNT_EXPORTS, name)?;
         let defined = || {
             count_named(
                 conn,
@@ -215,13 +213,15 @@ fn module_presence_dependents(
             continue;
         }
         for prefix in ["", "Модуль", "Module"] {
-            // Двоичный диапазон: за точкой сразу идёт косая черта.
-            let rows = callers.query_map(
-                params![format!("{prefix}{owner}."), format!("{prefix}{owner}/")],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            for row in rows {
-                out.insert(row?);
+            let receiver = format!("{prefix}{owner}.");
+            for start in bsl_prefix_spellings(conn, "callee", &receiver)? {
+                // Двоичный диапазон: за точкой сразу идёт косая черта.
+                let end = format!("{}/", start.trim_end_matches('.'));
+                let rows =
+                    callers.query_map(params![start, end], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                for row in rows {
+                    out.insert(row?);
+                }
             }
         }
     }
@@ -253,6 +253,7 @@ fn form_owner_dependents(
         } else {
             continue;
         };
+        let names: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
         let mut rows = callers.query(params![
             REPO_DEFAULT,
             format!("{dir}/{forms}/"),
@@ -262,7 +263,7 @@ fn form_owner_dependents(
             let callee = row.get_ref(2)?.as_str()?;
             if callee
                 .split_once('.')
-                .is_some_and(|(_, method)| names.contains(method))
+                .is_some_and(|(_, method)| names.contains(&method.to_lowercase()))
             {
                 out.insert((row.get(0)?, row.get(1)?));
             }
@@ -287,15 +288,14 @@ pub(crate) fn dependents_by_rule(
     let mut exports: HashMap<String, i64> = HashMap::new();
     let mut is_exported =
         conn.prepare("SELECT 1 FROM exported_procs WHERE repo = ?1 AND path = ?2 AND name = ?3")?;
-    let mut elsewhere =
-        conn.prepare("SELECT count(*) FROM exported_procs WHERE repo = ?1 AND name = ?2")?;
+    let balast: HashSet<String> = PLATFORM_BALAST.iter().map(|n| n.to_lowercase()).collect();
     for (path, names) in exports_by_file {
         for name in names {
             let added = is_exported.exists(params![REPO_DEFAULT, path, name])?;
             // Имя из списка платформенного балласта отсев щадит, пока оно где-либо
             // экспортное: первый и последний такой экспорт касаются всего графа.
-            if PLATFORM_BALAST.contains(&name.as_str()) {
-                let now: i64 = elsewhere.query_row(params![REPO_DEFAULT, name], |r| r.get(0))?;
+            if balast.contains(&name.to_lowercase()) {
+                let now = count_named(conn, "export", COUNT_EXPORTS, name)?;
                 if now == i64::from(added) {
                     tracing::info!("экспорт «{name}» меняет отсев вызовов — граф целиком");
                     return Ok(None);

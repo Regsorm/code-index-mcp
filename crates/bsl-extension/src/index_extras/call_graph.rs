@@ -223,7 +223,7 @@ pub(crate) fn refresh_form_event_edges(
             let (path, name): (String, String) = (row.get(0)?, row.get(1)?);
             let key = format!("{path}::{name}");
             // Второе определение того же имени лишает его адреса.
-            keys.entry(name)
+            keys.entry(crate::tools::name_key(&name))
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(key));
         }
@@ -243,7 +243,7 @@ pub(crate) fn refresh_form_event_edges(
         let prefix = format!("{owner}::{form}::");
         for (id, callee) in edges {
             let handler = callee.strip_prefix(&prefix).unwrap_or_default();
-            if let Some(Some(key)) = keys.get(handler) {
+            if let Some(Some(key)) = keys.get(&crate::tools::name_key(handler)) {
                 update.execute(params![id, key])?;
             }
         }
@@ -385,7 +385,8 @@ pub(crate) fn rebuild_call_graph_extension_override(conn: &rusqlite::Connection)
 /// поштучный разбор строки на три части в SQL был бы и нечитаем, и дорог.
 ///
 /// Правило «пустой адрес лучше ложного»: если имени в файле соответствует
-/// больше одной процедуры, ребро остаётся без адреса.
+/// больше одной процедуры, ребро остаётся без адреса. Регистр имени обработчика
+/// не важен: в описании формы и в модуле он бывает разным.
 fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
     let t = std::time::Instant::now();
     conn.execute_batch(
@@ -393,11 +394,11 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
         DROP TABLE IF EXISTS tmp_nd_form;
         CREATE TEMP TABLE tmp_nd_form AS
         SELECT callee_name, MIN(callee_key) AS callee_key FROM (
-            SELECT CASE WHEN mm.object_name GLOB 'CommonForms.*'
+            SELECT lower(unicode_nfc(CASE WHEN mm.object_name GLOB 'CommonForms.*'
                         THEN mm.object_name || '::' || substr(mm.object_name, length('CommonForms.') + 1)
                         ELSE substr(mm.object_name, 1, instr(mm.object_name, '.Form.') - 1) || '::' ||
                              substr(mm.object_name, instr(mm.object_name, '.Form.') + 6)
-                   END || '::' || fn.name AS callee_name,
+                   END || '::' || fn.name)) AS callee_name,
                    fl.path || '::' || fn.name AS callee_key
             FROM metadata_modules mm
             JOIN files fl ON fl.path = mm.code_path
@@ -410,7 +411,7 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
         UPDATE proc_call_graph
         SET callee_proc_key = (
             SELECT k.callee_key FROM tmp_nd_form k
-            WHERE k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
+            WHERE k.callee_name = lower(unicode_nfc(proc_call_graph.callee_proc_name)) LIMIT 1)
         WHERE call_type = 'form_event' AND call_type <> 'direct' AND callee_proc_key IS NULL
           AND instr(caller_proc_key, '::source=') = 0;
         DROP TABLE IF EXISTS tmp_nd_form;
@@ -446,7 +447,8 @@ fn resolve_subscription_keys(conn: &rusqlite::Connection) -> Result<()> {
                       THEN substr(s.handler_module, length('CommonModule.') + 1)
                       ELSE s.handler_module END
             JOIN files fl ON fl.path = mm.code_path
-            JOIN functions fn ON fn.file_id = fl.id AND fn.name = s.handler_proc
+            JOIN functions fn ON fn.file_id = fl.id
+              AND lower(unicode_nfc(fn.name)) = lower(unicode_nfc(s.handler_proc))
         ) GROUP BY caller_key, callee_name HAVING COUNT(DISTINCT callee_key) = 1;
         CREATE INDEX IF NOT EXISTS tmp_nd_sub_idx ON tmp_nd_sub(caller_key, callee_name);
         UPDATE proc_call_graph
