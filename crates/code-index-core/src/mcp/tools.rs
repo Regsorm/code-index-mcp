@@ -1910,6 +1910,33 @@ fn call_node(storage: &crate::storage::Storage, text: &str) -> crate::storage::C
     exact.unwrap_or_else(|| (text.to_string(), None))
 }
 
+/// Конец пути 1С во всех написаниях, под которыми процедура определена: регистр
+/// в именах 1С не значим, а в графе имя записано как в определении. Первым идёт
+/// написание из запроса, если оно известно. Пусто — такого имени нет.
+fn bsl_call_nodes(
+    storage: &crate::storage::Storage,
+    node: &crate::storage::CallNode,
+    language: Option<&str>,
+) -> anyhow::Result<Vec<crate::storage::CallNode>> {
+    // Каждое написание — отдельный обход; больше двух-трёх у одного имени не бывает.
+    const SPELLINGS_CAP: usize = 5;
+    let mut nodes = Vec::new();
+    if storage.call_node_known(node, language)? {
+        nodes.push(node.clone());
+    }
+    for f in storage.get_function_by_name_ci(&node.0)? {
+        let spelled = (f.name, node.1);
+        if nodes.len() < SPELLINGS_CAP
+            && node.1.is_none_or(|file| file == f.file_id)
+            && !nodes.contains(&spelled)
+            && is_bsl_file(storage, f.file_id)
+        {
+            nodes.push(spelled);
+        }
+    }
+    Ok(nodes)
+}
+
 /// Пропускает ли фильтр по пути ребро с этим файлом-источником.
 ///
 /// `None` (фильтр не задан) — пропускает всё. Ребро без файла в индексе
@@ -2521,17 +2548,23 @@ async fn find_path_ready(
     // (внешнее имя без объявления). Неизвестный конец — опечатка, и совет
     // увеличить max_depth здесь вреден: обход не запускаем.
     let (start, goal) = (call_node(&storage, &from), call_node(&storage, &to));
-    let ends = storage
-        .call_node_known(&start, language.as_deref())
-        .and_then(|f| {
-            storage
-                .call_node_known(&goal, language.as_deref())
-                .map(|t| (f, t))
-        });
-    let (from_found, to_found) = match ends {
+    // Для 1С куда ведёт вызов, знает граф: по нему одноимённые процедуры разных
+    // модулей различаются, как в get_call_tree и find_path_bsl. Проверяем именно
+    // язык: процессор есть и у других языков.
+    let bsl_bound = entry.language.as_deref() == Some("bsl")
+        && matches!(language.as_deref(), None | Some("bsl"));
+    let known = |node: &crate::storage::CallNode| {
+        if bsl_bound {
+            return bsl_call_nodes(&storage, node, language.as_deref());
+        }
+        let known = storage.call_node_known(node, language.as_deref())?;
+        Ok(known.then(|| node.clone()).into_iter().collect())
+    };
+    let (starts, goals) = match known(&start).and_then(|f| known(&goal).map(|t| (f, t))) {
         Ok(v) => v,
         Err(e) => return error_json(format_args!("find_path: {e}")),
     };
+    let (from_found, to_found) = (!starts.is_empty(), !goals.is_empty());
     if !from_found || !to_found {
         let unknown: Vec<String> = [(from_found, &from), (to_found, &to)]
             .into_iter()
@@ -2559,16 +2592,37 @@ async fn find_path_ready(
         );
         return wrap_with_meta_hint(&storage, &result, Vec::new(), Some(&hint));
     }
-    // Для 1С куда ведёт вызов, знает граф: по нему одноимённые процедуры разных
-    // модулей различаются, как в get_call_tree и find_path_bsl. Проверяем именно
-    // язык: процессор есть и у других языков.
-    let bsl_bound = entry.language.as_deref() == Some("bsl")
-        && matches!(language.as_deref(), None | Some("bsl"));
-    let outcome = if bsl_bound {
-        find_bsl_path(entry, &storage, &start, &goal, depth, language.as_deref())
-    } else {
-        storage.find_call_path(&start, &goal, depth, language.as_deref())
+    let walk = |start: &crate::storage::CallNode, goal: &crate::storage::CallNode| {
+        if bsl_bound {
+            find_bsl_path(entry, &storage, start, goal, depth, language.as_deref())
+        } else {
+            storage.find_call_path(start, goal, depth, language.as_deref())
+        }
     };
+    // Обычно пара одна; несколько — когда имя 1С записано в модулях по-разному.
+    let mut outcome = Ok(crate::storage::CallPathOutcome {
+        path: None,
+        nodes_capped: false,
+        depth_exhausted: false,
+    });
+    for (start, goal) in starts
+        .iter()
+        .flat_map(|start| goals.iter().map(move |goal| (start, goal)))
+    {
+        let next = walk(start, goal);
+        let done = !matches!(&next, Ok(next) if next.path.is_none());
+        outcome = match (outcome, next) {
+            (Ok(before), Ok(next)) => Ok(crate::storage::CallPathOutcome {
+                nodes_capped: before.nodes_capped || next.nodes_capped,
+                depth_exhausted: before.depth_exhausted || next.depth_exhausted,
+                path: next.path,
+            }),
+            (_, next) => next,
+        };
+        if done {
+            break;
+        }
+    }
     match outcome {
         Ok(outcome) => {
             let found = outcome.path.is_some();
@@ -6923,6 +6977,43 @@ mod tests {
     ) -> serde_json::Value {
         let raw = find_path_ready(entry, from.into(), to.into(), Some(8), None).await;
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()["result"].clone()
+    }
+
+    /// Имена 1С не различают регистр, концы пути тоже. В других языках различают.
+    #[tokio::test]
+    async fn find_path_ignores_case_of_bsl_names() {
+        let sql = |language: &str| {
+            format!(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                    (1, 'a.bsl', '', '{language}'), (2, 'b.bsl', '', '{language}');
+                 INSERT INTO functions (file_id, name) VALUES
+                    (1, 'Верх'), (1, 'Низ'), (2, 'ВЕРХ'), (2, 'Иное');
+                 INSERT INTO calls (file_id, caller, callee, line) VALUES
+                    (1, 'Верх', 'Низ', 1), (2, 'ВЕРХ', 'Иное', 2);"
+            )
+        };
+        let entry = call_graph_repo(&sql("bsl"), "bsl");
+        for (from, to, found) in [
+            ("Верх", "Низ", true),
+            ("верх", "низ", true),
+            ("a.bsl::верх", "a.bsl::НИЗ", true),
+            // Написания `Верх` и `ВЕРХ` из разных модулей — одно имя.
+            ("верх", "иное", true),
+            ("Верх", "Иное", true),
+            ("b.bsl::верх", "низ", false),
+            ("верх", "ВЕРХ", true),
+        ] {
+            let answer = path_between(&entry, from, to).await;
+            assert_eq!(answer["found"], found, "{from} -> {to}: {answer}");
+            assert_eq!(answer["from_found"], true, "{from} -> {to}: {answer}");
+            assert_eq!(answer["to_found"], true, "{from} -> {to}: {answer}");
+        }
+        let typo = path_between(&entry, "верхх", "низ").await;
+        assert_eq!(typo["from_found"], false, "{typo}");
+
+        let entry = call_graph_repo(&sql("python"), "python");
+        let answer = path_between(&entry, "верх", "Низ").await;
+        assert_eq!(answer["from_found"], false, "{answer}");
     }
 
     /// #177: функции разных файлов с одним именем не склеиваются в цепочку. Где

@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `find_path` and `find_path_bsl` find a 1C procedure whatever the letter case of its name, also in the `path::name` form. Previously, given `верх` instead of `Верх`, they answered that there is no such procedure among the declared ones or in the call graph.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added

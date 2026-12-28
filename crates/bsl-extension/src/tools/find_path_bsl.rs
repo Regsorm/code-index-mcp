@@ -28,7 +28,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use code_index_core::extension::{IndexTool, ToolContext};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 /// Потолок пройденных рёбер: страховка от плотного графа.
@@ -154,6 +154,22 @@ impl IndexTool for FindPathBslTool {
             // именем процедуры — модель обычно знает только имя. Голое имя
             // разворачиваем в ключи-кандидаты по суффиксу и пробуем по очереди:
             // без этого вызов молча отвечал «пути нет».
+            let from_names = match spellings(&storage, &from) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({ "error": format!("database error: {}", e) }),
+                    );
+                }
+            };
+            let to_names = match spellings(&storage, &to) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::tools::wrap_error(
+                        json!({ "error": format!("database error: {}", e) }),
+                    );
+                }
+            };
             let from_keys: Vec<String> = if from.contains("::") {
                 // Ключ формы внешней обработки до 1.28.0 начинался с имени объекта конфигурации.
                 use crate::tools::FormerRef;
@@ -162,11 +178,11 @@ impl IndexTool for FindPathBslTool {
                     Some(FormerRef::Several { names, .. }) => names,
                     None => Vec::new(),
                 };
-                std::iter::once(from.clone()).chain(former).collect()
+                from_names.iter().cloned().chain(former).collect()
             } else {
                 // Само значение пробуем первым: ключ может храниться и голым
                 // (нерезолвленные листья, синтетические рёбра).
-                let mut keys = vec![from.clone()];
+                let mut keys = from_names.clone();
                 // Кандидатов держим немного: каждый — отдельный обход графа,
                 // а тёзок в конфигурации бывают десятки.
                 let mut stmt = match conn.prepare(
@@ -183,16 +199,18 @@ impl IndexTool for FindPathBslTool {
                         );
                     }
                 };
-                let collected =
-                    match stmt.query_map(params!["default", &from], |r| r.get::<_, String>(0)) {
-                        Ok(it) => it.filter_map(Result::ok).collect::<Vec<String>>(),
-                        Err(e) => {
-                            return crate::tools::wrap_error(
-                                json!({ "error": format!("database error: {}", e) }),
-                            );
-                        }
-                    };
-                keys.extend(collected);
+                for name in &from_names {
+                    let collected =
+                        match stmt.query_map(params!["default", name], |r| r.get::<_, String>(0)) {
+                            Ok(it) => it.filter_map(Result::ok).collect::<Vec<String>>(),
+                            Err(e) => {
+                                return crate::tools::wrap_error(
+                                    json!({ "error": format!("database error: {}", e) }),
+                                );
+                            }
+                        };
+                    keys.extend(collected);
+                }
                 keys
             };
 
@@ -200,7 +218,7 @@ impl IndexTool for FindPathBslTool {
             // есть в графе (для from — вызывающей, для to — вызываемой, в том
             // числе нерезолвленным платформенным вызовом). Неизвестный конец —
             // опечатка: путь не найдётся ни при какой max_depth.
-            let from_check = match endpoint_check(conn, &from, &from_keys, true) {
+            let from_check = match endpoint_check(conn, &from_names, &from_keys, true) {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(
@@ -208,7 +226,7 @@ impl IndexTool for FindPathBslTool {
                     );
                 }
             };
-            let to_check = match endpoint_check(conn, &to, std::slice::from_ref(&to), false) {
+            let to_check = match endpoint_check(conn, &to_names, &to_names, false) {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(
@@ -317,11 +335,13 @@ impl IndexTool for FindPathBslTool {
                         call_type,
                     });
                     let idx = steps.len() - 1;
-                    let hit = callee == to
-                        || callee_key.as_deref() == Some(to.as_str())
-                        || callee_key
-                            .as_deref()
-                            .is_some_and(|k| k.ends_with(&format!("::{}", to)));
+                    let hit = to_names.iter().any(|to| {
+                        callee == *to
+                            || callee_key.as_deref() == Some(to.as_str())
+                            || callee_key
+                                .as_deref()
+                                .is_some_and(|k| k.ends_with(&format!("::{}", to)))
+                    });
                     if hit {
                         let mut path = Vec::new();
                         // `from_key` — стартовый ключ, с которого пошёл путь:
@@ -430,28 +450,61 @@ impl EndpointCheck {
     }
 }
 
-/// Проверить конец пути. `name` — как передан: полный ключ `<путь>::<имя>`
-/// либо голое имя. `keys` — ключи, по которым ищется вызывающая (начало) или
+/// Конец пути, как передан, и другие написания того же имени: регистр в именах 1С
+/// не значим, а в графе имя записано как в определении.
+fn spellings(
+    storage: &code_index_core::storage::Storage,
+    name: &str,
+) -> anyhow::Result<Vec<String>> {
+    let (path, short) = match name.split_once("::") {
+        Some((path, short)) => (Some(path), short),
+        None => (None, name),
+    };
+    let mut names = vec![name.to_string()];
+    let mut file = storage
+        .conn()
+        .prepare_cached("SELECT path FROM files WHERE id = ?1 AND language = 'bsl'")?;
+    for f in storage.get_function_by_name_ci(short)? {
+        let spelled = match path {
+            Some(path) => format!("{path}::{}", f.name),
+            None => f.name,
+        };
+        if names.contains(&spelled) {
+            continue;
+        }
+        let defined_in: Option<String> = file.query_row([f.file_id], |r| r.get(0)).optional()?;
+        if defined_in.is_some_and(|at| path.is_none_or(|path| path == at)) {
+            names.push(spelled);
+        }
+    }
+    Ok(names)
+}
+
+/// Проверить конец пути. `names` — все написания: полные ключи `<путь>::<имя>`
+/// либо голые имена. `keys` — ключи, по которым ищется вызывающая (начало) или
 /// вызываемая (цель) с теми же правилами совпадения, что у обхода.
 fn endpoint_check(
     conn: &rusqlite::Connection,
-    name: &str,
+    names: &[String],
     keys: &[String],
     caller: bool,
 ) -> rusqlite::Result<EndpointCheck> {
-    let definitions: i64 = match name.split_once("::") {
-        Some((path, proc_name)) => conn.query_row(
-            "SELECT COUNT(*) FROM functions f JOIN files fi ON fi.id = f.file_id \
-             WHERE fi.path = ?1 AND f.name = ?2",
-            params![path, proc_name],
-            |r| r.get(0),
-        )?,
-        None => conn.query_row(
-            "SELECT COUNT(*) FROM functions WHERE name = ?1",
-            params![name],
-            |r| r.get(0),
-        )?,
-    };
+    let mut definitions: i64 = 0;
+    for name in names {
+        definitions += match name.split_once("::") {
+            Some((path, proc_name)) => conn.query_row(
+                "SELECT COUNT(*) FROM functions f JOIN files fi ON fi.id = f.file_id \
+                 WHERE fi.path = ?1 AND f.name = ?2",
+                params![path, proc_name],
+                |r| r.get::<_, i64>(0),
+            )?,
+            None => conn.query_row(
+                "SELECT COUNT(*) FROM functions WHERE name = ?1",
+                params![name],
+                |r| r.get::<_, i64>(0),
+            )?,
+        };
+    }
     let mut in_graph = false;
     if caller {
         for key in keys {
@@ -469,20 +522,25 @@ fn endpoint_check(
         // Адрес цели — по индексу; голое имя без определения (платформенный
         // или нерезолвленный вызов) — по имени вызова и окончанию ключа, как
         // совпадение в обходе (`ends_with`): буквально, без подстановок LIKE.
-        in_graph = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM proc_call_graph \
-             WHERE repo = 'default' AND callee_proc_key = ?1)",
-            params![name],
-            |r| r.get(0),
-        )?;
-        if !in_graph && definitions == 0 && !name.contains("::") {
+        for name in names {
             in_graph = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM proc_call_graph WHERE repo = 'default' \
-                 AND (callee_proc_name = ?1 \
-                 OR substr(callee_proc_key, -length('::' || ?1)) = '::' || ?1))",
+                "SELECT EXISTS(SELECT 1 FROM proc_call_graph \
+                 WHERE repo = 'default' AND callee_proc_key = ?1)",
                 params![name],
                 |r| r.get(0),
             )?;
+            if !in_graph && definitions == 0 && !name.contains("::") {
+                in_graph = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proc_call_graph WHERE repo = 'default' \
+                     AND (callee_proc_name = ?1 \
+                     OR substr(callee_proc_key, -length('::' || ?1)) = '::' || ?1))",
+                    params![name],
+                    |r| r.get(0),
+                )?;
+            }
+            if in_graph {
+                break;
+            }
         }
     }
     Ok(EndpointCheck {
