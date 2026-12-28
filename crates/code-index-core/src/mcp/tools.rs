@@ -1900,14 +1900,25 @@ fn is_bsl_file(storage: &crate::storage::Storage, file_id: i64) -> bool {
         .unwrap_or(false)
 }
 
-/// Конец пути `find_path`: имя либо `путь::имя` — функция этого файла.
-fn call_node(storage: &crate::storage::Storage, text: &str) -> crate::storage::CallNode {
+/// Конец пути `find_path`: имя либо `путь::имя` — функция этого файла. В репозитории
+/// 1С (`bsl`) имя принимается в любом регистре.
+fn call_node(storage: &crate::storage::Storage, text: &str, bsl: bool) -> crate::storage::CallNode {
     let exact = text.rsplit_once("::").and_then(|(path, name)| {
         let path = storage.resolve_user_path(path).ok().flatten()?;
         let file = storage.get_file_id_by_path(&path).ok().flatten()?;
-        Some((name.to_string(), Some(file)))
+        let declared = bsl
+            .then(|| storage.bsl_declared_in_file(file, name).ok().flatten())
+            .flatten();
+        Some((declared.unwrap_or_else(|| name.to_string()), Some(file)))
     });
-    exact.unwrap_or_else(|| (text.to_string(), None))
+    exact.unwrap_or_else(|| (declared_symbol(storage, text, bsl), None))
+}
+
+/// Имя так, как оно объявлено в коде 1С; в других репозиториях — как передано.
+fn declared_symbol(storage: &crate::storage::Storage, name: &str, bsl: bool) -> String {
+    bsl.then(|| storage.bsl_declared_name(name).ok())
+        .flatten()
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// Пропускает ли фильтр по пути ребро с этим файлом-источником.
@@ -2520,7 +2531,13 @@ async fn find_path_ready(
     // Концы пути до обхода: символ объявлен функцией либо есть в графе вызовов
     // (внешнее имя без объявления). Неизвестный конец — опечатка, и совет
     // увеличить max_depth здесь вреден: обход не запускаем.
-    let (start, goal) = (call_node(&storage, &from), call_node(&storage, &to));
+    // Для 1С куда ведёт вызов, знает граф: по нему одноимённые процедуры разных
+    // модулей различаются, как в get_call_tree и find_path_bsl. Проверяем именно
+    // язык: процессор есть и у других языков.
+    let bsl_bound = entry.language.as_deref() == Some("bsl")
+        && matches!(language.as_deref(), None | Some("bsl"));
+    let node = |text: &str| call_node(&storage, text, bsl_bound);
+    let (start, goal) = (node(&from), node(&to));
     let ends = storage
         .call_node_known(&start, language.as_deref())
         .and_then(|f| {
@@ -2559,11 +2576,6 @@ async fn find_path_ready(
         );
         return wrap_with_meta_hint(&storage, &result, Vec::new(), Some(&hint));
     }
-    // Для 1С куда ведёт вызов, знает граф: по нему одноимённые процедуры разных
-    // модулей различаются, как в get_call_tree и find_path_bsl. Проверяем именно
-    // язык: процессор есть и у других языков.
-    let bsl_bound = entry.language.as_deref() == Some("bsl")
-        && matches!(language.as_deref(), None | Some("bsl"));
     let outcome = if bsl_bound {
         find_bsl_path(entry, &storage, &start, &goal, depth, language.as_deref())
     } else {
@@ -2670,6 +2682,7 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
     // именно язык: процессор есть и у других языков, а их дерево строит CTE.
     let bsl_bound = entry.language.as_deref() == Some("bsl")
         && matches!(language.as_deref(), None | Some("bsl"));
+    let root = declared_symbol(&storage, &root, bsl_bound);
     let tree = if bsl_bound {
         // Привязки берём целиком на процедуру и файл — см. find_path.
         type Bound = std::collections::HashMap<String, crate::storage::CallTarget>;
@@ -3086,14 +3099,15 @@ fn find_symbol_page(
             // Определения BSL могут отличаться регистром даже при наличии
             // точного совпадения. Оставить также точные qualified_name.
             if bsl {
+                // Имена объектов конфигурации, описанных в XML, — тоже имена 1С;
+                // `language="bsl"` оставляет только модули.
                 let in_bsl = |id| {
+                    let sql = "SELECT 1 FROM files WHERE id = ?1 \
+                               AND (language = 'bsl' OR ?2 AND language = 'xml_1c')";
                     storage
                         .conn()
-                        .query_row(
-                            "SELECT language = 'bsl' FROM files WHERE id = ?1",
-                            [id],
-                            |row| row.get::<_, bool>(0),
-                        )
+                        .prepare_cached(sql)
+                        .and_then(|mut stmt| stmt.exists(rusqlite::params![id, language.is_none()]))
                         .unwrap_or(false)
                 };
                 let exact: std::collections::HashSet<_> =
@@ -7746,6 +7760,37 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("path"));
+    }
+
+    /// Объект конфигурации описан в XML и находится в любом регистре (#234). Класс
+    /// другого языка сравнивается точно, `language = "bsl"` оставляет только модули.
+    #[tokio::test]
+    async fn find_symbol_finds_configuration_objects_in_any_case() {
+        let entry = variables_repo(&[
+            ("Roles/Ч.xml", "xml_1c", "а"),
+            ("web/r.js", "javascript", "б"),
+        ]);
+        let pool = entry.storage_pool();
+        let storage = pool.get().await.unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO classes (file_id, name, line_start, line_end, body)
+                 SELECT id, 'ЧтениеЗаказов', 1, 2, '' FROM files",
+            )
+            .unwrap();
+        drop(storage);
+        for (name, language, count) in [
+            ("ЧтениеЗаказов", None, 2),
+            ("чтениезаказов", None, 1),
+            ("чтениезаказов", Some("bsl".to_string()), 0),
+        ] {
+            let storage = pool.get().await.unwrap();
+            let text = find_symbol_with(&entry, storage, name.to_string(), language, None);
+            let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let classes = answer["result"]["classes"].as_array().map_or(0, Vec::len);
+            assert_eq!(classes, count, "{name}: {answer}");
+        }
     }
 
     /// Имена 1С не различают регистр, и подсказка пустого ответа это обещает:

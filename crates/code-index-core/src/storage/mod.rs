@@ -68,11 +68,24 @@ pub fn case_insensitive_name_globs(first: char) -> Vec<String> {
 /// Seek through the binary name index without scanning all names with the
 /// same initial. Each step skips every case variant below the actual row.
 pub fn bsl_spellings(conn: &Connection, column: &str, name: &str) -> Result<Vec<String>> {
+    spellings(conn, column, name, false)
+}
+
+/// Написания начала `prefix` у имён столбца: `Модуль.` → `МОДУЛЬ.`, `модуль.`.
+/// Сами имена не возвращаются, только начала, как они записаны.
+pub fn bsl_prefix_spellings(conn: &Connection, column: &str, prefix: &str) -> Result<Vec<String>> {
+    spellings(conn, column, prefix, true)
+}
+
+fn spellings(conn: &Connection, column: &str, name: &str, prefix: bool) -> Result<Vec<String>> {
     let sql = match column {
         "caller"=>"SELECT caller FROM calls WHERE caller>=?1 ORDER BY caller LIMIT 1",
         "callee"=>"SELECT callee FROM calls WHERE callee>=?1 ORDER BY callee LIMIT 1",
         "function"=>"SELECT name FROM functions WHERE name>=?1 ORDER BY name LIMIT 1",
         "export"=>"SELECT name FROM exported_procs WHERE repo='default' AND name>=?1 ORDER BY name LIMIT 1",
+        // Ключи графа вызовов: `<путь>::<имя>`, `form::…`, `event::…` или голое имя.
+        "graph_caller"=>"SELECT caller_proc_key FROM proc_call_graph WHERE repo='default' AND caller_proc_key>=?1 ORDER BY caller_proc_key LIMIT 1",
+        "graph_callee"=>"SELECT callee_proc_key FROM proc_call_graph WHERE repo='default' AND callee_proc_key IS NOT NULL AND callee_proc_key>=?1 ORDER BY callee_proc_key LIMIT 1",
         _=>anyhow::bail!("unknown name index"),
     };
     if name.is_empty() {
@@ -95,7 +108,12 @@ pub fn bsl_spellings(conn: &Connection, column: &str, name: &str) -> Result<Vec<
         .query_row([&key], |r| r.get::<_, String>(0))
         .optional()?
     {
-        if item.to_lowercase() == folded {
+        if prefix {
+            let start: String = item.chars().take(alphabet.len()).collect();
+            if start.to_lowercase() == folded {
+                out.push(start);
+            }
+        } else if item.to_lowercase() == folded {
             out.push(item.clone());
         }
         // Compute the smallest variant strictly after this row. If the
@@ -127,6 +145,84 @@ pub fn bsl_spellings(conn: &Connection, column: &str, name: &str) -> Result<Vec<
     Ok(out)
 }
 
+/// Путь и дерево вызовов в 1С не зависят от регистра имени (#234); у кода на другом
+/// языке в той же базе имена, различающиеся регистром, остаются разными.
+#[test]
+fn call_path_and_tree_fold_case_only_for_bsl() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .conn
+        .execute_batch(
+            "INSERT INTO files (id, path, content_hash, language) VALUES
+                 (1, 'a.bsl', 'h', 'bsl'), (2, 'c.js', 'h', 'javascript');
+             INSERT INTO functions (file_id, name, line_start, line_end) VALUES
+                 (1, 'Начать', 1, 2), (1, 'Средняя', 3, 4), (1, 'Load', 5, 6), (2, 'run', 1, 2);
+             INSERT INTO calls (file_id, caller, callee, line) VALUES
+                 (1, 'Начать', 'СРЕДНЯЯ', 1), (1, 'Средняя', 'Модуль.ЦЕЛЬ', 3), (2, 'run', 'load', 1);",
+        )
+        .unwrap();
+    let name = |text: &str| storage.bsl_declared_name(text).unwrap();
+    assert_eq!(name("НАЧАТЬ"), "Начать");
+    assert_eq!(name("СРЕДНЯЯ"), "Средняя");
+    assert_eq!(name("модуль.цель"), "Модуль.ЦЕЛЬ");
+    assert_eq!(name("load"), "load", "имя из JavaScript не подменяется");
+    assert_eq!(name("LOAD"), "Load");
+    assert_eq!(name("Нет"), "Нет");
+    assert_eq!(
+        storage
+            .bsl_declared_in_file(1, "начать")
+            .unwrap()
+            .as_deref(),
+        Some("Начать")
+    );
+    assert_eq!(storage.bsl_declared_in_file(2, "RUN").unwrap(), None);
+
+    let path = |from: &str, to: &str| {
+        let node = |text: &str| (name(text), None);
+        let found = storage.find_call_path(&node(from), &node(to), 5, None);
+        found.unwrap().path.map(|edges| edges.len())
+    };
+    assert_eq!(path("начать", "средняя"), Some(1));
+    assert_eq!(path("Начать", "МОДУЛЬ.цель"), Some(2));
+    assert_eq!(path("run", "Load"), None);
+    assert_eq!(path("run", "load"), Some(1));
+
+    // Адрес вызова ищется по объявленному имени вызывающей, а не по запросу.
+    let bind = |_: i64, caller: &str, callee: &str| {
+        (caller == "Средняя" && callee == "Модуль.ЦЕЛЬ")
+            .then(|| ("Цель".to_string(), "m.bsl".to_string()))
+    };
+    let (edges, _) = storage
+        .call_tree_walk("СРЕДНЯЯ", true, 1, 10, &|_, _| Vec::new(), &bind)
+        .unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].callee, "Цель");
+}
+
+/// Определения BSL считаются в любом регистре, у других языков — только точное имя.
+#[test]
+fn definition_places_fold_case_only_for_bsl() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .conn
+        .execute_batch(
+            "INSERT INTO files (id, path, content_hash, language) VALUES
+                 (1, 'a.bsl', 'h', 'bsl'), (2, 'b.bsl', 'h', 'bsl'), (3, 'c.js', 'h', 'javascript');
+             INSERT INTO functions (file_id, name, line_start, line_end) VALUES
+                 (1, 'Delete', 1, 2), (2, 'DELETE', 3, 4), (3, 'delete', 5, 6);",
+        )
+        .unwrap();
+    let files = |name: &str, limit: usize| {
+        let (total, places) = storage.definition_places(name, limit).unwrap();
+        let files: Vec<i64> = places.iter().map(|place| place.0).collect();
+        (total, files)
+    };
+    assert_eq!(files("Delete", 9), (2, vec![1, 2]));
+    assert_eq!(files("delete", 9), (3, vec![3, 2, 1]));
+    assert_eq!(files("Delete", 1), (2, vec![1]));
+    assert_eq!(files("Нет", 9), (0, vec![]));
+}
+
 #[test]
 fn bsl_spelling_seek_skips_prefixes_and_unrelated_names() {
     let conn = Connection::open_in_memory().unwrap();
@@ -156,6 +252,13 @@ fn bsl_spelling_seek_skips_prefixes_and_unrelated_names() {
         ["ПРИВЕТ", "ПрИвЕт"]
     );
     assert!(bsl_spellings(&conn, "callee", "absent").unwrap().is_empty());
+    assert_eq!(
+        bsl_prefix_spellings(&conn, "callee", "alpha.").unwrap(),
+        ["alpha.", "ALPHA.", "Alpha.", "alphA."]
+    );
+    assert!(bsl_prefix_spellings(&conn, "callee", "beta.")
+        .unwrap()
+        .is_empty());
 }
 
 pub struct ReadFileOptions {
@@ -3688,6 +3791,72 @@ impl Storage {
         Ok(walk(true)?.0)
     }
 
+    /// Имя процедуры 1С так, как оно объявлено, а без объявления — как записано в
+    /// вызовах: язык регистр не различает. Точное имя, в том числе из кода на другом
+    /// языке, не меняется.
+    pub(crate) fn bsl_declared_name(&self, name: &str) -> Result<String> {
+        let exists = |sql: &str, name: &str| -> Result<bool> {
+            Ok(self.conn.prepare_cached(sql)?.exists([name])?)
+        };
+        if exists("SELECT 1 FROM functions WHERE name = ?1", name)? {
+            return Ok(name.to_string());
+        }
+        for spelling in bsl_spellings(&self.conn, "function", name)? {
+            let declared = exists(
+                "SELECT 1 FROM functions p JOIN files f ON f.id = p.file_id \
+                 WHERE p.name = ?1 AND f.language = 'bsl'",
+                &spelling,
+            )?;
+            if declared {
+                let elsewhere = exists(
+                    "SELECT 1 FROM calls c JOIN files f ON f.id = c.file_id \
+                     WHERE c.callee = ?1 AND f.language <> 'bsl'",
+                    name,
+                )?;
+                return Ok(if elsewhere {
+                    name.to_string()
+                } else {
+                    spelling
+                });
+            }
+        }
+        for column in ["callee", "caller"] {
+            // Точное написание, если оно есть, идёт первым.
+            if let Some(spelling) = bsl_spellings(&self.conn, column, name)?.into_iter().next() {
+                return Ok(spelling);
+            }
+        }
+        Ok(name.to_string())
+    }
+
+    /// Имя процедуры файла BSL `file_id` так, как оно в нём объявлено.
+    pub(crate) fn bsl_declared_in_file(&self, file_id: i64, name: &str) -> Result<Option<String>> {
+        if !self.functions_in_file(file_id, name)?.is_empty() {
+            return Ok(Some(name.to_string()));
+        }
+        let folded = name.to_lowercase();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.name FROM functions p JOIN files f ON f.id = p.file_id \
+             WHERE p.file_id = ?1 AND f.language = 'bsl' AND length(p.name) = length(?2) \
+               AND lower(p.name) = ?2 ORDER BY p.line_start LIMIT 1",
+        )?;
+        let found = stmt.query_row(params![file_id, folded], |r| r.get(0));
+        Ok(found.optional()?)
+    }
+
+    /// Одно ли это имя в файле `file_id`: в BSL регистр не важен.
+    fn same_name_in(&self, file_id: i64, a: &str, b: &str) -> bool {
+        let folded = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
+        a == b
+            || a.chars().count() == b.chars().count()
+                && folded(a) == folded(b)
+                && self
+                    .conn
+                    .prepare_cached("SELECT 1 FROM files WHERE id = ?1 AND language = 'bsl'")
+                    .and_then(|mut stmt| stmt.exists([file_id]))
+                    .unwrap_or(false)
+    }
+
     /// Известен ли узел: по имени — [`Self::symbol_known`], с файлом — функция
     /// определена в нём либо из неё есть вызовы.
     pub(crate) fn call_node_known(&self, node: &CallNode, language: Option<&str>) -> Result<bool> {
@@ -3781,7 +3950,10 @@ impl Storage {
                     continue;
                 }
                 let found = match to.1 {
-                    None => next.0 == to.0 || call.callee == to.0,
+                    None => {
+                        let same = |name: &str| self.same_name_in(call.file_id, name, &to.0);
+                        same(&next.0) || same(&call.callee)
+                    }
                     Some(file) => next.0 == to.0 && next.1.map_or(onward, |f| f == file),
                 };
                 if !found && !onward {
@@ -4030,7 +4202,9 @@ impl Storage {
     ) -> Result<(Vec<CallTreeEdge>, bool)> {
         use std::collections::{HashMap, HashSet};
         type Node = (String, Option<i64>);
-        type Row = (String, String, i64, i64, Option<String>, Option<i64>);
+        // Вниз с вызовом хранится и вызывающая, как она объявлена: по ней ищется адрес.
+        type Written = Option<(String, String)>;
+        type Row = (String, String, i64, i64, Written, Option<i64>);
         let depth = max_depth.clamp(1, 10);
         let cap = max_nodes.clamp(1, CALL_TREE_MAX_EDGES);
         let mut frontier: Vec<Node> = vec![(root.to_string(), None)];
@@ -4052,10 +4226,10 @@ impl Storage {
                         let shown = cr
                             .callee
                             .contains('.')
-                            .then(|| bind(cr.file_id, node, &cr.callee))
+                            .then(|| bind(cr.file_id, &cr.caller, &cr.callee))
                             .flatten()
                             .map_or_else(|| cr.callee.clone(), |(name, _)| name);
-                        let written = Some(cr.callee);
+                        let written = Some((cr.caller, cr.callee));
                         level.push((
                             node.clone(),
                             shown,
@@ -4091,8 +4265,8 @@ impl Storage {
             frontier.clear();
             for (caller, mut callee, line, file_id, written, mut def) in level {
                 let path = self.get_path_by_file_id(file_id).ok().flatten();
-                let next = if let Some(written) = written {
-                    if let Some((name, target)) = bind(file_id, &caller, &written) {
+                let next = if let Some((declared, written)) = written {
+                    if let Some((name, target)) = bind(file_id, &declared, &written) {
                         callee = name;
                         def = *file_ids
                             .entry(target)
@@ -4174,6 +4348,34 @@ impl Storage {
     /// Сколько функций носят имя и где определены первые `limit`. Без чтения тел —
     /// для пометок о неоднозначности.
     pub fn definition_places(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<DefinitionPlace>)> {
+        let (mut total, mut places) = self.definition_places_exact(name, limit)?;
+        // Встроенный язык 1С регистр не различает: другие написания — то же имя,
+        // но только в файлах BSL.
+        for spelling in bsl_spellings(&self.conn, "function", name)? {
+            if spelling == name {
+                continue;
+            }
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT p.file_id, p.line_start, p.qualified_name FROM functions p \
+                 JOIN files f ON f.id = p.file_id \
+                 WHERE p.name = ?1 AND f.language = 'bsl'",
+            )?;
+            let mut rows = stmt.query([spelling])?;
+            while let Some(r) = rows.next()? {
+                total += 1;
+                if places.len() < limit {
+                    places.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+            }
+        }
+        Ok((total, places))
+    }
+
+    fn definition_places_exact(
         &self,
         name: &str,
         limit: usize,
