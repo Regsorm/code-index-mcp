@@ -10,6 +10,7 @@ Versioning — [SemVer](https://semver.org/).
 ### Fixed
 
 - Session deduplication no longer removes rows of a different `bsl_sql` query. Previously, when the values matched already delivered ones, for example two different `COUNT(*)` queries returning 1, the second response had no rows.
+- `query_call_sites` and `get_node_structure` ignore the case of names, as the 1C language does. Previously a call or a procedure written in a different case than in the request was not found.
 
 ## [1.29.0] - 2026-12-27
 

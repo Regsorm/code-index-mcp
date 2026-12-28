@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use code_index_core::extension::{IndexTool, ToolContext};
 use code_index_core::parser::bsl::{parse_structure, BslBlockKind, BslStructure};
+use code_index_core::storage::bsl_spellings;
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -83,24 +84,17 @@ fn read_module(
         .map(|c| (c, "disk"))
 }
 
-/// Строки файла, в которых встречается процедура: границы из таблицы
-/// `functions` (там же, где их берут остальные инструменты).
+/// Процедура файла по имени в любом регистре: объявленное имя и границы из
+/// таблицы `functions` (там же, где их берут остальные инструменты).
 fn procedure_range(
     storage: &code_index_core::storage::Storage,
     path: &str,
     name: &str,
-) -> Option<(usize, usize)> {
-    storage
-        .conn()
-        .query_row(
-            "SELECT fn.line_start, fn.line_end FROM functions fn \
-             JOIN files f ON f.id = fn.file_id \
-             WHERE f.path = ?1 AND fn.name = ?2 \
-             ORDER BY fn.line_start LIMIT 1",
-            params![path, name],
-            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
-        )
-        .ok()
+) -> Option<(String, usize, usize)> {
+    let folded = name.to_lowercase();
+    procedures_of(storage, path)
+        .into_iter()
+        .find(|(declared, _, _)| declared.to_lowercase() == folded)
 }
 
 /// Имена процедур, определённых в файле (для ответа «в какой процедуре строка»).
@@ -136,22 +130,38 @@ fn files_calling(
     limit: usize,
     skip: usize,
 ) -> (Vec<String>, usize) {
-    let prefix = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
-    let expression_calls = if callee.contains('.') {
-        String::new()
-    } else {
-        format!(" OR (c.callee GLOB '{prefix}*' AND substr(c.callee, -length(?1) - 1) = '.' || ?1)")
-    };
     paths_for_name(
         storage,
-        &format!(
-            "SELECT DISTINCT f.path FROM calls c JOIN files f ON f.id = c.file_id \
-                  WHERE c.callee = ?1{expression_calls}"
-        ),
-        callee,
+        "SELECT DISTINCT f.path FROM calls c JOIN files f ON f.id = c.file_id \
+                  WHERE c.callee IN (SELECT value FROM json_each(?1))",
+        &json!(callee_spellings(storage, callee)).to_string(),
         limit,
         skip,
     )
+}
+
+/// Все написания вызываемого имени в `calls`: встроенный язык регистр не
+/// различает. Для имени без точки сюда входят и вызовы метода у результата
+/// выражения.
+fn callee_spellings(storage: &code_index_core::storage::Storage, callee: &str) -> Vec<String> {
+    let conn = storage.conn();
+    let mut out = bsl_spellings(conn, "callee", callee).unwrap_or_default();
+    if callee.contains('.') {
+        return out;
+    }
+    let prefix = code_index_core::parser::bsl::RESULT_CALL_PREFIX;
+    let sql = format!("SELECT DISTINCT callee FROM calls WHERE callee GLOB '{prefix}*'");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return out;
+    };
+    let folded = callee.to_lowercase();
+    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        out.extend(rows.filter_map(|r| r.ok()).filter(|call| {
+            call.rsplit_once('.')
+                .is_some_and(|(_, method)| method.to_lowercase() == folded)
+        }));
+    }
+    out
 }
 
 /// Как ещё записан вызов метода `callee`: `ОбщийМодуль.Метод` и число таких
@@ -232,8 +242,8 @@ fn files_defining(
     paths_for_name(
         storage,
         "SELECT DISTINCT f.path FROM functions fn JOIN files f ON f.id = fn.file_id \
-         WHERE fn.name = ?1",
-        name,
+         WHERE fn.name IN (SELECT value FROM json_each(?1))",
+        &json!(bsl_spellings(storage.conn(), "function", name).unwrap_or_default()).to_string(),
         limit,
         skip,
     )
@@ -290,7 +300,7 @@ impl IndexTool for QueryCallSitesTool {
                 "repo": { "type": "string", "description": "Алиас репозитория" },
                 "callee": {
                     "type": "string",
-                    "description": "Имя вызываемой процедуры (как в коде; для квалифицированного вызова — Модуль.Метод)"
+                    "description": "Имя вызываемой процедуры, регистр не важен (для квалифицированного вызова — Модуль.Метод)"
                 },
                 "caller": {
                     "type": "string",
@@ -370,6 +380,9 @@ impl IndexTool for QueryCallSitesTool {
             let mut to_skip = offset;
             let mut sources: HashMap<&'static str, usize> = HashMap::new();
 
+            let folded_callee = callee.map(str::to_lowercase);
+            let folded_caller = caller.map(str::to_lowercase);
+
             'outer: for file in candidates.iter().take(MAX_FILES_PER_CALL) {
                 let Some((source, from)) = read_module(&storage, ctx.root_path, file) else {
                     continue;
@@ -378,21 +391,21 @@ impl IndexTool for QueryCallSitesTool {
                 scanned += 1;
                 let structure = cache.get(file, &source);
                 for call in &structure.calls {
-                    if let Some(c) = callee {
+                    if let Some(c) = &folded_callee {
+                        let written = call.callee.to_lowercase();
                         let method_on_result = !c.contains('.')
                             && call
                                 .callee
                                 .starts_with(code_index_core::parser::bsl::RESULT_CALL_PREFIX)
-                            && call
-                                .callee
+                            && written
                                 .rsplit_once('.')
                                 .is_some_and(|(_, method)| method == c);
-                        if call.callee != c && !method_on_result {
+                        if written != *c && !method_on_result {
                             continue;
                         }
                     }
-                    if let Some(c) = caller {
-                        if call.caller != c {
+                    if let Some(c) = &folded_caller {
+                        if call.caller.to_lowercase() != *c {
                             continue;
                         }
                     }
@@ -484,6 +497,17 @@ impl IndexTool for QueryCallSitesTool {
     }
 }
 
+/// Найденная процедура: объявленное имя, модуль, первая и последняя строки,
+/// разбор модуля и откуда прочитан текст.
+type FoundProcedure = (
+    String,
+    String,
+    usize,
+    usize,
+    Arc<BslStructure>,
+    &'static str,
+);
+
 // ── get_node_structure ───────────────────────────────────────────────────
 
 pub struct GetNodeStructureTool;
@@ -552,19 +576,26 @@ impl IndexTool for GetNodeStructureTool {
                 Some(p) => vec![p.to_string()],
                 None => files_defining(&storage, name, MAX_FILES_PER_CALL, 0).0,
             };
-            let mut found: Option<(String, usize, usize, Arc<BslStructure>, &'static str)> = None;
+            let mut found: Option<FoundProcedure> = None;
             for file in &files {
                 let Some((source, from)) = read_module(&storage, ctx.root_path, file) else {
                     continue;
                 };
-                let Some((start, end)) = procedure_range(&storage, file, name) else {
+                let Some((declared, start, end)) = procedure_range(&storage, file, name) else {
                     continue;
                 };
                 let structure = parse_structure(&source);
-                found = Some((file.clone(), start, end, Arc::new(structure), from));
+                found = Some((
+                    declared,
+                    file.clone(),
+                    start,
+                    end,
+                    Arc::new(structure),
+                    from,
+                ));
                 break;
             }
-            let Some((path, start, end, structure, from)) = found else {
+            let Some((declared, path, start, end, structure, from)) = found else {
                 return json!({
                     "error": format!("процедура «{name}» не найдена в индексе"),
                     "files_checked": files.len(),
@@ -601,7 +632,7 @@ impl IndexTool for GetNodeStructureTool {
             let variables: Vec<Value> = structure
                 .variables
                 .iter()
-                .filter(|v| v.caller == name)
+                .filter(|v| v.caller == declared)
                 .skip(offset)
                 .take(limit)
                 .map(|v| json!({ "name": v.name, "line": v.line }))
@@ -616,7 +647,7 @@ impl IndexTool for GetNodeStructureTool {
                 .collect();
 
             let mut out = json!({
-                "procedure": name,
+                "procedure": declared,
                 "path": path,
                 "line_start": start,
                 "line_end": end,
@@ -629,7 +660,7 @@ impl IndexTool for GetNodeStructureTool {
                 "variables_count": structure
                     .variables
                     .iter()
-                    .filter(|v| v.caller == name)
+                    .filter(|v| v.caller == declared)
                     .count(),
                 "module_variables": module_variables,
                 "calls_count": structure
@@ -883,7 +914,10 @@ mod tests {
             files_defining(&storage, "Тест", 50, 0),
             (vec![path.to_string()], 1)
         );
-        assert_eq!(procedure_range(&storage, path, "Тест"), Some((1, 3)));
+        assert_eq!(
+            procedure_range(&storage, path, "тест"),
+            Some(("Тест".to_string(), 1, 3))
+        );
         assert_eq!(procedure_range(&storage, path, "НетТакой"), None);
     }
 
@@ -934,5 +968,61 @@ mod tests {
         assert_eq!(structure.calls[0].callee, "Вызываемая");
         assert_eq!(structure.calls[0].caller, "Тест");
         assert!(!structure.calls[0].in_loop);
+    }
+
+    /// Хранилище с модулем `content`, его процедурой «Тест» и записанными вызовами.
+    fn storage_with_calls(tmp: &TempDir, path: &str, content: &str, callees: &[&str]) -> Storage {
+        let storage = storage_with_file(tmp, path);
+        let conn = storage.conn();
+        let file_id: i64 = conn
+            .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for callee in callees {
+            conn.execute(
+                "INSERT INTO calls (file_id, caller, callee, line) VALUES (?1, 'Тест', ?2, 2)",
+                params![file_id, callee],
+            )
+            .unwrap();
+        }
+        storage
+            .upsert_file_content(file_id, content, 5 * 1024 * 1024)
+            .unwrap();
+        storage
+    }
+
+    /// Встроенный язык регистр не различает: имя в запросе может быть записано
+    /// не так, как в объявлении и в месте вызова.
+    #[tokio::test]
+    async fn structural_tools_ignore_name_case() {
+        let tmp = TempDir::new().unwrap();
+        let path = "base/Documents/X/Ext/ObjectModule.bsl";
+        let content = "Процедура Тест()\n    ВЫЗЫВАЕМАЯ(); Общий.Расчет();\nКонецПроцедуры\n";
+        let storage = storage_with_calls(&tmp, path, content, &["ВЫЗЫВАЕМАЯ", "Общий.Расчет"]);
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        let ctx = || ToolContext {
+            repo: "default",
+            root_path: None,
+            language: Some("bsl"),
+            storage: &pool,
+        };
+
+        for (args, count) in [
+            (json!({ "callee": "Вызываемая" }), 1),
+            (json!({ "callee": "общий.расчет" }), 1),
+            (json!({ "caller": "тест" }), 2),
+            (json!({ "callee": "вызываемая", "caller": "ТЕСТ" }), 1),
+            (json!({ "callee": "НетТакой" }), 0),
+        ] {
+            let res = QueryCallSitesTool.execute(args.clone(), ctx()).await;
+            assert_eq!(res["count"], count, "{args}: {res}");
+        }
+
+        let res = GetNodeStructureTool
+            .execute(json!({ "name": "тест" }), ctx())
+            .await;
+        assert_eq!(res["procedure"], "Тест", "{res}");
+        assert_eq!(res["calls_count"], 2, "{res}");
     }
 }
