@@ -467,160 +467,69 @@ fn visit_mod(
     }
 }
 
-/// Обработать use_declaration — разобрать use_tree рекурсивно
+/// Обработать use_declaration: каждое имя из `use` — отдельный импорт
 fn visit_use(node: tree_sitter::Node, ctx: &mut VisitContext) {
-    let source = ctx.source;
     let line = node.start_position().row + 1;
-
-    // Ищем use_tree — дочерний узел use_declaration
-    if let Some(use_tree) = node
-        .child_by_field_name("argument")
-        .or_else(|| find_child_by_kind(node, "use_tree"))
-        .or_else(|| find_child_by_kind(node, "scoped_use_list"))
-        .or_else(|| find_child_by_kind(node, "identifier"))
-        .or_else(|| find_child_by_kind(node, "scoped_identifier"))
-    {
-        collect_use_tree(use_tree, source, line, None, ctx);
+    if let Some(argument) = node.child_by_field_name("argument") {
+        collect_use(argument, line, "", 0, ctx);
     }
 }
 
-/// Рекурсивный обход use_tree для извлечения импортов.
-/// `prefix` — накопленный путь (например "std::path")
-fn collect_use_tree(
+/// Рекурсивный обход `use`: группы раскрываются, `prefix` — путь перед группой
+/// (`std::io` для `std::io::{Read, Write}`).
+fn collect_use(
     node: tree_sitter::Node,
-    source: &[u8],
     line: usize,
-    prefix: Option<&str>,
+    prefix: &str,
+    depth: usize,
     ctx: &mut VisitContext,
 ) {
-    match node.kind() {
-        "use_tree" => {
-            // use_tree может быть:
-            // 1. простым путём: `std::path::Path`
-            // 2. группой: `std::io::{Read, Write}`
-            // 3. псевдонимом: `std::path::Path as P`
-            // 4. звёздочкой: `std::prelude::*`
-
-            // Ищем alias (as Ident)
-            let alias = node
-                .child_by_field_name("alias")
-                .map(|n| node_text(n, source).to_string());
-
-            // Путь (поле path или первый scoped_identifier/identifier)
-            let path_node = node
-                .child_by_field_name("path")
-                .or_else(|| find_child_by_kind(node, "scoped_identifier"))
-                .or_else(|| find_child_by_kind(node, "identifier"));
-
-            // Список вложенных деревьев (группа в {})
-            let list_node = node
-                .child_by_field_name("list")
-                .or_else(|| find_child_by_kind(node, "use_tree_list"));
-
-            // Звёздочка
-            let has_star = find_child_by_kind(node, "use_wildcard").is_some() || {
-                let mut cur = node.walk();
-                let found = node.children(&mut cur).any(|c| node_text(c, source) == "*");
-                found
-            };
-
-            // Формируем накопленный путь для данного узла
-            let current_path = if let Some(pn) = path_node {
-                let p = node_text(pn, source).to_string();
-                if let Some(pref) = prefix {
-                    format!("{}::{}", pref, p)
-                } else {
-                    p
-                }
-            } else {
-                prefix.unwrap_or("").to_string()
-            };
-
-            if let Some(list) = list_node {
-                // Групповой импорт: std::io::{Read, Write}
-                let mut cur = list.walk();
-                for child in list.children(&mut cur) {
-                    if child.kind() == "use_tree" {
-                        collect_use_tree(child, source, line, Some(&current_path), ctx);
-                    }
-                }
-            } else if has_star {
-                // use std::prelude::*
-                let (module, name) = split_use_path(&current_path);
-                let _ = name;
-                ctx.imports.push(ParsedImport {
-                    module: if module.is_empty() {
-                        None
-                    } else {
-                        Some(module)
-                    },
-                    name: Some("*".to_string()),
-                    alias,
-                    line,
-                    kind: "use".to_string(),
-                });
-            } else if !current_path.is_empty() {
-                // Простой путь: use std::path::Path
-                let (module, name) = split_use_path(&current_path);
-                ctx.imports.push(ParsedImport {
-                    module: if module.is_empty() {
-                        None
-                    } else {
-                        Some(module)
-                    },
-                    name: if name.is_empty() { None } else { Some(name) },
-                    alias,
-                    line,
-                    kind: "use".to_string(),
-                });
-            }
-        }
-        "scoped_identifier" | "scoped_use_list" => {
-            // Это верхний узел вида `std::path::Path` или `std::io::{Read, Write}`
-            let text = node_text(node, source).to_string();
-            let full_path = if let Some(pref) = prefix {
-                format!("{}::{}", pref, text)
-            } else {
-                text
-            };
-            let (module, name) = split_use_path(&full_path);
-            ctx.imports.push(ParsedImport {
-                module: if module.is_empty() {
-                    None
-                } else {
-                    Some(module)
-                },
-                name: if name.is_empty() { None } else { Some(name) },
-                alias: None,
-                line,
-                kind: "use".to_string(),
-            });
-        }
-        "identifier" => {
-            // Простой идентификатор без пути
-            let name = node_text(node, source).to_string();
-            let module = prefix.map(|p| p.to_string());
-            ctx.imports.push(ParsedImport {
-                module,
-                name: Some(name),
-                alias: None,
-                line,
-                kind: "use".to_string(),
-            });
-        }
-        _ => {
-            // Для неожиданных типов — пробуем обработать дочерние
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if matches!(
-                    child.kind(),
-                    "use_tree" | "scoped_identifier" | "identifier"
-                ) {
-                    collect_use_tree(child, source, line, prefix, ctx);
-                }
-            }
-        }
+    if too_deep(depth) {
+        return;
     }
+    let source = ctx.source;
+    let full_path = |path: Option<tree_sitter::Node>| match path.map(|n| node_text(n, source)) {
+        None => prefix.to_string(),
+        Some(path) if prefix.is_empty() => path.to_string(),
+        // `io::{self}` — это сам `io`.
+        Some("self") => prefix.to_string(),
+        Some(path) => format!("{prefix}::{path}"),
+    };
+    let (path, alias) = match node.kind() {
+        "scoped_use_list" => {
+            let path = full_path(node.child_by_field_name("path"));
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_use(list, line, &path, depth + 1, ctx);
+            }
+            return;
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_use(child, line, prefix, depth + 1, ctx);
+            }
+            return;
+        }
+        "use_wildcard" => (format!("{}::*", full_path(node.named_child(0))), None),
+        "use_as_clause" => (
+            full_path(node.child_by_field_name("path")),
+            node.child_by_field_name("alias")
+                .map(|n| node_text(n, source).to_string()),
+        ),
+        "identifier" | "scoped_identifier" | "self" | "super" | "crate" | "metavariable" => {
+            (full_path(Some(node)), None)
+        }
+        // Комментарии внутри группы и куски, которые грамматика не разобрала.
+        _ => return,
+    };
+    let (module, name) = split_use_path(&path);
+    ctx.imports.push(ParsedImport {
+        module: (!module.is_empty()).then_some(module),
+        name: Some(name),
+        alias,
+        line,
+        kind: "use".to_string(),
+    });
 }
 
 /// Разбить путь Rust на модуль и имя.
@@ -903,6 +812,57 @@ use anyhow::Result;
 "#;
         let result = parser.parse(source, "test.rs").unwrap();
         assert!(result.imports.len() >= 3);
+    }
+
+    /// Группа, псевдоним и `*` в `use` раскладываются на отдельные импорты.
+    #[test]
+    fn test_parse_rust_use_groups_aliases_and_globs() {
+        let imports = |source: &str| -> Vec<(String, String, String)> {
+            let text = |v: &Option<String>| v.clone().unwrap_or_default();
+            RustParser::new()
+                .parse(source, "test.rs")
+                .unwrap()
+                .imports
+                .iter()
+                .map(|i| (text(&i.module), text(&i.name), text(&i.alias)))
+                .collect()
+        };
+        for (source, expected) in [
+            (
+                "use std::{fs, io::{self, Read as R}};",
+                &[
+                    ("std", "fs", ""),
+                    ("std", "io", ""),
+                    ("std::io", "Read", "R"),
+                ][..],
+            ),
+            (
+                "pub use std::collections::{\n    HashMap, // карта\n    HashSet,\n};",
+                &[
+                    ("std::collections", "HashMap", ""),
+                    ("std::collections", "HashSet", ""),
+                ],
+            ),
+            ("use a::b as c;", &[("a", "b", "c")]),
+            ("use foo as bar;", &[("", "foo", "bar")]),
+            ("use a::d::*;", &[("a::d", "*", "")]),
+            (
+                "use a::{b::{c1, d1}, *};",
+                &[("a::b", "c1", ""), ("a::b", "d1", ""), ("a", "*", "")],
+            ),
+            ("use {a::b, c};", &[("a", "b", ""), ("", "c", "")]),
+            ("use a::b::{self as x};", &[("a", "b", "x")]),
+            // Прежние формы не меняются.
+            ("use serde;", &[("", "serde", "")]),
+            ("use crate::x::Y;", &[("crate::x", "Y", "")]),
+            ("use ::abs::p;", &[("::abs", "p", "")]),
+        ] {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+                .collect();
+            assert_eq!(imports(source), expected, "{source}");
+        }
     }
 
     /// В граф вызовов идут ИМЕНА функций, а не текст выражения. Прежде

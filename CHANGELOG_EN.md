@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Rust imports are split one by one: a `use std::{fs, io::{self, Read as R}}` group, an `as` alias and `*`. Previously a group was stored as a single row like `std::{fs, io`, an alias became a separate import and `*` was lost, so `get_imports` did not find such modules.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added
