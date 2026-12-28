@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Session deduplication no longer removes rows of a different `bsl_sql` query. Previously, when the values matched already delivered ones, for example two different `COUNT(*)` queries returning 1, the second response had no rows.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added

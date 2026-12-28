@@ -2672,6 +2672,28 @@ fn meta_dependent_files(meta: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Область сессионного отсева для ответа одного репозитория.
+///
+/// Строки `bsl_sql` позиционные и без запроса ничего не значат: `[1]` от двух
+/// разных `COUNT(*)` — два разных факта. Поэтому запрос и параметры входят в
+/// область. `limit` и `offset` не входят: это тот же запрос.
+fn delivery_scope<'a>(
+    scope: &'a str,
+    call: Option<&(String, serde_json::Map<String, serde_json::Value>)>,
+) -> std::borrow::Cow<'a, str> {
+    match call {
+        Some((tool, args)) if tool == "bsl_sql" => {
+            let query = serde_json::json!([
+                args.get("sql"),
+                args.get("params"),
+                args.get("normalize_object_literals"),
+            ]);
+            format!("{scope}|{query}").into()
+        }
+        _ => scope.into(),
+    }
+}
+
 /// Диагностика неизвестных и проигнорированных ключей аргументов (#22, #34).
 ///
 /// Сервер такие ключи не применяет (serde отбрасывает их молча), но и не
@@ -3371,7 +3393,8 @@ impl CodeIndexServer {
         //    Продолжение списка отдаётся целиком: из страницы строки не убираем.
         let continued = page::requested_offset(unknown.call.as_ref().map(|(_, args)| args)) > 0;
         let (s, elided) = if self.dedup.enabled() && !continued {
-            self.dedup.process(session_id.as_deref(), dedup_scope, &s)
+            let scope = delivery_scope(dedup_scope, unknown.call.as_ref());
+            self.dedup.process(session_id.as_deref(), &scope, &s)
         } else {
             (s, 0)
         };
@@ -5499,6 +5522,43 @@ mod unknown_params_tests {
             }
             assert_eq!(server.dedup.stats(), (0, 0));
         }
+    }
+
+    /// Строки `bsl_sql` позиционные: одинаковые значения в ответах на разные
+    /// запросы — разные факты, отсеивать их нельзя.
+    #[test]
+    fn bsl_sql_rows_of_another_query_are_not_elided() {
+        let server = server();
+        let session = Some("sql".to_string());
+        let rows = |call: serde_json::Value| {
+            let mut unknown = ParamDiagnostics::default();
+            unknown.remember_call("bsl_sql", args(call));
+            let payload = serde_json::json!({"result": {"columns": ["n"], "rows": [[1]]}});
+            let result = server
+                .finish_with_budget(
+                    &session,
+                    "bsl_sql|alpha",
+                    Ok(CallToolResult::structured(payload)),
+                    &unknown,
+                    None,
+                )
+                .unwrap();
+            synchronized_payload(&result)["result"]["rows"].clone()
+        };
+        let one = serde_json::json!([[1]]);
+        let first = serde_json::json!({"repo": "alpha", "sql": "SELECT COUNT(*) AS n FROM a"});
+        let other = serde_json::json!({"repo": "alpha", "sql": "SELECT COUNT(*) AS n FROM b"});
+        let bound = serde_json::json!({"repo": "alpha", "sql": "SELECT ?1 AS n", "params": [1]});
+        let rebound = serde_json::json!({"repo": "alpha", "sql": "SELECT ?1 AS n", "params": [2]});
+
+        assert_eq!(rows(first.clone()), one);
+        assert_eq!(rows(other), one, "другой запрос");
+        assert_eq!(rows(bound), one);
+        assert_eq!(rows(rebound), one, "другие параметры");
+        // Повтор того же запроса отсеивается, предел на это не влияет.
+        let mut repeated = first;
+        repeated["limit"] = serde_json::json!(10);
+        assert_eq!(rows(repeated), serde_json::json!([]));
     }
 
     #[test]
