@@ -836,6 +836,21 @@ fn drop_continuations(value: &mut Value) {
     }
 }
 
+/// Сколько места пометки о файлах убранных строк могут занять в `warnings`.
+const TRIMMED_ANNOTATIONS_BYTES: usize = 1_024;
+
+/// Убрать пометки о файлах убранных строк, если они длинные: сами строки не показаны, а
+/// у частого имени пометки занимали весь ответ набора (47 КБ) и вытесняли `next_call`.
+/// Они придут вместе со строками.
+fn drop_long_annotations(map: &mut serde_json::Map<String, Value>) {
+    let long = map.get("file_annotations").is_some_and(|annotations| {
+        serde_json::to_vec(annotations).is_ok_and(|text| text.len() > TRIMMED_ANNOTATIONS_BYTES)
+    });
+    if long {
+        map.remove("file_annotations");
+    }
+}
+
 fn trim_multi_response(
     value: &mut Value,
     tool: &str,
@@ -853,6 +868,7 @@ fn trim_multi_response(
     if let Some(obj) = payload.as_object_mut() {
         // Страница срезана вместе с находками.
         obj.remove("page");
+        drop_long_annotations(obj);
         let result = obj.remove("result").unwrap_or(Value::Null);
         let mut summary = serde_json::Map::new();
         if let Some(result) = result.as_object() {
@@ -880,6 +896,7 @@ fn trim_multi_response(
                 }
             }
         }
+        drop_long_annotations(&mut summary);
         summary.insert("omitted".into(), json!(true));
         if let Some(reason) = summary.remove("reason") {
             summary.insert("search_reason".into(), reason);
@@ -971,6 +988,41 @@ mod tests {
         assert_eq!(payload["result"]["shown"], 1);
         assert_eq!(payload["result"]["complete"], false);
         assert_eq!(payload["result"]["truncated"], true);
+    }
+
+    /// Пометки о файлах убранных строк не занимают ответ вместо данных и продолжения.
+    #[test]
+    fn long_annotations_leave_with_their_rows() {
+        let annotated = |files: usize| -> Value {
+            let files = (0..files).map(|i| {
+                (
+                    format!("Catalogs/О{i}/Module.bsl"),
+                    json!({"derived": false}),
+                )
+            });
+            Value::Object(files.collect())
+        };
+        let answer = |files: usize| {
+            let mut response = multi_envelope(json!({"result": {"repos": [
+                {"repo": "a", "status": "ok", "payload": {"result": ["x"]}},
+                {"repo": "b", "status": "ok", "payload": {
+                    "result": {"functions": ["y".repeat(9000)], "file_annotations": annotated(files)},
+                    "file_annotations": annotated(files)
+                }},
+            ], "shown": 2, "complete": true}}));
+            let call = args(json!({"repos": ["a", "b"], "name": "Имя"}));
+            fit_multi_response(&mut response, "find_symbol", &call, 9000).unwrap();
+            response["structuredContent"]["result"]["repos"][1].clone()
+        };
+        let long = answer(100);
+        assert_eq!(long["next_call"], "find_symbol(repo='b', name='Имя')");
+        assert!(!long.to_string().contains("file_annotations"), "{long}");
+        let short = answer(2);
+        assert_eq!(short["warnings"]["file_annotations"], annotated(2));
+        assert_eq!(
+            short["warnings"]["result"]["file_annotations"],
+            annotated(2)
+        );
     }
 
     #[test]
