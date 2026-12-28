@@ -172,8 +172,18 @@ impl IndexTool for FindDataPathTool {
                 }
             };
             let traversal_key = |name: &str| match node_key(name) {
-                key if !through_types || key.len() == name.len() => name.to_string(),
-                key => crate::tools::canonical_object_name(conn, key),
+                // Обобщённого узла (`*CatalogRef`) в перечне нет: его имя — из графа.
+                key if key.len() == name.len() && name.starts_with('*') => conn
+                    .query_row(
+                        "SELECT to_object FROM data_links \
+                         WHERE repo = 'default' AND to_object_key = ?1 LIMIT 1",
+                        [crate::tools::name_key(name)],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| name.to_string()),
+                key if key.len() == name.len() => name.to_string(),
+                key if through_types => crate::tools::canonical_object_name(conn, key),
+                key => format!("*{}", crate::tools::canonical_object_name(conn, key)),
             };
             let from_key = traversal_key(&from);
             let to_key = traversal_key(&to);
@@ -222,8 +232,8 @@ impl IndexTool for FindDataPathTool {
                     );
                 }
             };
-            // Цель — сам определяемый тип: без параметра `DefinedType.X` и
-            // `*DefinedType.x` в другом регистре по ребру реквизита не достигаются.
+            // Цель — сам определяемый тип: без параметра `DefinedType.X` по ребру
+            // реквизита не достигается.
             let to_type = (!through_types && is_defined_type(&to))
                 .then(|| crate::tools::canonical_object_name(conn, node_key(&to)));
             let mut visited: HashSet<String> = HashSet::new();
@@ -636,5 +646,43 @@ mod tests {
         assert!(!is_defined_type("Catalog.Инн"));
         assert_eq!(node_key("*definedType.Инн"), "definedType.Инн");
         assert_eq!(node_key("*CatalogRef"), "*CatalogRef");
+    }
+
+    /// Определяемый тип и обобщённый узел как конец пути находятся в любом регистре (#234).
+    #[tokio::test]
+    async fn defined_type_target_ignores_case() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO metadata_objects (repo, full_name, full_name_key, meta_type, name) VALUES
+                     ('default', 'Document.Акт', 'document.акт', 'Document', 'Акт'),
+                     ('default', 'DefinedType.Инн', 'definedtype.инн', 'DefinedType', 'Инн');
+                 INSERT INTO data_links
+                     (repo, from_object, from_path, to_object, to_object_key, link_kind) VALUES
+                     ('default', 'Document.Акт', 'ИНН', '*DefinedType.Инн', '*definedtype.инн', 'attr'),
+                     ('default', 'Document.Акт', 'Предмет', '*CatalogRef', '*catalogref', 'attr');",
+            )
+            .unwrap();
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        for to in [
+            "*DefinedType.Инн",
+            "*definedtype.ИНН",
+            "*DEFINEDTYPE.инн",
+            "*CATALOGref",
+        ] {
+            let ctx = ToolContext {
+                repo: "default",
+                root_path: None,
+                language: Some("bsl"),
+                storage: &pool,
+            };
+            let args = json!({ "from": "document.АКТ", "to": to });
+            let res = FindDataPathTool.execute(args, ctx).await;
+            assert_eq!(res["result"]["found"], true, "{to}: {res}");
+        }
     }
 }

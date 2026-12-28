@@ -22,12 +22,13 @@
 // Используется агентами 1С для анализа «как процедура A может в итоге
 // вызвать процедуру B».
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::storage::bsl_spellings;
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -51,8 +52,8 @@ impl IndexTool for FindPathBslTool {
          НЕ восстанавливай цепочку вручную — перебор get_callers/get_callees по \
          одному узлу с чтением тел стоит десятки вызовов и даёт тот же ответ. \
          Ищет по таблице proc_call_graph. И 'from', и 'to' можно задавать просто \
-         ИМЕНЕМ процедуры — сервер сам подберёт подходящие ключи; полный ключ \
-         формата '<rel_path>::<name>' тоже принимается и сужает поиск. \
+         ИМЕНЕМ процедуры — сервер сам подберёт подходящие ключи; регистр имени \
+         не важен; полный ключ формата '<rel_path>::<name>' тоже принимается и сужает поиск. \
          Возвращает первый найденный \
          путь (BFS) длиной до max_depth (по умолчанию 3) — массив рёбер с \
          caller/callee/callee_key/call_type. Пустой массив, если пути нет. \
@@ -162,7 +163,14 @@ impl IndexTool for FindPathBslTool {
                     Some(FormerRef::Several { names, .. }) => names,
                     None => Vec::new(),
                 };
-                std::iter::once(from.clone()).chain(former).collect()
+                let same = graph_keys(conn, "caller", &from).unwrap_or_default();
+                let mut keys = vec![from.clone()];
+                for key in former.into_iter().chain(same) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                keys
             } else {
                 // Само значение пробуем первым: ключ может храниться и голым
                 // (нерезолвленные листья, синтетические рёбра).
@@ -193,7 +201,14 @@ impl IndexTool for FindPathBslTool {
                         }
                     };
                 keys.extend(collected);
-                keys
+                match callers_in_any_case(conn, &from, keys) {
+                    Ok(keys) => keys,
+                    Err(e) => {
+                        return crate::tools::wrap_error(
+                            json!({ "error": format!("database error: {}", e) }),
+                        );
+                    }
+                }
             };
 
             // Существование концов до обхода: процедура определена в коде либо
@@ -262,6 +277,12 @@ impl IndexTool for FindPathBslTool {
                 }
             };
 
+            // Перехват расширением записан голым именем исходного метода, а в вызове
+            // оно бывает другим регистром. Читается, когда встретилось голое имя.
+            let mut overridden: Option<HashMap<String, Vec<String>>> = None;
+            let to_folded = to.to_lowercase();
+            let to_suffix = format!("::{to}");
+
             // Рёбра храним плоско: индекс родителя позволяет собрать путь
             // обратным ходом, не копируя его в каждый узел очереди.
             struct Step {
@@ -294,19 +315,26 @@ impl IndexTool for FindPathBslTool {
                 if depth >= max_depth {
                     continue;
                 }
-                let rows = match stmt.query_map(params!["default", &node], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                }) {
-                    Ok(it) => it.filter_map(Result::ok).collect::<Vec<_>>(),
-                    Err(e) => {
-                        db_error = Some(format!("database error: {}", e));
-                        break;
+                let mut names = vec![&node];
+                if !node.contains("::") {
+                    let known = overridden
+                        .get_or_insert_with(|| overridden_names(conn).unwrap_or_default());
+                    let same = known.get(&node.to_lowercase());
+                    names.extend(same.into_iter().flatten().filter(|name| **name != node));
+                }
+                let mut rows: Vec<(String, Option<String>, String)> = Vec::new();
+                for name in names {
+                    let found = stmt.query_map(params!["default", name], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    });
+                    match found {
+                        Ok(it) => rows.extend(it.filter_map(Result::ok)),
+                        Err(e) => {
+                            db_error = Some(format!("database error: {}", e));
+                            break 'walk;
+                        }
                     }
-                };
+                }
                 for (callee, callee_key, call_type) in rows {
                     let link = callee_key.clone().unwrap_or_else(|| callee.clone());
                     steps.push(Step {
@@ -317,11 +345,13 @@ impl IndexTool for FindPathBslTool {
                         call_type,
                     });
                     let idx = steps.len() - 1;
-                    let hit = callee == to
-                        || callee_key.as_deref() == Some(to.as_str())
-                        || callee_key
-                            .as_deref()
-                            .is_some_and(|k| k.ends_with(&format!("::{}", to)));
+                    let hit = same_name(&callee, &to_folded)
+                        || callee_key.as_deref().is_some_and(|k| {
+                            k.ends_with(&to_suffix)
+                                || same_name(k, &to_folded)
+                                || k.rsplit_once("::")
+                                    .is_some_and(|(_, name)| same_name(name, &to_folded))
+                        });
                     if hit {
                         let mut path = Vec::new();
                         // `from_key` — стартовый ключ, с которого пошёл путь:
@@ -407,6 +437,90 @@ impl IndexTool for FindPathBslTool {
     }
 }
 
+/// Совпадает ли имя без учёта регистра с `folded` (уже в нижнем). Сравнение идёт до
+/// первого различия и без новых строк: обход проверяет так десятки тысяч рёбер.
+fn same_name(name: &str, folded: &str) -> bool {
+    name.chars().flat_map(char::to_lowercase).eq(folded.chars())
+}
+
+/// Дополнить начала пути процедурами и событиями, чьё имя отличается от `from` только
+/// регистром. Найденные по точному имени (`keys`) остаются первыми.
+fn callers_in_any_case(
+    conn: &rusqlite::Connection,
+    from: &str,
+    mut keys: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    // Не больше пяти процедур и событий: каждая — отдельный обход графа. Голые имена
+    // (исходные методы перехватов) места не занимают.
+    const LIMIT: usize = 5;
+    let add = |key: String, keys: &mut Vec<String>| {
+        let taken = keys.iter().filter(|known| known.contains("::")).count();
+        if (taken < LIMIT || !key.contains("::")) && !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    for name in graph_keys(conn, "caller", from)? {
+        add(name, &mut keys);
+    }
+    let mut modules = conn.prepare(
+        "SELECT f.path FROM functions p JOIN files f ON f.id = p.file_id \
+         WHERE p.name = ?1 AND f.language = 'bsl' AND EXISTS (SELECT 1 FROM proc_call_graph g \
+             WHERE g.repo = 'default' AND g.caller_proc_key = f.path || '::' || p.name) \
+         ORDER BY f.path LIMIT 5",
+    )?;
+    for name in bsl_spellings(conn, "function", from)? {
+        if name == from {
+            continue;
+        }
+        for path in modules.query_map([&name], |r| r.get::<_, String>(0))? {
+            add(format!("{}::{name}", path?), &mut keys);
+        }
+    }
+    if keys.iter().any(|key| key.contains("::")) {
+        return Ok(keys);
+    }
+    // Событие формы или подписки: таких ключей на порядок меньше, чем процедур.
+    let mut events = conn.prepare(
+        "SELECT DISTINCT caller_proc_key FROM proc_call_graph \
+         WHERE repo = 'default' AND (caller_proc_key >= 'form::' AND caller_proc_key < 'form:;' \
+             OR caller_proc_key >= 'event::' AND caller_proc_key < 'event:;') \
+           AND lower(substr(caller_proc_key, -length('::' || ?1))) = lower('::' || ?1) LIMIT 5",
+    )?;
+    for key in events.query_map([from], |r| r.get::<_, String>(0))? {
+        add(key?, &mut keys);
+    }
+    Ok(keys)
+}
+
+/// Ключи графа (`side` — `caller` или `callee`), равные `name` без учёта регистра. Если
+/// есть точный, других не ищем: путь файла у ключа один.
+fn graph_keys(conn: &rusqlite::Connection, side: &str, name: &str) -> anyhow::Result<Vec<String>> {
+    if name.contains("::") {
+        let sql = format!(
+            "SELECT 1 FROM proc_call_graph \
+             WHERE repo = 'default' AND {side}_proc_key IS NOT NULL AND {side}_proc_key = ?1"
+        );
+        if conn.prepare_cached(&sql)?.exists([name])? {
+            return Ok(vec![name.to_string()]);
+        }
+    }
+    bsl_spellings(conn, &format!("graph_{side}"), name)
+}
+
+/// Исходные методы перехватов расширений: имя в нижнем регистре → как записано.
+fn overridden_names(conn: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT caller_proc_key FROM proc_call_graph \
+         WHERE repo = 'default' AND call_type = 'extension_override' AND call_type <> 'direct'",
+    )?;
+    let mut names: HashMap<String, Vec<String>> = HashMap::new();
+    for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let name = name?;
+        names.entry(name.to_lowercase()).or_default().push(name);
+    }
+    Ok(names)
+}
+
 /// Есть ли конец пути: определения процедуры в коде и присутствие в графе.
 struct EndpointCheck {
     /// Число определений процедуры с таким именем (у полного ключа — в его
@@ -432,23 +546,23 @@ impl EndpointCheck {
 
 /// Проверить конец пути. `name` — как передан: полный ключ `<путь>::<имя>`
 /// либо голое имя. `keys` — ключи, по которым ищется вызывающая (начало) или
-/// вызываемая (цель) с теми же правилами совпадения, что у обхода.
+/// вызываемая (цель) с теми же правилами совпадения, что у обхода. Регистр имени не важен.
 fn endpoint_check(
     conn: &rusqlite::Connection,
     name: &str,
     keys: &[String],
     caller: bool,
-) -> rusqlite::Result<EndpointCheck> {
+) -> anyhow::Result<EndpointCheck> {
     let definitions: i64 = match name.split_once("::") {
         Some((path, proc_name)) => conn.query_row(
             "SELECT COUNT(*) FROM functions f JOIN files fi ON fi.id = f.file_id \
-             WHERE fi.path = ?1 AND f.name = ?2",
+             WHERE fi.path = ?1 AND length(f.name) = length(?2) AND lower(f.name) = lower(?2)",
             params![path, proc_name],
             |r| r.get(0),
         )?,
         None => conn.query_row(
-            "SELECT COUNT(*) FROM functions WHERE name = ?1",
-            params![name],
+            "SELECT COUNT(*) FROM functions WHERE name IN (SELECT value FROM json_each(?1))",
+            params![crate::declarative_bindings::spellings_json(conn, name)],
             |r| r.get(0),
         )?,
     };
@@ -469,17 +583,33 @@ fn endpoint_check(
         // Адрес цели — по индексу; голое имя без определения (платформенный
         // или нерезолвленный вызов) — по имени вызова и окончанию ключа, как
         // совпадение в обходе (`ends_with`): буквально, без подстановок LIKE.
-        in_graph = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM proc_call_graph \
-             WHERE repo = 'default' AND callee_proc_key = ?1)",
-            params![name],
-            |r| r.get(0),
-        )?;
+        in_graph = !graph_keys(conn, "callee", name)?.is_empty();
         if !in_graph && definitions == 0 && !name.contains("::") {
+            let mut called = bsl_spellings(conn, "callee", name)?;
+            called.retain(|spelling| spelling != name);
+            // Другие написания проверяются, только если они в коде есть: просмотр
+            // идёт по всему графу.
+            let others = match called.is_empty() {
+                true => "",
+                false => "OR callee_proc_name IN (SELECT value FROM json_each(?2))",
+            };
+            in_graph = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM proc_call_graph WHERE repo = 'default' \
+                     AND ?2 IS NOT NULL AND (callee_proc_name = ?1 {others} \
+                     OR substr(callee_proc_key, -length('::' || ?1)) = '::' || ?1))"
+                ),
+                params![name, json!(called).to_string()],
+                |r| r.get(0),
+            )?;
+        }
+        if !in_graph && definitions == 0 && name.contains(['.', ':']) {
+            // Обработчик формы (`<владелец>::<форма>::<имя>`) или подписки
+            // (`CommonModule.<модуль>.<имя>`): таких рёбер на порядок меньше.
             in_graph = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM proc_call_graph WHERE repo = 'default' \
-                 AND (callee_proc_name = ?1 \
-                 OR substr(callee_proc_key, -length('::' || ?1)) = '::' || ?1))",
+                 AND call_type IN ('form_event', 'subscription', 'extension_override') \
+                 AND call_type <> 'direct' AND lower(callee_proc_name) = lower(?1))",
                 params![name],
                 |r| r.get(0),
             )?;
@@ -489,4 +619,59 @@ fn endpoint_check(
         definitions,
         in_graph,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Регистр имени в `from`, `to` и в самом коде на путь не влияет (#234).
+    #[tokio::test]
+    async fn path_ignores_name_case() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                     (1, 'М/Module.bsl', 'h', 'bsl'), (2, 'Р/Module.bsl', 'h', 'bsl');
+                 INSERT INTO functions (file_id, name, line_start, line_end) VALUES
+                     (1, 'Начать', 1, 2), (1, 'Средняя', 3, 4), (2, 'Расш_Цель', 1, 2);
+                 INSERT INTO calls (file_id, caller, callee, line) VALUES
+                     (1, 'Начать', 'СРЕДНЯЯ', 1), (1, 'Средняя', 'ЦЕЛЬ', 3);
+                 INSERT INTO proc_call_graph
+                     (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) VALUES
+                     ('default', 'form::О.Х::Ф::ПриОткрытии', 'О.Х::Ф::Начать', 'М/Module.bsl::Начать', 'form_event'),
+                     ('default', 'М/Module.bsl::Начать', 'СРЕДНЯЯ', 'М/Module.bsl::Средняя', 'direct'),
+                     ('default', 'М/Module.bsl::Средняя', 'ЦЕЛЬ', NULL, 'direct'),
+                     ('default', 'Цель', 'Расш_Цель', 'Р/Module.bsl::Расш_Цель', 'extension_override');",
+            )
+            .unwrap();
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        for (from, to, edges) in [
+            ("Начать", "Средняя", 1),
+            ("НАЧАТЬ", "средняя", 1),
+            ("м/module.bsl::начать", "М/Module.bsl::СРЕДНЯЯ", 1),
+            ("приоткрытии", "средняя", 2),
+            ("начать", "цель", 2),
+            // Перехват записан именем исходного метода, вызов — другим регистром.
+            ("начать", "расш_цель", 3),
+            // Цель — обработчик формы под именем, каким его хранит граф.
+            ("ПриОткрытии", "о.х::ф::начать", 1),
+        ] {
+            let ctx = ToolContext {
+                repo: "default",
+                root_path: None,
+                language: Some("bsl"),
+                storage: &pool,
+            };
+            let res = FindPathBslTool
+                .execute(json!({ "from": from, "to": to, "max_depth": 5 }), ctx)
+                .await;
+            let path = res["result"]["path"].as_array().map(Vec::len);
+            assert_eq!(path, Some(edges), "{from} → {to}: {res}");
+        }
+    }
 }

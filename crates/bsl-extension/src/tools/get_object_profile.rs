@@ -709,10 +709,12 @@ fn query_usage_channels(
         // Макеты объекта записаны вложенной ссылкой (`<объект>.Template.<имя>`),
         // поэтому одного равенства мало. Имя экранируется: `_` для LIKE — любой
         // символ, и `Склад_А` получил бы обращения к макетам `Склад1А`.
-        let templates = format!("{}.Template.%", like_escape(object));
+        // Объект в коде бывает записан другим регистром, поэтому отбор — по ключу.
+        let object = object.to_lowercase();
+        let templates = format!("{}.template.%", like_escape(&object));
         let mut stmt = conn.prepare(
             "SELECT usage_kind, COUNT(*) FROM metadata_code_usages \
-             WHERE repo = ?1 AND (object_ref = ?2 OR object_ref LIKE ?3 ESCAPE '\\') \
+             WHERE repo = ?1 AND (object_ref_key = ?2 OR object_ref_key LIKE ?3 ESCAPE '\\') \
              GROUP BY usage_kind ORDER BY 2 DESC, 1",
         )?;
         let rows = stmt.query_map(params![REPO, object, templates], |r| {
@@ -929,7 +931,8 @@ mod tests {
              INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
              VALUES ('default', 'form::Ф', 'ПриОткрытии', 'form.bsl::ПриОткрытии', 'form_event'); \
              INSERT INTO metadata_code_usages (repo, object_ref, object_ref_key, member_path, usage_kind, file_path, line) \
-             VALUES ('default', 'Catalog.Склад1А.Template.Ценник', 'k', '', 'template', 'form.bsl', 1);",
+             VALUES ('default', 'Catalog.Склад1А.Template.Ценник', 'catalog.склад1а.template.ценник', '', 'template', 'form.bsl', 1), \
+                    ('default', 'Catalog.СКЛАД1А', 'catalog.склад1а', '', 'manager', 'form.bsl', 1);",
         )
         .unwrap();
         let usage = |name: &str| {
@@ -937,7 +940,9 @@ mod tests {
             query_usage_channels(conn, &object, Some("Catalogs"), name).unwrap()
         };
         let own = usage("Склад1А");
-        assert_eq!(own["code_total"], json!(1));
+        // Обращение, записанное в коде другим регистром, — тот же объект (#234).
+        assert_eq!(own["code_total"], json!(2));
+        assert_eq!(own["code_by_kind"]["manager"], json!(1));
         assert_eq!(own["platform_entry_points"]["form_event"], json!(1));
         let other = usage("Склад_А");
         assert_eq!(other["code_total"], json!(0));

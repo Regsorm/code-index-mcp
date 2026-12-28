@@ -1628,9 +1628,14 @@ async fn data_path_reports_skipped_defined_types() {
         "{res}"
     );
 
+    // Узел `*DefinedType.X` — конец ребра реквизита, регистр имени не важен (#234).
+    for to in ["*DefinedType.ИНН", "*DefinedType.инн", "*definedtype.ИНН"] {
+        let res = find("Catalog.Страны", to, 1).await;
+        assert_eq!(res["found"].as_bool(), Some(true), "{to}: {res}");
+    }
     // Цель — сам тип, даже без состава: через ребро реквизита без параметра
     // она не достигается, ответ даёт вызов с параметром.
-    for to in ["DefinedType.ИНН", "*DefinedType.инн", "*definedtype.ИНН"] {
+    for to in ["DefinedType.ИНН", "definedtype.инн"] {
         let res = find("Catalog.Страны", to, 1).await;
         assert_eq!(res["found"].as_bool(), Some(false), "{to}: {res}");
         assert_eq!(

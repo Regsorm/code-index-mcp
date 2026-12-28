@@ -61,14 +61,15 @@ pub(crate) fn form_bindings_of_module(
 fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocation, Vec<Value>)> {
     let sql = "SELECT f.path FROM functions fn \
                JOIN files f ON f.id = fn.file_id \
-               WHERE fn.name = ?1 \
+               WHERE fn.name IN (SELECT value FROM json_each(?1)) \
                  AND (f.path LIKE '%/Forms/%' OR f.path LIKE '%/CommonForms/%' \
                       OR f.path LIKE 'CommonForms/%') \
                ORDER BY f.path";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![function_name], |r| r.get::<_, String>(0)) else {
+    let names = crate::declarative_bindings::spellings_json(conn, function_name);
+    let Ok(rows) = stmt.query_map(params![names], |r| r.get::<_, String>(0)) else {
         return Vec::new();
     };
     let mut out: Vec<(FormLocation, Vec<Value>)> = Vec::new();

@@ -739,7 +739,7 @@ fn resolve_entry_point(
     Ok(None)
 }
 
-/// Первая процедура файла с точным именем. Порядок — по строке объявления.
+/// Первая процедура файла с этим именем в любом регистре. Порядок — по строке объявления.
 fn find_proc(
     conn: &rusqlite::Connection,
     path: &str,
@@ -747,7 +747,8 @@ fn find_proc(
 ) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE fl.path = ?1 AND f.name = ?2 COLLATE NOCASE ORDER BY f.line_start LIMIT 1",
+         WHERE fl.path = ?1 AND length(f.name) = length(?2) \
+           AND lower(f.name) = lower(?2) ORDER BY f.line_start LIMIT 1",
         params![path, name],
         |r| r.get::<_, String>(0),
     )
@@ -759,7 +760,7 @@ fn find_proc(
 fn find_proc_like(conn: &rusqlite::Connection, path: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT f.name FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE fl.path = ?1 AND (f.name LIKE '%Проведен%' OR f.name LIKE '%Posting%') \
+         WHERE fl.path = ?1 AND (lower(f.name) LIKE '%проведен%' OR f.name LIKE '%Posting%') \
          ORDER BY f.line_start LIMIT 1",
         params![path],
         |r| r.get::<_, String>(0),
@@ -1227,10 +1228,22 @@ fn collect_writes(
         });
     }
 
-    let mut sql = String::from(
+    // Коллекция движений во всех написаниях из кода: `LIKE` регистр кириллицы различает.
+    let mut heads = vec![
+        "'Движения.%'".to_string(),
+        "'RegisterRecords.%'".to_string(),
+    ];
+    let written = code_index_core::storage::bsl_prefix_spellings(conn, "callee", "Движения.");
+    for head in written.unwrap_or_default() {
+        if head != "Движения." {
+            heads.push(format!("'{head}%'"));
+        }
+    }
+    let mut sql = format!(
         "SELECT c.file_id, fl.path, c.callee, c.line, c.caller \
            FROM calls c JOIN files fl ON fl.id = c.file_id \
-          WHERE (c.callee LIKE 'Движения.%' OR c.callee LIKE 'RegisterRecords.%')",
+          WHERE (c.callee LIKE {})",
+        heads.join(" OR c.callee LIKE ")
     );
     let mut scope_filter = ScopeFilter::default();
     match scope {
@@ -1499,7 +1512,7 @@ fn build_mentions(
 ) -> rusqlite::Result<Mentions> {
     let mut scope = String::from(
         "FROM metadata_code_usages u \
-           JOIN data_links d ON d.repo = u.repo AND d.to_object = u.object_ref \
+           JOIN data_links d ON d.repo = u.repo AND d.to_object_key = u.object_ref_key \
                             AND d.link_kind = 'recorder' AND d.from_object = ?1 \
            JOIN files fl ON fl.path = u.file_path \
            JOIN functions f ON f.file_id = fl.id AND u.line BETWEEN f.line_start AND f.line_end \
@@ -1527,9 +1540,9 @@ fn build_mentions(
     // rows. Repeating the joins for coverage makes large documents much slower.
     let sql = format!(
         "WITH grouped AS MATERIALIZED (
-             SELECT u.object_ref AS register, f.name AS procedure, u.file_path AS file,
+             SELECT d.to_object AS register, f.name AS procedure, u.file_path AS file,
                     COUNT(*) AS hits, MIN(u.line) AS first_line
-             {scope} GROUP BY u.object_ref, f.name, u.file_path
+             {scope} GROUP BY d.to_object, f.name, u.file_path
          ), sample AS (
              SELECT * FROM grouped ORDER BY hits DESC, register, procedure, file LIMIT ?
          )
@@ -1722,9 +1735,10 @@ mod tests {
         // Декларативный состав движений: три регистра, один из них — без кода.
         for register in [REG_ACC, REG_BUH, REG_ACC_SILENT] {
             conn.execute(
-                "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind) \
-                 VALUES ('default', ?1, '', ?2, 'recorder')",
-                params![DOC, register],
+                "INSERT INTO data_links \
+                     (repo, from_object, from_path, to_object, to_object_key, link_kind) \
+                 VALUES ('default', ?1, '', ?2, ?3, 'recorder')",
+                params![DOC, register, register.to_lowercase()],
             )
             .unwrap();
         }
@@ -2341,6 +2355,55 @@ mod tests {
             "Posting — точка входа, как ОбработкаПроведения: {:?}",
             warnings
         );
+    }
+
+    /// Обработчик, записанный другим регистром, — та же точка входа (#234).
+    #[test]
+    fn posting_handler_in_any_case_is_the_entry_point() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        conn.execute(
+            "UPDATE functions SET name = 'ОБРАБОТКАПРОВЕДЕНИЯ' WHERE name = 'ОбработкаПроведения'",
+            [],
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let entry = resolve_entry_point(conn, DOC, &mut warnings).unwrap();
+        let expected = format!("{OBJ_MODULE}::ОБРАБОТКАПРОВЕДЕНИЯ");
+        assert_eq!(entry.as_deref(), Some(expected.as_str()), "{warnings:?}");
+    }
+
+    /// Записи и упоминания, записанные в коде другим регистром, — те же (#234).
+    #[test]
+    fn writes_and_mentions_ignore_case() {
+        let (_tmp, storage) = fixture();
+        let conn = storage.conn();
+        let declared = declared(conn);
+        let files = reach_set(conn);
+        let reach: Vec<String> = files.iter().cloned().collect();
+        let show = || {
+            let writes = collect_writes(conn, &declared, WriteScope::Files(&files)).unwrap();
+            let mut rows: Vec<_> = writes
+                .rows
+                .iter()
+                .map(|w| (w.register.clone(), w.member.to_lowercase(), w.line))
+                .collect();
+            rows.sort();
+            let mentions = build_mentions(conn, DOC, &reach, true, false, CAP_MENTIONS).unwrap();
+            let mut registers: Vec<_> = mentions.registers.into_iter().collect();
+            registers.sort();
+            (rows, registers)
+        };
+        let before = show();
+        assert!(!before.0.is_empty() && !before.1.is_empty(), "{before:?}");
+        conn.execute_batch(
+            "UPDATE calls SET callee = upper(callee);
+             UPDATE metadata_code_usages SET object_ref =
+                 substr(object_ref, 1, instr(object_ref, '.')) ||
+                 upper(substr(object_ref, instr(object_ref, '.') + 1));",
+        )
+        .unwrap();
+        assert_eq!(show(), before);
     }
 
     #[test]

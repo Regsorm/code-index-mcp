@@ -484,9 +484,11 @@ pub fn addressed_callers(storage: &Storage, name: &str) -> Result<Vec<(String, S
         "SELECT DISTINCT caller_proc_key FROM proc_call_graph \
          WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IN \
              (SELECT f.path || '::' || fn.name FROM functions fn \
-              JOIN files f ON f.id = fn.file_id WHERE fn.name = ?2)",
+              JOIN files f ON f.id = fn.file_id \
+              WHERE fn.name IN (SELECT value FROM json_each(?2)))",
     )?;
-    let keys = st.query_map(params![REPO_DEFAULT, name], |r| r.get::<_, String>(0))?;
+    let names = crate::declarative_bindings::spellings_json(storage.conn(), name);
+    let keys = st.query_map(params![REPO_DEFAULT, names], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();
     for key in keys {
         if let Some((path, caller)) = key?.rsplit_once("::") {

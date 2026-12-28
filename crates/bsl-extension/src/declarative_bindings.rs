@@ -88,6 +88,13 @@ pub fn bindings_of_definition(storage: &Storage, function_name: &str, path: &str
     out
 }
 
+/// Написания имени процедуры в модулях — массивом JSON для `json_each`. Встроенный
+/// язык регистр не различает: имя в запросе и в объявлении бывает разным.
+pub(crate) fn spellings_json(conn: &Connection, function_name: &str) -> String {
+    let names = code_index_core::storage::bsl_spellings(conn, "function", function_name);
+    json!(names.unwrap_or_default()).to_string()
+}
+
 fn convention_binding(function_name: &str, path: &str, desc: &str) -> Value {
     json!({
         "caller": format!("Платформа вызывает по соглашению: {desc}"),
@@ -130,10 +137,11 @@ const CONVENTION_CANDIDATES: i64 = 200;
 fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     // Сколько всего определений носит это имя: без числа нельзя честно сказать,
     // показаны все привязки или только часть.
+    let names = spellings_json(conn, function_name);
     let total: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM functions WHERE name = ?1",
-            params![function_name],
+            "SELECT COUNT(*) FROM functions WHERE name IN (SELECT value FROM json_each(?1))",
+            params![names],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -142,11 +150,11 @@ fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     }
 
     let sql = "SELECT fl.path FROM functions fn JOIN files fl ON fl.id = fn.file_id \
-               WHERE fn.name = ?1 ORDER BY fl.path LIMIT ?2";
+               WHERE fn.name IN (SELECT value FROM json_each(?1)) ORDER BY fl.path LIMIT ?2";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![function_name, CONVENTION_CANDIDATES], |r| {
+    let Ok(rows) = stmt.query_map(params![names, CONVENTION_CANDIDATES], |r| {
         r.get::<_, String>(0)
     }) else {
         return Vec::new();
@@ -186,7 +194,8 @@ fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
 fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&str>) -> Vec<Value> {
     let sql = "SELECT s.event, s.handler_module, s.sources_json \
                FROM event_subscriptions s \
-               WHERE s.repo = ?1 AND s.handler_proc = ?2 \
+               WHERE s.repo = ?1 AND length(s.handler_proc) = length(?2) \
+                 AND lower(s.handler_proc) = lower(?2) \
                ORDER BY s.event, s.handler_module";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
@@ -230,7 +239,7 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
                 .query_row(
                     "SELECT mm.code_path, EXISTS ( \
                          SELECT 1 FROM functions fn JOIN files fl ON fl.id = fn.file_id \
-                         WHERE fl.path = mm.code_path AND +fn.name = ?4) AS has_proc \
+                         WHERE fl.path = mm.code_path AND lower(fn.name) = lower(?4)) AS has_proc \
                      FROM metadata_modules mm \
                      WHERE mm.repo = ?1 AND mm.module_type = 'Module' AND mm.object_name = ?2 \
                        AND mm.code_path IS NOT NULL AND (?3 IS NULL OR mm.code_path = ?3) \
@@ -290,10 +299,11 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     if let Ok(mut stmt) = conn.prepare(
         "SELECT f.override_target, f.override_type, fl.path \
          FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE f.name = ?1 AND f.override_type IS NOT NULL \
+         WHERE f.name IN (SELECT value FROM json_each(?1)) AND f.override_type IS NOT NULL \
          ORDER BY fl.path LIMIT ?2",
     ) {
-        if let Ok(rows) = stmt.query_map(params![function_name, MAX_PER_KIND as i64], |r| {
+        let names = spellings_json(conn, function_name);
+        if let Ok(rows) = stmt.query_map(params![names, MAX_PER_KIND as i64], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -317,7 +327,8 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
     if let Ok(mut stmt) = conn.prepare(
         "SELECT f.name, f.override_type, fl.path \
          FROM functions f JOIN files fl ON fl.id = f.file_id \
-         WHERE f.override_target = ?1 AND f.override_type IS NOT NULL \
+         WHERE f.override_type IS NOT NULL \
+           AND length(f.override_target) = length(?1) AND lower(f.override_target) = lower(?1) \
          ORDER BY fl.path LIMIT ?2",
     ) {
         if let Ok(rows) = stmt.query_map(params![function_name, MAX_PER_KIND as i64], |r| {
@@ -373,8 +384,9 @@ fn is_base_module(conn: &rusqlite::Connection, full_name: &str, path: &str) -> b
 
 /// Metadata identifies the same module in the base and extension exports.
 /// Matching the procedure name alone would also attach overrides to homonyms.
-/// Порядок соединения задан: от модуля `path`. От имени процедуры запрос перебирал
-/// все модули расширений, у частых имён это десятки миллисекунд.
+/// Порядок соединения задан: от модуля `path` к процедурам того же модуля в
+/// расширениях. От имени процедуры запрос перебирал все модули расширений, у частых
+/// имён это десятки миллисекунд.
 pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Value> {
     let sql = "SELECT f.name, f.override_type, fl.path, f.line_start, base.full_name \
                FROM metadata_modules base \
@@ -382,8 +394,10 @@ pub fn function_overrides(storage: &Storage, name: &str, path: &str) -> Vec<Valu
                    AND ext.full_name = base.full_name AND ext.extension_name > '' \
                    AND ext.extension_name IS NOT base.extension_name \
                CROSS JOIN files fl ON fl.path = ext.code_path \
-               CROSS JOIN functions f ON f.override_target = ?2 \
-                   AND f.override_type IS NOT NULL AND +f.file_id = fl.id \
+               CROSS JOIN functions f ON f.file_id = fl.id \
+                   AND +f.override_type IS NOT NULL \
+                   AND length(f.override_target) = length(?2) \
+                   AND lower(f.override_target) = lower(?2) \
                WHERE base.repo = ?1 AND base.code_path = ?3 \
                ORDER BY fl.path, f.line_start LIMIT ?4";
     let Ok(mut stmt) = storage.conn().prepare_cached(sql) else {
@@ -643,6 +657,42 @@ mod tests {
             .expect("перехватчик обязан находиться по своему имени");
         assert_eq!(ovr["override_target"], "П");
         assert_eq!(ovr["override_type"], "Вместо");
+
+        // Регистр имени в запросе не важен (#234).
+        let kinds = |name: &str| -> Vec<Value> {
+            let found = declarative_bindings(&storage, name);
+            found.iter().map(|r| r["kind"].clone()).collect()
+        };
+        assert_eq!(kinds("п"), kinds("П"));
+        assert_eq!(kinds("РАСШ_п"), kinds("Расш_П"));
+    }
+
+    /// Событие формы и соглашение платформы находятся и по имени в другом регистре.
+    #[test]
+    fn form_and_convention_bindings_ignore_case() {
+        let tmp = TempDir::new().unwrap();
+        let storage = fresh_storage(&tmp);
+        storage
+            .conn()
+            .execute_batch(
+                "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES
+                     (1, 'Catalogs/Т/Forms/Ф/Ext/Form/Module.bsl', 'h1', 'bsl', 3),
+                     (2, 'Documents/Д/Ext/ObjectModule.bsl', 'h2', 'bsl', 3);
+                 INSERT INTO functions (file_id, name, line_start, line_end) VALUES
+                     (1, 'ВЫБОРтовара', 1, 3), (2, 'ОбработкаПРОВЕДЕНИЯ', 1, 3);
+                 INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) VALUES
+                     ('default', 'Catalogs.Т', 'Ф', '[{\"event\":\"Выбор\",\"handler\":\"ВыборТовара\"}]');",
+            )
+            .unwrap();
+        for (name, kind) in [
+            ("выборТовара", "form_binding"),
+            ("ВЫБОРтовара", "form_binding"),
+            ("ОбработкаПроведения", "platform_convention"),
+        ] {
+            let found = declarative_bindings(&storage, name);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert_eq!(found[0]["kind"], kind, "{name}");
+        }
     }
 
     /// Привязки определения не смешиваются с привязками одноимённых процедур
