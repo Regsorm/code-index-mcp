@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `grep_body` called with both `pattern` and `regex` reports the lines that match `pattern`. Previously `pattern` selected the functions while the expression searched for lines in them, so a hit came without line numbers.
+
 ## [1.29.0] - 2026-12-27
 
 ### Added

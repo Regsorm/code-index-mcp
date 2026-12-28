@@ -3063,7 +3063,8 @@ impl Storage {
     /// Поиск подстроки или regex в телах функций и классов.
     ///
     /// `pattern` — буквальная подстрока (регистр не учитывается, подстановочных
-    /// знаков нет), `regex_pattern` — регулярное выражение. Указать одно из двух.
+    /// знаков нет), `regex_pattern` — регулярное выражение. Указать одно из двух;
+    /// если заданы оба, действует `pattern`.
     /// Возвращает список совпадений с путём, именем и строками.
     pub fn grep_body(
         &self,
@@ -3072,6 +3073,8 @@ impl Storage {
         language: Option<&str>,
         limit: usize,
     ) -> Result<Vec<GrepBodyMatch>> {
+        // Оба критерия сразу: тела отбирает `pattern`, поэтому и строки ищет он.
+        let regex_pattern = regex_pattern.filter(|_| pattern.is_none());
         let (body_condition, body_param) = match (pattern, regex_pattern) {
             (Some(p), _) => ("body REGEXP ?1".to_string(), body_substring_param(p)),
             (_, Some(r)) => ("body REGEXP ?1".to_string(), r.to_string()),
@@ -5071,6 +5074,8 @@ impl Storage {
             context_lines,
             max_total_bytes,
         } = options;
+        // Оба критерия сразу: тела отбирает `pattern`, поэтому и строки ищет он.
+        let regex_pattern = regex_pattern.filter(|_| pattern.is_none());
         // Базовое условие body (см. `body_substring_param` о подстроке)
         let (body_condition, body_param) = match (pattern, regex_pattern) {
             (Some(p), _) => ("body REGEXP ?".to_string(), body_substring_param(p)),
@@ -10331,6 +10336,42 @@ mod tests {
             .grep_body(None, Some(r"^    return x"), None, 100)
             .unwrap();
         assert_eq!(m.len(), 1, "^ должен совпадать с началом строки тела");
+    }
+
+    /// Заданы и `pattern`, и `regex`: тело отбирает `pattern`, и строки называет он же.
+    /// Раньше строки искало выражение, и находка приходила без номеров.
+    #[test]
+    fn test_grep_body_lines_follow_the_selecting_criterion() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/m.py", "python", 10))
+            .unwrap();
+        storage
+            .insert_functions(&[make_function(file_id, "foo")])
+            .unwrap();
+
+        // Тело make_function: "def foo(x, y):\n    return x + y"
+        for regex in ["нет такого", "def foo"] {
+            let plain = storage
+                .grep_body(Some("return"), Some(regex), None, 100)
+                .unwrap();
+            let (with_options, _) = storage
+                .grep_body_with_options(GrepBodyOptions {
+                    pattern: Some("return"),
+                    regex_pattern: Some(regex),
+                    language: None,
+                    path_glob: None,
+                    limit: 100,
+                    offset: 0,
+                    context_lines: 0,
+                    max_total_bytes: 1_000_000,
+                })
+                .unwrap();
+            for found in [plain, with_options] {
+                assert_eq!(found.len(), 1, "{regex}");
+                assert_eq!(found[0].match_lines, [found[0].line_start + 1], "{regex}");
+            }
+        }
     }
 
     /// H-2 для grep_body: тело с окончаниями строк CRLF. Отсев идёт SQL-условием
