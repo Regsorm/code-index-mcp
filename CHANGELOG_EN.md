@@ -11,6 +11,9 @@ Versioning — [SemVer](https://semver.org/).
 
 - Session deduplication no longer removes rows of a different `bsl_sql` query. Previously, when the values matched already delivered ones, for example two different `COUNT(*)` queries returning 1, the second response had no rows.
 - `query_call_sites` and `get_node_structure` ignore the case of names, as the 1C language does. Previously a call or a procedure written in a different case than in the request was not found.
+- The same applies to the other 1C tools: `find_path_bsl` accepts names and keys in any case, `posting_map` finds the posting handler, `get_callers`, `get_callees` and `get_call_tree` report namesakes and bindings to forms, subscriptions and extensions, and `get_object_profile` counts every reference to the object (#234).
+- The 1C call graph does not depend on the case of names in the code: form and subscription handlers and methods of manager and object modules get an address, and platform functions no longer appear among direct calls (#234).
+- A `find_symbol` answer over several repositories is no longer filled with notes about files whose rows did not fit: they used to push out even the `next_call` continuation.
 
 ## [1.29.0] - 2026-12-27
 
