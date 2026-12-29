@@ -3414,6 +3414,40 @@ async fn find_path_bsl_tells_unknown_ends_from_missing_path() {
     );
 }
 
+/// Имена 1С не различают регистр: концы пути находятся в любом написании.
+#[tokio::test]
+async fn find_path_bsl_ignores_case_of_names() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) VALUES \
+             (?1, 'm.bsl::Верх', 'Середина', 'm.bsl::Середина', 'direct'), \
+             (?1, 'm.bsl::Середина', 'Общий.НИЗ', 'n.bsl::Низ', 'direct')",
+            params![REPO],
+        )
+        .unwrap();
+        seed_functions(conn, "m.bsl", &["Верх", "Середина"]);
+        seed_functions(conn, "n.bsl", &["Низ"]);
+    }
+    let call = |from: &str, to: &str| serde_json::json!({"repo": REPO, "from": from, "to": to, "max_depth": 3});
+    for (from, to) in [
+        ("Верх", "Низ"),
+        ("верх", "НИЗ"),
+        ("m.bsl::ВЕРХ", "n.bsl::низ"),
+    ] {
+        let res = run_tool(&FindPathBslTool, &storage, call(from, to)).await;
+        assert_eq!(res["found"].as_bool(), Some(true), "{from} -> {to}: {res}");
+        assert_eq!(res["from_key"], "m.bsl::Верх", "{from} -> {to}: {res}");
+        assert_eq!(res["path"].as_array().unwrap().len(), 2, "{res}");
+    }
+    // Процедура есть, но в другом модуле.
+    let res = run_tool(&FindPathBslTool, &storage, call("n.bsl::верх", "низ")).await;
+    assert_eq!(res["from_found"].as_bool(), Some(false), "{res}");
+    assert_eq!(res["to_found"].as_bool(), Some(true), "{res}");
+}
+
 /// Короткое имя процедуры с `_` сравнивается с окончанием ключа буквально:
 /// в SQL LIKE знак `_` — подстановка любого символа.
 #[tokio::test]

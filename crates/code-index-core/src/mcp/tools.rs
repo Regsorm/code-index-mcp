@@ -6939,6 +6939,43 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&raw).unwrap()["result"].clone()
     }
 
+    /// Имена 1С не различают регистр, концы пути тоже. В других языках различают.
+    #[tokio::test]
+    async fn find_path_ignores_case_of_bsl_names() {
+        let sql = |language: &str| {
+            format!(
+                "INSERT INTO files (id, path, content_hash, language) VALUES
+                    (1, 'a.bsl', '', '{language}'), (2, 'b.bsl', '', '{language}');
+                 INSERT INTO functions (file_id, name) VALUES
+                    (1, 'Верх'), (1, 'Низ'), (2, 'ВЕРХ'), (2, 'Иное');
+                 INSERT INTO calls (file_id, caller, callee, line) VALUES
+                    (1, 'Верх', 'Низ', 1), (2, 'ВЕРХ', 'Иное', 2);"
+            )
+        };
+        let entry = call_graph_repo(&sql("bsl"), "bsl");
+        for (from, to, found) in [
+            ("Верх", "Низ", true),
+            ("верх", "низ", true),
+            ("a.bsl::верх", "a.bsl::НИЗ", true),
+            // Написания `Верх` и `ВЕРХ` из разных модулей — одно имя.
+            ("верх", "иное", true),
+            ("Верх", "Иное", true),
+            ("b.bsl::верх", "низ", false),
+            ("верх", "ВЕРХ", true),
+        ] {
+            let answer = path_between(&entry, from, to).await;
+            assert_eq!(answer["found"], found, "{from} -> {to}: {answer}");
+            assert_eq!(answer["from_found"], true, "{from} -> {to}: {answer}");
+            assert_eq!(answer["to_found"], true, "{from} -> {to}: {answer}");
+        }
+        let typo = path_between(&entry, "верхх", "низ").await;
+        assert_eq!(typo["from_found"], false, "{typo}");
+
+        let entry = call_graph_repo(&sql("python"), "python");
+        let answer = path_between(&entry, "верх", "Низ").await;
+        assert_eq!(answer["from_found"], false, "{answer}");
+    }
+
     /// #177: функции разных файлов с одним именем не склеиваются в цепочку. Где
     /// получатель вызова не известен, путь через тёзку находится, но помечается.
     #[tokio::test]
