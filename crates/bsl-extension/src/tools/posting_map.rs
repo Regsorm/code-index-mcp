@@ -81,10 +81,24 @@ const FTS_PENDING_WARNING: &str = "полнотекстовый индекс е�
 /// вариантах языка (в нижнем регистре: сравнение регистронезависимое — в BSL
 /// регистр не различается).
 const WRITE_MEMBERS: [&str; 4] = ["добавить", "записать", "add", "write"];
-/// Члены набора записей, которые заполняют его целиком из таблицы значений:
-/// `Движения.<Регистр>.Загрузить(Таблица)` / `RegisterRecords.<Register>.Load(Table)`.
-/// Запись только по конкретному регистру: у коллекции движений такого метода нет.
-const LOAD_MEMBERS: [&str; 2] = ["загрузить", "load"];
+/// Члены набора записей, которых нет у самой коллекции движений: запись только по
+/// конкретному регистру. Заполнение из таблицы (`Движения.<Регистр>.Загрузить(Таблица)`)
+/// запись на заданное место (`Вставить`) или сразу с видом движения (`ДобавитьПриход`,
+/// `ДобавитьДебет`).
+const SET_MEMBERS: [&str; 12] = [
+    "загрузить",
+    "load",
+    "вставить",
+    "insert",
+    "добавитьприход",
+    "добавитьрасход",
+    "addreceipt",
+    "addexpense",
+    "добавитьдебет",
+    "добавитькредит",
+    "adddebit",
+    "addcredit",
+];
 /// Флаг записи набора `Движения.<Регистр>.Записывать = Истина` /
 /// `RegisterRecords.<Register>.Write = True`: имя свойства в нижнем регистре и
 /// вид, в котором флаг попадает в `member`.
@@ -157,10 +171,11 @@ impl IndexTool for PostingMapTool {
 
     fn description(&self) -> &str {
         "Карта механизма проведения документа 1С: что документ пишет по метаданным \
-         (recorder-рёбра), какой код достижим от обработчика проведения по графу \
+         (recorder-рёбра; регистр вне состава движений не показывается, даже если \
+         общий код пишет его для других документов), какой код достижим от обработчика проведения по графу \
          вызовов, где в этом коде движения ФАКТИЧЕСКИ записываются и где регистры \
          лишь упоминаются. Слой 'writes' — вызовы 'Движения.<Регистр>.Добавить' / \
-         '.Записать' / '.Загрузить' (level=register), флаг '.Записывать = Истина' там, \
+         '.ДобавитьПриход' / '.ДобавитьРасход' / '.Записать' / '.Загрузить' (level=register), флаг '.Записывать = Истина' там, \
          где в процедуре нет прямой записи этого регистра (level=register, \
          member='Записывать = Истина'), 'Движения.Записать' (запись всего набора, \
          whole_set=true) и 'Движения.Добавить' (level=collection), в английском варианте \
@@ -828,9 +843,8 @@ fn parse_movement_call(callee: &str) -> Option<(Option<&str>, &str)> {
     let third = parts.next();
     let member = third.unwrap_or(second);
     let member_lc = member.to_lowercase();
-    // Загрузка — запись только по конкретному регистру, у коллекции её нет.
-    let is_load = third.is_some() && LOAD_MEMBERS.contains(&member_lc.as_str());
-    if !(is_load || WRITE_MEMBERS.contains(&member_lc.as_str())) {
+    let of_set = third.is_some() && SET_MEMBERS.contains(&member_lc.as_str());
+    if !(of_set || WRITE_MEMBERS.contains(&member_lc.as_str())) {
         return None;
     }
     // Глубже двух сегментов после `Движения` — это свойство набора
@@ -1129,7 +1143,7 @@ fn scan_record_sets(
                 let tail = access.get(3).map_or("", |m| m.as_str());
                 if tail == "("
                     && (WRITE_MEMBERS.contains(&member.as_str())
-                        || LOAD_MEMBERS.contains(&member.as_str()))
+                        || SET_MEMBERS.contains(&member.as_str()))
                 {
                     variable.written = true;
                     report(
@@ -1826,6 +1840,15 @@ mod tests {
             Some((Some("Answers"), "Load"))
         );
         assert_eq!(parse_movement_call("Движения.Загрузить"), None);
+        // Запись сразу с видом движения.
+        for member in ["ДобавитьПриход", "ДОБАВИТЬРАСХОД", "AddReceipt", "Вставить"]
+        {
+            assert_eq!(
+                parse_movement_call(&format!("Движения.РегНакопления.{member}")),
+                Some((Some("РегНакопления"), member))
+            );
+            assert_eq!(parse_movement_call(&format!("Движения.{member}")), None);
+        }
         // Чтение, поиск и свойства набора записью не считаются.
         assert_eq!(parse_movement_call("Движения.РегНакопления.Найти"), None);
         assert_eq!(
