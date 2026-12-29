@@ -73,6 +73,8 @@ struct VisitContext<'a> {
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
     variables: Vec<ParsedVariable>,
+    /// Обход внутри `class << self`: `def` там объявляет метод самого класса.
+    in_singleton: bool,
 }
 
 impl<'a> VisitContext<'a> {
@@ -84,6 +86,7 @@ impl<'a> VisitContext<'a> {
             imports: Vec::new(),
             calls: Vec::new(),
             variables: Vec::new(),
+            in_singleton: false,
         }
     }
 }
@@ -108,6 +111,9 @@ fn visit_node(
     match node.kind() {
         "method" | "singleton_method" => {
             visit_method(node, ctx, class_name, depth);
+        }
+        "singleton_class" if is_singleton_self(node, ctx.source) => {
+            visit_singleton_self(node, ctx, class_name, depth);
         }
         "class" | "module" | "singleton_class" => {
             visit_class(node, ctx, depth);
@@ -157,7 +163,7 @@ fn visit_method(
     }
 
     // Идиоматика Ruby: `Класс#метод` для обычных, `Класс.метод` для singleton
-    let separator = if node.kind() == "singleton_method" {
+    let separator = if node.kind() == "singleton_method" || ctx.in_singleton {
         "."
     } else {
         "#"
@@ -235,10 +241,36 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     });
 
     if let Some(body_node) = node.child_by_field_name("body") {
+        let outer = std::mem::replace(&mut ctx.in_singleton, false);
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
             visit_node(child, ctx, Some(&name), None, false, depth + 1);
         }
+        ctx.in_singleton = outer;
+    }
+}
+
+/// `class << self`, а не `class << объект`.
+fn is_singleton_self(node: tree_sitter::Node, source: &[u8]) -> bool {
+    node.child_by_field_name("value")
+        .is_some_and(|value| node_text(value, source) == "self")
+}
+
+/// Обработать `class << self`: нового класса здесь нет, методы принадлежат
+/// внешнему классу, как `def self.метод`.
+fn visit_singleton_self(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
+    if let Some(body_node) = node.child_by_field_name("body") {
+        let outer = std::mem::replace(&mut ctx.in_singleton, true);
+        let mut cursor = body_node.walk();
+        for child in body_node.children(&mut cursor) {
+            visit_node(child, ctx, class_name, None, false, depth + 1);
+        }
+        ctx.in_singleton = outer;
     }
 }
 
@@ -458,5 +490,61 @@ end
         // локальная переменная внутри метода не должна попасть в module-level
         assert!(!result.variables.iter().any(|v| v.name == "local"));
         assert!(result.functions.iter().any(|f| f.name == "retry_count"));
+    }
+
+    /// `class << self` — не класс, его методы принадлежат внешнему классу (#249).
+    #[test]
+    fn test_parse_singleton_class_self() {
+        let parser = RubyParser::new();
+        let source = r#"
+class Account
+  class << self
+    def make; build(1); end
+
+    class Inner
+      def work; end
+    end
+
+    private
+
+    def hidden; end
+  end
+
+  def self.build(x); end
+  def run; end
+end
+
+class << self
+  def top; end
+end
+
+class << other
+  def extra; end
+end
+"#;
+        let result = parser.parse(source, "a.rb").unwrap();
+        let classes: Vec<_> = result.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(classes, ["Account", "Inner", "other"]);
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| f.qualified_name.as_deref().unwrap_or(&f.name))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                "Account.make",
+                "Inner#work",
+                "Account.hidden",
+                "Account.build",
+                "Account#run",
+                "top",
+                "other#extra",
+            ]
+        );
+        assert!(result
+            .calls
+            .iter()
+            .any(|c| c.caller == "make" && c.callee == "build"));
     }
 }

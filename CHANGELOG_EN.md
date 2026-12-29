@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In Ruby a `class << self` block is no longer stored as a class named `self`: its methods get the name of the outer class, like `def self.method` (#249).
+
 ## [1.29.1] - 2026-12-29
 
 ### Fixed
