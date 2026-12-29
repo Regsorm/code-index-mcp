@@ -7287,6 +7287,82 @@ fn bound_callees_form_to_object_module() {
     );
 }
 
+/// `ЭтотОбъект.Метод` и `ЭтаФорма.Метод` ведут в модуль вызывателя, а не в модуль
+/// объекта формы; точечное обновление даёт тот же граф (#250).
+#[test]
+fn own_module_receiver_resolves_to_caller_module() {
+    const ORDINARY: &str = "DataProcessors/Обр/Forms/Обычная/Ext/Form.bin";
+    let form_calls: &[(&str, &str)] = &[
+        ("П", "ЭтотОбъект.Метод"),
+        ("П", "этаформа.МЕТОД"),
+        ("П", "ThisForm.Метод"),
+        ("П", "ЭтотОбъект.Локальный"),
+        ("П", "ЭтотОбъект.ТолькоВОбъекте"),
+        ("П", "ЭтотОбъект.Закрыть"),
+    ];
+    let seed = |conn: &rusqlite::Connection, calls: &[(&str, &str)]| {
+        let [obj, form, cm, ordinary] =
+            [TEST_OBJ, TEST_FORM, TEST_CM, ORDINARY].map(|path| ensure_file(conn, path));
+        for file in [obj, form, cm, ordinary] {
+            set_func(conn, file, "Метод", "() Экспорт");
+        }
+        set_func(conn, form, "Локальный", "()");
+        set_func(conn, obj, "ТолькоВОбъекте", "() Экспорт");
+        set_calls(conn, form, calls);
+        set_calls(conn, obj, &[("П", "ThisObject.Метод")]);
+        set_calls(
+            conn,
+            cm,
+            &[("П", "ЭтотОбъект.Метод"), ("П", "ЭтаФорма.Метод")],
+        );
+        set_calls(conn, ordinary, &[("П", "ЭтотОбъект.Метод")]);
+        form
+    };
+    let storage = |calls: &[(&str, &str)]| {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let mut st = fresh_storage(&tmp);
+        let form = seed(st.conn(), calls);
+        run_index_extras(&repo, &mut st).unwrap();
+        (tmp, repo, st, form)
+    };
+    let (_full_dir, _, full, _) = storage(form_calls);
+    let bound = |path: &str, callee: &str| {
+        crate::qualified_callers::bound_callees(&full, path, "П")
+            .remove(callee)
+            .map(|(file, name)| format!("{file}::{name}"))
+    };
+    let own = |path: &str| Some(format!("{path}::Метод"));
+
+    assert_eq!(bound(TEST_FORM, "ЭтотОбъект.Метод"), own(TEST_FORM));
+    assert_eq!(bound(TEST_FORM, "этаформа.МЕТОД"), own(TEST_FORM));
+    assert_eq!(bound(TEST_FORM, "ThisForm.Метод"), own(TEST_FORM));
+    assert_eq!(bound(TEST_OBJ, "ThisObject.Метод"), own(TEST_OBJ));
+    assert_eq!(bound(TEST_CM, "ЭтотОбъект.Метод"), own(TEST_CM));
+    // `ЭтаФорма` вне формы — чужая форма в параметре.
+    assert_eq!(bound(TEST_CM, "ЭтаФорма.Метод"), None);
+    // Неэкспортная процедура и платформенный метод через точку недоступны.
+    assert_eq!(bound(TEST_FORM, "ЭтотОбъект.Локальный"), None);
+    assert_eq!(bound(TEST_FORM, "ЭтотОбъект.Закрыть"), None);
+    // Нет в своём модуле — решает правило (д), как раньше. Обычная форма — тоже.
+    assert_eq!(
+        bound(TEST_FORM, "ЭтотОбъект.ТолькоВОбъекте"),
+        Some(format!("{TEST_OBJ}::ТолькоВОбъекте"))
+    );
+    assert_eq!(bound(ORDINARY, "ЭтотОбъект.Метод"), own(TEST_OBJ));
+
+    let callers = crate::qualified_callers::callers_of_definition(&full, "Метод", TEST_CM);
+    assert_eq!(callers.len(), 1, "{callers:?}");
+
+    let (_part_dir, repo, mut part, form) = storage(&[("П", "ЭтотОбъект.Старый")]);
+    set_calls(part.conn(), form, form_calls);
+    run_incremental_extras(&repo, &mut part, &[repo.join(TEST_FORM)], &[]).unwrap();
+    assert_eq!(snapshot_pcg(part.conn()), snapshot_pcg(full.conn()));
+    let keys = |st: &Storage| crate::qualified_callers::bound_callees(st, TEST_FORM, "П");
+    assert_eq!(keys(&part), keys(&full));
+}
+
 #[test]
 fn form_call_incremental_matches_full_rebuild() {
     let truth_edges: &[(&str, &str)] = &[

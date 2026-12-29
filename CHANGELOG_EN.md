@@ -12,6 +12,7 @@ Versioning — [SemVer](https://semver.org/).
 - In Java an `@interface` declaration is indexed as a class, its elements as functions, and interface constants as variables. Previously `find_symbol` did not find them (#247).
 - In Java and C# calls in a field initializer are part of the call graph, and methods of an anonymous class there are indexed as functions. Previously `get_callers` did not show them (#248).
 - In Ruby a `class << self` block is no longer stored as a class named `self`: its methods get the name of the outer class, like `def self.method` (#249).
+- A call through `ЭтотОбъект` and `ЭтаФорма` (`ThisObject`, `ThisForm`) leads to the exported procedure of the same module. Previously the call graph lost it, and from a managed form could bind it to the namesake in the object module (#250).
 
 ## [1.29.1] - 2026-12-29
 
