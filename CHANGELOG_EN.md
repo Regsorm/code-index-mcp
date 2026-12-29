@@ -16,6 +16,7 @@ Versioning — [SemVer](https://semver.org/).
 - A `find_symbol` answer over several repositories is no longer filled with notes about files whose rows did not fit: they used to push out even the `next_call` continuation.
 - Rust imports are split one by one: a `use std::{fs, io::{self, Read as R}}` group, an `as` alias and `*`. Previously a group was stored as a single row like `std::{fs, io`, an alias became a separate import and `*` was lost, so `get_imports` did not find such modules.
 - In C and C++ the name from `typedef struct {…} Name;` is indexed, the same for `union` and `enum`. Previously `find_symbol` and `get_class` did not find such a type, and in C++ the methods of an unnamed struct were lost too.
+- `grep_body` called with both `pattern` and `regex` reports the lines that match `pattern`. Previously `pattern` selected the functions while the expression searched for lines in them, so a hit came without line numbers.
 
 ## [1.29.0] - 2026-12-27
 

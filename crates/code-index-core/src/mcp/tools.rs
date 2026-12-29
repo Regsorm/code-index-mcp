@@ -4230,7 +4230,7 @@ pub async fn grep_body(
             let declarative = (1..=DECLARATIVE_HINT_MAX_HITS)
                 .contains(&shown)
                 .then(|| {
-                    let candidate = regex.as_deref().or(pattern.as_deref()).unwrap_or_default();
+                    let candidate = pattern.as_deref().or(regex.as_deref()).unwrap_or_default();
                     declarative_binding_hint(entry, &storage, candidate)
                 })
                 .flatten();
