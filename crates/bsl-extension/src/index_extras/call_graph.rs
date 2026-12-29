@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use rusqlite::params;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::*;
@@ -429,37 +430,107 @@ fn resolve_form_event_keys(conn: &rusqlite::Connection) -> Result<()> {
 /// в модуле объекта/менеджера, вообще без префикса; в `metadata_modules` общий
 /// модуль значится как `CommonModules.Имя`. Поэтому префикс снимается, а не
 /// подставляется вслепую: без этого ветка с префиксом не находила модуль.
+///
+/// Регистр имени процедуры не важен, но этот шаг идёт при каждой правке модуля, поэтому
+/// сначала имя ищется по индексу как записано. Все процедуры модуля читаются, только
+/// если такого нет или у модуля несколько файлов (основа и расширение).
 fn resolve_subscription_keys(conn: &rusqlite::Connection) -> Result<()> {
+    use crate::tools::name_key;
     let t = std::time::Instant::now();
-    conn.execute_batch(
-        r#"
-        DROP TABLE IF EXISTS tmp_nd_sub;
-        CREATE TEMP TABLE tmp_nd_sub AS
-        SELECT caller_key, callee_name, MIN(callee_key) AS callee_key FROM (
-            SELECT 'event::' || s.event                      AS caller_key,
-                   s.handler_module || '.' || s.handler_proc AS callee_name,
-                   fl.path || '::' || fn.name                AS callee_key
-            FROM event_subscriptions s
-            JOIN metadata_modules mm
-              ON mm.module_type = 'Module'
-             AND mm.object_name = 'CommonModules.' ||
-                 CASE WHEN s.handler_module LIKE 'CommonModule.%'
-                      THEN substr(s.handler_module, length('CommonModule.') + 1)
-                      ELSE s.handler_module END
-            JOIN files fl ON fl.path = mm.code_path
-            JOIN functions fn ON fn.file_id = fl.id
-              AND lower(unicode_nfc(fn.name)) = lower(unicode_nfc(s.handler_proc))
-        ) GROUP BY caller_key, callee_name HAVING COUNT(DISTINCT callee_key) = 1;
-        CREATE INDEX IF NOT EXISTS tmp_nd_sub_idx ON tmp_nd_sub(caller_key, callee_name);
-        UPDATE proc_call_graph
-        SET callee_proc_key = (
-            SELECT k.callee_key FROM tmp_nd_sub k
-            WHERE k.caller_key = proc_call_graph.caller_proc_key
-              AND k.callee_name = proc_call_graph.callee_proc_name LIMIT 1)
-        WHERE call_type = 'subscription' AND call_type <> 'direct' AND callee_proc_key IS NULL;
-        DROP TABLE IF EXISTS tmp_nd_sub;
-        "#,
+    /// Обработчик: как его имя записано в подписках и рёбра `(вызывающий, имя вызова)`.
+    #[derive(Default)]
+    struct Handler {
+        spellings: BTreeSet<String>,
+        edges: BTreeSet<(String, String)>,
+    }
+    // Модуль → обработчик в нижнем регистре.
+    let mut modules: BTreeMap<String, HashMap<String, Handler>> = BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT event, handler_module, handler_proc FROM event_subscriptions \
+         WHERE handler_module <> '' AND handler_proc <> ''",
     )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let (event, module, method): (String, String, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
+        const PREFIX: &str = "CommonModule.";
+        let name = match module.get(..PREFIX.len()) {
+            Some(start) if start.eq_ignore_ascii_case(PREFIX) => &module[PREFIX.len()..],
+            _ => module.as_str(),
+        };
+        let handler = modules
+            .entry(format!("CommonModules.{name}"))
+            .or_default()
+            .entry(name_key(&method))
+            .or_default();
+        handler
+            .edges
+            .insert((format!("event::{event}"), format!("{module}.{method}")));
+        handler.spellings.insert(method);
+    }
+    let mut files = conn.prepare(
+        "SELECT DISTINCT fl.id, fl.path FROM metadata_modules mm \
+         JOIN files fl ON fl.path = mm.code_path \
+         WHERE mm.repo = ?1 AND mm.object_name = ?2 AND mm.module_type = 'Module'",
+    )?;
+    let mut exact = conn.prepare("SELECT 1 FROM functions WHERE name = ?1 AND file_id = ?2")?;
+    let mut procs = conn.prepare("SELECT name FROM functions WHERE file_id = ?1")?;
+    let mut targets: BTreeMap<&(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (module, handlers) in &modules {
+        let files: Vec<(i64, String)> = files
+            .query_map(params![REPO_DEFAULT, module], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut left: HashMap<&str, &Handler> = HashMap::new();
+        for (key, handler) in handlers {
+            if let [(id, path)] = files.as_slice() {
+                let mut found = None;
+                for name in &handler.spellings {
+                    if exact.exists(params![name, id])? {
+                        found = Some(format!("{path}::{name}"));
+                        break;
+                    }
+                }
+                if let Some(target) = found {
+                    for edge in &handler.edges {
+                        targets.entry(edge).or_default().insert(target.clone());
+                    }
+                    continue;
+                }
+            }
+            left.insert(key, handler);
+        }
+        if left.is_empty() {
+            continue;
+        }
+        for (id, path) in &files {
+            let mut rows = procs.query([id])?;
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(0)?.as_str()?;
+                let Some(handler) = left.get(name_key(name).as_str()) else {
+                    continue;
+                };
+                for edge in &handler.edges {
+                    targets
+                        .entry(edge)
+                        .or_default()
+                        .insert(format!("{path}::{name}"));
+                }
+            }
+        }
+    }
+    let mut update = conn.prepare(
+        "UPDATE proc_call_graph SET callee_proc_key = ?4 \
+         WHERE repo = ?1 AND caller_proc_key = ?2 AND callee_proc_name = ?3 \
+           AND call_type = 'subscription' AND callee_proc_key IS NULL",
+    )?;
+    for ((caller, callee), keys) in targets {
+        // Несколько процедур с этим именем — пустой адрес лучше ложного.
+        if let (Some(key), 1) = (keys.first(), keys.len()) {
+            update.execute(params![REPO_DEFAULT, caller, callee, key])?;
+        }
+    }
     tracing::debug!("резолв subscription: {} мс", t.elapsed().as_millis());
     Ok(())
 }

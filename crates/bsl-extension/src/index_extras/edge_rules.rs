@@ -894,12 +894,32 @@ fn prune_unresolved(
     lookups: &Lookups,
     edges: &mut [Edge],
 ) -> Result<()> {
+    // Имена ищутся в справочнике экспортных, только если встречаются среди вызовов: при
+    // точечной правке вызовов немного, а поиск без учёта регистра недёшев.
+    let known: HashSet<String> = PLATFORM_BALAST.iter().map(|n| n.to_lowercase()).collect();
+    let used: HashSet<String> = edges
+        .par_iter()
+        .filter(|e| e.open())
+        .map(|e| {
+            let method = e.callee.split_once('.').map_or(&*e.callee, |(_, m)| m);
+            method.to_lowercase()
+        })
+        .filter(|name| known.contains(name))
+        .collect();
     let mut balast = NameSet::default();
+    let mut exported =
+        conn.prepare("SELECT EXISTS (SELECT 1 FROM exported_procs WHERE repo = ?1 AND name = ?2)")?;
     for name in PLATFORM_BALAST {
-        let exported = code_index_core::storage::bsl_spellings(conn, "export", name)?;
-        if exported.is_empty() {
+        if !used.contains(&name.to_lowercase()) {
+            continue;
+        }
+        // Точное имя ищется одним обращением к индексу, другие написания — десятками.
+        if exported.query_row(params![REPO_DEFAULT, name], |r| r.get::<_, bool>(0))? {
+            continue;
+        }
+        if code_index_core::storage::bsl_spellings(conn, "export", name)?.is_empty() {
             balast.insert(name);
-        } else if !exported.iter().any(|spelling| spelling == name) {
+        } else {
             balast.exact.insert((*name).to_owned());
         }
     }

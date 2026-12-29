@@ -2737,6 +2737,54 @@ fn call_graph_combines_subscriptions_and_form_events() {
     assert!(map.get("direct").copied().unwrap_or(0) == 0);
 }
 
+/// Адрес обработчика подписки: регистр процедуры не важен, префикс `CommonModule.`
+/// необязателен, а одноимённые процедуры в модулях двух областей адреса не дают.
+#[test]
+fn subscription_handlers_resolve_by_folded_name_and_stay_empty_when_ambiguous() {
+    let tmp = TempDir::new().unwrap();
+    let storage = fresh_storage(&tmp);
+    let conn = storage.conn();
+    conn.execute_batch(
+        "INSERT INTO files (id, path, content_hash, language) VALUES
+             (1, 'base/М.bsl', '', 'bsl'), (2, 'ext/М.bsl', '', 'bsl');
+         INSERT INTO functions (file_id, name) VALUES
+             (1, 'ПриЗаписи'), (1, 'Общая'), (1, 'Соседняя'), (2, 'ОБЩАЯ');
+         INSERT INTO metadata_modules
+             (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name)
+         VALUES
+             ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', '', '', 'base/М.bsl', ''),
+             ('default', 'CommonModules.М.Module', 'CommonModules.М', 'Module', '', '', 'ext/М.bsl', 'ext');
+         INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc) VALUES
+             ('default', 'А', 'OnWrite', 'CommonModule.М', 'ПРИЗАПИСИ'),
+             ('default', 'Б', 'OnWrite', 'М', 'ПриЗаписи'),
+             ('default', 'В', 'OnWrite', 'CommonModule.М', 'Общая'),
+             ('default', 'Г', 'OnWrite', 'CommonModule.М', 'НетТакой'),
+             ('default', 'Д', 'OnWrite', '', '');",
+    )
+    .unwrap();
+    rebuild_call_graph_subscription(conn).unwrap();
+    let edges: Vec<(String, Option<String>)> = conn
+        .prepare(
+            "SELECT callee_proc_name, callee_proc_key FROM proc_call_graph \
+             WHERE call_type = 'subscription' ORDER BY callee_proc_name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let found = Some("base/М.bsl::ПриЗаписи".to_string());
+    assert_eq!(
+        edges,
+        [
+            ("CommonModule.М.НетТакой".to_string(), None),
+            ("CommonModule.М.Общая".to_string(), None),
+            ("CommonModule.М.ПРИЗАПИСИ".to_string(), found.clone()),
+            ("М.ПриЗаписи".to_string(), found),
+        ]
+    );
+}
+
 /// Этап 4f: у не-direct слоёв появляется адрес цели. До него `callee_proc_key`
 /// был пуст у ВСЕХ рёбер подписок, событий форм и перехватов — из-за этого
 /// `get_callers` по обработчику подписки отвечал «вызывающих нет», а
