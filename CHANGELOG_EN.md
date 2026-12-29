@@ -17,6 +17,7 @@ Versioning — [SemVer](https://semver.org/).
 - Rust imports are split one by one: a `use std::{fs, io::{self, Read as R}}` group, an `as` alias and `*`. Previously a group was stored as a single row like `std::{fs, io`, an alias became a separate import and `*` was lost, so `get_imports` did not find such modules.
 - In C and C++ the name from `typedef struct {…} Name;` is indexed, the same for `union` and `enum`. Previously `find_symbol` and `get_class` did not find such a type, and in C++ the methods of an unnamed struct were lost too.
 - `grep_body` called with both `pattern` and `regex` reports the lines that match `pattern`. Previously `pattern` selected the functions while the expression searched for lines in them, so a hit came without line numbers.
+- 1C tools accept the Russian kind name for any object: `ОбщийМодуль.X`, `Роль.X`, `Подсистема.X`, `ОпределяемыйТип.X` and others. Previously only objects with a manager were found this way, for example `Документ.X`, while for the rest `get_object_structure`, `get_object_profile`, `find_references` and `get_data_links` answered that there is no such object.
 
 ## [1.29.0] - 2026-12-27
 
