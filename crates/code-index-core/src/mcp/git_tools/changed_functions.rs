@@ -310,7 +310,7 @@ pub async fn git_changed_functions(
         let registry = ParserRegistry::new_all();
         let files: Vec<_> = files
             .into_iter()
-            .filter(|file| matcher.as_ref().is_none_or(|m| m.is_match(&file.path)))
+            .filter(|file| matcher.as_ref().is_none_or(|m| file.matches(m)))
             .collect();
         files_total = files.len();
         for file in files.into_iter().skip(files_offset).take(MAX_FILES) {

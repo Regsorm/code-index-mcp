@@ -887,6 +887,19 @@ pub struct ChangedFile {
     pub binary: bool,
 }
 
+impl ChangedFile {
+    /// Старый путь переименования: по нему файл исчез. У копии источник на месте.
+    fn moved_from(&self) -> Option<&str> {
+        self.old_path.as_deref().filter(|_| self.status == "R")
+    }
+
+    /// Отбор по пути. Файл, который переименованием ушёл из отобранной папки, в ней
+    /// тоже изменился.
+    fn matches(&self, matcher: &globset::GlobMatcher) -> bool {
+        matcher.is_match(&self.path) || self.moved_from().is_some_and(|old| matcher.is_match(old))
+    }
+}
+
 /// Собрать полный список изменений между двумя снимками.
 ///
 /// Статусы берутся из `diff --name-status -z` (распознавание переименований),
@@ -1256,10 +1269,7 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
     };
     let filtered: Vec<ChangedFile> = files
         .into_iter()
-        .filter(|file| match &matcher {
-            Some(matcher) => matcher.is_match(&file.path),
-            None => true,
-        })
+        .filter(|file| matcher.as_ref().is_none_or(|m| file.matches(m)))
         .collect();
     let files_changed = filtered.len();
     let insertions: u64 = filtered.iter().map(|f| f.insertions).sum();
@@ -1445,7 +1455,9 @@ pub async fn git_changes_by_object(
 
     let code_paths: BTreeSet<String> = files
         .iter()
-        .map(|file| ctx.index_coords(&file.path))
+        .flat_map(|file| [Some(file.path.as_str()), file.moved_from()])
+        .flatten()
+        .map(|path| ctx.index_coords(path))
         .collect();
     let metadata = metadata_objects(entry, &code_paths).await;
 
@@ -1453,15 +1465,17 @@ pub async fn git_changes_by_object(
     // Несопоставленные пути не становятся объектами: имени у них нет, и
     // придумывать его нельзя. Они идут отдельным блоком `ungrouped`.
     let mut ungrouped_files: Vec<ChangedFile> = Vec::new();
-    for file in files {
-        let index_path = ctx.index_coords(&file.path);
-        let matched = match metadata.get(&index_path) {
+    let object_of = |path: &str| {
+        let index_path = ctx.index_coords(path);
+        match metadata.get(&index_path) {
             // object_name записан как есть (множественное имя категории);
             // meta_type — только из известного соответствия категории.
             Some(name) => Some((Some(name.clone()), meta_type_for_qualified(name))),
             None => parse_layout(&index_path).map(|(name, meta_type)| (Some(name), meta_type)),
-        };
-        let Some((object_name, meta_type)) = matched else {
+        }
+    };
+    for file in files {
+        let Some((object_name, meta_type)) = object_of(&file.path) else {
             ungrouped_files.push(file);
             continue;
         };
@@ -1496,6 +1510,16 @@ pub async fn git_changes_by_object(
             "insertions": insertions,
             "deletions": deletions,
         });
+        // Объект переименован: под прежним именем его в ответе нет.
+        let renamed_from: BTreeSet<String> = acc
+            .files
+            .iter()
+            .filter_map(|file| object_of(file.moved_from()?)?.0)
+            .filter(|old| Some(old) != acc.object_name.as_ref())
+            .collect();
+        if !renamed_from.is_empty() {
+            object["renamed_from"] = serde_json::json!(renamed_from);
+        }
         if include_files {
             let mut paths: Vec<String> = acc.files.iter().map(|f| f.path.clone()).collect();
             let paths_total = paths.len();
@@ -1562,6 +1586,14 @@ async fn path_exists_in(ctx: &GitContext, rev: &str, repo_path: &str) -> Result<
 }
 
 // ── git_diff ───────────────────────────────────────────────────────────────
+
+/// Оба имени переименованного файла: спросить могли по любому.
+fn put_rename(response: &mut serde_json::Value, file: Option<&ChangedFile>) {
+    if let Some((file, old)) = file.and_then(|f| Some((f, f.old_path.as_deref()?))) {
+        response["old_path"] = old.into();
+        response["new_path"] = file.path.as_str().into();
+    }
+}
 
 /// Diff одного буквального пути между двумя снимками.
 ///
@@ -1662,25 +1694,25 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
             "truncated": page.has_more,
             "note": "Обычная форма: в patch разница текста её модуля. Разметка формы двоичная, её изменения не показаны.",
         });
+        put_rename(&mut response, matched);
         put_page(&mut response, page, pinned_range(&from_rev, &to_rev));
         return ok_json(response);
     }
     if let Some(file) = matched.filter(|file| file.binary) {
-        return empty_json(
-            serde_json::json!({
-                "repo": ctx.alias,
-                "from": from_rev,
-                "to": to_rev,
-                "path": params.path,
-                "status": file.status.clone(),
-                "insertions": file.insertions,
-                "deletions": file.deletions,
-                "binary": true,
-                "patch": "",
-                "truncated": false,
-            }),
-            params.offset,
-        );
+        let mut response = serde_json::json!({
+            "repo": ctx.alias,
+            "from": from_rev,
+            "to": to_rev,
+            "path": params.path,
+            "status": file.status.clone(),
+            "insertions": file.insertions,
+            "deletions": file.deletions,
+            "binary": true,
+            "patch": "",
+            "truncated": false,
+        });
+        put_rename(&mut response, matched);
+        return empty_json(response, params.offset);
     } else if empty_range(&from_rev, &to_rev) {
         return empty_json(
             serde_json::json!({
@@ -1712,8 +1744,9 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
     args.push(to_rev.resolved_hash.clone());
     args.push("--".to_string());
     args.push(params.path.clone());
-    if let Some(old) = matched.and_then(|file| file.old_path.as_ref()) {
-        args.push(old.clone());
+    if let Some(file) = matched {
+        args.push(file.path.clone());
+        args.extend(file.old_path.clone());
     }
     let out = match ctx.git(args).await {
         Ok(out) => out,
@@ -1747,6 +1780,7 @@ pub async fn git_diff(entry: &RepoEntry, params: super::GitDiffParams) -> String
         "max_chars": max_chars,
         "truncated": truncated,
     });
+    put_rename(&mut response, matched);
     put_page(&mut response, page, pin);
     if truncated {
         response["hint"] = serde_json::Value::String(
@@ -2502,6 +2536,74 @@ mod tests {
             .expect("бинарный файл в выдаче");
         assert_eq!(binary["binary"].as_bool(), Some(true), "{out}");
         assert_eq!(binary["insertions"].as_u64(), Some(0), "{out}");
+    }
+
+    /// Переименованный файл находится и по старому пути: отбор, разница с обоими
+    /// именами и прежнее имя объекта.
+    #[tokio::test]
+    async fn git_rename_is_visible_by_the_old_path() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        let module = |name: &str| format!("base/CommonModules/{name}/Ext/Module.bsl");
+        let lines: String = (0..20).map(|n| format!("// строка {n}\n")).collect();
+        write_file(&dir.path().join(module("Старый")), &lines);
+        commit_at(dir.path(), "первый", "2020-01-01T10:00:00+03:00");
+        std::fs::create_dir_all(dir.path().join("base/CommonModules/Новый/Ext")).unwrap();
+        run_git(dir.path(), &["mv", &module("Старый"), &module("Новый")]);
+        write_file(&dir.path().join(module("Новый")), &(lines + "// новая\n"));
+        commit_at(dir.path(), "второй", "2020-01-02T10:00:00+03:00");
+        let entry = entry(dir.path(), true);
+
+        let mut by_folder = changed("HEAD~1", "HEAD");
+        by_folder.path_glob = Some("base/CommonModules/Старый/**".to_string());
+        let out = parse(&git_changed_files(&entry, by_folder).await);
+        assert_eq!(out["files"][0]["path"], module("Новый"), "{out}");
+        assert_eq!(out["files"][0]["old_path"], module("Старый"), "{out}");
+
+        for path in [module("Старый"), module("Новый")] {
+            let params = GitDiffParams {
+                offset: None,
+                repo: "demo".to_string(),
+                path,
+                from: Some("HEAD~1".to_string()),
+                to: Some("HEAD".to_string()),
+                context_lines: None,
+                max_chars: None,
+                tz: None,
+            };
+            let out = parse(&git_diff(&entry, params).await);
+            assert_eq!(
+                (&out["status"], &out["insertions"], &out["deletions"]),
+                (&"R".into(), &1.into(), &0.into()),
+                "{out}"
+            );
+            assert_eq!(out["old_path"], module("Старый"), "{out}");
+            assert_eq!(out["new_path"], module("Новый"), "{out}");
+            let patch = out["patch"].as_str().unwrap();
+            assert!(
+                patch.contains("rename from") && patch.contains("+// новая"),
+                "{out}"
+            );
+            assert!(!patch.contains("deleted file"), "{out}");
+        }
+
+        let params = GitChangesByObjectParams {
+            offset: None,
+            repo: "demo".to_string(),
+            from: Some("HEAD~1".to_string()),
+            to: Some("HEAD".to_string()),
+            limit: None,
+            include_files: None,
+            tz: None,
+        };
+        let out = parse(&git_changes_by_object(&entry, params).await);
+        assert_eq!(
+            out["objects"][0]["renamed_from"],
+            serde_json::json!(["Старый"]),
+            "{out}"
+        );
     }
 
     #[tokio::test]
