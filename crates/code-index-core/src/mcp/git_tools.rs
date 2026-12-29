@@ -2254,24 +2254,21 @@ mod tests {
         if !git_available() {
             return;
         }
-        let origin = init_repo();
-        two_commits(origin.path());
-
-        let holder = tempfile::tempdir().expect("временный каталог");
-        let clone = holder.path().join("clone");
-        let status = git_command()
-            .args(["clone", "--depth", "1", "--no-local"])
-            .arg(origin.path())
-            .arg(&clone)
+        // Обрезанную историю Git узнаёт по файлу `shallow` с коммитами, у которых не
+        // спрашивают родителя; его же пишет `git clone --depth`. Сам clone в Windows
+        // запускает `sh.exe`, а в изолированной среде тестов это запрещено.
+        let dir = init_repo();
+        two_commits(dir.path());
+        let head = git_command()
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
             .output()
-            .expect("git clone");
-        assert!(
-            status.status.success(),
-            "git clone упал: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
+            .expect("git rev-parse");
+        assert!(head.status.success());
+        std::fs::write(dir.path().join(".git/shallow"), head.stdout).expect("запись shallow");
 
-        let out = parse(&git_log(&entry(&clone, true), log_params()).await);
+        let out = parse(&git_log(&entry(dir.path(), true), log_params()).await);
         assert!(
             out["error"]
                 .as_str()
