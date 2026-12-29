@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A call through `ЭтотОбъект` and `ЭтаФорма` (`ThisObject`, `ThisForm`) leads to the exported procedure of the same module. Previously the call graph lost it, and from a managed form could bind it to the namesake in the object module (#250).
+
 ## [1.29.1] - 2026-12-29
 
 ### Fixed

@@ -423,6 +423,8 @@ impl Lookups {
     ///        модуле основной конфигурации, в том числе не экспортная;
     ///   (б) имя принадлежит ровно одной экспортной процедуре конфигурации;
     ///   (в) `Модуль.Метод` — экспортный метод общего модуля;
+    ///   (в2) `ЭтотОбъект.Метод`, `ЭтаФорма.Метод` — экспортный метод модуля
+    ///        вызывателя;
     ///   (г) `Коллекция.Объект.Метод` — экспортный метод модуля менеджера.
     ///        Платформенные методы менеджера (`ПустаяСсылка`) не экспортны.
     fn address(
@@ -440,7 +442,12 @@ impl Lookups {
                 .or_else(|| self.unique.get(&folded).cloned().flatten());
         };
         let Some(third) = segments.next() else {
-            return self.common.get(&e.callee.to_lowercase()).cloned().flatten();
+            let common = self.common.get(&e.callee.to_lowercase()).cloned().flatten();
+            return common.or_else(|| {
+                is_own_module(&e.path, first)
+                    .then(|| format!("{}::{}", e.path, second.to_lowercase()))
+                    .and_then(|method| self.exported.get(&method).cloned())
+            });
         };
         if segments.next().is_some() {
             return None;
@@ -454,6 +461,21 @@ impl Lookups {
             })
             .min()
             .cloned()
+    }
+}
+
+/// Указывает ли приёмник вызова на сам модуль `path`.
+///
+/// `ЭтаФорма` вне модуля формы — обычное имя параметра. В обычной форме
+/// (`Form.bin`) `ЭтотОбъект` — объект, а не форма: такой вызов остаётся
+/// правилу (д).
+fn is_own_module(path: &str, receiver: &str) -> bool {
+    match receiver.to_lowercase().as_str() {
+        "этотобъект" | "thisobject" => !path.ends_with("/Form.bin"),
+        "этаформа" | "thisform" => {
+            crate::form_bindings::is_form_module_path(path) || path.ends_with("/Form.obj.bsl")
+        }
+        _ => false,
     }
 }
 
