@@ -459,12 +459,12 @@ git_path = "/srv/export"         # optional: where the work tree lives
 
 **Empty `grep_code` hint.** If the search went through `pattern=` and the value contains regex metacharacters (`|`, `(`, `[`, `.`, `{`, `?`, `\`), the hint says `pattern` is a literal substring and only `regex=` searches for an alternative. The oversize caveat now carries the number of files skipped by size (zero means size is not the reason).
 
-**Conflicting grep criteria (#34).** When `grep_code` or `grep_text`
+**Conflicting grep criteria (#34).** When `grep_code`, `grep_text` or `grep_body`
 receives multiple search criteria, `search_param_conflict` appears next to
 `result`: `used` identifies the selected key and value, `ignored` lists ignored
 keys and values, and `note` explains the conflict. `grep_code` and `grep_text`
-keep the existing priority `regex` → `query` → `pattern`, skipping empty and
-whitespace-only strings. `null` means absent.
+keep the existing priority `regex` → `query` → `pattern`; `grep_body` uses
+`pattern` → `regex` → `query`. Empty and whitespace-only strings are skipped. `null` means absent.
 Even identical values in two keys produce a warning. Diagnostic values are
 limited to 256 Unicode characters (`value_truncated` marks a shortened preview);
 the search uses the full value. Diagnostics survive empty results, cache hits,
