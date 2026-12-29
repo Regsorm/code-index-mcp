@@ -650,6 +650,15 @@ def run_acceptance(url: str, timeout: float) -> dict[str, Any]:
     return report
 
 
+def without_clock(value: Any) -> Any:
+    """Drop ``resolved_at``: git tools put the time of the call there, to the second."""
+    if isinstance(value, dict):
+        return {key: without_clock(child) for key, child in value.items() if key != "resolved_at"}
+    if isinstance(value, list):
+        return [without_clock(child) for child in value]
+    return value
+
+
 def run_compact_acceptance(url: str, full_url: str, timeout: float) -> None:
     """The compact profile (#230): three tools, and every help example runs as a direct call does."""
     session = connect_when_ready(url, timeout)
@@ -678,7 +687,10 @@ def run_compact_acceptance(url: str, full_url: str, timeout: float) -> None:
         if "unknown_params" in payload:
             raise RuntimeError(f"help example of {name} has unknown parameters: {payload}")
         # health and get_stats report uptime and counters that change between calls.
-        if name not in {"health", "get_stats"} and payload != answer(full_url, name, example["args"]):
+        if name in {"health", "get_stats"}:
+            continue
+        direct = answer(full_url, name, example["args"])
+        if without_clock(payload) != without_clock(direct):
             raise RuntimeError(f"run and the direct call of {name} differ")
     print(f"PASS: {len(rows)}/{len(rows)} help examples of the compact profile")
 
