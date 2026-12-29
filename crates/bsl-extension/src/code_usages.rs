@@ -516,6 +516,11 @@ pub(crate) fn canonical_meta_type(meta_type: &str) -> Option<&'static str> {
         .or_else(|| crate::index_extras::meta_type_by_folder(meta_type))
 }
 
+#[cfg(test)]
+pub(crate) fn has_manager_forms(kind: &str) -> bool {
+    META_FORMS.iter().any(|f| f.canonical == kind)
+}
+
 /// Нормализует ссылку на объект вида `<Тип>.<Имя>` к каноническому английскому
 /// типу в единственном числе: `Документ.РеализацияТоваровУслуг`,
 /// `Documents.РеализацияТоваровУслуг` → `Document.РеализацияТоваровУслуг`.
@@ -525,13 +530,7 @@ pub(crate) fn canonical_meta_type(meta_type: &str) -> Option<&'static str> {
 pub(crate) fn normalize_object_ref(name: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::UnicodeNormalization;
     let normalized: String = name.nfc().collect();
-    let value = match normalized.split_once('.') {
-        Some((t, rest)) => match canonical_meta_type(t) {
-            Some(canon) if canon != t => format!("{canon}.{rest}"),
-            _ => normalized.clone(),
-        },
-        None => normalized,
-    };
+    let value = crate::tools::with_english_kinds(&normalized).unwrap_or(normalized);
     if value == name {
         std::borrow::Cow::Borrowed(name)
     } else {
@@ -4517,6 +4516,16 @@ mod tests {
                 "CommonModule.ОбщегоНазначения",
             ),
             ("Заказы.ЗаказКлиента", "Заказы.ЗаказКлиента"),
+            // Вложенные подсистема и макет — тоже виды, а табличная часть — имя.
+            (
+                "Подсистема.Продажи.Подсистема.Опт",
+                "Subsystem.Продажи.Subsystem.Опт",
+            ),
+            ("Отчет.Остатки.Макет.Схема", "Report.Остатки.Template.Схема"),
+            ("Документ.План.Задачи", "Document.План.Задачи"),
+            ("Документ.План.Задачи.Срок", "Document.План.Задачи.Срок"),
+            ("Документ.План.Макет", "Document.План.Макет"),
+            ("ОбщийМодуль", "ОбщийМодуль"),
         ] {
             assert_eq!(normalize_object_ref(input), expected, "{input}");
         }

@@ -730,13 +730,7 @@ fn resolve_metadata(
     // Нормализация типа метаданных: 'Документ.X' → 'Document.X' (RU/EN, регистр неважен).
     // В metadata_objects.full_name хранится canonical (англ.) тип; без этого
     // 'Документ.РеализацияТоваровУслуг' не находился, хотя объект есть. См. META_FORMS.
-    let normalized = match full_name.split_once('.') {
-        Some((t, n)) => match crate::code_usages::canonical_meta_type(t) {
-            Some(canon) if canon != t => std::borrow::Cow::Owned(format!("{canon}.{n}")),
-            _ => std::borrow::Cow::Borrowed(full_name),
-        },
-        None => std::borrow::Cow::Borrowed(full_name),
-    };
+    let normalized = crate::code_usages::normalize_object_ref(full_name);
     // Регистр кириллицы: 'Catalog.организации' → 'Catalog.Организации'. Без
     // резолва объект «не находился», и ответ уходил в ветку ошибки, где подбор
     // похожих имён по образцу тоже регистрозависим — did_you_mean выходил пустым.

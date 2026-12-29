@@ -64,14 +64,7 @@ fn source_matches(sources: &Value, filter: &str) -> bool {
 /// Имя модуля из фильтра в виде индекса: `ОбщийМодуль.X` и `CommonModules.X`
 /// → `CommonModule.X`, короткое имя не меняется.
 fn module_ref(name: &str) -> String {
-    match name.split_once('.') {
-        Some((kind, rest))
-            if ["общиймодуль", "общиемодули"].contains(&crate::tools::name_key(kind).as_str()) =>
-        {
-            format!("CommonModule.{rest}")
-        }
-        _ => crate::code_usages::normalize_object_ref(name).into_owned(),
-    }
+    crate::code_usages::normalize_object_ref(name).into_owned()
 }
 
 /// Условие «подписка принадлежит модулю»: `?2` — ключ имени с точкой впереди,

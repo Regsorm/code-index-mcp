@@ -550,7 +550,7 @@ fn role_arg(args: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| match s.split_once('.') {
-            Some((prefix, name)) if role_object_prefix(prefix) == Some("Role") => name,
+            Some((prefix, name)) if crate::tools::english_kind(prefix) == Some("Role") => name,
             _ => s,
         })
         .map(str::to_string)

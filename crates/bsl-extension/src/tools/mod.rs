@@ -715,7 +715,7 @@ pub(crate) fn expand_object_criterion_matched(
 ) -> rusqlite::Result<(Vec<(String, MatchedBy)>, bool)> {
     // meta_type канонизируем (RU→EN, как resolve_one); неизвестный тип оставляем
     // как есть — SQL просто вернёт 0 строк (критерий ни с чем не совпал).
-    let canon = meta_type.map(|t| match crate::code_usages::canonical_meta_type(t) {
+    let canon = meta_type.map(|t| match english_kind(t) {
         Some(c) => c.to_string(),
         None => t.to_string(),
     });
@@ -884,6 +884,7 @@ const RU_KINDS: &[(&str, &str, &str)] = &[
     ("ПараметрСеанса", "ПараметрыСеанса", "SessionParameter"),
     ("HTTPСервис", "HTTPСервисы", "HTTPService"),
     ("WebСервис", "WebСервисы", "WebService"),
+    ("ВебСервис", "ВебСервисы", "WebService"),
     ("WSСсылка", "WSСсылки", "WSReference"),
     ("ПакетXDTO", "ПакетыXDTO", "XDTOPackage"),
     (
@@ -897,35 +898,95 @@ const RU_KINDS: &[(&str, &str, &str)] = &[
     ("Язык", "Языки", "Language"),
     ("Бот", "Боты", "Bot"),
     ("Макет", "Макеты", "Template"),
+    (
+        "ВнешнийИсточникДанных",
+        "ВнешниеИсточникиДанных",
+        "ExternalDataSource",
+    ),
+    ("ВнешнийОтчет", "ВнешниеОтчеты", "ExternalReport"),
+    ("ВнешнийОтчёт", "ВнешниеОтчёты", "ExternalReport"),
+    (
+        "ВнешняяОбработка",
+        "ВнешниеОбработки",
+        "ExternalDataProcessor",
+    ),
 ];
 
-/// Имя с переведёнными видами: `Подсистема.А.Подсистема.Б` →
-/// `Subsystem.А.Subsystem.Б`. Вид стоит на каждом втором месте, начиная с первого.
-/// `None` — переводить нечего.
-fn with_english_kinds(name: &str) -> Option<String> {
-    let mut translated = false;
-    let parts: Vec<&str> = name
+/// Английское имя вида объекта в единственном числе по русскому или английскому, в любом
+/// числе и регистре. Для имён, которые передали инструменту: в тексте кода и `bsl_sql`
+/// то же слово может быть переменной, там — `canonical_meta_type`.
+pub(crate) fn english_kind(kind: &str) -> Option<&'static str> {
+    let key = kind.to_lowercase();
+    crate::code_usages::canonical_meta_type(kind).or_else(|| {
+        RU_KINDS
+            .iter()
+            .find(|(one, many, english)| {
+                one.to_lowercase() == key
+                    || many.to_lowercase() == key
+                    || english.eq_ignore_ascii_case(kind)
+            })
+            .map(|(_, _, english)| *english)
+    })
+}
+
+/// Литерал `bsl_sql` с русским видом: `ОбщийМодуль.X` → `CommonModule.X`, папка остаётся
+/// папкой (`ОбщиеМодули.X` → `CommonModules.X`). `None` — замена не нужна. Виды с
+/// менеджером переводит `normalize_sql_object_refs`.
+///
+/// `Роль.Записать` в запросе по коду бывает вызовом метода переменной, поэтому вне таблиц
+/// с именами объектов (`objects_only`) меняется только имя, которое есть в конфигурации.
+pub(crate) fn sql_object_ref(
+    conn: &rusqlite::Connection,
+    value: &str,
+    objects_only: bool,
+) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<&str> = value
         .split('.')
         .enumerate()
         .map(|(at, part)| {
-            if at % 2 == 1 {
-                return part;
-            }
-            let key = part.to_lowercase();
-            let english = RU_KINDS
-                .iter()
-                .find(|(one, many, _)| one.to_lowercase() == key || many.to_lowercase() == key)
-                .map(|(_, _, english)| *english)
-                .or_else(|| crate::code_usages::canonical_meta_type(part));
-            match english {
-                Some(english) if english != part => {
-                    translated = true;
-                    english
+            let translated = RU_KINDS.iter().find_map(|(one, many, english)| {
+                if at % 2 == 1 {
+                    None
+                } else if *one == part {
+                    Some(*english)
+                } else if at == 0 && *many == part {
+                    crate::index_extras::ALL_OBJECT_FOLDERS
+                        .iter()
+                        // Внешних объектов нет в составе конфигурации, поэтому нет и в перечне.
+                        .chain(&[
+                            ("ExternalReports", "ExternalReport"),
+                            ("ExternalDataProcessors", "ExternalDataProcessor"),
+                        ])
+                        .find(|(_, kind)| kind == english)
+                        .map(|(folder, _)| *folder)
+                } else {
+                    None
                 }
-                _ => part,
-            }
+            });
+            changed |= translated.is_some();
+            translated.unwrap_or(part)
         })
         .collect();
+    (changed && parts.len() > 1 && (objects_only || resolve_object_name(conn, value).is_some()))
+        .then(|| parts.join("."))
+}
+
+/// Имя с переведёнными видами: `Подсистема.А.Подсистема.Б` →
+/// `Subsystem.А.Subsystem.Б`. После имени объекта видом считаются только вложенная
+/// подсистема и макет: табличная часть `Задачи` — это имя. `None` — переводить нечего.
+pub(crate) fn with_english_kinds(name: &str) -> Option<String> {
+    let mut translated = false;
+    let mut parts: Vec<&str> = name.split('.').collect();
+    let last = parts.len() - 1;
+    for (at, part) in parts.iter_mut().enumerate().step_by(2) {
+        let english = english_kind(part)
+            .filter(|kind| at < last && (at == 0 || matches!(*kind, "Subsystem" | "Template")));
+        if let Some(english) = english.filter(|english| *english != *part) {
+            *part = english;
+            translated = true;
+        }
+    }
     translated.then(|| parts.join("."))
 }
 
@@ -1152,7 +1213,10 @@ pub(crate) fn former_external_ref(conn: &rusqlite::Connection, value: &str) -> O
 /// (префикс 'Реализ' совпадает). Слабое место #5 прогона УТ-11.
 pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str) -> Vec<String> {
     let (mtype, short) = match full_name.split_once('.') {
-        Some((t, n)) => (Some(t.to_string()), n.to_string()),
+        Some((t, n)) => (
+            Some(english_kind(t).unwrap_or(t).to_string()),
+            n.to_string(),
+        ),
         None => (None, full_name.to_string()),
     };
     // Сравнение по образцу идёт по ключу `full_name_key` (нижний регистр):
@@ -1428,6 +1492,63 @@ mod tests {
         // быть вызов метода переменной.
         let sql = "SELECT 1 FROM calls WHERE callee = 'Роль.Записать'";
         assert_eq!(crate::code_usages::normalize_sql_object_refs(sql).0, sql);
+        // Переводится имя, которое есть в конфигурации, а в таблицах с именами
+        // объектов — любое, в том числе образец.
+        for (given, objects_only, expected) in [
+            ("Роль.Записать", false, None),
+            ("Роль.Полная", false, Some("Role.Полная")),
+            ("ОбщийМодуль.%", false, None),
+            ("ОбщийМодуль.%", true, Some("CommonModule.%")),
+            ("ОбщиеМодули.Общий", true, Some("CommonModules.Общий")),
+            ("ОбщиеМодули.Общий", false, Some("CommonModules.Общий")),
+            (
+                "Report.Остатки.Макет.Схема",
+                true,
+                Some("Report.Остатки.Template.Схема"),
+            ),
+            (
+                "Подсистема.Продажи.Подсистема.Опт",
+                false,
+                Some("Subsystem.Продажи.Subsystem.Опт"),
+            ),
+            ("CommonModules.Роль", true, None),
+            (
+                "ВнешнийОтчет.Свод (a.b/x)",
+                true,
+                Some("ExternalReport.Свод (a.b/x)"),
+            ),
+            ("ВнешниеОбработки.%", true, Some("ExternalDataProcessors.%")),
+            ("Роль", true, None),
+        ] {
+            assert_eq!(
+                sql_object_ref(&conn, given, objects_only).as_deref(),
+                expected,
+                "{given}"
+            );
+        }
+    }
+
+    /// У каждого вида объекта, который попадает в индекс, есть русское имя, и отбор по
+    /// виду понимает его в обоих числах.
+    #[test]
+    fn every_indexed_kind_has_a_russian_name() {
+        for (folder, kind) in crate::index_extras::ALL_OBJECT_FOLDERS {
+            assert_eq!(english_kind(folder), Some(*kind), "{folder}");
+            assert_eq!(english_kind(&kind.to_lowercase()), Some(*kind), "{kind}");
+        }
+        for (one, many, english) in RU_KINDS {
+            assert_eq!(english_kind(one), Some(*english), "{one}");
+            assert_eq!(english_kind(&many.to_uppercase()), Some(*english), "{many}");
+        }
+        let without_manager: Vec<&str> = crate::index_extras::ALL_OBJECT_FOLDERS
+            .iter()
+            .map(|(_, kind)| *kind)
+            .filter(|kind| {
+                !RU_KINDS.iter().any(|(_, _, english)| english == kind)
+                    && !crate::code_usages::has_manager_forms(kind)
+            })
+            .collect();
+        assert!(without_manager.is_empty(), "{without_manager:?}");
     }
 
     /// Внешний отчёт отвечает и по имени объекта конфигурации, под которым его формы и
