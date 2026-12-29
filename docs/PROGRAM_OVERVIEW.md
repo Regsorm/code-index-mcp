@@ -199,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-daemon-autostart.ps1 `
 
 | Параметр | Тип | По умолчанию | Описание |
 |---|---|---|---|
-| `max_code_file_size_bytes` | usize | `5242880` (5 МБ) | Глобальный лимит размера code-файла для сохранения content в `file_contents` |
+| `max_code_file_size_bytes` | usize | `16777216` (16 МБ) | Глобальный лимит размера code-файла для сохранения content в `file_contents` |
 
 #### Секция `[cap]` (v0.38.0) — страж размера ответа
 
@@ -230,7 +230,7 @@ url = "http://127.0.0.1:8013"
 | `language` | string | auto-detect | Язык: `python`, `rust`, `go`, `java`, `javascript`, `typescript`, `bsl` |
 | `debounce_ms` | u64 | 1500 | Задержка watcher (мс) перед переиндексацией после изменения |
 | `batch_ms` | u64 | 2000 | Верхняя граница накопления событий в одном батче |
-| `max_code_file_size_bytes` | usize | из `[indexer]` / 5 МБ | Per-path лимит для `file_contents` (приоритет над глобальным) |
+| `max_code_file_size_bytes` | usize | из `[indexer]` / 16 МБ | Per-path лимит для `file_contents` (приоритет над глобальным) |
 
 **Пример:**
 ```toml

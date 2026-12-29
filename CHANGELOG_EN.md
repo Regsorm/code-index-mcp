@@ -7,12 +7,53 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `get_callers` names calls through a variable that are not in the list: the variable holds the requested module, but another procedure could have changed it between the assignment and the call. The `hint` gives their number, files and lines.
+- `get_callees` lists the other targets of a call in `callee_alternatives` when the variable holds different modules on different branches.
+- `get_object_structure` shows the commands of document journals.
+- `get_callers` shows where the code passes a procedure name to the platform: `New NotifyDescription("Name", ThisObject)` and `AttachIdleHandler("Name", …)`. Such a row is marked `kind: callback_registration`; the call graph and `find_path` do not change (#251).
+- `git_diff` names both paths of a renamed file, `old_path` and `new_path`; `git_changes_by_object` gives the previous name of the object in `renamed_from`.
+- `get_callers` by a name without a module says in `hint` how many of the calling procedures have a call address that leads to the declared procedure. For `Состояние` or `ПолучитьМакет` almost all calls belong to the platform function, and the answer used to be silent about it.
+
+### Changed
+
+- The size limit for files whose text is stored in the index is 16 MB instead of 5: `grep_code` now searches the largest 1C modules too. Set `max_code_file_size_bytes` to restore the previous value.
+- A field with more than 30 reference targets has every target recorded, not just the `*Multiple` mark. The `collapsed_composites_in_repo` warning remains only for indexes of earlier versions.
+- When `M.Method` calls of one procedure lead to different modules, each has its own row in `proc_call_graph`, and `callee_proc_name` is followed by the module and the lines counted from the start of the procedure: `M.Method@Module:3,7`. A `bsl_sql` query that compares the whole name needs the part before `@`.
+
 ### Fixed
 
-- In Java an `@interface` declaration is indexed as a class, its elements as functions, and interface constants as variables. Previously `find_symbol` did not find them (#247).
-- In Java and C# calls in a field initializer are part of the call graph, and methods of an anonymous class there are indexed as functions. Previously `get_callers` did not show them (#248).
-- In Ruby a `class << self` block is no longer stored as a class named `self`: its methods get the name of the outer class, like `def self.method` (#249).
-- A call through `ЭтотОбъект` and `ЭтаФорма` (`ThisObject`, `ThisForm`) leads to the exported procedure of the same module. Previously the call graph lost it, and from a managed form could bind it to the namesake in the object module (#250).
+- Calls to a common module through a variable are no longer lost when different modules are assigned to one variable in turn, when the procedure contains `#If`, `Execute` or `Eval`, when the module comes from a local `CommonModule` function or from `Eval("Name")`, or when the variable is passed to a local procedure that does not change it.
+- A call without a module name leads only where the platform allows it: to its own module, the base module, the object module of its form, a global common module or an application module. Previously a call to a platform function got the address of a procedure with the same name: `Состояние(…)` led to an HTTP service and `ПолучитьМакет(…)` to an unrelated form.
+- A common module name taken by a procedure parameter or a module variable is not treated as a call to that module.
+- `bsl_sql`: comparing `object_ref = 'Enum.X'` in `metadata_code_usages` and `to_object = …` in `data_links` finds the name in any letter case. References written differently in the code (`Enum.x`) used to be lost silently. The extended comparison is listed in `normalized_literals`; `normalize_object_literals=false` turns it off.
+- `get_callees` does not guess a target by name alone when the call graph is built and the call has no address.
+- `find_references` finds a reference whose object name is moved to the next line: `Catalogs.` followed by `Products` below.
+- The contents of a defined type include objects, record sets and constant value managers, not only references.
+- A type that an extension added to a base attribute is visible in `get_object_structure`. The type of an adopted attribute that serves only for control yields no links.
+- 1C: `ThisObject.Method()` and `ThisForm.Method()` lead to a procedure of their own module. Previously such a call was lost, and from a managed form it could lead to the object module (#250).
+- Java: `@interface` declarations and interface constants are indexed (#247).
+- Java and C#: calls from a field initializer appear in the graph, in Java together with the methods of an anonymous class. In C#, calls from `: base(…)`, `: this(…)` and the base type arguments of a record are no longer lost either (#248).
+- Ruby: `class << self` is not recorded as a class named `self`, and its methods are named after the outer class: `Account.make`. A name of the previous form `self#make` still finds the method (#249).
+- An attribute of a Characteristic type yields a link to its chart of characteristic types.
+- Python, JavaScript, TypeScript, Ruby, Swift, C++: calls in default parameter values and in the list of base types are no longer lost; in C++ this includes the constructor initializer list.
+- C# `Load<T>()` and `a?.Load()`, Go `Load[int](1)`, PHP `\Ns\func()` and C++ `x.template get<int>()` appear in the call graph.
+- Type aliases (Go, Rust, C, C++, Swift, Python `type`), C# delegates and events, TypeScript `namespace`, `declare function` and abstract methods, JavaScript functions in objects and assignments (`exports.load = function …`), PHP constants and Ruby class constants are indexed.
+- In Python, Ruby and Go an assignment to several names (`a, b = 1, 2`) yields a variable for each name, and Go `var ( … )` groups are no longer lost. In Python module variables declared inside `if`, `try` and `with` are visible.
+- `git_diff` by the old path of a renamed file shows the same difference as by the new one: previously the patch described a deletion while the line counts described the rename.
+- `git_changed_files` and `git_changed_functions` find a renamed file by its previous folder in `path_glob` too.
+- `query_call_sites` does not count the selection in the `For Each … In Select() Do` header and the initial value of `For … = Start() To` as calls in a loop: they run once.
+- `get_call_tree` upwards names the definition file (`callee_path`) for the calls of the root itself too.
+- 1C:EDT dumps: predefined items inside groups and subordinate accounts are visible, and so are the handlers of form commands extended by an extension. The word `Checked` in the description of an adopted catalog is no longer taken for its owner.
+- `posting_map` counts `AddReceipt` and `AddExpense` as register writes, not only `Add`, `Write` and `Load`.
+- A reference with a space next to the dot (`Enums. OperationTypes`) is found.
+- A region opened before a loop or a condition and closed inside it no longer cuts the block short: `query_call_sites`, `get_line_context` and `get_node_structure` report the loop and the nesting correctly further on.
+- A call on the result of the ternary operator, `?(A, B, C).Method()`, is no longer lost inside conditions and expressions or taken for a call to a procedure of the same module.
+
+### Updating the index
+
+The data version is 29. 1C dumps need full reindexing: without it the new links and journal commands do not appear and the false addresses remain. Projects in other languages need it to get the new types, methods and calls. Other projects need it only if they contain files larger than 5 MB. Old indexes stay readable and are marked stale. The tables are the same; one index is added, it makes `get_callers` faster.
 
 ## [1.29.1] - 2026-12-29
 
