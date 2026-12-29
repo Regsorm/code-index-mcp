@@ -627,6 +627,31 @@ pub fn grep_regex_from_params(
     filled(pattern).map(|p| format!("(?i){}", ::regex::escape(&p)))
 }
 
+/// Чем искать `grep_body`: `(pattern, regex)`, заполнено одно из двух.
+///
+/// Приоритет: `pattern` → `regex` → `query` (алиас), так было всегда. Пустая строка
+/// уступает заполненному ключу, как в [`grep_regex_from_params`].
+pub fn grep_body_criterion(
+    pattern: Option<String>,
+    regex: Option<String>,
+    query: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if filled(&pattern) {
+        return (pattern, None);
+    }
+    let used = if filled(&regex) || !filled(&query) {
+        regex.or_else(|| query.clone())
+    } else {
+        query.clone()
+    };
+    if filled(&used) || pattern.is_none() {
+        (None, used)
+    } else {
+        (pattern, None)
+    }
+}
+
 /// Свести ключи фильтра по пути к одному значению.
 ///
 /// Приоритет: `path_glob` → `glob` (алиас: так называется тот же фильтр у
@@ -2101,7 +2126,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Поиск ТОЛЬКО в телах функций и классов (module-level код — объявления Перем, таблицы инициализации/маршрутизации, константы и строковые литералы ВНЕ процедур — НЕ виден; для поиска по всему файлу бери grep_code). Плюс grep_body в том, что показывает, в какой ИМЕННО функции/классе найден паттерн. pattern — буквальная подстрока без учёта регистра (кириллица тоже; `%` и `_` — обычные символы), regex — регулярное выражение; query — алиас regex. path_glob (синоним glob=) — фильтр по пути (SQL pushdown; альтернативы `{a,b}` поддерживаются). context_lines — N строк до/после совпадения. limit — число находок (default 30); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"<name> (<kind>) L<start>-<end>: <строки>(+N)\", …]}, shown, limit, truncated} — по одной строке-локатору на функцию/класс; контекст (context_lines>0) дописан строками \"N: текст\"."
+        description = "Поиск ТОЛЬКО в телах функций и классов (module-level код — объявления Перем, таблицы инициализации/маршрутизации, константы и строковые литералы ВНЕ процедур — НЕ виден; для поиска по всему файлу бери grep_code). Плюс grep_body в том, что показывает, в какой ИМЕННО функции/классе найден паттерн. pattern — буквальная подстрока без учёта регистра (кириллица тоже; `%` и `_` — обычные символы), regex — регулярное выражение; query — алиас regex; приоритет непустых критериев pattern → regex → query, конфликт виден в search_param_conflict. path_glob (синоним glob=) — фильтр по пути (SQL pushdown; альтернативы `{a,b}` поддерживаются). context_lines — N строк до/после совпадения. limit — число находок (default 30); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"<name> (<kind>) L<start>-<end>: <строки>(+N)\", …]}, shown, limit, truncated} — по одной строке-локатору на функцию/класс; контекст (context_lines>0) дописан строками \"N: текст\"."
     )]
     async fn grep_body(&self, Parameters(mut p): Parameters<GrepBodyParams>) -> String {
         let entry = match self.resolve_repo(&p.repo) {
@@ -2113,6 +2138,12 @@ impl CodeIndexServer {
         let path_glob = path_glob_from_params(p.path_glob.clone(), p.glob.clone());
         p.path_glob = path_glob.clone();
         p.glob = None;
+        // Критерий тоже сводим до пересылки: узел прежней сборки искал бы строки
+        // выражением, а тела — подстрокой (#239).
+        let (pattern, regex) =
+            grep_body_criterion(p.pattern.take(), p.regex.take(), p.query.take());
+        p.pattern = pattern.clone();
+        p.regex = regex.clone();
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
                 &self.clients,
@@ -2123,14 +2154,12 @@ impl CodeIndexServer {
             )
             .await;
         }
-        // `query` — алиас для `regex` (частая путаница моделей).
-        let regex = p.regex.clone().or_else(|| p.query.clone());
-        if p.pattern.is_none() && regex.is_none() {
+        if pattern.is_none() && regex.is_none() {
             return "{\"error\": \"grep_body: укажите pattern= (подстрока) или regex= (regexp). Для кода вне тел функций — grep_code(regex=…); по xml/md/yaml — grep_text(regex=…).\"}".to_string();
         }
         tools::grep_body(
             &entry,
-            p.pattern,
+            pattern,
             regex,
             p.language,
             page::Window::new(p.limit, p.offset),
@@ -2794,10 +2823,11 @@ fn grep_search_conflict(
     tool: &str,
     arguments: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    if !matches!(tool, "grep_code" | "grep_text") {
-        return None;
-    }
-    let keys = ["regex", "query", "pattern"];
+    let keys = match tool {
+        "grep_code" | "grep_text" => ["regex", "query", "pattern"],
+        "grep_body" => ["pattern", "regex", "query"],
+        _ => return None,
+    };
     // Неверные типы отвергает обычный разбор аргументов, а не диагностика.
     if keys.iter().any(|key| {
         arguments
@@ -5112,12 +5142,64 @@ mod unknown_params_tests {
             let input = args(serde_json::json!({"pattern": "needle", "regex": " \t", "query": ""}));
             assert!(grep_search_conflict(tool, &input).is_none());
         }
-        for tool in ["list_files", "grep_body"] {
-            assert!(grep_search_conflict(
-                tool,
-                &args(serde_json::json!({"pattern": "needle", "regex": "true"}))
-            )
-            .is_none());
+        assert!(grep_search_conflict(
+            "list_files",
+            &args(serde_json::json!({"pattern": "needle", "regex": "true"}))
+        )
+        .is_none());
+    }
+
+    /// У `grep_body` первым действует `pattern`; ответ называет, что не применено (#239).
+    #[test]
+    fn grep_body_uses_one_criterion_and_names_the_ignored_ones() {
+        for (input, pattern, regex, used) in [
+            (
+                serde_json::json!({"pattern": "a", "regex": "b"}),
+                Some("a"),
+                None,
+                Some("pattern"),
+            ),
+            (
+                serde_json::json!({"pattern": "a", "query": "b"}),
+                Some("a"),
+                None,
+                Some("pattern"),
+            ),
+            (
+                serde_json::json!({"regex": "b", "query": "c"}),
+                None,
+                Some("b"),
+                Some("regex"),
+            ),
+            (
+                serde_json::json!({"pattern": "", "regex": "b"}),
+                None,
+                Some("b"),
+                None,
+            ),
+            (
+                serde_json::json!({"regex": " ", "query": "c"}),
+                None,
+                Some("c"),
+                None,
+            ),
+            (serde_json::json!({"pattern": "a"}), Some("a"), None, None),
+            (serde_json::json!({"pattern": "  "}), Some("  "), None, None),
+            (serde_json::json!({}), None, None, None),
+        ] {
+            let text = |key: &str| input[key].as_str().map(str::to_string);
+            let criterion = grep_body_criterion(text("pattern"), text("regex"), text("query"));
+            assert_eq!(
+                (criterion.0.as_deref(), criterion.1.as_deref()),
+                (pattern, regex),
+                "{input}"
+            );
+            let conflict = grep_search_conflict("grep_body", &args(input.clone()));
+            assert_eq!(
+                conflict.as_ref().and_then(|c| c["used"]["key"].as_str()),
+                used,
+                "{input}"
+            );
         }
     }
 

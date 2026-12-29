@@ -576,13 +576,12 @@ async fn handle_grep_body(
         Ok(e) => e,
         Err(r) => return *r,
     };
-    // `query` — алиас для `regex` (см. GrepBodyParams).
-    let regex = p.regex.clone().or_else(|| p.query.clone());
+    let (pattern, regex) = crate::mcp::grep_body_criterion(p.pattern, p.regex, p.query);
     annotated_json(
         &entry,
         tools::grep_body(
             &entry,
-            p.pattern,
+            pattern,
             regex,
             p.language,
             crate::mcp::page::Window::new(p.limit, p.offset),
