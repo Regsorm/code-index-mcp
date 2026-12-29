@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In Java an `@interface` declaration is indexed as a class, its elements as functions, and interface constants as variables. Previously `find_symbol` did not find them (#247).
+
 ## [1.29.1] - 2026-12-29
 
 ### Fixed

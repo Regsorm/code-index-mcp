@@ -131,7 +131,11 @@ fn visit_node(
         "record_declaration" => {
             visit_class(node, ctx, "record", current_func, depth);
         }
-        "method_declaration" => {
+        "annotation_type_declaration" => {
+            visit_class(node, ctx, "@interface", current_func, depth);
+        }
+        // `annotation_type_element_declaration` — `String value() default "x"` в `@interface`
+        "method_declaration" | "annotation_type_element_declaration" => {
             visit_method(node, ctx, class_name, current_func, depth);
         }
         // `compact_constructor_declaration` — `Point { … }` внутри записи
@@ -140,6 +144,14 @@ fn visit_node(
         }
         "import_declaration" => {
             visit_import(node, ctx);
+        }
+        "constant_declaration" => {
+            visit_field(node, ctx, parent_kind);
+            // В значении константы бывают вызовы.
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+            }
         }
         "method_invocation" => {
             visit_call(node, ctx, current_func);
@@ -163,7 +175,8 @@ fn visit_node(
     }
 }
 
-/// Обработать class_declaration / interface_declaration / enum_declaration / record_declaration
+/// Обработать class_declaration / interface_declaration / enum_declaration / record_declaration /
+/// annotation_type_declaration
 fn visit_class(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
@@ -211,6 +224,8 @@ fn visit_class(
             parts.insert(0, "enum".to_string());
         } else if kind_hint == "record" {
             parts.insert(0, "record".to_string());
+        } else if kind_hint == "@interface" {
+            parts.insert(0, "@interface".to_string());
         }
 
         if parts.is_empty() {
@@ -474,19 +489,21 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
     });
 }
 
-/// Обработать field_declaration (static/final поля → переменные)
+/// Обработать field_declaration (static/final поля → переменные) и constant_declaration
+/// (константа интерфейса: `static final` подразумевается)
 fn visit_field(node: tree_sitter::Node, ctx: &mut VisitContext, _parent_kind: &str) {
     let source = ctx.source;
     let line = node.start_position().row + 1;
 
     // Проверяем наличие модификаторов static/final
     let modifiers_node = find_child_by_kind(node, "modifiers");
-    let is_static_or_final = modifiers_node
-        .map(|m| {
-            let mods_text = node_text(m, source);
-            mods_text.contains("static") || mods_text.contains("final")
-        })
-        .unwrap_or(false);
+    let is_static_or_final = node.kind() == "constant_declaration"
+        || modifiers_node
+            .map(|m| {
+                let mods_text = node_text(m, source);
+                mods_text.contains("static") || mods_text.contains("final")
+            })
+            .unwrap_or(false);
 
     if !is_static_or_final {
         return;
@@ -614,6 +631,72 @@ record Point(int x, int y) implements Shape {
             .map(|c| (c.caller.as_str(), c.callee.as_str()))
             .collect();
         assert_eq!(calls, [("Point", "check"), ("sum", "add")]);
+    }
+
+    /// `@interface` попадает в классы, её элементы — в функции, константы
+    /// интерфейсов — в переменные (#247).
+    #[test]
+    fn test_parse_java_annotation_type_and_constants() {
+        let parser = JavaParser::new();
+        let source = r#"
+/** Метка. */
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Mark {
+    int LIMIT = 5;
+    String value() default "x";
+    enum Level { LOW }
+}
+interface Config {
+    int MAX = limit(), MIN = 1;
+    void run();
+}
+"#;
+        let result = parser.parse(source, "Mark.java").unwrap();
+        let classes: Vec<_> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.bases.as_deref()))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("Mark", Some("@interface")),
+                ("Level", Some("enum")),
+                ("Config", Some("interface")),
+            ]
+        );
+        assert!(result.classes[0].docstring.is_some());
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.qualified_name.as_deref(), f.return_type.as_deref()))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                (Some("Mark.value"), Some("String")),
+                (Some("Config.run"), Some("void")),
+            ]
+        );
+        let variables: Vec<_> = result
+            .variables
+            .iter()
+            .map(|v| (v.name.as_str(), v.value.as_deref()))
+            .collect();
+        assert_eq!(
+            variables,
+            [
+                ("LIMIT", Some("5")),
+                ("MAX", Some("limit()")),
+                ("MIN", Some("1")),
+            ]
+        );
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(calls, [("<module>", "limit")]);
     }
 
     #[test]
