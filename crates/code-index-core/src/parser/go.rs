@@ -329,7 +329,7 @@ fn visit_type_decl(node: tree_sitter::Node, ctx: &mut VisitContext) {
     // type_declaration может содержать несколько type_spec
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if child.kind() == "type_spec" {
+        if matches!(child.kind(), "type_spec" | "type_alias") {
             visit_type_spec(child, ctx, source, doc.as_deref());
         }
     }
@@ -419,8 +419,8 @@ fn collect_import_spec(
         .map(|n| node_text(n, source))
         .unwrap_or("");
 
-    // Убираем обрамляющие кавычки "..."
-    let path = path_raw.trim_matches('"').to_string();
+    // Убираем обрамляющие кавычки: "..." или `...`
+    let path = path_raw.trim_matches(['"', '`']).to_string();
     if path.is_empty() {
         return;
     }
@@ -746,5 +746,39 @@ type Handler interface {\n\tHandle()\n}\n";
                 result.variables
             );
         }
+    }
+
+    /// Путь пакета в обратных кавычках — такой же, как в двойных.
+    #[test]
+    fn test_parse_go_raw_import_path() {
+        let imports: Vec<_> = GoParser::new()
+            .parse("package a\nimport (\n\tr `raw/path`\n\t\"fmt\"\n)\n", "a")
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [("raw", "path", "r"), ("", "fmt", "")];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
+    }
+
+    /// `type R = struct {…}` объявляет тип так же, как `type R struct {…}`.
+    #[test]
+    fn test_parse_go_struct_alias() {
+        let parsed = GoParser::new()
+            .parse(
+                "package a\ntype R = struct{ c int }\ntype S = string\n",
+                "a.go",
+            )
+            .unwrap();
+        let names: Vec<_> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["R"]);
     }
 }

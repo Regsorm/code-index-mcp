@@ -180,11 +180,10 @@ struct VisitContext<'a> {
     imports: Vec<ParsedImport>,
     calls: Vec<ParsedCall>,
     variables: Vec<ParsedVariable>,
-    is_cpp: bool,
 }
 
 impl<'a> VisitContext<'a> {
-    fn new(source: &'a [u8], is_cpp: bool) -> Self {
+    fn new(source: &'a [u8]) -> Self {
         VisitContext {
             source,
             functions: Vec::new(),
@@ -192,7 +191,6 @@ impl<'a> VisitContext<'a> {
             imports: Vec::new(),
             calls: Vec::new(),
             variables: Vec::new(),
-            is_cpp,
         }
     }
 }
@@ -214,14 +212,10 @@ fn visit_node(
             visit_function(node, ctx, class_name, current_func, depth);
         }
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
-            visit_record(node, ctx, depth);
+            visit_record(node, ctx, class_name, depth);
         }
-        "type_definition" => {
-            visit_typedef(node, ctx, depth);
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                visit_node(child, ctx, class_name, current_func, depth + 1);
-            }
+        "type_definition" | "alias_declaration" => {
+            visit_type_name(node, ctx, class_name, current_func, depth);
         }
         "call_expression" => {
             visit_call(node, ctx, current_func);
@@ -355,97 +349,124 @@ fn base_classes(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     (!bases.is_empty()).then(|| bases.join(", "))
 }
 
-/// struct / union / enum / (C++) class — как «класс»
-fn visit_record(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
+/// struct / union / enum / (C++) class — как «класс». Безымянная запись своей строки не
+/// даёт, но её тело обходится: методы C++ и вложенные записи обоих языков принадлежат
+/// `owner`.
+fn visit_record(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    owner: Option<&str>,
+    depth: usize,
+) {
     let source = ctx.source;
-
     let name = node
         .child_by_field_name("name")
         .or_else(|| find_child_by_kind(node, "type_identifier"))
-        .map(|n| node_text(n, source).to_string())
-        .unwrap_or_default();
-
-    if name.is_empty() {
-        return; // анонимные записи пропускаем
+        .map(|n| node_text(n, source))
+        .filter(|name| !name.is_empty());
+    if let Some(name) = name {
+        push_class(node, name, node, ctx);
     }
-
-    let line_start = node.start_position().row + 1;
-    let line_end = node.end_position().row + 1;
-    let body = node_text(node, source).to_string();
-    let node_hash = sha256_hex(&body);
-
-    let docstring = extract_doc(node, source);
-
-    ctx.classes.push(ParsedClass {
-        name: name.clone(),
-        line_start,
-        line_end,
-        bases: base_classes(node, source),
-        docstring,
-        body,
-        node_hash,
-    });
-
-    // В C++ у класса/структуры есть тело с методами — рекурсивно обходим
-    if ctx.is_cpp {
-        if let Some(body_node) = node.child_by_field_name("body") {
-            let mut cursor = body_node.walk();
-            for child in body_node.children(&mut cursor) {
-                visit_node(child, ctx, Some(&name), None, depth + 1);
-            }
+    if let Some(body_node) = node.child_by_field_name("body") {
+        let mut cursor = body_node.walk();
+        for child in body_node.children(&mut cursor) {
+            visit_node(child, ctx, name.or(owner), None, depth + 1);
         }
     }
 }
 
-/// `typedef struct {…} Имя;` — имя типа стоит после тела, а сама запись часто
-/// безымянная. Указатели (`*ИмяPtr`) и `typedef` без тела не в счёт.
-fn visit_typedef(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
+/// Записать тип `name`: `node` — объявление целиком, `record` — сама запись. Отдельно от
+/// обхода, чтобы не занимать стек на каждом уровне вложенности.
+fn push_class(
+    node: tree_sitter::Node,
+    name: &str,
+    record: tree_sitter::Node,
+    ctx: &mut VisitContext,
+) {
     let source = ctx.source;
-    let Some(record) = node.child_by_field_name("type").filter(|n| {
+    let body = node_text(node, source);
+    ctx.classes.push(ParsedClass {
+        name: name.to_string(),
+        line_start: node.start_position().row + 1,
+        line_end: node.end_position().row + 1,
+        bases: base_classes(record, source),
+        docstring: extract_doc(node, source),
+        body: body.to_string(),
+        node_hash: sha256_hex(body),
+    });
+}
+
+/// Запись с телом в узле типа: `struct {…}`, `union {…}`, `enum {…}`.
+fn record_with_body(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    node.child_by_field_name("type").filter(|n| {
         matches!(
             n.kind(),
             "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
-        )
-    }) else {
-        return;
+        ) && n.child_by_field_name("body").is_some()
+    })
+}
+
+/// `typedef struct {…} Имя;` и `using Имя = struct {…};` — имя типа стоит вне самой
+/// записи, а она часто безымянная: тогда её методы принадлежат первому имени.
+fn visit_type_name(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    let holder = match node.kind() {
+        "alias_declaration" => node.child_by_field_name("type"),
+        _ => Some(node),
     };
-    let Some(record_body) = record.child_by_field_name("body") else {
-        return;
-    };
+    let record = holder.and_then(record_with_body);
+    let first = record.and_then(|r| push_type_names(node, r, ctx));
+    let owner = first.as_deref().or(class_name);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match record {
+            Some(r) if child == r || Some(child) == holder => visit_record(r, ctx, owner, depth),
+            _ => visit_node(child, ctx, class_name, current_func, depth + 1),
+        }
+    }
+}
+
+/// Записать имена, которые объявление даёт записи с телом, и вернуть первое.
+///
+/// Указатели и массивы (`*ИмяPtr`, `Имя[1]`) записываются, только когда другого имени
+/// у типа нет.
+fn push_type_names(
+    node: tree_sitter::Node,
+    record: tree_sitter::Node,
+    ctx: &mut VisitContext,
+) -> Option<String> {
+    let source = ctx.source;
     let tag = record
         .child_by_field_name("name")
         .map(|n| node_text(n, source));
-
+    let field = match node.kind() {
+        "alias_declaration" => "name",
+        _ => "declarator",
+    };
     let mut cursor = node.walk();
-    let names: Vec<&str> = node
-        .children_by_field_name("declarator", &mut cursor)
+    let declarators: Vec<_> = node.children_by_field_name(field, &mut cursor).collect();
+    let mut names: Vec<String> = declarators
+        .iter()
         .filter(|n| n.kind() == "type_identifier")
-        .map(|n| node_text(n, source))
-        .filter(|name| Some(*name) != tag)
+        .map(|n| node_text(*n, source).to_string())
+        .filter(|name| Some(name.as_str()) != tag)
         .collect();
-
-    let body = node_text(node, source);
+    if names.is_empty() && tag.is_none() {
+        names.extend(
+            declarators
+                .first()
+                .and_then(|n| declarator_name(*n, source, 0)),
+        );
+    }
     for name in &names {
-        ctx.classes.push(ParsedClass {
-            name: name.to_string(),
-            line_start: node.start_position().row + 1,
-            line_end: node.end_position().row + 1,
-            bases: base_classes(record, source),
-            docstring: extract_doc(node, source),
-            body: body.to_string(),
-            node_hash: sha256_hex(body),
-        });
+        push_class(node, name, record, ctx);
     }
-
-    // Методы именованной записи обходит `visit_record`.
-    if ctx.is_cpp && tag.is_none() {
-        if let Some(name) = names.first() {
-            let mut cursor = record_body.walk();
-            for child in record_body.children(&mut cursor) {
-                visit_node(child, ctx, Some(name), None, depth + 1);
-            }
-        }
-    }
+    names.into_iter().next()
 }
 
 fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
@@ -520,7 +541,7 @@ fn without_directive_tails(source: &str) -> Cow<'_, [u8]> {
     text
 }
 
-/// Общая точка входа для C и C++ (`is_cpp` управляет обходом тел классов).
+/// Общая точка входа для C и C++ (`is_cpp` выбирает грамматику).
 pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     let mut ts_parser = tree_sitter::Parser::new();
     let lang = if is_cpp {
@@ -545,7 +566,7 @@ pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     let source_bytes = source.as_bytes();
     let lines_total = source.lines().count();
 
-    let mut ctx = VisitContext::new(source_bytes, is_cpp);
+    let mut ctx = VisitContext::new(source_bytes);
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         visit_node(child, &mut ctx, None, None, 0);
@@ -690,5 +711,51 @@ void run() {
         let result = parser.parse(source, "test.c").unwrap();
         assert!(result.imports.len() >= 2);
         assert_eq!(result.imports[0].kind, "include");
+    }
+
+    /// Имя, которое есть только у указателя или массива, — единственное имя типа.
+    /// Вложенные записи видны в обоих языках.
+    #[test]
+    fn test_parse_c_typedef_without_plain_name() {
+        let source = "typedef struct { int a; } *Handle;\n\
+                      typedef struct { int a; } Buf[1];\n\
+                      typedef struct Tg { int c; } *TgPtr;\n\
+                      typedef struct { struct In { int z; } i; } Out;\n\
+                      struct Outer { struct Deep { int z; } d; };\n\
+                      typedef struct { int a; } A1, A2;\n\
+                      typedef const struct { int q; } Cq;\n\
+                      struct { struct Held { int q; } h; } variable;\n";
+        for is_cpp in [false, true] {
+            let parsed = parse_c(source, is_cpp).unwrap();
+            let mut names: Vec<&str> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                ["A1", "A2", "Buf", "Cq", "Deep", "Handle", "Held", "In", "Out", "Outer", "Tg"],
+                "{is_cpp}"
+            );
+        }
+    }
+
+    /// `using Имя = struct {…};` объявляет тип так же, как `typedef`.
+    #[test]
+    fn test_parse_cpp_using_record() {
+        let source = "using U1 = struct { int m() { return g1(); } };\n\
+                      using U2 = enum { Z1 };\n\
+                      using U3 = struct Nm { int n() { return g2(); } };\n\
+                      using U4 = std::vector<int>;\n\
+                      class Holder { typedef struct { int hv() { return g3(); } } Inner; };\n\
+                      struct { int lone() { return g4(); } } variable;\n";
+        let parsed = parse_c(source, true).unwrap();
+        let mut names: Vec<&str> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Holder", "Inner", "Nm", "U1", "U2", "U3"]);
+        let functions: Vec<_> = parsed
+            .functions
+            .iter()
+            .map(|f| f.qualified_name.as_deref().unwrap_or(&f.name))
+            .collect();
+        assert_eq!(functions, ["U1::m", "Nm::n", "Inner::hv", "lone"]);
+        assert_eq!(parsed.calls.len(), 4);
     }
 }

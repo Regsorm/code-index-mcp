@@ -193,6 +193,8 @@ mod tests {
         let reg = ParserRegistry::new_all();
         for (ext, source) in [
             ("cpp", nest("struct A{", "", "};")),
+            ("cpp", nest("typedef struct{", "", "}A;")),
+            ("c", nest("struct A{", "int a;", "}b;")),
             ("c", format!("int {}f(){{}}", "*".repeat(20000))),
             ("c", format!("int {}(void){{}}", nest("(*", "f", ")"))),
             ("cs", nest("class A{", "", "}")),

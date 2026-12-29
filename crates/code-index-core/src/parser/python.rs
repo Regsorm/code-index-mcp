@@ -126,7 +126,7 @@ fn visit_node(
         "import_statement" => {
             visit_import(node, ctx, false);
         }
-        "import_from_statement" => {
+        "import_from_statement" | "future_import_statement" => {
             visit_import(node, ctx, true);
         }
         "call" => {
@@ -412,9 +412,13 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext, is_from: bool) 
     } else {
         // from os.path import join, exists
         // from django.db import models as db_models
-        let module = node
-            .child_by_field_name("module_name")
-            .map(|n| node_text(n, source).to_string());
+        // from __future__ import annotations — отдельный узел без имени модуля
+        let module = if node.kind() == "future_import_statement" {
+            Some("__future__".to_string())
+        } else {
+            node.child_by_field_name("module_name")
+                .map(|n| node_text(n, source).to_string())
+        };
 
         // Импортируемые имена
         let mut cursor = node.walk();
@@ -712,5 +716,33 @@ def main():
         // Только модульные переменные, не локальные
         assert!(result.variables.len() >= 3);
         assert!(result.variables.iter().any(|v| v.name == "MAX_RETRIES"));
+    }
+
+    /// `from __future__` грамматика отдаёт отдельным узлом.
+    #[test]
+    fn test_parse_python_future_import() {
+        let imports: Vec<_> = PythonParser::new()
+            .parse(
+                "from __future__ import annotations, division as d\nfrom a import b\n",
+                "a",
+            )
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [
+            ("__future__", "annotations", ""),
+            ("__future__", "division", "d"),
+            ("a", "b", ""),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
     }
 }

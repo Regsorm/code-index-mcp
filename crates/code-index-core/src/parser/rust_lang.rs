@@ -141,7 +141,7 @@ fn visit_node(
         "impl_item" => {
             visit_impl(node, ctx, current_func, depth);
         }
-        "struct_item" => {
+        "struct_item" | "union_item" => {
             visit_type_decl(node, ctx, None);
         }
         "enum_item" => {
@@ -155,6 +155,9 @@ fn visit_node(
         }
         "use_declaration" => {
             visit_use(node, ctx);
+        }
+        "extern_crate_declaration" => {
+            visit_extern_crate(node, ctx);
         }
         "call_expression" => {
             visit_call_expr(node, ctx, current_func);
@@ -465,6 +468,22 @@ fn visit_mod(
             visit_node(child, ctx, None, current_func, body_node.kind(), depth + 1);
         }
     }
+}
+
+/// `extern crate core as c2;`
+fn visit_extern_crate(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let text = |field| {
+        node.child_by_field_name(field)
+            .map(|n| node_text(n, ctx.source).to_string())
+    };
+    let (name, alias) = (text("name"), text("alias"));
+    ctx.imports.push(ParsedImport {
+        module: None,
+        name,
+        alias,
+        line: node.start_position().row + 1,
+        kind: "extern crate".to_string(),
+    });
 }
 
 /// Обработать use_declaration: каждое имя из `use` — отдельный импорт
@@ -1047,5 +1066,36 @@ fn m() {
 "#;
         let result = parser.parse(source, "test.rs").unwrap();
         assert!(result.calls.is_empty(), "лишние вызовы: {:?}", result.calls);
+    }
+
+    /// Внешний крейт — тоже импорт.
+    #[test]
+    fn test_parse_rust_extern_crate() {
+        let imports: Vec<_> = RustParser::new()
+            .parse("extern crate alloc;\nextern crate core as c2;\n", "a")
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [("", "alloc", ""), ("", "core", "c2")];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
+    }
+
+    /// `union` — тип, как `struct`.
+    #[test]
+    fn test_parse_rust_union() {
+        let parsed = RustParser::new()
+            .parse("/// Биты\nunion Bits { i: u32, f: f32 }\n", "a.rs")
+            .unwrap();
+        assert_eq!(parsed.classes.len(), 1);
+        assert_eq!(parsed.classes[0].name, "Bits");
     }
 }

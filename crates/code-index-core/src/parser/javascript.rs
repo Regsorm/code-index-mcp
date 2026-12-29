@@ -140,6 +140,7 @@ fn visit_node(
             visit_variable_declaration(node, ctx, class_name, current_func, parent_kind, depth);
         }
         "export_statement" => {
+            collect_reexports(node, ctx.source, &mut ctx.imports);
             // export default function / export const / export class
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -577,6 +578,51 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
     }
 }
 
+/// Повторный экспорт — зависимость от модуля, как импорт: `export {a as b} from "m"`,
+/// `export * from "m"`, `export * as ns from "m"`. Без `from` файл ничего не подключает.
+pub(super) fn collect_reexports(
+    node: tree_sitter::Node,
+    source: &[u8],
+    imports: &mut Vec<ParsedImport>,
+) {
+    let unquoted = |n: tree_sitter::Node| {
+        node_text(n, source)
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string()
+    };
+    let Some(module) = node.child_by_field_name("source").map(unquoted) else {
+        return;
+    };
+    let mut add = |name: Option<String>, alias: Option<String>| {
+        imports.push(ParsedImport {
+            module: Some(module.clone()),
+            name,
+            alias,
+            line: node.start_position().row + 1,
+            kind: "export".to_string(),
+        })
+    };
+    if let Some(clause) = find_child_by_kind(node, "export_clause") {
+        let mut cursor = clause.walk();
+        let mut empty = true;
+        for spec in clause.children(&mut cursor) {
+            if spec.kind() == "export_specifier" {
+                let text = |field| spec.child_by_field_name(field).map(unquoted);
+                add(text("name"), text("alias"));
+                empty = false;
+            }
+        }
+        if empty {
+            add(None, None);
+        }
+    } else {
+        let alias = find_child_by_kind(node, "namespace_export")
+            .and_then(|n| n.named_child(0))
+            .map(unquoted);
+        add(Some("*".to_string()), alias);
+    }
+}
+
 /// Модуль из `require('fs')`: вызов с одним строковым аргументом — это импорт, как в
 /// Ruby. `require(переменная)` остаётся обычным вызовом.
 pub(super) fn required_module(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
@@ -584,6 +630,25 @@ pub(super) fn required_module(node: tree_sitter::Node, source: &[u8]) -> Option<
     if function.kind() != "identifier" || node_text(function, source) != "require" {
         return None;
     }
+    module_argument(node, source)
+}
+
+/// Модуль из `import('m')`: загрузка модуля во время работы.
+pub(super) fn dynamic_import(node: tree_sitter::Node, source: &[u8]) -> Option<ParsedImport> {
+    if node.child_by_field_name("function")?.kind() != "import" {
+        return None;
+    }
+    Some(ParsedImport {
+        module: Some(module_argument(node, source)?),
+        name: None,
+        alias: None,
+        line: node.start_position().row + 1,
+        kind: "import".to_string(),
+    })
+}
+
+/// Единственный строковый аргумент вызова.
+fn module_argument(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     let args = node.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     let mut values = args
@@ -622,6 +687,7 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         });
         return;
     }
+    ctx.imports.extend(dynamic_import(node, source));
 
     // Callee: имя из поля function (`obj.method` → `method`)
     let callee = match node
@@ -913,5 +979,32 @@ module.exports = class { stop() { inExports(); } };\n";
         let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["render", "run", "stop"]);
         assert!(result.classes.is_empty(), "{:?}", result.classes);
+    }
+
+    /// Повторный экспорт и `import()` подключают модуль.
+    #[test]
+    fn test_parse_js_reexports_and_dynamic_import() {
+        let imports: Vec<_> = JavaScriptParser::new()
+            .parse("export {x, y as z} from 're1';\nexport * from 're2';\nexport * as w from 're3';\nconst d = import('dyn');\nconst n = import(name);\nexport {n};\n", "a")
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [
+            ("re1", "x", ""),
+            ("re1", "y", "z"),
+            ("re2", "*", ""),
+            ("re3", "*", "w"),
+            ("dyn", "", ""),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
     }
 }

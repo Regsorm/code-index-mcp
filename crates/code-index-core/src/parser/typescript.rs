@@ -167,7 +167,11 @@ fn visit_node(
         "lexical_declaration" | "variable_declaration" => {
             visit_variable_declaration(node, ctx, class_name, current_func, parent_kind, depth);
         }
+        "import_alias" => {
+            visit_import_alias(node, ctx);
+        }
         "export_statement" => {
+            super::javascript::collect_reexports(node, ctx.source, &mut ctx.imports);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 match child.kind() {
@@ -584,15 +588,36 @@ fn visit_variable_declarator(
     }
 }
 
+/// `import Short = Namespace.Inner;`
+fn visit_import_alias(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let text = |at| {
+        node.named_child(at)
+            .map(|n| node_text(n, ctx.source).to_string())
+    };
+    let (alias, module) = (text(0), text(1));
+    ctx.imports.push(ParsedImport {
+        module,
+        name: None,
+        alias,
+        line: node.start_position().row + 1,
+        kind: "import".to_string(),
+    });
+}
+
 /// Обработать import_statement (TypeScript)
 fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
     let source = ctx.source;
     let line = node.start_position().row + 1;
 
-    let module = node.child_by_field_name("source").map(|n| {
-        let text = node_text(n, source);
-        text.trim_matches(|c| c == '"' || c == '\'').to_string()
-    });
+    // import fs = require("fs"): модуль и имя лежат во вложенном узле
+    let required = find_child_by_kind(node, "import_require_clause");
+    let module = required
+        .unwrap_or(node)
+        .child_by_field_name("source")
+        .map(|n| {
+            let text = node_text(n, source);
+            text.trim_matches(|c| c == '"' || c == '\'').to_string()
+        });
 
     let mut cursor = node.walk();
     let mut found_names = false;
@@ -650,9 +675,12 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
     }
 
     if !found_names {
+        let name = required
+            .and_then(|n| find_child_by_kind(n, "identifier"))
+            .map(|n| node_text(n, source).to_string());
         ctx.imports.push(ParsedImport {
             module,
-            name: None,
+            name,
             alias: None,
             line,
             kind: "import".to_string(),
@@ -675,6 +703,8 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         });
         return;
     }
+    ctx.imports
+        .extend(super::javascript::dynamic_import(node, source));
 
     let callee = match node
         .child_by_field_name("function")
@@ -922,5 +952,35 @@ async function p() { return (await handler)(1); }\n";
         );
         assert!(result.functions.iter().any(|f| f.name == "h"));
         assert!(result.variables.is_empty(), "{:?}", result.variables);
+    }
+
+    /// Повторный экспорт, `import()`, `import x = require()` и псевдоним пространства имён.
+    #[test]
+    fn test_parse_ts_reexports_and_import_equals() {
+        let imports: Vec<_> = TypeScriptParser::new()
+            .parse("export {x, y as z} from 're1';\nexport * from 're2';\nexport * as w from 're3';\nconst d = import('dyn');\nimport fs = require('fs');\nimport al = NS.Inner;\nimport 'side';\n", "a")
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [
+            ("re1", "x", ""),
+            ("re1", "y", "z"),
+            ("re2", "*", ""),
+            ("re3", "*", "w"),
+            ("dyn", "", ""),
+            ("fs", "fs", ""),
+            ("NS.Inner", "", "al"),
+            ("side", "", ""),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
     }
 }

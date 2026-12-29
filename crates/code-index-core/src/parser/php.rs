@@ -304,18 +304,25 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
     }
 }
 
-/// Обработать namespace_use_declaration (`use Foo\Bar as Baz;`)
+/// Обработать namespace_use_declaration (`use Foo\Bar as Baz;`, `use Foo\{Bar, Baz};`)
 fn visit_use(node: tree_sitter::Node, ctx: &mut VisitContext) {
     let source = ctx.source;
     let line = node.start_position().row + 1;
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    // У группы общее начало имени стоит перед скобками.
+    let group = node.child_by_field_name("body");
+    let prefix = group
+        .and_then(|_| find_child_by_kind(node, "namespace_name"))
+        .map(|n| format!("{}\\", node_text(n, source)))
+        .unwrap_or_default();
+    let clauses = group.unwrap_or(node);
+    let mut cursor = clauses.walk();
+    for child in clauses.children(&mut cursor) {
         if child.kind() == "namespace_use_clause" {
             // Имя импортируемого символа (qualified_name или name)
             let module = find_child_by_kind(child, "qualified_name")
                 .or_else(|| find_child_by_kind(child, "name"))
-                .map(|n| node_text(n, source).to_string());
+                .map(|n| format!("{prefix}{}", node_text(n, source)));
             // Псевдоним (as X) — в грамматике 0.23 это поле `alias` самого clause
             let alias =
                 find_child_by_field(child, "alias").map(|n| node_text(n, source).to_string());
@@ -606,5 +613,41 @@ function footer() { return "f"; }
         let result = parser.parse(source, "template.php").unwrap();
         assert!(result.functions.iter().any(|f| f.name == "header"));
         assert!(result.functions.iter().any(|f| f.name == "footer"));
+    }
+
+    /// Группа `use Foo\{A, B as C}` раскладывается на отдельные импорты.
+    #[test]
+    fn test_parse_php_grouped_use() {
+        let imports: Vec<_> = PhpParser::new()
+            .parse(
+                r"<?php
+use Foo\{Bar, Baz as Q, Sub\Deep};
+use function Foo\{one, two};
+use A\B, C\D as E;
+",
+                "a",
+            )
+            .unwrap()
+            .imports
+            .iter()
+            .map(|i| {
+                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                (text(&i.module), text(&i.name), text(&i.alias))
+            })
+            .collect();
+        let expected = [
+            ("Foo\\Bar", "", ""),
+            ("Foo\\Baz", "", "Q"),
+            ("Foo\\Sub\\Deep", "", ""),
+            ("Foo\\one", "", ""),
+            ("Foo\\two", "", ""),
+            ("A\\B", "", ""),
+            ("C\\D", "", "E"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(m, n, a)| (m.to_string(), n.to_string(), a.to_string()))
+            .collect();
+        assert_eq!(imports, expected);
     }
 }
