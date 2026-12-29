@@ -82,8 +82,9 @@ impl IndexTool for BslSqlTool {
          callee_proc_name, callee_proc_key, call_type), data_links(from_object, from_path, \
          to_object, link_kind, is_composite, is_universal), role_rights(role_name, object_name, right_name), \
          metadata_code_usages(object_ref, object_ref_key, member_path, usage_kind, file_path, line; \
-         фильтровать по точному object_ref='Document.X' — SQLite lower() НЕ лоуэркейсит кириллицу, \
-         object_ref_key уже в нижнем регистре для поиска из приложения; \
+         object_ref записан, как в коде: сравнение object_ref='Document.X' (и to_object в data_links) \
+         само дополняется другими написаниями имени, а в соединениях бери object_ref_key — он в нижнем \
+         регистре, как full_name_key; SQLite lower() НЕ лоуэркейсит кириллицу; \
          usage_kind: manager | ref_type | query | \
          common_picture | style_item | template_call | \
          common_template_call | template_call_via_manager | template_call_via_receiver | \
@@ -674,10 +675,20 @@ fn former_names(
             None => content,
         };
         // Значение из `params` сравнивается как передано: так ищут текст из кода.
-        if param.is_none() {
-            if let Some(name) = crate::tools::sql_object_ref(conn, value, objects) {
-                return Some(format!("{ch}{name}{ch}"));
-            }
+        let named = match param {
+            Some(_) => None,
+            None => crate::tools::sql_object_ref(conn, value, objects),
+        };
+        let name = named.as_deref().unwrap_or(value);
+        let first = match param {
+            Some(_) => format!("?{content}"),
+            None => format!("{ch}{name}{ch}"),
+        };
+        if let Some(token) = every_spelling(conn, out, name, &first) {
+            return Some(token);
+        }
+        if named.is_some() {
+            return Some(first);
         }
         // В таблицах кода заменяется только ключ графа: имя без `::` там написано в коде.
         if !objects && !value.contains("::") {
@@ -716,6 +727,75 @@ fn former_names(
     (text, replaced)
 }
 
+/// `object_ref = 'Enum.X'` → `object_ref IN ('Enum.X', 'Enum.x')`: в `object_ref` и
+/// `to_object` имя стоит, как его записали в коде или в описании, а язык регистр не
+/// различает. `out` кончается сравнением, `first` — само значение. `None` — столбец другой
+/// или других написаний нет.
+fn every_spelling(
+    conn: &rusqlite::Connection,
+    out: &mut String,
+    name: &str,
+    first: &str,
+) -> Option<String> {
+    let text = out.trim_end();
+    let equality = [
+        ("!=", " NOT IN "),
+        ("<>", " NOT IN "),
+        ("==", " IN "),
+        ("=", " IN "),
+    ]
+    .iter()
+    .find_map(|(sign, list)| Some((text.strip_suffix(sign)?, *list)))
+    .filter(|(left, _)| !left.ends_with(['<', '>']));
+    let lower = text.to_ascii_lowercase();
+    let left = match equality {
+        Some((left, _)) => left,
+        None => {
+            let left = before_in_list(&lower)?.trim_end();
+            left.strip_suffix("not").unwrap_or(left)
+        }
+    };
+    let column = left
+        .trim_end()
+        .trim_end_matches(['"', '`', ']'])
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()?
+        .to_ascii_lowercase();
+    let spellings = match column.as_str() {
+        "object_ref" => {
+            "SELECT DISTINCT object_ref FROM metadata_code_usages \
+             WHERE repo = ?1 AND object_ref_key = ?2 AND object_ref <> ?3 ORDER BY 1"
+        }
+        "to_object" => {
+            "SELECT DISTINCT to_object FROM data_links \
+             WHERE repo = ?1 AND to_object_key = ?2 AND to_object <> ?3 ORDER BY 1"
+        }
+        _ => return None,
+    };
+    let others: Vec<String> = conn
+        .prepare_cached(spellings)
+        .and_then(|mut st| {
+            let key = crate::tools::name_key(name);
+            let rows = st.query_map(["default", key.as_str(), name], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default();
+    if others.is_empty() {
+        return None;
+    }
+    let mut list = first.to_string();
+    for other in others {
+        list.push_str(&format!(", '{}'", other.replace('\'', "''")));
+    }
+    let Some((left, operator)) = equality else {
+        return Some(list);
+    };
+    let left = left.len();
+    out.truncate(left);
+    out.push_str(operator);
+    Some(format!("({list})"))
+}
+
 enum Operator {
     Glob,
     Like,
@@ -748,6 +828,11 @@ fn pattern_operator(out: &mut String) -> Option<Operator> {
     if lower.ends_with("glob") {
         return Some(Operator::Glob);
     }
+    before_in_list(&lower).map(|_| Operator::List)
+}
+
+/// Начало запроса до `IN (…`, если `lower` кончается внутри такого списка.
+fn before_in_list(lower: &str) -> Option<&str> {
     if !lower.ends_with(['(', ',']) {
         return None;
     }
@@ -767,9 +852,7 @@ fn pattern_operator(out: &mut String) -> Option<Operator> {
     }
     let before = lower[..*open.last()?].trim_end();
     let before = before.strip_suffix("in")?;
-    before
-        .ends_with(char::is_whitespace)
-        .then_some(Operator::List)
+    before.ends_with(char::is_whitespace).then_some(before)
 }
 
 /// Запрос читает таблицы, где внешние отчёты и обработки до 1.28.0 лежали под именами
@@ -1306,6 +1389,56 @@ mod tests {
             collect_rows(&mut stmt, vec![SqlValue::Text("Document".into())], 0, 100).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], json!("Document.Реализация"));
+    }
+
+    #[test]
+    fn object_name_is_compared_in_every_spelling() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        let conn = storage.conn();
+        for (line, name) in ["Enum.ВидыОпераций", "Enum.Видыопераций", "Enum.Другое"]
+            .iter()
+            .enumerate()
+        {
+            let key = crate::tools::name_key(name);
+            conn.execute(
+                "INSERT INTO metadata_code_usages \
+                 (repo, object_ref, object_ref_key, usage_kind, file_path, line) \
+                 VALUES ('default', ?1, ?2, 'manager', 'a.bsl', ?3)",
+                rusqlite::params![name, key, line as i64],
+            )
+            .unwrap();
+        }
+        let lines = |tail: &str, params: &[&str]| -> Vec<i64> {
+            let sql = format!("SELECT line FROM metadata_code_usages u WHERE {tail} ORDER BY 1");
+            let mut bound: Vec<SqlValue> = params
+                .iter()
+                .map(|p| SqlValue::Text(p.to_string()))
+                .collect();
+            let (sql, _) = former_names(conn, &sql, &mut bound, &mut Vec::new());
+            let mut st = conn.prepare(&sql).unwrap();
+            let rows = st
+                .query_map(rusqlite::params_from_iter(bound), |r| r.get(0))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let name = "Enum.ВидыОпераций";
+        assert_eq!(lines("object_ref = 'Enum.ВидыОпераций'", &[]), [0, 1]);
+        assert_eq!(lines("u.\"object_ref\"=='Enum.ВидыОпераций'", &[]), [0, 1]);
+        assert_eq!(lines("object_ref = ?1 AND line < 9", &[name]), [0, 1]);
+        assert_eq!(lines("line < ? AND object_ref = ?", &["9", name]), [0, 1]);
+        assert_eq!(lines("object_ref <> ?1", &[name]), [2]);
+        assert_eq!(
+            lines("object_ref IN ('Enum.Другое', ?1)", &[name]),
+            [0, 1, 2]
+        );
+        assert_eq!(lines("object_ref NOT IN (?1)", &[name]), [2]);
+        // Другой столбец и имя с одним написанием не меняются.
+        assert_eq!(lines("file_path = ?1", &[name]), [0i64; 0]);
+        assert_eq!(lines("object_ref = 'Enum.Другое'", &[]), [2]);
+        assert_eq!(lines("object_ref >= 'Enum.Видыопераций'", &[]), [1, 2]);
     }
 
     #[test]
