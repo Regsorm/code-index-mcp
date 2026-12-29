@@ -27,7 +27,7 @@ pub struct IndexConfig {
     /// Phase 2 (v0.8.0): максимальный размер code-файла, content которого
     /// сохраняется в `file_contents` с zstd-сжатием. Файлы крупнее
     /// продолжают индексироваться по AST/FTS, но `read_file` для них
-    /// вернёт `oversize=true` без content. Дефолт 5 МБ. Можно переопределить
+    /// вернёт `oversize=true` без content. Дефолт 16 МБ. Можно переопределить
     /// в `daemon.toml` (`[indexer].max_code_file_size_bytes` или
     /// `[[paths]].max_code_file_size_bytes`); worker присваивает эффективное
     /// значение этому полю перед запуском Indexer'а.
@@ -253,7 +253,7 @@ fn default_max_file_size() -> usize {
 }
 
 fn default_max_code_file_size() -> usize {
-    5 * 1_048_576 // 5 МБ — Phase 2 (см. также DEFAULT_MAX_CODE_FILE_SIZE_BYTES в daemon_core::config)
+    16 * 1_048_576 // 16 МБ — Phase 2 (см. также DEFAULT_MAX_CODE_FILE_SIZE_BYTES в daemon_core::config)
 }
 
 fn default_batch_size() -> usize {

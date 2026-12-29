@@ -231,10 +231,10 @@ sqlite3 C:/<repo>/.code-index/index.db "PRAGMA wal_checkpoint(TRUNCATE);"
 Конфигурация в `daemon.toml` — два уровня переопределения:
 ```toml
 [indexer]
-max_code_file_size_bytes = 5242880   # глобальный default 5 МБ
+max_code_file_size_bytes = 16777216  # глобальный default 16 МБ
 
 [[paths]]
 path = "C:/Repo1C"
-max_code_file_size_bytes = 10485760  # per-repo override (10 МБ)
+max_code_file_size_bytes = 33554432  # per-repo override (32 МБ)
 ```
-Приоритет: per-path → `[indexer]` → hardcoded **5 МБ**. Файлы крупнее лимита получают `oversize=1`, `content_blob=NULL`. AST/FTS/граф вызовов работают как обычно. `read_file` отдаёт `oversize=true` + `hint`. `grep_code` пропускает.
+Приоритет: per-path → `[indexer]` → hardcoded **16 МБ**. Файлы крупнее лимита получают `oversize=1`, `content_blob=NULL`. AST/FTS/граф вызовов работают как обычно. `read_file` отдаёт `oversize=true` + `hint`. `grep_code` пропускает.

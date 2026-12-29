@@ -9,7 +9,7 @@
 // log_level = "info"
 //
 // [indexer]
-// max_code_file_size_bytes = 5242880   # глобальный лимит content для code (5 МБ default)
+// max_code_file_size_bytes = 5242880   # глобальный лимит content для code (по умолчанию 16 МБ)
 // bulk_batch_threshold = 8000          # с этого числа изменившихся файлов — пакетная обработка
 //
 // [[paths]]
@@ -85,7 +85,9 @@ pub struct DaemonFileConfig {
 /// Дефолтный hardcoded-лимит размера code-файла, content которого сохраняется
 /// в `file_contents` с zstd-сжатием. Файлы крупнее не получают content, но
 /// продолжают индексироваться по AST/FTS. Подробности — в `IndexerSection`.
-pub const DEFAULT_MAX_CODE_FILE_SIZE_BYTES: usize = 5 * 1024 * 1024; // 5 МБ
+/// Модули обмена типовых конфигураций 1С занимают 5–8 МБ: при пределе в 5 МБ
+/// `grep_code` их не просматривал и каждый ответ по базе был неполным.
+pub const DEFAULT_MAX_CODE_FILE_SIZE_BYTES: usize = 16 * 1024 * 1024; // 16 МБ
 
 /// Дефолтное число изменившихся файлов, с которого пачка обрабатывается не
 /// пофайлово, а пакетно (обход всего дерева, разбор в несколько потоков,
@@ -105,11 +107,11 @@ pub const DEFAULT_BULK_BATCH_THRESHOLD: usize = 8000;
 /// Приоритет значения для конкретной папки:
 ///   1. `paths[i].max_code_file_size_bytes` — per-path override (если задано);
 ///   2. `[indexer].max_code_file_size_bytes` — глобальный override (если задано);
-///   3. `DEFAULT_MAX_CODE_FILE_SIZE_BYTES` — hardcoded дефолт 5 МБ.
+///   3. `DEFAULT_MAX_CODE_FILE_SIZE_BYTES` — hardcoded дефолт 16 МБ.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct IndexerSection {
     /// Глобальный лимит размера code-файла для сохранения content.
-    /// `None` → используется hardcoded дефолт 5 МБ.
+    /// `None` → используется hardcoded дефолт 16 МБ.
     #[serde(default)]
     pub max_code_file_size_bytes: Option<usize>,
 
@@ -606,7 +608,7 @@ pub struct PathEntry {
 
     /// Per-path override лимита размера code-файла для сохранения content
     /// в `file_contents` (Phase 2). `None` → использовать глобальный
-    /// `[indexer].max_code_file_size_bytes` либо hardcoded дефолт 5 МБ.
+    /// `[indexer].max_code_file_size_bytes` либо hardcoded дефолт 16 МБ.
     #[serde(default)]
     pub max_code_file_size_bytes: Option<usize>,
 
@@ -646,7 +648,7 @@ impl PathEntry {
     }
 
     /// Эффективный лимит на размер code-файла для сохранения content.
-    /// Приоритет: per-path → глобальный `[indexer]` → hardcoded дефолт 5 МБ.
+    /// Приоритет: per-path → глобальный `[indexer]` → hardcoded дефолт 16 МБ.
     pub fn effective_max_code_file_size(&self, indexer: &IndexerSection) -> usize {
         self.max_code_file_size_bytes
             .or(indexer.max_code_file_size_bytes)
@@ -937,14 +939,14 @@ mod tests {
             "без per-path должен браться глобальный"
         );
 
-        // 3. Ни один не задан — hardcoded дефолт 5 МБ.
+        // 3. Ни один не задан — hardcoded дефолт 16 МБ.
         let indexer_empty = IndexerSection::default();
         assert_eq!(
             entry_no_override.effective_max_code_file_size(&indexer_empty),
             DEFAULT_MAX_CODE_FILE_SIZE_BYTES,
             "без override должен браться hardcoded дефолт"
         );
-        assert_eq!(DEFAULT_MAX_CODE_FILE_SIZE_BYTES, 5 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_CODE_FILE_SIZE_BYTES, 16 * 1024 * 1024);
     }
 
     #[test]
