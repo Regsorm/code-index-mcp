@@ -2547,7 +2547,8 @@ fn proceed_call_is_bound_to_the_original_method() {
     let bound = |st: &Storage, area: &str, module: &str, caller: &str| -> Vec<(String, String)> {
         let path = format!("extensions/{area}/{module}");
         crate::qualified_callers::bound_callees(st, &path, caller)
-            .into_values()
+            .targets()
+            .map(|(name, path)| (path.clone(), name.clone()))
             .collect()
     };
     for module in modules {
@@ -2621,8 +2622,8 @@ fn extension_calls_reach_the_same_base_module() {
     let bound = |st: &Storage, module: &str| -> Vec<String> {
         let path = format!("extensions/А/{module}");
         let mut found: Vec<String> = crate::qualified_callers::bound_callees(st, &path, "А_Старт")
-            .into_values()
-            .map(|(path, name)| format!("{path}::{name}"))
+            .targets()
+            .map(|(name, path)| format!("{path}::{name}"))
             .collect();
         found.sort();
         found
@@ -7273,17 +7274,19 @@ fn bound_callees_form_to_object_module() {
 
     let bound = crate::qualified_callers::bound_callees(&st, TEST_FORM, "ПриСоздании");
     assert_eq!(
-        bound.get("ОбработкаОбъект.Метод"),
-        Some(&(TEST_OBJ.to_string(), "Метод".to_string())),
+        bound.at("ОбработкаОбъект.Метод", 1),
+        [("Метод".to_string(), TEST_OBJ.to_string())],
         "вызов из формы ведёт в модуль объекта этой формы"
     );
     assert!(
-        !bound.contains_key("ОбработкаОбъект.НетТакого"),
+        bound.at("ОбработкаОбъект.НетТакого", 1).is_empty(),
         "вызова нет в графе — привязки нет"
     );
     assert!(
-        crate::qualified_callers::bound_callees(&st, TEST_FORM, "НетТакойПроцедуры").is_empty(),
-        "у процедуры без вызовов карта пуста"
+        crate::qualified_callers::bound_callees(&st, TEST_FORM, "НетТакойПроцедуры")
+            .at("ОбработкаОбъект.Метод", 1)
+            .is_empty(),
+        "у процедуры без вызовов привязок нет"
     );
 }
 
@@ -7330,8 +7333,9 @@ fn own_module_receiver_resolves_to_caller_module() {
     let (_full_dir, _, full, _) = storage(form_calls);
     let bound = |path: &str, callee: &str| {
         crate::qualified_callers::bound_callees(&full, path, "П")
-            .remove(callee)
-            .map(|(file, name)| format!("{file}::{name}"))
+            .at(callee, 1)
+            .pop()
+            .map(|(name, file)| format!("{file}::{name}"))
     };
     let own = |path: &str| Some(format!("{path}::Метод"));
 
@@ -7345,11 +7349,9 @@ fn own_module_receiver_resolves_to_caller_module() {
     // Неэкспортная процедура и платформенный метод через точку недоступны.
     assert_eq!(bound(TEST_FORM, "ЭтотОбъект.Локальный"), None);
     assert_eq!(bound(TEST_FORM, "ЭтотОбъект.Закрыть"), None);
-    // Нет в своём модуле — решает правило (д), как раньше. Обычная форма — тоже.
-    assert_eq!(
-        bound(TEST_FORM, "ЭтотОбъект.ТолькоВОбъекте"),
-        Some(format!("{TEST_OBJ}::ТолькоВОбъекте"))
-    );
+    // `ЭтотОбъект` управляемой формы — сама форма: метода объекта у неё нет.
+    // В обычной форме это объект, и решает правило (д).
+    assert_eq!(bound(TEST_FORM, "ЭтотОбъект.ТолькоВОбъекте"), None);
     assert_eq!(bound(ORDINARY, "ЭтотОбъект.Метод"), own(TEST_OBJ));
 
     let callers = crate::qualified_callers::callers_of_definition(&full, "Метод", TEST_CM);
@@ -7359,8 +7361,6 @@ fn own_module_receiver_resolves_to_caller_module() {
     set_calls(part.conn(), form, form_calls);
     run_incremental_extras(&repo, &mut part, &[repo.join(TEST_FORM)], &[]).unwrap();
     assert_eq!(snapshot_pcg(part.conn()), snapshot_pcg(full.conn()));
-    let keys = |st: &Storage| crate::qualified_callers::bound_callees(st, TEST_FORM, "П");
-    assert_eq!(keys(&part), keys(&full));
 }
 
 #[test]
@@ -8681,6 +8681,19 @@ fn local_module_factory_and_parameter_edges() {
     };
     assert!(resolved(&expected, "M.Open"));
     assert!(resolved(&expected, "Target.Open"));
+    // Индекс прежних правил помечен другим значением и перерешается один раз.
+    conn.execute(
+        "UPDATE module_variable_state SET key = '1' WHERE kind = 'receivers'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE proc_call_graph SET callee_proc_key = NULL WHERE callee_proc_name = 'M.Open'",
+        [],
+    )
+    .unwrap();
+    upgrade_module_receivers(conn).unwrap();
+    assert_eq!(snapshot_direct_keys(conn), expected);
     // Simulate the old, pruned graph and verify that the second upgrade is a no-op.
     conn.execute_batch(
         "DELETE FROM module_variable_state WHERE kind='receivers';
@@ -8837,6 +8850,80 @@ fn module_variable_calls_get_address() {
             "проверка после присваивания",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли М <> Неопределено Тогда\n\tМ.Открыть();\nКонецЕсли;",
         ),
+        MvCase {
+            expect: Some("CommonModules/Печать/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "оператор после КонецЕсли без точки с запятой",
+                "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли Истина Тогда\n\tФ();\nКонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
+            )
+        },
+        MvCase {
+            expect: Some("CommonModules/Печать/Ext/Module.bsl::Открыть"),
+            ..yes(
+                "Перем без точки с запятой",
+                "Перем М\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
+            )
+        },
+        yes(
+            "параметр",
+            "Процедура П(М)\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nКонецПроцедуры",
+        ),
+        yes(
+            "Вставка",
+            "#Вставка\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#КонецВставки\nМ.Открыть();",
+        ),
+        yes(
+            "If",
+            "#If Server Then\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#EndIf\nМ.Открыть();",
+        ),
+        yes(
+            "директива в стороне от вызова",
+            "#Если Клиент Тогда\n\tА = 1;\n#Иначе\n\tА = 2;\n#КонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "вызов внутри директивы",
+            "#Если Сервер Или ВнешнееСоединение Тогда\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\n#КонецЕсли",
+        ),
+        yes(
+            "Выполнить после вызова",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nВыполнить(Текст);",
+        ),
+        yes(
+            "Выполнить до присваивания",
+            "Выполнить(Текст);\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
+        ),
+        yes(
+            "передача аргументом после вызова",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nПодменить(М);",
+        ),
+        yes(
+            "чужое значение после вызова",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nМ = ДругойОбъект();",
+        ),
+        yes(
+            "чужое значение в другой ветке",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИначе\n\tМ = ДругойОбъект();\nКонецЕсли;\nМ.Открыть();",
+        ),
+        yes(
+            "другой модуль до возврата",
+            "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\n\tВозврат;\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nКонецЕсли;\nМ.Открыть();",
+        ),
+        yes(
+            "присваивание в конце цикла",
+            "М = Неопределено;\nПока Истина Цикл\n\tЕсли М <> Неопределено Тогда\n\t\tМ.Открыть();\n\tКонецЕсли;\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nКонецЦикла;",
+        ),
+        yes(
+            "вызов в обработчике исключения",
+            "Попытка\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n\tСделать();\n\tМ = Неопределено;\nИсключение\n\tМ.Открыть();\nКонецПопытки;",
+        ),
+        yes(
+            "переход по метке",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nПерейти ~Конец;\n~Конец:\nМ.Открыть();",
+        ),
+        yes(
+            "код под Удаление исключён",
+            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#Удаление\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\n#КонецУдаления\nМ.Открыть();",
+        ),
         yes(
             "член объекта с тем же именем",
             "Х = Объект.М;\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();",
@@ -8921,20 +9008,12 @@ fn module_variable_calls_stay_without_address() {
             "Если Истина Тогда\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nИначе\n\tМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nКонецЕсли;\nМ.Открыть();",
         ),
         no(
-            "оператор после КонецЕсли без точки с запятой",
-            "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nЕсли Истина Тогда\n\tФ();\nКонецЕсли\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
-        ),
-        no(
             "сброс после присваивания модуля",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ = Неопределено;\nМ.Открыть();",
         ),
         no(
             "вызов после начального Неопределено, но до присваивания модуля",
             "М = Неопределено;\nМ.Открыть();\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");",
-        ),
-        no(
-            "параметр",
-            "Процедура П(М)\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ.Открыть();\nКонецПроцедуры",
         ),
         no(
             "вызов до присваивания",
@@ -8993,10 +9072,6 @@ fn module_variable_calls_stay_without_address() {
             "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nВыполнить(\"М = ОбщегоНазначения.ОбщийМодуль(\"\"Печать\"\")\");\nМ.Открыть();",
         ),
         no(
-            "Перем без точки с запятой",
-            "Перем М\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nМ = ОбщегоНазначения.ОбщийМодуль(\"Печать\");\nМ.Открыть();",
-        ),
-        no(
             "неоднозначный модуль",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Двойной\");\nМ.Открыть();",
         ),
@@ -9007,14 +9082,6 @@ fn module_variable_calls_stay_without_address() {
         no(
             "Вычислить",
             "М = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\nХ = Вычислить(\"Подменить(М)\");\nМ.Открыть();",
-        ),
-        no(
-            "Вставка",
-            "#Вставка\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#КонецВставки\nМ.Открыть();",
-        ),
-        no(
-            "If",
-            "#If Server Then\nМ = ОбщегоНазначения.ОбщийМодуль(\"Файлы\");\n#EndIf\nМ.Открыть();",
         ),
         no(
             "присваивание, разорванное директивой",
@@ -9884,9 +9951,9 @@ fn indexed_case_resolution_matches_full_for_unicode_and_ambiguity() {
         );
         let first = ensure_file(conn, a);
         for name in ["КлючМодуля", "KeyCase", "İsim", "DuplicateKey"] {
-            set_func(conn, first, name, "()");
+            set_func(conn, first, name, "() Экспорт");
         }
-        set_func(conn, ensure_file(conn, b), "duplicatekey", "()");
+        set_func(conn, ensure_file(conn, b), "duplicatekey", "() Экспорт");
         storage
     };
     let mut full = make_storage();
@@ -11017,8 +11084,9 @@ fn manager_variable_dependents_only_for_that_object() {
     let target = Some((organizations.to_string(), "Открыть".to_string()));
     let bound = |path: &str, callee: &str| {
         crate::qualified_callers::bound_callees(&st, path, "А")
-            .get(callee)
-            .cloned()
+            .at(callee, 1)
+            .pop()
+            .map(|(name, path)| (path, name))
     };
     assert_eq!(
         bound("Documents/Заказ/Ext/ObjectModule.bsl", "М.Открыть"),
@@ -11104,11 +11172,17 @@ fn full_graph_resolves_manager_only_methods_through_the_factory() {
     set_calls(conn, file, &calls);
     run_index_extras(tmp.path(), &mut storage).unwrap();
     let addresses = crate::qualified_callers::bound_callees(&storage, caller, "П");
-    let expected = (manager.to_owned(), "ОсобыйМетод".to_owned());
-    assert_eq!(addresses.get("М.ОсобыйМетод"), Some(&expected));
+    let expected = ("ОсобыйМетод".to_owned(), manager.to_owned());
     assert_eq!(
-        addresses.get("().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Items\").ОсобыйМетод"),
-        Some(&expected)
+        addresses.at("М.ОсобыйМетод", 1),
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(
+        addresses.at(
+            "().ОбщегоНазначения.ОбщийМодуль(\"Справочники.Items\").ОсобыйМетод",
+            1
+        ),
+        [expected]
     );
 }
 
@@ -11360,13 +11434,10 @@ fn manager_factory_must_return_the_manager_for_the_original_name() {
     let mut errors = Vec::new();
     for (factory, literal, caller, expected_path, expected_count) in scenarios {
         let bound = crate::qualified_callers::bound_callees(&st, &caller, "Проверить");
-        let mut edges = bound
-            .iter()
-            .filter(|(callee, (path, method))| {
-                callee.ends_with(".Открыть") && path == expected_path && method == "Открыть"
-            })
+        let edges = bound
+            .targets()
+            .filter(|(method, path)| path == expected_path && method == "Открыть")
             .collect::<Vec<_>>();
-        edges.sort_unstable_by_key(|(key, _)| *key);
         eprintln!(
             "{factory} {literal}: expected={expected_count}, observed={}, edges={edges:?}",
             edges.len()

@@ -14,8 +14,12 @@
 //! квалификатор — имя переменной, а не модуля. Правило (в) такой вызов не
 //! адресует, отсев удаляет его как вызов метода объекта, и у процедуры общего
 //! модуля, которую зовут только так, вызывающих нет. Здесь адрес выводится из
-//! присваивания в той же процедуре — при условиях, перечисленных у
-//! [`module_variables`]; всё прочее остаётся без адреса.
+//! присваивания в той же процедуре, которое доходит до вызова ([`flow`]).
+//!
+//! Если вызовы `М.Метод` одной процедуры ведут в разные модули, строка графа на
+//! пару «процедура, вызов» одна, а адресов несколько. Тогда на каждый адрес идёт
+//! своя строка, и к вызову приписаны модуль и места ([`split_site_callee`]):
+//! `М.Метод@Модуль:3,7`.
 //!
 //! Серверная фабрика БСП с именем вида `"Вид.Имя"` возвращает модуль менеджера
 //! объекта (`ОбщегоНазначения.ОбщийМодуль("Справочники.ВерсииФайлов")`, ветка
@@ -37,7 +41,11 @@ use super::*;
 use crate::code_usages::{is_word, scan_line, STRING_MARKER};
 use crate::tools::name_key;
 
+mod callbacks;
+mod flow;
 mod local;
+
+pub(crate) use callbacks::*;
 
 /// Слова, после которых начинается оператор: присваивание стоит только там.
 /// После `Если`, `Пока`, `Возврат`, `И` и прочих та же запись `Имя = …` —
@@ -194,12 +202,53 @@ enum Token {
     Word(String),
     Str(String),
     Sym(char),
+    /// Строка-директива целиком. Нераспознанная остаётся лексемами с `#`.
+    Directive(Directive),
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Directive {
+    If,
+    ElseIf,
+    Else,
+    EndIf,
+    Insert,
+    Delete,
+    EndDelete,
+}
+
+/// Директива, если строка состоит только из неё.
+fn directive(line: &[Token]) -> Option<Directive> {
+    let kind = match word(line, 1).filter(|_| sym(line, 0, '#'))? {
+        "если" | "if" => Directive::If,
+        "иначеесли" | "elsif" | "elseif" => Directive::ElseIf,
+        "иначе" | "else" => Directive::Else,
+        "конецесли" | "endif" => Directive::EndIf,
+        "вставка" | "insert" | "конецвставки" | "endinsert" => Directive::Insert,
+        "удаление" | "delete" => Directive::Delete,
+        "конецудаления" | "enddelete" => Directive::EndDelete,
+        _ => return None,
+    };
+    let whole = match kind {
+        Directive::If | Directive::ElseIf => {
+            let ends = |t: &Token| matches!(t, Token::Word(w) if w == "тогда" || w == "then");
+            line.iter().position(ends) == Some(line.len() - 1)
+        }
+        _ => line.len() == 2,
+    };
+    whole.then_some(kind)
 }
 
 fn lex(body: &str) -> Vec<Token> {
+    lex_lines(body).0
+}
+
+/// Лексемы тела и номер строки каждой, считая первую строку тела нулевой.
+fn lex_lines(body: &str) -> (Vec<Token>, Vec<usize>) {
     let mut out: Vec<Token> = Vec::new();
+    let mut lines: Vec<usize> = Vec::new();
     let mut in_string = false;
-    for raw in body.split('\n') {
+    for (number, raw) in body.split('\n').enumerate() {
         // NFC до разбора: в NFD буква с диакритикой разбивала бы слово.
         let raw: String = raw.strip_suffix('\r').unwrap_or(raw).nfc().collect();
         let (code, strings, carry) = scan_line(&raw, in_string);
@@ -239,11 +288,21 @@ fn lex(body: &str) -> Vec<Token> {
             Some("конецобласти" | "endregion") => line.len() == 2,
             _ => false,
         };
+        if let Some(kind) = directive(&line) {
+            line = vec![Token::Directive(kind)];
+        }
         if !region {
+            lines.resize(lines.len() + line.len(), number);
             out.extend(line);
         }
     }
-    out
+    (out, lines)
+}
+
+/// Есть ли в теле условные директивы.
+fn has_directives(lx: &[Token]) -> bool {
+    lx.iter()
+        .any(|t| matches!(t, Token::Sym('#') | Token::Directive(_)))
 }
 
 fn word(lx: &[Token], k: usize) -> Option<&str> {
@@ -268,12 +327,13 @@ fn statement_start(lx: &[Token], i: usize) -> bool {
         Token::Sym(c) => matches!(c, ';' | ')' | ':'),
         Token::Word(w) => STATEMENT_START_WORDS.contains(&w.as_str()),
         Token::Str(_) => false,
+        Token::Directive(_) => true,
     }
 }
 
 fn statement_end(lx: &[Token], i: usize) -> bool {
     match lx.get(i) {
-        None | Some(Token::Sym(';')) => true,
+        None | Some(Token::Sym(';') | Token::Directive(_)) => true,
         Some(Token::Word(w)) => BLOCK_END_WORDS.contains(&w.as_str()),
         Some(_) => false,
     }
@@ -297,6 +357,11 @@ fn module_literal(
         (false, _) => (j, bare),
         _ => return None,
     };
+    factory_literal(lx, k, functions)
+}
+
+/// Имя модуля из вызова `ОбщийМодуль("Имя")` с лексемы `k` до конца оператора.
+fn factory_literal(lx: &[Token], k: usize, functions: &HashMap<String, bool>) -> Option<String> {
     let name = match lx.get(k + 2) {
         Some(Token::Str(s)) => s,
         _ => return None,
@@ -313,11 +378,25 @@ fn module_literal(
     }
 }
 
-/// Переменные процедуры, в которых наверняка лежит общий модуль или модуль
-/// менеджера: ключ имени переменной ([`name_key`]) → имя общего модуля из
-/// литерала (как записано) или `"<Папка>.<Имя>"` ([`manager_literal`]).
-///
-/// `qualifiers` — модули-фабрики
+const EVALUATE_WORDS: [&str; 2] = ["вычислить", "eval"];
+
+/// Имя из `Вычислить("Имя")` с лексемы `k`. Так внешние обработки получают общий
+/// модуль, которого в конфигурации может не быть. Любой другой текст — не имя.
+fn evaluated_module(lx: &[Token], k: usize) -> Option<&str> {
+    let call = word(lx, k).is_some_and(|w| EVALUATE_WORDS.contains(&w))
+        && !sym(lx, k.wrapping_sub(1), '.')
+        && sym(lx, k + 1, '(')
+        && sym(lx, k + 3, ')');
+    match lx.get(k + 2) {
+        Some(Token::Str(s)) if call => {
+            let starts = s.chars().next().is_some_and(|c| !c.is_ascii_digit());
+            (starts && s.chars().all(is_word)).then_some(s)
+        }
+        _ => None,
+    }
+}
+
+/// Откуда берутся модули: `qualifiers` — модули-фабрики
 /// и их функции `ОбщийМодуль` / `CommonModule`, `bare` — функции модуля
 /// вызывающего для голой формы, `module_vars` и `globals` — переменные, которые
 /// может переприсвоить другая процедура. Каждое условие закреплено случаем
@@ -327,139 +406,64 @@ struct Context<'a> {
     bare: &'a HashMap<String, bool>,
     module_vars: &'a HashSet<String>,
     globals: &'a HashSet<String>,
+    /// Местные функции без параметров, которые возвращают общий модуль по имени.
+    makers: &'a HashMap<String, Vec<String>>,
+    /// Местная процедура → номера параметров, которые она не меняет.
+    readonly: &'a HashMap<String, HashSet<usize>>,
 }
 
-fn module_variables(
-    tokens: &[Token],
-    context: &Context<'_>,
-    readonly_args: &HashSet<usize>,
-    callees: &[String],
-) -> HashMap<String, String> {
-    let Context {
-        qualifiers,
-        bare,
-        module_vars,
-        globals,
-    } = *context;
-    let lx = tokens;
-    #[derive(Default)]
-    struct State {
-        assigned: bool,
-        poisoned: bool,
-        module: Option<String>,
-    }
-    enum Decl {
-        None,
-        ExpectName,
-        AfterName,
-    }
-    // Отказ для всей процедуры: условная директива, исполняемый текст. Имя
-    // квалификатора не перед точкой (параметр, `Перем`, присваивание) или в
-    // переменных модуля подменяет модуль — такой квалификатор не принимается.
-    let mut shadowed: HashSet<&str> = HashSet::new();
-    for i in 0..lx.len() {
-        // Строки `#Область` выброшены при разборе: здесь `#` — условная директива.
-        if sym(lx, i, '#') {
-            return HashMap::new();
-        }
-        let Some(w) = word(lx, i) else { continue };
-        if sym(lx, i.wrapping_sub(1), '.') {
+/// Квалификаторы фабрики, которые процедура подменяет: имя стоит не перед точкой
+/// (параметр, `Перем`, присваивание) или есть среди переменных модуля.
+fn shadowed_qualifiers<'a>(lx: &'a [Token], context: &Context<'_>) -> HashSet<&'a str> {
+    (0..lx.len())
+        .filter(|&i| !sym(lx, i.wrapping_sub(1), '.'))
+        .filter_map(|i| word(lx, i).map(|w| (i, w)))
+        .filter(|(_, w)| context.qualifiers.contains_key(*w))
+        .filter(|(i, w)| {
+            !sym(lx, i + 1, '.') || context.module_vars.contains(*w) || context.globals.contains(*w)
+        })
+        .map(|(_, w)| w)
+        .collect()
+}
+
+/// Вызов `Приёмник.Метод(` в теле процедуры: ключи имён, строка от начала тела и
+/// модули, которые могут быть в приёмнике (ключ → имя, как записано: общий
+/// модуль из литерала или `"<Папка>.<Имя>"`, см. [`manager_literal`]).
+struct ReceiverCall {
+    receiver: String,
+    method: String,
+    line: usize,
+    modules: std::collections::BTreeMap<String, String>,
+}
+
+/// Что даёт тело процедуры: вызовы через переменную и приёмники-фабрики
+/// (`ОбщийМодуль("Имя").Метод()`) с их модулями.
+#[derive(Default)]
+struct Receivers {
+    calls: Vec<ReceiverCall>,
+    results: HashMap<String, String>,
+}
+
+fn receivers(body: &str, context: &Context<'_>, callees: &[String]) -> Receivers {
+    let (tokens, lines) = lex_lines(body);
+    let lx = tokens.as_slice();
+    let shadowed = shadowed_qualifiers(lx, context);
+    let mut reads = flow::reads(lx, context, &shadowed, &HashSet::new());
+    let mut out = Receivers::default();
+    for i in 0..lx.len().saturating_sub(3) {
+        let (Some(receiver), Some(method)) = (word(lx, i), word(lx, i + 2)) else {
             continue;
-        }
-        if EXECUTE_WORDS.contains(&w) {
-            return HashMap::new();
-        }
-        if qualifiers.contains_key(w)
-            && (!sym(lx, i + 1, '.') || module_vars.contains(w) || globals.contains(w))
-        {
-            shadowed.insert(w);
-        }
-    }
-    let mut vars: HashMap<String, State> = HashMap::new();
-    let mut local_decl: HashSet<String> = HashSet::new();
-    // Открытые скобки: `true` — вызов, в котором аргумент передаётся по ссылке.
-    let mut parens: Vec<bool> = Vec::new();
-    let mut decl = Decl::None;
-    for i in 0..lx.len() {
-        match (&decl, &lx[i]) {
-            (Decl::ExpectName, Token::Word(w)) => {
-                local_decl.insert(w.clone());
-                decl = Decl::AfterName;
-                continue;
-            }
-            (Decl::AfterName, Token::Sym(',')) => {
-                decl = Decl::ExpectName;
-                continue;
-            }
-            (Decl::AfterName, Token::Word(w)) if EXPORT_WORDS.contains(&w.as_str()) => continue,
-            (Decl::None, _) => {}
-            // `Перем М` без `;`: объявление закончилось, лексема — уже код.
-            _ => decl = Decl::None,
-        }
-        let w = match &lx[i] {
-            Token::Sym('(') => {
-                let by_ref_call = word(lx, i.wrapping_sub(1)).is_some()
-                    && !word(lx, i.wrapping_sub(2)).is_some_and(|p| NEW_WORDS.contains(&p));
-                parens.push(by_ref_call);
-                continue;
-            }
-            Token::Sym(')') => {
-                parens.pop();
-                continue;
-            }
-            Token::Word(w) => w,
-            _ => continue,
         };
-        if DECLARATION_WORDS.contains(&w.as_str()) && statement_start(lx, i) {
-            decl = Decl::ExpectName;
-            continue;
-        }
-        // Член объекта (`Объект.Имя`) — не переменная процедуры.
-        if sym(lx, i.wrapping_sub(1), '.') {
-            continue;
-        }
-        let loop_variable =
-            word(lx, i.wrapping_sub(1)).is_some_and(|p| LOOP_VARIABLE_WORDS.contains(&p));
-        let assignment = loop_variable || (sym(lx, i + 1, '=') && statement_start(lx, i));
-        let by_ref_argument = (sym(lx, i.wrapping_sub(1), '(') || sym(lx, i.wrapping_sub(1), ','))
-            && (sym(lx, i + 1, ')') || sym(lx, i + 1, ','))
-            && parens.last() == Some(&true);
-        let state = vars.entry(w.clone()).or_default();
-        if assignment {
-            // Начальное Undefined не задаёт модуль. Чтение до первого
-            // присваивания модуля и любые последующие сбросы остаются запретом.
-            if !state.assigned
-                && !loop_variable
-                && matches!(word(lx, i + 2), Some("неопределено" | "undefined"))
-                && statement_end(lx, i + 3)
-            {
-                continue;
-            }
-            let literal = if loop_variable {
-                None
-            } else {
-                module_literal(lx, i + 2, qualifiers, &shadowed, bare)
-            };
-            let same = match (&literal, &state.module) {
-                (Some(_), None) => true,
-                (Some(new), Some(old)) => name_key(new) == name_key(old),
-                (None, _) => false,
-            };
-            state.poisoned |= !same;
-            state.module = state.module.take().or(literal);
-            state.assigned = true;
-        } else {
-            state.poisoned |= !state.assigned || (by_ref_argument && !readonly_args.contains(&i));
+        if sym(lx, i + 1, '.') && sym(lx, i + 3, '(') && !sym(lx, i.wrapping_sub(1), '.') {
+            out.calls.push(ReceiverCall {
+                receiver: receiver.to_string(),
+                method: method.to_string(),
+                // Строка вызова в индексе — строка имени метода.
+                line: lines[i + 2],
+                modules: reads.remove(&i).unwrap_or_default().modules,
+            });
         }
     }
-    let shared = |name: &String| {
-        (module_vars.contains(name) || globals.contains(name)) && !local_decl.contains(name)
-    };
-    let mut receivers: HashMap<String, String> = vars
-        .into_iter()
-        .filter(|(name, s)| !(s.poisoned || shared(name)))
-        .filter_map(|(name, s)| s.module.map(|m| (name, m)))
-        .collect();
     for callee in callees {
         let Some((receiver, _)) = callee
             .strip_prefix(RESULT_CALL_PREFIX)
@@ -467,11 +471,38 @@ fn module_variables(
         else {
             continue;
         };
+        let Context {
+            qualifiers, bare, ..
+        } = *context;
         if let Some(module) = module_literal(&lex(receiver), 0, qualifiers, &shadowed, bare) {
-            receivers.insert(format!("{RESULT_CALL_PREFIX}{receiver}"), module);
+            out.results
+                .insert(format!("{RESULT_CALL_PREFIX}{receiver}"), module);
         }
     }
-    receivers
+    out
+}
+
+/// Отделяет в `callee_proc_name` приписку о модуле и местах вызова. Имя в языке
+/// начаться с неё не может. Номера строк — от начала процедуры: правка выше по
+/// файлу их не меняет.
+const SITE_MARK: char = '@';
+
+fn site_callee(written: &str, module: &str, lines: &std::collections::BTreeSet<usize>) -> String {
+    let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+    format!("{written}{SITE_MARK}{module}:{}", lines.join(","))
+}
+
+/// `М.Метод@Модуль:3,7` → вызов, как записан, и строки от начала процедуры.
+pub(crate) fn split_site_callee(callee: &str) -> Option<(&str, Vec<usize>)> {
+    let (written, place) = callee.split_once(SITE_MARK)?;
+    let lines = place.rsplit_once(':')?.1;
+    let lines = lines.split(',').map(str::parse).collect::<Result<_, _>>();
+    Some((written, lines.ok()?))
+}
+
+/// Вызов, как записан в коде.
+pub(crate) fn written_callee(callee: &str) -> &str {
+    split_site_callee(callee).map_or(callee, |(written, _)| written)
 }
 
 /// Один ли параметр в списке `args` из справочника функций (`(Имя) Экспорт`).
@@ -515,7 +546,7 @@ const MANAGER_BRANCH_KEYS: [&str; 2] = ["серверныймодульмене�
 /// компиляции или другой структуре адрес менеджера остаётся неизвестным.
 fn returns_manager_modules(body: &str) -> bool {
     let tokens = lex(body);
-    if tokens.contains(&Token::Sym('#')) {
+    if has_directives(&tokens) {
         return false;
     }
 
@@ -741,10 +772,25 @@ struct FactoryCall {
     variable: String,
 }
 
-/// Вызовы фабрики в теле процедуры.
+/// Квалификатор записи о `Вычислить("Имя")`: знак не может начинать имя.
+const EVALUATED: &str = "=";
+
+/// Вызовы фабрики в теле процедуры и модули из `Вычислить("Имя")`.
 fn factory_calls(lx: &[Token]) -> Vec<FactoryCall> {
     let mut out = Vec::new();
     for k in 0..lx.len() {
+        if let Some(name) = evaluated_module(lx, k) {
+            let variable = match k.checked_sub(2) {
+                Some(v) if sym(lx, k - 1, '=') => word(lx, v).unwrap_or_default(),
+                _ => "",
+            };
+            out.push(FactoryCall {
+                qualifier: EVALUATED.to_string(),
+                literal: name_key(name),
+                variable: variable.to_string(),
+            });
+            continue;
+        }
         let is_factory_call =
             word(lx, k).is_some_and(|f| FACTORY_KEYS.contains(&f)) && sym(lx, k + 1, '(');
         if !is_factory_call {
@@ -780,11 +826,14 @@ fn update_module_variable_users(
     conn: &rusqlite::Connection,
     files: Option<&[String]>,
 ) -> Result<()> {
-    let mut candidates: HashSet<(String, String)> = HashSet::new();
+    // Процедура → зовёт ли она фабрику (иначе только `Вычислить`).
+    let mut candidates: HashMap<(String, String), bool> = HashMap::new();
     let mut take = |file: String, caller: String, callee: &str| {
         let function = callee.rsplit_once('.').map_or(callee, |(_, f)| f);
-        if FACTORY_KEYS.contains(&name_key(function).as_str()) {
-            candidates.insert((file, caller));
+        let function = name_key(function);
+        let factory = FACTORY_KEYS.contains(&function.as_str());
+        if factory || EVALUATE_WORDS.contains(&function.as_str()) {
+            *candidates.entry((file, caller)).or_default() |= factory;
         }
     };
     match files {
@@ -798,7 +847,8 @@ fn update_module_variable_users(
             // на `-ть`), `CommonModule` сворачивает `LIKE`; имя сверяется в `take`.
             let mut st = conn.prepare(
                 "SELECT source_file, caller, callee FROM direct_edge_files \
-                 WHERE repo = ?1 AND (callee GLOB '*[лЛ][ьЬ]' OR callee LIKE '%module')",
+                 WHERE repo = ?1 AND (callee GLOB '*[лЛ][ьЬ]' OR callee LIKE '%module' \
+                    OR callee GLOB '[вВ][ыЫ][чЧ][иИ][сС]*' OR callee LIKE 'eval')",
             )?;
             let mut rows = st.query(params![REPO_DEFAULT])?;
             while let Some(r) = rows.next()? {
@@ -821,13 +871,12 @@ fn update_module_variable_users(
             }
         }
     }
-    record_users(conn, candidates, None)
+    record_users(conn, candidates)
 }
 
 fn record_users(
     conn: &rusqlite::Connection,
-    candidates: HashSet<(String, String)>,
-    mut upgrade: Option<&mut HashSet<(String, String)>>,
+    candidates: HashMap<(String, String), bool>,
 ) -> Result<()> {
     // У типовых имён тысячи совпадений по всему репозиторию. Унарный
     // плюс исключает индекс имени, оставляя SQLite поиск по file_id.
@@ -839,30 +888,41 @@ fn record_users(
         "INSERT OR IGNORE INTO module_variable_users \
          (repo, file, caller, qualifier, literal, variable) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut calls_of = conn.prepare(
+        "SELECT DISTINCT c.caller, c.callee FROM files f CROSS JOIN calls c ON c.file_id = f.id \
+         WHERE f.path = ?1 AND instr(c.callee, '.') = 0 AND c.caller IS NOT NULL",
+    )?;
     let mut local_names = local::LocalNames::default();
-    for (file, caller) in candidates {
+    for ((file, caller), calls_factory) in candidates {
         let mut calls = Vec::new();
         let mut rows = body_of.query(params![file, caller])?;
         while let Some(r) = rows.next()? {
             let source = r.get::<_, Option<String>>(0)?.unwrap_or_default();
             let tokens = lex(&source);
             let factories = factory_calls(&tokens);
-            if let Some(changed) = upgrade.as_deref_mut() {
-                let initialized = tokens.windows(3).any(|window| {
-                    matches!(word(window, 2), Some("undefined" | "неопределено"))
-                        && sym(window, 1, '=')
-                        && word(window, 0)
-                            .is_some_and(|v| factories.iter().any(|f| f.variable == v))
-                });
-                if initialized || factories.iter().any(|f| f.qualifier.is_empty()) {
-                    changed.insert((file.clone(), caller.clone()));
+            // Кто зовёт функцию, которая возвращает модуль, зависит от того же имени.
+            if let Some(modules) = local::made_modules(&tokens) {
+                let function = name_key(&caller);
+                let mut sites = calls_of.query(params![file])?;
+                while let Some(site) = sites.next()? {
+                    if name_key(&site.get::<_, String>(1)?) != function {
+                        continue;
+                    }
+                    let user: String = site.get(0)?;
+                    for module in &modules {
+                        ins.execute(params![
+                            REPO_DEFAULT,
+                            file,
+                            user,
+                            format!("@{EVALUATED}"),
+                            name_key(module),
+                            ""
+                        ])?;
+                    }
                 }
             }
             for (target, call) in local::possible_transfers(&tokens, &factories) {
                 if let Some(name) = local_names.lookup(conn, &file, target)? {
-                    if let Some(changed) = upgrade.as_deref_mut() {
-                        changed.insert((file.clone(), name.to_owned()));
-                    }
                     ins.execute(params![
                         REPO_DEFAULT,
                         file,
@@ -875,7 +935,7 @@ fn record_users(
             }
             calls.extend(factories);
         }
-        if calls.is_empty() {
+        if calls.is_empty() && calls_factory {
             let any = "*".to_string();
             calls.push(FactoryCall {
                 qualifier: any.clone(),
@@ -897,6 +957,11 @@ fn record_users(
     Ok(())
 }
 
+/// Правила, по которым выведены адреса вызовов через переменную. Меняются
+/// правила — меняется и значение: индекс прежней версии перерешает такие вызовы
+/// один раз при открытии, без полной перестройки.
+const RECEIVERS_STATE: &str = "2";
+
 /// Run once on indexes that already track factory calls. Restore pruned
 /// edges from direct_edge_files, using the same scope as the watcher.
 pub(crate) fn upgrade_module_receivers(conn: &rusqlite::Connection) -> Result<()> {
@@ -904,23 +969,18 @@ pub(crate) fn upgrade_module_receivers(conn: &rusqlite::Connection) -> Result<()
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
          ('module_variable_users','module_variable_state','direct_edge_files','proc_call_graph','exported_procs')",
         [],|r|r.get(0))?;
-    if available != 5 || load_state(conn, "receivers")?.contains("1") {
+    if available != 5 || load_state(conn, "receivers")?.contains(RECEIVERS_STATE) {
         return Ok(());
     }
     let start = std::time::Instant::now();
     let tx = conn.unchecked_transaction()?;
-    let candidates = {
-        let mut st = tx.prepare(
-            "SELECT DISTINCT file,caller FROM module_variable_users
-            WHERE repo=?1 AND (variable<>'' OR qualifier='') AND qualifier NOT GLOB '@*'",
-        )?;
-        let rows = st.query_map([REPO_DEFAULT], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect::<rusqlite::Result<HashSet<_>>>()?
-    };
-    let mut changed = HashSet::new();
-    record_users(&tx, candidates, Some(&mut changed))?;
-    let mut affected: Vec<_> = changed.into_iter().collect();
-    affected.sort_unstable();
+    update_module_variable_users(&tx, None)?;
+    let affected: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT DISTINCT file, caller FROM module_variable_users WHERE repo = ?1 ORDER BY 1, 2",
+        )?
+        .query_map([REPO_DEFAULT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     if !affected.is_empty() {
         create_batch_scope(&tx, &[])?;
         reset_direct_edges_of_callers(&tx, &affected)?;
@@ -940,8 +1000,12 @@ pub(crate) fn upgrade_module_receivers(conn: &rusqlite::Connection) -> Result<()
 
 pub(crate) fn mark_module_receivers_current(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO module_variable_state(repo,kind,key) VALUES (?1,'receivers','1')",
-        [REPO_DEFAULT],
+        "DELETE FROM module_variable_state WHERE repo = ?1 AND kind = 'receivers' AND key <> ?2",
+        [REPO_DEFAULT, RECEIVERS_STATE],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO module_variable_state(repo,kind,key) VALUES (?1,'receivers',?2)",
+        [REPO_DEFAULT, RECEIVERS_STATE],
     )?;
     Ok(())
 }
@@ -960,8 +1024,8 @@ fn factory_state(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// Сохранённое состояние вида `kind` (`factory` / `global`).
-fn load_state(conn: &rusqlite::Connection, kind: &str) -> Result<HashSet<String>> {
+/// Сохранённое состояние вида `kind` (`factory` / `global` / `closed_module`).
+pub(crate) fn load_state(conn: &rusqlite::Connection, kind: &str) -> Result<HashSet<String>> {
     let mut st =
         conn.prepare("SELECT key FROM module_variable_state WHERE repo = ?1 AND kind = ?2")?;
     let keys = st
@@ -981,7 +1045,11 @@ fn factory_capabilities(keys: &HashSet<String>) -> HashMap<&str, bool> {
         .collect()
 }
 
-fn save_state(conn: &rusqlite::Connection, kind: &str, keys: &HashSet<String>) -> Result<()> {
+pub(crate) fn save_state(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    keys: &HashSet<String>,
+) -> Result<()> {
     conn.execute(
         "DELETE FROM module_variable_state WHERE repo = ?1 AND kind = ?2",
         params![REPO_DEFAULT, kind],
@@ -1120,8 +1188,9 @@ pub(crate) fn module_variable_dependents(
 }
 
 /// Правило (е): адрес вызова `Метод` через переменную с общим модулем или
-/// модулем менеджера (условия — у [`module_variables`]) либо непосредственно
-/// через фабрику. Метод должен быть экспортным.
+/// модулем менеджера (что в ней лежит — [`flow`]) либо непосредственно
+/// через фабрику. Метод должен быть экспортным. Вызовы с одним написанием и
+/// разными адресами получают по строке графа на адрес ([`split_site_callee`]).
 ///
 /// Трогает только рёбра без адреса, поэтому адрес, выведенный другими
 /// правилами, не меняется. Идёт до правила (д): переменная с общим модулем в
@@ -1130,7 +1199,7 @@ pub(crate) fn module_variable_dependents(
 pub(crate) fn resolve_callee_keys_by_module_variable(
     conn: &rusqlite::Connection,
     scope: EdgeScope,
-    edges: &mut [Edge],
+    edges: &mut Vec<Edge>,
 ) -> Result<()> {
     // Одноточечные вызовы переменных и помеченные вызовы через фабрику.
     let mut by_caller: HashMap<String, Vec<String>> = HashMap::new();
@@ -1205,12 +1274,14 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
             ins.execute(params![key])?;
         }
     }
+    // Процедуры, тело которых нужно и без слова `ОбщийМодуль`: модуль приходит
+    // параметром, из `Вычислить("Имя")` или из местной функции.
     let mut transfers = HashSet::new();
     let mut bare_paths = HashSet::new();
     {
         let mut stmt = conn.prepare(
             "SELECT file, caller, qualifier FROM module_variable_users
-             WHERE repo=?1 AND (qualifier='' OR qualifier GLOB '@*')",
+             WHERE repo=?1 AND (qualifier IN ('', '=') OR qualifier GLOB '@*')",
         )?;
         let mut rows = stmt.query([REPO_DEFAULT])?;
         while let Some(row) = rows.next()? {
@@ -1275,7 +1346,11 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     // Модули, экспортирующие функцию `ОбщийМодуль`: их имя — допустимый
     // квалификатор, в их коде допустима голая форма.
     let (qualifiers, mut bare_by_path) = factory_functions(conn)?;
-    if qualifiers.is_empty() && bare_by_path.is_empty() && bare_paths.is_empty() {
+    if qualifiers.is_empty()
+        && bare_by_path.is_empty()
+        && bare_paths.is_empty()
+        && transfers.is_empty()
+    {
         return Ok(());
     }
 
@@ -1300,6 +1375,8 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
 
     let (module_paths, globals) = repository_modules(conn)?;
     let no_functions = HashMap::new();
+    let locals = local::Locals::load(conn, &transfers, &module_vars)?;
+    let (no_makers, no_readonly) = (HashMap::new(), HashMap::new());
     for path in bare_paths {
         if let Some(shared) = module_vars.get(&path) {
             let ctx = Context {
@@ -1307,6 +1384,8 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
                 bare: bare_by_path.get(&path).unwrap_or(&no_functions),
                 module_vars: shared,
                 globals: &globals,
+                makers: &no_makers,
+                readonly: &no_readonly,
             };
             let bare = local::add_wrappers(conn, &path, &ctx)?;
             bare_by_path.insert(path, bare);
@@ -1317,6 +1396,8 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         bare: bare_by_path.get(path).unwrap_or(&no_functions),
         module_vars: &module_vars[path],
         globals: &globals,
+        makers: locals.makers.get(path).unwrap_or(&no_makers),
+        readonly: locals.readonly.get(path).unwrap_or(&no_readonly),
     };
     let path_of = |caller: &str| {
         caller
@@ -1329,27 +1410,24 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     let parsed: Vec<_> = bodies
         .par_iter()
         .map(|(caller, source)| {
-            let tokens = lex(source.as_deref().unwrap_or_default());
+            let body = source.as_deref().unwrap_or_default();
             let ctx = context(&path_of(caller));
-            let vars = module_variables(&tokens, &ctx, &HashSet::new(), &by_caller[caller]);
-            (caller, transfers.contains(caller).then_some(tokens), vars)
+            (caller, body, receivers(body, &ctx, &by_caller[caller]))
         })
         .collect();
     let mut caller_vars = Vec::new();
-    for (caller, tokens, mut vars) in parsed {
-        if let Some(tokens) = tokens {
+    for (caller, body, mut found) in parsed {
+        if transfers.contains(caller) {
             let path = path_of(caller);
-            let ctx = context(&path);
-            vars.extend(local::infer(
-                conn,
-                &path,
-                &tokens,
-                &ctx,
-                &by_caller[caller],
-            )?);
+            let given = local::infer(conn, &path, &lex(body), &context(&path), &by_caller[caller])?;
+            for call in &mut found.calls {
+                if let Some(module) = given.get(&call.receiver) {
+                    call.modules.insert(name_key(module), module.clone());
+                }
+            }
         }
-        if !vars.is_empty() {
-            caller_vars.push((caller, vars));
+        if !found.results.is_empty() || found.calls.iter().any(|c| !c.modules.is_empty()) {
+            caller_vars.push((caller, found));
         }
     }
     if caller_vars.is_empty() {
@@ -1362,8 +1440,10 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
     // из них (#150), — то же правило, что у прямого вызова `Модуль.Метод`.
     let literals: HashSet<String> = caller_vars
         .iter()
-        .flat_map(|(_, v)| v.values())
-        .map(|m| name_key(m))
+        .flat_map(|(_, found)| {
+            let calls = found.calls.iter().flat_map(|c| c.modules.keys().cloned());
+            calls.chain(found.results.values().map(|m| name_key(m)))
+        })
         .collect();
     let mut methods: HashMap<(String, String), Option<String>> = HashMap::new();
     {
@@ -1399,38 +1479,103 @@ pub(crate) fn resolve_callee_keys_by_module_variable(
         }
     }
 
-    let mut targets: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
-    for (caller, vars) in &caller_vars {
+    let address = |module: &str, method: &str| -> Option<&str> {
+        let target = methods.get(&(module.to_string(), method.to_string()))?;
+        target.as_deref()
+    };
+    let mut targets: HashMap<&str, HashMap<&str, Target<'_>>> = HashMap::new();
+    for (caller, found) in &caller_vars {
         for callee in by_caller.get(*caller).into_iter().flatten() {
             let Some((receiver, method)) = callee.rsplit_once('.') else {
                 continue;
             };
-            let module = if receiver.starts_with(RESULT_CALL_PREFIX) {
-                vars.get(receiver)
+            let method = name_key(method);
+            let target = if receiver.starts_with(RESULT_CALL_PREFIX) {
+                let module = found.results.get(receiver).map(|m| name_key(m));
+                module
+                    .and_then(|module| address(&module, &method))
+                    .map(Target::One)
             } else {
-                vars.get(&name_key(receiver))
+                Target::of(&found.calls, &name_key(receiver), &method, address)
             };
-            let target =
-                module.and_then(|module| methods.get(&(name_key(module), name_key(method))));
-            if let Some(Some(key)) = target {
-                targets.entry(caller).or_default().insert(callee, key);
+            if let Some(target) = target {
+                targets.entry(caller).or_default().insert(callee, target);
             }
         }
     }
     if targets.is_empty() {
         return Ok(());
     }
-    let n: usize = edges
+    let added: Vec<Edge> = edges
         .par_iter_mut()
         .filter(|e| e.open())
-        .map(|e| {
-            let target = targets
-                .get(e.caller_key().as_str())
-                .and_then(|callees| callees.get(&*e.callee));
-            e.key = target.map(|key| (*key).into());
-            usize::from(e.key.is_some())
+        .flat_map_iter(|e| {
+            let key = e.caller_key();
+            let target = targets.get(key.as_str()).and_then(|c| c.get(&*e.callee));
+            match target {
+                None => Vec::new(),
+                Some(Target::One(address)) => {
+                    e.key = Some((*address).into());
+                    Vec::new()
+                }
+                Some(Target::PerPlace(places)) => {
+                    e.fate = Fate::Dropped;
+                    let row = |(address, (module, lines)): (&&str, &Place<'_>)| {
+                        e.addressed(&site_callee(&e.callee, module, lines), address)
+                    };
+                    places.iter().map(row).collect()
+                }
+            }
         })
-        .sum();
-    tracing::debug!("вызовы модулей через фабрику: адресовано {} рёбер", n);
+        .collect();
+    tracing::debug!(
+        "вызовы модулей через фабрику: с несколькими адресами — {} строк",
+        added.len()
+    );
+    edges.extend(added);
     Ok(())
+}
+
+/// Модуль, как записан в литерале, и строки вызовов, которые в него ведут.
+type Place<'a> = (&'a str, std::collections::BTreeSet<usize>);
+
+/// Куда ведут вызовы `Приёмник.Метод` одной процедуры.
+enum Target<'a> {
+    /// Все — в одну процедуру.
+    One(&'a str),
+    /// В разные или не все известны: адрес → место.
+    PerPlace(std::collections::BTreeMap<&'a str, Place<'a>>),
+}
+
+impl<'a> Target<'a> {
+    fn of(
+        calls: &'a [ReceiverCall],
+        receiver: &str,
+        method: &str,
+        address: impl Fn(&str, &str) -> Option<&'a str>,
+    ) -> Option<Self> {
+        let mut places: std::collections::BTreeMap<&str, Place<'_>> = Default::default();
+        let mut everywhere = true;
+        for call in calls
+            .iter()
+            .filter(|c| c.receiver == receiver && c.method == method)
+        {
+            let mut known = false;
+            for (module, name) in &call.modules {
+                if let Some(address) = address(module, method) {
+                    let place = places
+                        .entry(address)
+                        .or_insert_with(|| (name, Default::default()));
+                    place.1.insert(call.line);
+                    known = true;
+                }
+            }
+            everywhere &= known;
+        }
+        match places.keys().next() {
+            None => None,
+            Some(address) if everywhere && places.len() == 1 => Some(Target::One(address)),
+            Some(_) => Some(Target::PerPlace(places)),
+        }
+    }
 }

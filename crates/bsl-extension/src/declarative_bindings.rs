@@ -1,7 +1,7 @@
 //! Декларативные привязки процедуры, которых нет и не может быть в графе
 //! вызовов кода.
 //!
-//! Три вида:
+//! Четыре вида:
 //!
 //! * **форма** — `DeclarativeCallers` уже отвечает по формам (см.
 //!   [`crate::form_bindings`]): процедура объявлена в модуле формы, а зовёт её
@@ -9,7 +9,9 @@
 //! * **подписка на событие** — процедура общего модуля вызывается платформой
 //!   при записи объектов-источников; в коде вызова нет;
 //! * **перехват расширением** — процедура расширения подменяет или дополняет
-//!   процедуру основной конфигурации.
+//!   процедуру основной конфигурации;
+//! * **обработчик по имени** — код передал имя процедуры платформе
+//!   ([`crate::callback_bindings`]).
 //!
 //! До этого модуля `get_callers` знал только первый вид: по обработчику
 //! подписки инструмент отвечал «вызывающих нет», и это читалось как «процедура
@@ -39,6 +41,10 @@ pub fn declarative_bindings(storage: &Storage, function_name: &str) -> Vec<Value
     out.extend(subscription_bindings(conn, function_name, None));
     out.extend(override_bindings(conn, function_name));
     out.extend(convention_bindings(conn, function_name));
+    out.extend(crate::callback_bindings::callback_bindings(
+        storage,
+        function_name,
+    ));
     out
 }
 

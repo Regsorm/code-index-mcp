@@ -55,16 +55,19 @@ use serde_json::{json, Value};
 
 macro_rules! data_link_scope {
     () => {
-        "Граф не учитывает корневой Type констант, критериев отбора, параметров сеанса и общих реквизитов и тип параметра команды (CommandParameterType). Реквизиты адресации задачи дают рёбра addressing_attr. Состав определяемых типов учитывается отдельно (defined_type_content). Тип значения характеристик ПВХ даёт рёбра value_type (from_path=Type); больше 30 целей свёртываются в *Multiple, как у реквизитов. "
+        "Граф не учитывает корневой Type констант, критериев отбора, параметров сеанса и общих реквизитов и тип параметра команды (CommandParameterType). Реквизиты адресации задачи дают рёбра addressing_attr. Состав определяемых типов учитывается отдельно (defined_type_content). Тип значения характеристик ПВХ даёт рёбра value_type (from_path=Type); больше 30 целей дополнительно помечаются узлом *Multiple, как у реквизитов. "
     };
 }
 use data_link_scope;
 
-/// A collapsed edge retains its source, but not the individual targets.
-/// Report this repository-wide limitation separately from page completeness.
+/// Индексы версии данных до 29 у полей с более чем 30 целями хранят только
+/// пометку `*Multiple`, без самих целей. Пока база не перестроена, ответ об
+/// этом говорит; в новых индексах цели записаны все.
 fn warn_collapsed_refs(conn: &rusqlite::Connection, result: &mut Value) {
     let collapsed: rusqlite::Result<bool> = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM data_links WHERE repo=?1 AND to_object='*Multiple')",
+        "SELECT EXISTS(SELECT 1 FROM data_links m WHERE m.repo=?1 AND m.to_object='*Multiple'
+           AND NOT EXISTS(SELECT 1 FROM data_links t WHERE t.repo=m.repo AND t.from_object=m.from_object
+             AND t.from_path=m.from_path AND t.link_kind=m.link_kind AND substr(t.to_object,1,1)<>'*'))",
         [crate::index_extras::REPO_DEFAULT],
         |r| r.get(0),
     );
@@ -72,7 +75,7 @@ fn warn_collapsed_refs(conn: &rusqlite::Connection, result: &mut Value) {
         Ok(false) => return,
         Ok(true) => {
             result["collapsed_composites_in_repo"] = json!(true);
-            "В репозитории есть поля с более чем 30 ссылочными целями. Входящие ссылки могут быть неполными. Проверьте поля через get_data_links(object='*Multiple', direction='in') и их типы через get_object_structure."
+            "Индекс построен прежней версией: у полей с более чем 30 ссылочными целями сами цели не записаны, входящие ссылки могут быть неполными. Полные сведения появятся после перестройки (index --force). Проверьте поля через get_data_links(object='*Multiple', direction='in') и их типы через get_object_structure."
         }
         Err(e) => {
             tracing::debug!(%e, "could not check collapsed data links");

@@ -32,8 +32,8 @@ use super::forms::FormHandler;
 use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
 
 use super::object_attributes::{
-    classify_type, pretty_types, value_type_edges, DataLinkEdge, ObjectStructure, StructField,
-    StructTabular,
+    classify_content_type, classify_type, pretty_types, value_type_edges, DataLinkEdge,
+    ObjectStructure, StructField, StructTabular,
 };
 
 /// Имя тега без namespace-префикса (`mdclass:Catalog` → `Catalog`).
@@ -60,7 +60,12 @@ pub(crate) fn edt_type_to_cfg(t: &str) -> String {
     // Ссылочные и определяемые типы → префикс `cfg:` (classify_type/pretty_one_type
     // ждут именно его). `CatalogRef.X`, `DocumentRef.X`, `EnumRef.X`, `AnyRef`,
     // `DefinedType.X`, обобщённый `CatalogRef` (без имени).
-    if t == "AnyRef" || t.ends_with("Ref") || t.contains("Ref.") || t.starts_with("DefinedType.") {
+    if t == "AnyRef"
+        || t.ends_with("Ref")
+        || t.contains("Ref.")
+        || t.starts_with("DefinedType.")
+        || t.starts_with("Characteristic.")
+    {
         return format!("cfg:{}", t);
     }
     // Прочие платформенные типы (UUID, ValueStorage, ...) — как есть: для
@@ -235,13 +240,13 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                             in_predefined = true;
                         }
                     }
-                    "items" => {
-                        // Только прямые элементы блока `<predefined>` (depth 3):
-                        // вложенные `<items>` внутри них — не предопределённые.
-                        if in_predefined && depth == 3 {
-                            in_predef_item = true;
-                            took_predef_name = false;
-                        }
+                    // Элементы блока `<predefined>` — его прямые `<items>`, а внутри
+                    // группы — `<content>` или, у плана счетов, `<childItems>`.
+                    "items" | "content" | "childItems"
+                        if in_predefined && (depth == 3 || local != "items") =>
+                    {
+                        in_predef_item = true;
+                        took_predef_name = false;
                     }
                     "synonym" => {
                         if field.is_some() || (in_tabular && depth == 3) {
@@ -468,6 +473,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                             synonym: fb.synonym,
                                             required: fb.required,
                                             indexing: fb.indexing,
+                                            adds_types: false,
                                         };
                                         match fb.kind {
                                             FieldKind::Dimension => out.dimensions.push(f),
@@ -604,7 +610,8 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     // Владелец подчинённого справочника: `<owners>Catalog.X</owners>`,
                     // значение уже каноническое. Берём только у самого объекта.
                     "owners" => {
-                        if field.is_none() {
+                        // В блоке `<extension>` под этим именем стоит признак контроля.
+                        if field.is_none() && depth == 2 {
                             tt = T::OwnerRef;
                         }
                     }
@@ -631,7 +638,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                             tt = T::ValueType;
                         }
                     }
-                    "registerRecords" if field.is_none() => {
+                    "registerRecords" if field.is_none() && depth == 2 => {
                         tt = T::RegisterRec;
                     }
                     // Свойство-ссылка шапки: в EDT оно camelCase, в формате
@@ -639,7 +646,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     // свойства — сам объект (`field.is_none()`), значение —
                     // каноническое имя макета. Ребро то же, что у формата
                     // Конфигуратора, — графы двух выгрузок не расходятся.
-                    "mainDataCompositionSchema" if field.is_none() => {
+                    "mainDataCompositionSchema" if field.is_none() && depth == 2 => {
                         tt = T::PropertyRef;
                     }
                     _ => {}
@@ -1097,7 +1104,8 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
     let mut commands_depth = 0usize;
     let mut in_action = false;
     let mut cur_command: Option<String> = None;
-    let mut cur_command_handler: Option<String> = None;
+    // У команды, которую дополняет расширение, обработчиков бывает несколько.
+    let mut command_handlers: Vec<String> = Vec::new();
     // 0 — нет; 1 — ждём текст <event>; 2 — ждём текст <name> обработчика;
     // 3 — ждём текст <name> элемента формы; 4 — ждём текст <name> команды формы;
     // 5 — ждём текст <name> процедуры-обработчика команды.
@@ -1117,7 +1125,7 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                 depth += 1;
                 match local {
                     "items" => items_stack.push((depth, None)),
-                    "handlers" => {
+                    "handlers" if !in_action => {
                         in_handlers = true;
                         cur_event = None;
                         cur_name = None;
@@ -1126,14 +1134,15 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                         in_form_commands = true;
                         commands_depth = depth;
                         cur_command = None;
-                        cur_command_handler = None;
+                        command_handlers.clear();
                     }
                     "action" if in_form_commands => in_action = true,
                     "event" if in_handlers => tt = 1,
                     "name" if in_handlers => tt = 2,
                     // Имя команды формы: прямой дочерний <name> у <formCommands>.
                     "name" if in_form_commands && depth == commands_depth + 1 => tt = 4,
-                    // Имя процедуры-обработчика команды: <action><handler><name>.
+                    // Процедура-обработчик команды: <action><handler><name>, а в форме
+                    // расширения — <action><handlers><name> на каждый вид вызова.
                     "name" if in_action => tt = 5,
                     // Имя элемента формы: <name> прямо внутри своего <items>.
                     // Вложенные <name> подсказки и контекстного меню лежат
@@ -1173,13 +1182,13 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                     } else if tt == 4 && !txt.is_empty() {
                         cur_command = Some(txt);
                     } else if tt == 5 && !txt.is_empty() {
-                        cur_command_handler = Some(txt);
+                        command_handlers.push(txt);
                     }
                     tt = 0;
                 }
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 let local = local_name(&raw);
-                if local == "handlers" {
+                if local == "handlers" && !in_action {
                     if let (Some(ev), Some(nm)) = (cur_event.take(), cur_name.take()) {
                         let element = items_stack
                             .last()
@@ -1201,15 +1210,13 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                 if local == "formCommands" {
                     // Команда без обработчика (например, действие — открытие
                     // формы) привязки не даёт: выдумывать процедуру нельзя.
-                    if let (Some(cmd), Some(proc)) =
-                        (cur_command.take(), cur_command_handler.take())
-                    {
-                        out.push(FormHandler {
-                            event: cmd,
-                            handler: proc,
+                    if let Some(cmd) = cur_command.take() {
+                        out.extend(command_handlers.drain(..).map(|handler| FormHandler {
+                            event: cmd.clone(),
+                            handler,
                             element: None,
                             kind: "command",
-                        });
+                        }));
                     }
                     in_form_commands = false;
                 }
@@ -1611,10 +1618,14 @@ pub fn parse_mdo_config_refs(
 
     if !raw_types.is_empty() {
         // Типы в EDT записаны без префикса `cfg:` — приводим к нотации
-        // Конфигуратора, чтобы работал общий `classify_type`.
+        // Конфигуратора, чтобы работал общий `classify_content_type`.
         let mut targets: Vec<(String, bool)> = raw_types
             .iter()
-            .filter_map(|t| classify_type(&edt_type_to_cfg(t)))
+            .filter_map(|t| {
+                // `CatalogObject.X` и подобные типы `edt_type_to_cfg` не помечает.
+                classify_content_type(&edt_type_to_cfg(t))
+                    .or_else(|| classify_content_type(&format!("cfg:{}", t.trim())))
+            })
             .collect();
         targets.sort();
         targets.dedup();
@@ -2152,12 +2163,31 @@ mod tests {
       <type>
         <types>CatalogRef.Номенклатура</types>
       </type>
+      <content id="a3">
+        <name>ВГруппе</name>
+        <description>В группе</description>
+        <content id="a4">
+          <name>ВПодгруппе</name>
+        </content>
+      </content>
+      <childItems id="a5">
+        <name>Субсчет</name>
+      </childItems>
     </items>
   </predefined>
 </mdclass:ChartOfCharacteristicTypes>"#;
         let s = parse_mdo_structure_xml(mdo).unwrap();
         assert_eq!(s.owners, vec!["Catalog.Контрагенты", "Catalog.Организации"]);
-        assert_eq!(s.predefined, vec!["ОсновнойВид", "ПрочийВид"]);
+        assert_eq!(
+            s.predefined,
+            [
+                "ОсновнойВид",
+                "ПрочийВид",
+                "ВГруппе",
+                "ВПодгруппе",
+                "Субсчет"
+            ]
+        );
         // Только корневой тип значения объекта. Тип предопределённого элемента
         // (CatalogRef.Номенклатура внутри <predefined>) сюда попадать не должен.
         assert_eq!(
@@ -2226,6 +2256,13 @@ mod tests {
     <currentRowUse>DontUse</currentRowUse>
   </formCommands>
   <formCommands>
+    <name>Дополненная</name>
+    <action xsi:type="form:FormExtensionCommandHandlerContainer">
+      <handlers><name>Расш_До</name><callType>Before</callType></handlers>
+      <handlers><name>Расш_После</name><callType>After</callType></handlers>
+    </action>
+  </formCommands>
+  <formCommands>
     <name>ПоказатьСводку</name>
     <id>2</id>
   </formCommands>
@@ -2246,6 +2283,13 @@ mod tests {
         );
         assert_eq!(cmd.handler, "ЗаполнитьПоШаблонуОбработчик");
         assert_eq!(cmd.element, None);
+        // Команду основы расширение дополняет вызовами до и после.
+        let added: Vec<_> = h
+            .iter()
+            .filter(|x| x.event == "Дополненная")
+            .map(|x| (x.handler.as_str(), x.kind))
+            .collect();
+        assert_eq!(added, [("Расш_До", "command"), ("Расш_После", "command")]);
         // Событие формы осталось событием и не потерялось.
         assert!(h
             .iter()
@@ -2529,7 +2573,7 @@ mod tests {
         };
         assert_eq!(value_type(&refs[..30]).len(), 30);
         let over = value_type(&refs);
-        assert_eq!(over.len(), 1);
+        assert_eq!(over.len(), 32, "пометка и все цели");
         assert_eq!(over[0].to_object, "*Multiple");
     }
 }

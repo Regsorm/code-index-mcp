@@ -54,10 +54,9 @@ use std::path::Path;
 
 use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
 
-/// Страховочный предел на число конкретных типов в составном реквизите.
-/// Перечни в реальных конфигурациях короткие (2–20); если перечислено
-/// больше — это патология, схлопываем в один терминальный `*Multiple`-узел,
-/// чтобы не плодить десятки рёбер от одного поля.
+/// С какого числа конкретных типов поле помечается узлом `*Multiple`: по нему
+/// такие поля находят одним запросом. Цели пишутся все: раньше оставалась только
+/// пометка, и обратная ссылка на объект терялась (#103).
 const MAX_COMPOSITE_TARGETS: usize = 30;
 
 /// Одно ребро графа связей данных, исходящее из объекта-владельца.
@@ -102,6 +101,18 @@ struct FieldAccum {
     name: Option<String>,
     kind: &'static str,
     types: Vec<String>,
+    /// Реквизит заимствован расширением, а его тип не расширен: записанный тип
+    /// служит для контроля, действует тип основы.
+    control_type: bool,
+}
+
+/// Расширяет ли `<Type>` заимствованного реквизита тип основы. Внутри —
+/// `CheckValue` (тип основы для контроля) и `ExtendValue` (добавленные типы).
+fn is_extended_type(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.attributes().filter_map(Result::ok).any(|a| {
+        local_name(&String::from_utf8_lossy(a.key.as_ref())) == "type"
+            && a.value.ends_with(b"ExtendedProperty")
+    })
 }
 
 /// Куда направить ближайший текстовый узел.
@@ -111,6 +122,8 @@ enum TextTarget {
     FieldName,
     TabularName,
     TypeValue,
+    /// `<ObjectBelonging>` текущего поля: `Adopted` — заимствовано расширением.
+    FieldBelonging,
     /// Текст `<xr:Item>` внутри `<RegisterRecords>` — имя регистра-приёмника.
     RegisterRef,
     /// Текст `<xr:Item>` внутри `<Owners>` — владелец подчинённого справочника.
@@ -167,6 +180,8 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     // `Properties` — 3. Корневой `<Type>` ПВХ лежит на 4-м уровне (#122).
     let mut depth = 0usize;
     let mut is_characteristic_types = false;
+    // У последовательности `RegisterRecords` — регистры, по которым она строится.
+    let mut is_sequence = false;
     let mut in_root_type = false;
     let mut root_types: Vec<String> = Vec::new();
 
@@ -178,6 +193,7 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                 let local = local_name(&raw);
                 if depth == 2 {
                     is_characteristic_types = local == "ChartOfCharacteristicTypes";
+                    is_sequence = local == "Sequence";
                 }
                 match local {
                     "TabularSection" => {
@@ -198,6 +214,7 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                             name: None,
                             kind,
                             types: Vec::new(),
+                            control_type: false,
                         });
                     }
                     "Name" => {
@@ -210,6 +227,10 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                             text_target = TextTarget::TabularName;
                         }
                     }
+                    "ObjectBelonging" if field.is_some() => {
+                        text_target = TextTarget::FieldBelonging;
+                    }
+                    "RegisterRecords" if is_sequence => {}
                     "RegisterRecords" => {
                         // Состав движений документа: <xr:Item> внутри —
                         // полные имена регистров, в которые документ пишет.
@@ -243,8 +264,9 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         // Различаем контейнер <Type> и элемент <v8:Type>.
                         // local_name у обоих == "Type" — смотрим сырое имя.
                         if raw == "Type" {
-                            if field.is_some() {
+                            if let Some(f) = field.as_mut() {
                                 in_type = true;
+                                f.control_type &= !is_extended_type(&e);
                             } else if is_characteristic_types && depth == 4 {
                                 // Тип значения характеристик ПВХ (#122).
                                 in_root_type = true;
@@ -297,6 +319,11 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                                 if !txt.is_empty() {
                                     f.types.push(txt);
                                 }
+                            }
+                        }
+                        TextTarget::FieldBelonging => {
+                            if let Some(f) = field.as_mut() {
+                                f.control_type = txt == "Adopted";
                             }
                         }
                         TextTarget::RegisterRef => {
@@ -405,14 +432,14 @@ pub(crate) const VALUE_TYPE_PATH: &str = "Type";
 
 /// Рёбра `value_type` из типа значения характеристик ПВХ: ссылочные типы
 /// корневого `<Type>` (`cfg:CatalogRef.X` и т.п.). Дедупликация, обобщённые
-/// цели и свёртка больше [`MAX_COMPOSITE_TARGETS`] целей в `*Multiple` — те же,
-/// что у реквизитов (#122).
+/// цели и пометка `*Multiple` — те же, что у реквизитов (#122).
 pub(crate) fn value_type_edges(types: &[String]) -> Vec<DataLinkEdge> {
     let mut out = Vec::new();
     let field = FieldAccum {
         name: Some(VALUE_TYPE_PATH.to_string()),
         kind: "value_type",
         types: types.to_vec(),
+        control_type: false,
     };
     emit_field_edges(&field, None, &mut out);
     out
@@ -427,6 +454,10 @@ fn emit_field_edges(f: &FieldAccum, tabular: Option<&str>, out: &mut Vec<DataLin
     // Классифицируем все типы поля; оставляем только ссылочные.
     let mut targets: Vec<(String, bool)> =
         f.types.iter().filter_map(|t| classify_type(t)).collect();
+    // «Любая ссылка» в типе для контроля значит лишь, что тип основы не сверяется.
+    if f.control_type {
+        targets.retain(|(to, universal)| !universal || to.starts_with("*DefinedType."));
+    }
     if targets.is_empty() {
         return;
     }
@@ -439,16 +470,14 @@ fn emit_field_edges(f: &FieldAccum, tabular: Option<&str>, out: &mut Vec<DataLin
         None => name.clone(),
     };
 
-    // Страховочный cap: патологический перечень → один терминальный узел.
     if targets.len() > MAX_COMPOSITE_TARGETS {
         out.push(DataLinkEdge {
-            from_path,
+            from_path: from_path.clone(),
             to_object: "*Multiple".to_string(),
             link_kind: f.kind,
             is_composite: true,
             is_universal: true,
         });
-        return;
     }
 
     let is_composite = targets.len() > 1;
@@ -483,6 +512,11 @@ pub fn classify_type(s: &str) -> Option<(String, bool)> {
         return Some((format!("*DefinedType.{}", dt), true));
     }
 
+    // Значение характеристики: типы задаёт план видов характеристик.
+    if let Some(chart) = rest.strip_prefix("Characteristic.") {
+        return (!chart.is_empty()).then(|| (format!("ChartOfCharacteristicTypes.{chart}"), false));
+    }
+
     match rest.split_once('.') {
         // Конкретный тип: `<Kind>Ref.<Name>` → `<Kind>.<Name>`.
         Some((kind_ref, name)) => {
@@ -507,6 +541,44 @@ pub fn classify_type(s: &str) -> Option<(String, bool)> {
                 Some((format!("*{}Ref", kind), true))
             }
         }
+    }
+}
+
+/// Классифицировать тип из состава определяемого типа. Кроме ссылок там бывают
+/// объекты и наборы записей: `cfg:CatalogObject.X`, `cfg:InformationRegisterRecordSet.X`.
+/// Для всего вида без имени (`cfg:DocumentObject`) цель — `*DocumentObject`.
+pub fn classify_content_type(s: &str) -> Option<(String, bool)> {
+    const SUFFIXES: [&str; 8] = [
+        "RecordSet",
+        "RecordManager",
+        "RecordKey",
+        "ValueManager",
+        "Manager",
+        "Selection",
+        "Object",
+        "List",
+    ];
+    if let Some(target) = classify_type(s) {
+        return Some(target);
+    }
+    let rest = s.trim().strip_prefix("cfg:")?;
+    let (value, name) = match rest.split_once('.') {
+        Some((value, name)) => (value, Some(name)),
+        None => (rest, None),
+    };
+    let kind = SUFFIXES
+        .iter()
+        .find_map(|suffix| value.strip_suffix(suffix))?;
+    if !crate::index_extras::ALL_OBJECT_FOLDERS
+        .iter()
+        .any(|(_, known)| *known == kind)
+    {
+        return None;
+    }
+    match name {
+        Some("") => None,
+        Some(name) => Some((format!("{kind}.{name}"), false)),
+        None => Some((format!("*{value}"), true)),
     }
 }
 
@@ -542,6 +614,9 @@ pub struct StructField {
     /// `IndexWithAdditionalOrder`). `None` — не индексировано (`DontIndex`
     /// либо тег отсутствует).
     pub indexing: Option<String>,
+    /// Расширение добавило типы заимствованному реквизиту: `type_str` дополняет
+    /// тип основы, а не заменяет его.
+    pub adds_types: bool,
 }
 
 /// Табличная часть: имя + её реквизиты.
@@ -832,11 +907,20 @@ impl ObjectStructure {
 }
 
 /// Добавить поля из `add`, которых ещё нет в `into` (сравнение по имени).
-/// Существующие одноимённые сохраняют версию `into` (base-приоритет).
+/// Существующие одноимённые сохраняют версию `into` (base-приоритет), кроме
+/// типов, которые добавило расширение.
 fn merge_fields(into: &mut Vec<StructField>, add: &[StructField]) {
     for f in add {
-        if !into.iter().any(|e| e.name == f.name) {
+        let Some(known) = into.iter_mut().find(|e| e.name == f.name) else {
             into.push(f.clone());
+            continue;
+        };
+        if f.adds_types {
+            for added in f.type_str.split(TYPE_SEPARATOR) {
+                if !known.type_str.split(TYPE_SEPARATOR).any(|t| t == added) {
+                    known.type_str = format!("{}{TYPE_SEPARATOR}{added}", known.type_str);
+                }
+            }
         }
     }
 }
@@ -1236,7 +1320,12 @@ impl XmlDetails {
             let key = (section.to_owned(), table.to_owned(), name.to_owned());
             if let Some(Value::Object(extra)) = self.fields.remove(&key) {
                 // Поле уже описано копией, стоящей раньше: структура при слиянии
-                // берёт тип оттуда же.
+                // берёт тип оттуда же. Типы, которые добавило расширение, — сверх них.
+                let mut extra = extra;
+                let adds_types = extra.remove("adds_types").is_some();
+                if adds_types && row.get("synonyms_xml").is_some() {
+                    add_xml_types(row, extra.get("type_xml"));
+                }
                 if let Some(target) = row
                     .as_object_mut()
                     .filter(|row| !row.contains_key("synonyms_xml"))
@@ -1245,6 +1334,26 @@ impl XmlDetails {
                 }
             }
         }
+    }
+}
+
+fn add_xml_types(row: &mut Value, added: Option<&Value>) {
+    let list = |v: &Value| match v {
+        Value::Array(types) => types.clone(),
+        single => vec![single.clone()],
+    };
+    let mut types = row.get("type_xml").map(list).unwrap_or_default();
+    for value in added.map(list).unwrap_or_default() {
+        if !types.contains(&value) {
+            types.push(value);
+        }
+    }
+    if !types.is_empty() {
+        row["type_xml"] = if types.len() == 1 {
+            types.remove(0)
+        } else {
+            Value::Array(types)
+        };
     }
 }
 
@@ -1401,9 +1510,31 @@ pub(crate) fn is_fully_described(object: &Value, include_xml: bool) -> bool {
         .pointer("/attributes/tabular_sections")
         .and_then(Value::as_array)
         .is_none_or(|tables| tables.iter().all(|table| table.get(label).is_some()));
+    // Тип, добавленный расширением, описан в его копии объекта.
+    let types_described = || {
+        let count = |field: &Value| {
+            let shown = field["type"]
+                .as_str()
+                .map_or(0, |t| t.split(TYPE_SEPARATOR).count());
+            let read = field["type_xml"].as_array().map_or(1, Vec::len);
+            (shown, read)
+        };
+        let fields = |rows: Option<&Value>| {
+            let rows = rows.and_then(Value::as_array).into_iter().flatten();
+            rows.map(count).all(|(shown, read)| shown <= read)
+        };
+        let tables = object.pointer("/attributes/tabular_sections");
+        ["attributes", "dimensions", "resources"]
+            .iter()
+            .all(|key| fields(object.pointer(&format!("/attributes/{key}"))))
+            && tables
+                .and_then(Value::as_array)
+                .is_none_or(|tables| tables.iter().all(|t| fields(t.get("attributes"))))
+    };
     tables_labelled
         && (!include_xml
             || (fields_without_xml(object).is_empty()
+                && types_described()
                 && len("value_types_xml") >= len("value_types")))
 }
 
@@ -1479,6 +1610,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
         required: bool,
         /// `<Indexing>`, если не DontIndex.
         indexing: Option<String>,
+        adds_types: bool,
     }
 
     // Индекс текущей табличной части (Some, пока мы внутри <TabularSection>).
@@ -1535,6 +1667,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                             synonym: None,
                             required: false,
                             indexing: None,
+                            adds_types: false,
                         });
                     }
                     "Name" => {
@@ -1625,8 +1758,9 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                     }
                     _ => {
                         if raw == "Type" {
-                            if field.is_some() {
+                            if let Some(f) = field.as_mut() {
                                 in_type = true;
+                                f.adds_types = is_extended_type(&e);
                             } else if !in_std_attrs && depth == 4 {
                                 // W13: корневой <Type> — тип значения
                                 // характеристик ПВХ / константы / определяемого
@@ -1764,7 +1898,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                         }
                         TextTarget::None => {}
                         // RegisterRef в структурном парсере не возникает.
-                        TextTarget::RegisterRef => {}
+                        TextTarget::RegisterRef | TextTarget::FieldBelonging => {}
                         // Свойство-ссылку шапки читает парсер связей данных
                         // (`parse_object_attributes_xml`) — здесь цель не ставится.
                         TextTarget::PropertyRef => {}
@@ -1805,6 +1939,9 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                                 types => json!(types),
                                             };
                                         }
+                                        if fb.adds_types {
+                                            extra["adds_types"] = json!(true);
+                                        }
                                         raw.fields.insert(
                                             (section.to_string(), table, name.clone()),
                                             extra,
@@ -1832,6 +1969,7 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
                                         synonym: fb.synonym,
                                         required: fb.required,
                                         indexing: fb.indexing,
+                                        adds_types: fb.adds_types,
                                     };
                                     match fb.kind.as_str() {
                                         "Dimension" => out.dimensions.push(f),
@@ -1897,6 +2035,8 @@ fn parse_structure(content: &str, mut details: Option<&mut XmlDetails>) -> Resul
     Ok(out)
 }
 
+const TYPE_SEPARATOR: &str = " | ";
+
 /// Склеить типы поля в человекочитаемую 1С-строку (составной → через ` | `).
 /// pub(crate): переиспользуется EDT-парсером (xml::edt_mdo) — нормализует
 /// типы `.mdo` в тот же `cfg:`/`xs:` вид и зовёт эту же функцию.
@@ -1906,7 +2046,7 @@ pub(crate) fn pretty_types(types: &[String]) -> String {
     }
     let mut parts: Vec<String> = types.iter().map(|t| pretty_one_type(t)).collect();
     parts.dedup();
-    parts.join(" | ")
+    parts.join(TYPE_SEPARATOR)
 }
 
 /// Один тип `<v8:Type>` → 1С-нотация. Примитивы и ссылки переводятся,
@@ -2117,6 +2257,7 @@ mod tests {
             synonym: None,
             required: false,
             indexing: None,
+            adds_types: false,
         }
     }
 
@@ -2793,9 +2934,90 @@ mod tests {
         }
     }
 
+    /// Документ с реквизитом `Склад`: содержимое его `<Properties>` после имени.
+    fn document_with_field(before: &str, type_xml: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<MetaDataObject xmlns:v8="v" xmlns:xsi="x" xmlns:xr="r">
+  <Document uuid="root"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Заказ</Name></Properties><ChildObjects>
+    <Attribute uuid="a1"><Properties>{before}<Name>Склад</Name>{type_xml}</Properties></Attribute>
+  </ChildObjects></Document>
+</MetaDataObject>"#
+        )
+    }
+
+    #[test]
+    fn adopted_field_type_is_only_a_check() {
+        let adopted = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        let targets = |before: &str, types: &str| -> Vec<String> {
+            let edges = parse_object_attributes_xml(&document_with_field(before, types)).unwrap();
+            edges.into_iter().map(|e| e.to_object).collect()
+        };
+        let any = "<Type><v8:TypeSet>cfg:AnyIBRef</v8:TypeSet></Type>";
+        assert!(targets(adopted, any).is_empty());
+        assert_eq!(targets("", any), ["*AnyIBRef"], "свой реквизит расширения");
+        // Определяемый и конкретный типы остаются: основы рядом может не быть.
+        assert_eq!(
+            targets(
+                adopted,
+                "<Type><v8:TypeSet>cfg:DefinedType.Место</v8:TypeSet></Type>"
+            ),
+            ["*DefinedType.Место"]
+        );
+        assert_eq!(
+            targets(
+                adopted,
+                "<Type><v8:Type>cfg:CatalogRef.Склады</v8:Type></Type>"
+            ),
+            ["Catalog.Склады"]
+        );
+        let extended = r#"<Type xsi:type="xr:ExtendedProperty"><xr:ExtendValue><v8:TypeSet>cfg:AnyRef</v8:TypeSet></xr:ExtendValue></Type>"#;
+        assert_eq!(targets(adopted, extended), ["*AnyRef"], "тип расширен");
+    }
+
+    #[test]
+    fn characteristic_type_points_to_its_chart() {
+        assert_eq!(
+            classify_type("cfg:Characteristic.Свойства"),
+            Some(("ChartOfCharacteristicTypes.Свойства".to_string(), false))
+        );
+        assert_eq!(classify_type("cfg:Characteristic."), None);
+    }
+
+    #[test]
+    fn extension_adds_types_to_a_base_field() {
+        let base = document_with_field("", "<Type><v8:Type>cfg:CatalogRef.Склады</v8:Type></Type>");
+        let extension = document_with_field(
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+            r#"<Type xsi:type="xr:ExtendedProperty"><xr:CheckValue><v8:Type>cfg:CatalogRef.Склады</v8:Type></xr:CheckValue><xr:ExtendValue><v8:Type>cfg:CatalogRef.Ячейки</v8:Type></xr:ExtendValue></Type>"#,
+        );
+        let mut merged = parse_object_structure_xml(&base).unwrap();
+        merged.merge_from(&parse_object_structure_xml(&extension).unwrap());
+        assert_eq!(
+            merged.attributes[0].type_str,
+            "СправочникСсылка.Склады | СправочникСсылка.Ячейки"
+        );
+        let mut object = json!({"full_name": "Document.Заказ", "attributes": merged.to_json()});
+        for copy in [&base, &extension] {
+            add_xml_details(copy, &mut object, None).unwrap();
+        }
+        assert_eq!(
+            object["attributes"]["attributes"][0]["type_xml"],
+            json!(["cfg:CatalogRef.Склады", "cfg:CatalogRef.Ячейки"])
+        );
+        // Тип для контроля структуру не меняет.
+        let checked = document_with_field(
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+            "<Type><v8:TypeSet>cfg:AnyRef</v8:TypeSet></Type>",
+        );
+        let mut merged = parse_object_structure_xml(&base).unwrap();
+        merged.merge_from(&parse_object_structure_xml(&checked).unwrap());
+        assert_eq!(merged.attributes[0].type_str, "СправочникСсылка.Склады");
+    }
+
     #[test]
     fn composite_cap_collapses_pathological_lists() {
-        // > MAX_COMPOSITE_TARGETS конкретных типов → один *Multiple.
+        // > MAX_COMPOSITE_TARGETS конкретных типов → *Multiple и все цели.
         let mut types = String::new();
         for i in 0..31 {
             types.push_str(&format!("<v8:Type>cfg:CatalogRef.Спр{}</v8:Type>\n", i));
@@ -2814,11 +3036,8 @@ mod tests {
         let control = xml.replace("Спр30<", "Спр0<");
         assert_eq!(parse_object_attributes_xml(&control).unwrap().len(), 30);
         let edges = parse_object_attributes_xml(&xml).unwrap();
-        assert_eq!(
-            edges.len(),
-            1,
-            "патологический перечень схлопнут в один узел"
-        );
+        assert_eq!(edges.len(), 32, "пометка и все цели");
+        assert!(edges.iter().any(|e| e.to_object == "Catalog.Спр30"));
         assert_eq!(edges[0].to_object, "*Multiple");
         assert!(edges[0].is_universal);
     }
@@ -3071,6 +3290,7 @@ mod tests {
             synonym: None,
             required: false,
             indexing: None,
+            adds_types: false,
         };
         let mut base = ObjectStructure {
             addressing_attributes: vec![field("Исполнитель")],
@@ -3296,12 +3516,12 @@ mod tests {
         ));
         assert_eq!(thirty.len(), MAX_COMPOSITE_TARGETS);
         assert!(thirty.iter().all(|e| e.is_composite && !e.is_universal));
-        // 31 цель — одна свёртка `*Multiple`, как у реквизитов.
+        // 31 цель — ещё и пометка `*Multiple`, как у реквизитов.
         let over = value_type(&characteristic_types_xml(
             "ChartOfCharacteristicTypes",
             &types(MAX_COMPOSITE_TARGETS + 1),
         ));
-        assert_eq!(over.len(), 1);
+        assert_eq!(over.len(), MAX_COMPOSITE_TARGETS + 2);
         assert_eq!(over[0].to_object, "*Multiple");
         assert_eq!(over[0].from_path, VALUE_TYPE_PATH);
         assert!(over[0].is_composite && over[0].is_universal);

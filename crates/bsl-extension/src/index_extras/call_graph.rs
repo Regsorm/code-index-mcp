@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use rusqlite::params;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::*;
@@ -92,14 +92,15 @@ pub(crate) fn update_call_graph_direct_for_file(
     // классификация переводит `direct` в `platform` и упирается в UNIQUE по
     // (caller, callee, call_type) — точечное обновление надстройки падало.
     {
+        // По вызывающему, а не по паре: у вызова с несколькими адресами имя в графе
+        // не то, что записано в коде.
         let mut del = conn.prepare(
             "DELETE FROM proc_call_graph \
-             WHERE repo = ?1 AND caller_proc_key = ?2 AND callee_proc_name = ?3 \
-               AND call_type IN ('direct', 'platform')",
+             WHERE repo = ?1 AND caller_proc_key = ?2 AND call_type IN ('direct', 'platform')",
         )?;
-        for e in &old {
-            let caller_key = format!("{}::{}", rel, e.0);
-            del.execute(params![REPO_DEFAULT, caller_key, &e.1])?;
+        let callers: HashSet<&str> = old.iter().map(|e| e.0.as_str()).collect();
+        for caller in callers {
+            del.execute(params![REPO_DEFAULT, format!("{rel}::{caller}")])?;
         }
     }
 

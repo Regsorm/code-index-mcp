@@ -31,6 +31,7 @@ mod full_scan;
 mod graph_dependents;
 mod harvest;
 mod incremental;
+mod module_scope;
 mod module_variables;
 mod modules;
 mod object_refresh;
@@ -48,6 +49,7 @@ pub(crate) use full_scan::*;
 pub(crate) use graph_dependents::*;
 pub(crate) use harvest::*;
 pub(crate) use incremental::*;
+pub(crate) use module_scope::*;
 pub(crate) use module_variables::*;
 pub(crate) use modules::*;
 pub(crate) use object_refresh::*;
@@ -237,7 +239,10 @@ pub fn run_index_extras(repo_root: &Path, storage: &mut Storage) -> Result<()> {
         PH_CALL_GRAPH,
         "граф вызовов",
         "proc_call_graph",
-        || build_call_graph(conn),
+        || {
+            index_module_scope(repo_root, conn)?;
+            build_call_graph(conn)
+        },
     );
     // ANALYZE: без статистики SQLite в рекурсивном шаге find_path_bsl/
     // find_data_path использует лишь префикс индекса (repo=) и сканирует

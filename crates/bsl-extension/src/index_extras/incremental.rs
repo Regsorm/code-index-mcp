@@ -432,6 +432,7 @@ fn refresh_batch_call_graph(
     conn: &rusqlite::Connection,
     batch: &[String],
     before: &ModulesBefore,
+    rescoped: &[String],
 ) -> Result<bool> {
     let t = std::time::Instant::now();
     let _ = conn.execute("ROLLBACK", []);
@@ -456,7 +457,8 @@ fn refresh_batch_call_graph(
     code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
 
     let t = std::time::Instant::now();
-    let Some(mut dependents) = dependents_by_rule(&tx, batch, before, &affected, &exports_by_file)?
+    let Some(mut dependents) =
+        dependents_by_rule(&tx, batch, before, &affected, &exports_by_file, rescoped)?
     else {
         drop(tx);
         build_call_graph(conn)?;
@@ -538,7 +540,7 @@ fn base_module_dependents(
         "SELECT DISTINCT d.source_file, d.caller FROM metadata_modules m
          CROSS JOIN direct_edge_files d ON d.repo = m.repo AND d.source_file = m.code_path
          WHERE m.repo = ?1 AND m.full_name = ?2 AND m.extension_name > ''
-           AND instr(d.callee, '.') = 0",
+           AND (instr(d.callee, '.') = 0 OR d.callee GLOB '[ЭэTt][тТhH][оОаАiI]*.*')",
     )?;
     let mut out = Vec::new();
     for name in modules {
@@ -595,7 +597,11 @@ pub fn run_incremental_extras(
     {
         return super::run_index_extras(repo_root, storage);
     }
-    if changed.iter().chain(deleted).any(|p| is_layer_input(p)) {
+    if changed
+        .iter()
+        .chain(deleted)
+        .any(|p| is_layer_input(p) || p.ends_with("Form.json"))
+    {
         ExtrasResume::forget(storage.conn())?;
     }
     let mut bsl_paths: Vec<&std::path::PathBuf> = Vec::new();
@@ -1000,6 +1006,12 @@ pub fn run_incremental_extras(
     for module in renamed.iter().filter(|m| !in_batch.contains(m)) {
         update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
     }
+    // Сменился вид формы внешней обработки: `ЭтотОбъект` в ней — другой объект.
+    rows_changed.extend(refresh_form_kinds(
+        repo_root,
+        conn,
+        changed.iter().chain(deleted),
+    )?);
     // Строка модуля сменилась без правки `.bsl`: его собственные вызовы тоже
     // пересчитываются, для расширения важен модуль основы.
     let by_xml: Vec<String> = rows_changed
@@ -1013,8 +1025,9 @@ pub fn run_incremental_extras(
     before.merge(ModulesBefore::load(conn, &by_xml)?);
     modules.extend(by_xml);
     let mut rebuilt = false;
-    if !modules.is_empty() {
-        rebuilt = refresh_batch_call_graph(conn, &modules, &before)?;
+    let rescoped = refresh_closed_modules(repo_root, conn, changed.iter().chain(deleted))?;
+    if !modules.is_empty() || !rescoped.is_empty() {
+        rebuilt = refresh_batch_call_graph(conn, &modules, &before, &rescoped)?;
     }
     if !rebuilt {
         // Слой extension_override зависит от functions.override_* (обновляется
@@ -2149,6 +2162,12 @@ fn run_edt_batch(
     for module in renamed.iter().filter(|m| !in_batch.contains(m)) {
         update_procedure_terms_for_file(repo_root, conn, &repo_root.join(module))?;
     }
+    // Сменился вид формы внешней обработки: `ЭтотОбъект` в ней — другой объект.
+    rows_changed.extend(refresh_form_kinds(
+        repo_root,
+        conn,
+        changed.iter().chain(deleted),
+    )?);
     let by_mdo: Vec<String> = rows_changed
         .iter()
         .filter(|m| !in_batch.contains(m))
@@ -2163,10 +2182,11 @@ fn run_edt_batch(
         modules.extend(by_mdo);
     }
     let mut procs_changed = HashSet::new();
-    if !modules.is_empty() {
+    let rescoped = refresh_closed_modules(repo_root, conn, changed.iter().chain(deleted))?;
+    if !modules.is_empty() || !rescoped.is_empty() {
         procs_changed = modules_with_changed_procs(conn, &modules, &before)?;
         procs_changed.extend(rows_changed);
-        refresh_batch_call_graph(conn, &modules, &before)?;
+        refresh_batch_call_graph(conn, &modules, &before, &rescoped)?;
         rebuild_call_graph_extension_override(conn)?;
     }
     // Весь слой большой конфигурации — больше ста тысяч рёбер и минута работы, поэтому

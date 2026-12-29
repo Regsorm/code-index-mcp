@@ -7,7 +7,7 @@
 //   * `exchange_plan_content`      — состав плана обмена
 //     (ExchangePlans/<X>/Ext/Content.xml, `<Item><Metadata>`);
 //   * `defined_type_content`       — типы определяемого типа
-//     (DefinedTypes/<X>.xml, `<Type><v8:Type>` через `classify_type`);
+//     (DefinedTypes/<X>.xml, `<Type><v8:Type>` через `classify_content_type`);
 //   * `functional_option_location` — где хранится значение ФО
 //     (FunctionalOptions/<X>.xml, `<Location>`).
 //
@@ -24,7 +24,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::path::Path;
 
-use super::object_attributes::classify_type;
+use super::object_attributes::classify_content_type;
 use super::{general_ref_text, BytesTextExt};
 
 /// Имя тега без namespace-префикса (`xr:Item` → `Item`).
@@ -175,7 +175,7 @@ pub fn parse_exchange_plan_content_xml(content: &str) -> Result<Vec<String>> {
 
 // ── Определяемые типы: <Type><v8:Type>cfg:CatalogRef.X</v8:Type> ───────────
 
-/// Распарсить XML определяемого типа → ссылочные цели (через `classify_type`),
+/// Распарсить XML определяемого типа → ссылочные цели (через `classify_content_type`),
 /// дедуплицированные и отсортированные. `bool` — `is_universal` цели.
 /// Контейнер `<Type>` отличается от элементов `<v8:Type>` по сырому имени
 /// (как в `object_attributes`): `raw == "Type"` vs `raw.ends_with(":Type")`.
@@ -196,7 +196,7 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
                 let raw = String::from_utf8_lossy(e.name().into_inner());
                 if raw == "Type" {
                     in_type = true;
-                } else if in_type && raw.ends_with(":Type") {
+                } else if in_type && (raw.ends_with(":Type") || raw.ends_with(":TypeSet")) {
                     expect_value = true;
                 }
             }
@@ -240,8 +240,10 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
         buf.clear();
     }
 
-    let mut targets: Vec<(String, bool)> =
-        raw_types.iter().filter_map(|t| classify_type(t)).collect();
+    let mut targets: Vec<(String, bool)> = raw_types
+        .iter()
+        .filter_map(|t| classify_content_type(t))
+        .collect();
     targets.sort();
     targets.dedup();
     Ok(targets)
@@ -766,6 +768,28 @@ mod tests {
             vec![
                 ("Catalog.Пользователи".to_string(), false),
                 ("Enum.ВидыДат".to_string(), false),
+            ]
+        );
+        // Объекты, наборы записей и вид целиком — тоже состав типа.
+        let xml = xml.replace(
+            "<v8:Type>cfg:EnumRef.ВидыДат</v8:Type>",
+            "<v8:Type>cfg:CatalogObject.Склады</v8:Type>
+             <v8:Type>cfg:InformationRegisterRecordSet.Цены</v8:Type>
+             <v8:Type>cfg:ConstantValueManager.Валюта</v8:Type>
+             <v8:TypeSet>cfg:DocumentObject</v8:TypeSet>
+             <v8:TypeSet>cfg:DefinedType.Другой</v8:TypeSet>
+             <v8:Type>cfg:ConstantsSet</v8:Type>",
+        );
+        let found = |to: &str, universal| (to.to_string(), universal);
+        assert_eq!(
+            parse_defined_type_targets_xml(&xml).unwrap(),
+            [
+                found("*DefinedType.Другой", true),
+                found("*DocumentObject", true),
+                found("Catalog.Пользователи", false),
+                found("Catalog.Склады", false),
+                found("Constant.Валюта", false),
+                found("InformationRegister.Цены", false),
             ]
         );
     }

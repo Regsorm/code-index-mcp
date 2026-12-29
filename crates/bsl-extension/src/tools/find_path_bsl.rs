@@ -336,6 +336,7 @@ impl IndexTool for FindPathBslTool {
                     }
                 }
                 for (callee, callee_key, call_type) in rows {
+                    let callee = crate::index_extras::written_callee(&callee).to_string();
                     let link = callee_key.clone().unwrap_or_else(|| callee.clone());
                     steps.push(Step {
                         parent: parent_idx,

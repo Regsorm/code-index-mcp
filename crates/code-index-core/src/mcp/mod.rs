@@ -1877,7 +1877,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Кто вызывает функцию. path_glob отбирает файлы вызывающих. В BSL callee_path_glob отбирает файлы определений по графу (function_name без модуля), включая вызовы через переменную. С этим фильтром видны только прямые вызовы с подтверждённым адресом; в пустом ответе callee_path_found=false — glob не отобрал ни одного определения (их пути — в definitions). Без него одноимённые определения дают общий список с ambiguous_name, после кода идут декларативные привязки (kind). limit по умолчанию 200, при усечении возвращаются truncated, total и limit."
+        description = "Кто вызывает функцию. path_glob отбирает файлы вызывающих. В BSL callee_path_glob отбирает файлы определений по графу (function_name без модуля), включая вызовы через переменную. С этим фильтром видны только прямые вызовы с подтверждённым адресом; в пустом ответе callee_path_found=false — glob не отобрал ни одного определения (их пути — в definitions). Без него одноимённые определения дают общий список с ambiguous_name, после кода идут декларативные привязки (kind); callback_registration — место, где имя процедуры передано в ОписаниеОповещения или ПодключитьОбработчикОжидания. limit по умолчанию 200, при усечении возвращаются truncated, total и limit."
     )]
     async fn get_callers(&self, Parameters(p): Parameters<CallerParams>) -> String {
         let entry = match self.resolve_repo(&p.function.repo) {
@@ -2369,7 +2369,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Изменённые git-файлы между двумя снимками (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат, по умолчанию локальный пояс). path_glob — glob по индексному пути. limit — максимум файлов (default 200). Возвращает статусы (A/M/D/R/C, T считается M), insertions/deletions (бинарные — 0 и binary=true), old_path для переименований, files_changed и суммы после фильтра до обрезки, empty_range для совпавших хешей, truncated и hint при обрезке."
+        description = "Изменённые git-файлы между двумя снимками (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат, по умолчанию локальный пояс). path_glob — glob по индексному пути, у переименованного файла — по новому или старому. limit — максимум файлов (default 200). Возвращает статусы (A/M/D/R/C, T считается M), insertions/deletions (бинарные — 0 и binary=true), old_path для переименований, files_changed и суммы после фильтра до обрезки, empty_range для совпавших хешей, truncated и hint при обрезке."
     )]
     async fn git_changed_files(&self, Parameters(p): Parameters<GitChangedFilesParams>) -> String {
         let entry = match self.resolve_repo(&p.repo) {
@@ -2390,7 +2390,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Изменённые процедуры и функции между двумя снимками git (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат). Строки diff сопоставляются с объявлениями обеих сторон, разобранными из ревизий from и to: change = added | deleted | modified, строки новой (line_start/line_end) и старой (old_line_start/old_line_end) стороны, old_path у переименованного файла. Переименование процедуры видно как deleted + added; одноимённые процедуры разных модулей различаются по path. changes_outside_functions — ханки вне объявлений, files_skipped — файлы без разборщика или с двоичным содержимым. path_glob — glob по индексному пути, limit — максимум процедур (default 100); разбираются первые 300 изменённых файлов, остальное отмечает files_truncated. include_entry_points=true (1С) добавляет entry_points: ограниченный обход вверх (max_depth, default 3, максимум 6) по прямым вызовам с подтверждённым адресом текущего индекса до привязок платформы (события и команды форм, подписки, обработчики по соглашению); признаки depth_exhausted, nodes_capped, starts_truncated (стартовых процедур больше 100), incomplete, unconfirmed_bindings. Динамические вызовы в графе не видны: отсутствие пути не доказывает недостижимость."
+        description = "Изменённые процедуры и функции между двумя снимками git (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат). Строки diff сопоставляются с объявлениями обеих сторон, разобранными из ревизий from и to: change = added | deleted | modified, строки новой (line_start/line_end) и старой (old_line_start/old_line_end) стороны, old_path у переименованного файла. Переименование процедуры видно как deleted + added; одноимённые процедуры разных модулей различаются по path. changes_outside_functions — ханки вне объявлений, files_skipped — файлы без разборщика или с двоичным содержимым. path_glob — glob по индексному пути, у переименованного файла — по новому или старому; limit — максимум процедур (default 100); разбираются первые 300 изменённых файлов, остальное отмечает files_truncated. include_entry_points=true (1С) добавляет entry_points: ограниченный обход вверх (max_depth, default 3, максимум 6) по прямым вызовам с подтверждённым адресом текущего индекса до привязок платформы (события и команды форм, подписки, обработчики по соглашению); признаки depth_exhausted, nodes_capped, starts_truncated (стартовых процедур больше 100), incomplete, unconfirmed_bindings. Динамические вызовы в графе не видны: отсутствие пути не доказывает недостижимость."
     )]
     async fn git_changed_functions(
         &self,
@@ -2414,7 +2414,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Изменения git, сгруппированные по объектам метаданных 1С. from/to — ревизия или локальная дата (to по умолчанию HEAD), limit — максимум объектов (default 100), include_files — отдавать пути внутри объектов (default false). Объект берётся из metadata_modules (code_path от корня индекса, записи под REPO_DEFAULT), иначе разбирается раскладка base/<Категория>/<Имя>/…, extensions/<Имя>/… и External/<Имя>/…; неизвестные пути — ungrouped. meta_type выводится из известной категории (для metadata_modules — по первой части имени, у модулей форм это тип владельца). tz — смещение для дат, по умолчанию локальный пояс. totals и objects_total всегда полные; paths помечаются paths_truncated."
+        description = "Изменения git, сгруппированные по объектам метаданных 1С. from/to — ревизия или локальная дата (to по умолчанию HEAD), limit — максимум объектов (default 100), include_files — отдавать пути внутри объектов (default false). Объект берётся из metadata_modules (code_path от корня индекса, записи под REPO_DEFAULT), иначе разбирается раскладка base/<Категория>/<Имя>/…, extensions/<Имя>/… и External/<Имя>/…; неизвестные пути — ungrouped. meta_type выводится из известной категории (для metadata_modules — по первой части имени, у модулей форм это тип владельца). tz — смещение для дат, по умолчанию локальный пояс. renamed_from — прежние имена объекта, если его файлы переименованы. totals и objects_total всегда полные; paths помечаются paths_truncated."
     )]
     async fn git_changes_by_object(
         &self,
@@ -2438,7 +2438,7 @@ impl CodeIndexServer {
     }
 
     #[tool(
-        description = "Unified diff одного файла между двумя снимками. ОБЯЗАТЕЛЕН буквальный path от корня индекса (from/to — ревизия или локальная дата, to по умолчанию HEAD; tz — смещение для дат, по умолчанию локальный пояс). context_lines — контекст (default 3), max_chars — предел патча (default 20000). Возвращает status, insertions, deletions, patch; для переименования в патч входят обе стороны, бинарное содержимое не декодируется (binary=true, patch пуст). Отсутствующий в обоих снимках путь — ошибка, неизменённый — пустой patch и status=unchanged."
+        description = "Unified diff одного файла между двумя снимками. ОБЯЗАТЕЛЕН буквальный path от корня индекса (from/to — ревизия или локальная дата, to по умолчанию HEAD; tz — смещение для дат, по умолчанию локальный пояс). context_lines — контекст (default 3), max_chars — предел патча (default 20000). Возвращает status, insertions, deletions, patch; переименованный файл можно спросить по старому и новому пути: в патч входят обе стороны, имена — в old_path и new_path; бинарное содержимое не декодируется (binary=true, patch пуст). Отсутствующий в обоих снимках путь — ошибка, неизменённый — пустой patch и status=unchanged."
     )]
     async fn git_diff(&self, Parameters(p): Parameters<GitDiffParams>) -> String {
         let entry = match self.resolve_repo(&p.repo) {

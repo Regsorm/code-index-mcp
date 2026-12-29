@@ -1756,9 +1756,10 @@ fn receiver_chain(chars: &[char], dot: usize) -> Vec<String> {
 fn dotted_pairs(s: &str) -> Vec<(&str, &str, bool)> {
     let mut out = Vec::new();
     for (dot, _) in s.match_indices('.') {
-        let left = &s[..dot];
+        // Пробелы вокруг точки язык допускает: `Перечисления. ВидыОпераций`.
+        let left = s[..dot].trim_end_matches(is_gap);
         let before = left.trim_end_matches(is_word);
-        let right = &s[dot + 1..];
+        let right = s[dot + 1..].trim_start_matches(is_gap);
         let after = right.trim_start_matches(is_word);
         let (id1, id2) = (&left[before.len()..], &right[..right.len() - after.len()]);
         if id1.is_empty() || id2.is_empty() {
@@ -1766,9 +1767,73 @@ fn dotted_pairs(s: &str) -> Vec<(&str, &str, bool)> {
         }
         // Доступ к полю: перед первым идентификатором стоит `.`; метод: сразу за
         // вторым идентификатором — открывающая скобка.
-        out.push((id1, id2, before.ends_with('.') || after.starts_with('(')));
+        let field = before.trim_end_matches(is_gap).ends_with('.');
+        let method = after.trim_start_matches(is_gap).starts_with('(');
+        out.push((id1, id2, field || method));
     }
     out
+}
+
+#[test]
+fn dotted_pairs_allow_spaces_around_the_dot() {
+    assert_eq!(
+        dotted_pairs("А = Перечисления. Виды .Покупка; Б.Метод (1); В . Г"),
+        [
+            ("Перечисления", "Виды", false),
+            ("Виды", "Покупка", true),
+            ("Б", "Метод", true),
+            ("В", "Г", false),
+        ]
+    );
+    let mut tail = DottedTail::default();
+    assert!(tail.manager_across("А = Справочники .", 1).is_empty());
+    let found = tail.manager_across("Склады.Найти()", 2);
+    assert_eq!(found, [("Catalog", "Склады".to_string(), 1)]);
+}
+
+/// Имена через точку в конце строки кода: продолжение бывает на следующей.
+#[derive(Default)]
+struct DottedTail {
+    text: String,
+    /// Строка, на которой стоит первое имя.
+    line: usize,
+}
+
+impl DottedTail {
+    /// Менеджеры, у которых коллекция и имя объекта стоят на разных строках.
+    /// Строки обращений — строка коллекции, как у обращения в одну строку.
+    fn manager_across(&mut self, code: &str, line: usize) -> Vec<(&'static str, String, usize)> {
+        let part = |c: char| is_word(c) || c == '.' || is_gap(c);
+        let code = code.trim_matches(is_gap);
+        // Пустая строка и комментарий выражение не прерывают.
+        if code.is_empty() {
+            return Vec::new();
+        }
+        let head = &code[..code.len() - code.trim_start_matches(part).len()];
+        let mut found = Vec::new();
+        let continues =
+            !self.text.is_empty() && (self.text.ends_with('.') != head.starts_with('.'));
+        if continues {
+            // Последнее имя прошлой строки и первое имя этой.
+            let last = self.text.trim_end_matches('.').rsplit('.').next();
+            let first = head.trim_start_matches(['.', ' ', '\t']);
+            let first = &first[..first.len() - first.trim_start_matches(is_word).len()];
+            let canon = last.and_then(|w| manager_map().get(&w.to_lowercase()));
+            if let Some(&canon) = canon.filter(|_| !first.is_empty()) {
+                found.push((canon, first.to_string(), self.line));
+            }
+        }
+        let (body, dot) = match code.strip_suffix('.') {
+            Some(body) => (body.trim_end_matches(is_gap), "."),
+            None => (code, ""),
+        };
+        let tail = &body[body.trim_end_matches(|c| is_word(c) || c == '.').len()..];
+        *self = DottedTail {
+            text: format!("{tail}{dot}"),
+            line,
+        };
+        found
+    }
 }
 
 /// Обращения к менеджеру по имени в скобках: `Документы["Накладная"]` (#167).
@@ -2280,6 +2345,8 @@ fn code_usages(lines: &[ScannedLine]) -> Vec<CodeUsage> {
     let mut pending_call: Option<&'static str> = None;
     // Переменные `Новый БлокировкаДанных` текущей процедуры (#129).
     let mut lock_vars: HashSet<String> = HashSet::new();
+    // Имена через точку, которыми кончилась прошлая строка кода.
+    let mut chain = DottedTail::default();
     // Строка кода кончилась `+`: первый литерал следующей — продолжение склейки.
     let mut prev_ends_plus = false;
 
@@ -2290,6 +2357,13 @@ fn code_usages(lines: &[ScannedLine]) -> Vec<CodeUsage> {
         if !started_in_string && is_method_boundary(code) {
             lock_vars.clear();
             pending_call = None;
+        }
+
+        // Имя перенесено на другую строку: `Справочники.⏎Склады` или `Справочники⏎.Склады`.
+        if !started_in_string {
+            for (canon, name, line) in chain.manager_across(code, lineno) {
+                out.push(make_usage(canon, &name, None, "manager", line));
+            }
         }
 
         // manager — только в реальном коде (строки/комментарии вырезаны).
@@ -3075,6 +3149,34 @@ mod tests {
                 "manager"
             )]
         );
+    }
+
+    #[test]
+    fn manager_name_on_the_next_line() {
+        let managers = |code: &str| -> Vec<(String, usize)> {
+            extract_code_usages(code)
+                .into_iter()
+                .filter(|u| u.usage_kind == "manager")
+                .map(|u| (u.object_ref, u.line))
+                .collect()
+        };
+        let found = [("Catalog.Склады".to_string(), 1)];
+        for code in [
+            "С = Справочники.\n\tСклады.ПустаяСсылка();",
+            "С = Справочники\n\t.Склады\n\t.ПустаяСсылка();",
+            "С = Справочники. // пояснение\n\n\t// ещё\n\tСклады;",
+            "Х = Метаданные.Catalogs.\r\n\tСклады;",
+        ] {
+            assert_eq!(managers(code), found, "{code}");
+        }
+        for code in [
+            "С = Справочники;\nСклады.Открыть();",
+            "Если Справочники\nСклады",
+            "С = Справочники\n+ Склады;",
+            "С = Прочее.\n\tСклады.ПустаяСсылка();",
+        ] {
+            assert!(managers(code).is_empty(), "{code}");
+        }
     }
 
     #[test]

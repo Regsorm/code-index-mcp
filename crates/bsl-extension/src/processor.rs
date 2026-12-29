@@ -4,7 +4,6 @@
 // в core (`code_index_core::parser::bsl`); пробрасываем его без изменений
 // — на этапе 3 парсер переедет сюда вместе с XML-парсером метаданных.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -327,6 +326,25 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::qualified_callers::resolved_callers(storage, name, accept_path)
     }
 
+    fn unproven_call_hint(
+        &self,
+        storage: &Storage,
+        name: &str,
+        accept_path: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        crate::qualified_callers::unproven_hint(storage, name, accept_path)
+    }
+
+    fn unaddressed_call_hint(
+        &self,
+        storage: &Storage,
+        name: &str,
+        listed: usize,
+        accept_caller: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        crate::qualified_callers::unaddressed_hint(storage, name, listed, accept_caller)
+    }
+
     fn indirect_call_hint(&self, storage: &Storage, name: &str) -> Option<String> {
         crate::qualified_callers::literal_hint(storage, name)
     }
@@ -351,14 +369,13 @@ impl LanguageProcessor for BslLanguageProcessor {
     }
 
     /// Все вызовы процедуры, которым граф проставил адрес определения
-    /// (`ОбработкаОбъект.Метод` из формы): вызов как записан →
-    /// `(путь файла, имя процедуры)`.
+    /// (`ОбработкаОбъект.Метод` из формы).
     fn bound_callees(
         &self,
         storage: &Storage,
         caller_path: &str,
         caller: &str,
-    ) -> HashMap<String, (String, String)> {
+    ) -> code_index_core::storage::BoundCallees {
         crate::qualified_callers::bound_callees(storage, caller_path, caller)
     }
 }

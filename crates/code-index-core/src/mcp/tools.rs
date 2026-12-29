@@ -104,7 +104,8 @@ pub(crate) const HINT_CALL_GRAPH_EMPTY_WITH_GLOB: &str = "0 рёбер при з
 /// get_callers вернул декларативные привязки — записи с полем `kind`.
 pub(crate) const HINT_DECLARATIVE_CALLERS: &str = "Часть записей — декларативные привязки \
 (поле kind): вызова в коде у них нет, процедуру выполняет платформа по записи в описании \
-объекта. Строка привязки — в файле из поля path.";
+объекта. Строка привязки — в файле из поля path. kind=callback_registration — место, где код \
+передал имя процедуры платформе (ОписаниеОповещения, ПодключитьОбработчикОжидания).";
 
 /// list_files вернул 0 файлов.
 pub(crate) const HINT_LIST_FILES_EMPTY: &str = "0 файлов. pattern — glob от корня репо \
@@ -721,6 +722,11 @@ pub(crate) fn declarative_callers_of(
     }
 }
 
+/// Имя процедуры передано платформе в коде (#251): запись `get_callers`, а не ребро.
+fn is_registered_in_code(binding: &serde_json::Value) -> bool {
+    binding["kind"] == "callback_registration"
+}
+
 /// Декларативные привязки как записи графа вызовов — для инструментов, которые
 /// ходят по рёбрам (`get_call_tree`), а не отдают готовые записи (`get_callers`).
 /// `path` задан — привязки только этого определения, иначе всех одноимённых.
@@ -740,6 +746,7 @@ pub(crate) fn declarative_call_records(
     };
     bindings
         .into_iter()
+        .filter(|v| !is_registered_in_code(v))
         .filter_map(|v| {
             let caller = v.get("caller")?.as_str()?.to_string();
             let file_id = v
@@ -772,16 +779,16 @@ pub(crate) fn qualified_callers_of(
 
 /// Все вызовы процедуры `caller` из файла `caller_path` с адресом определения
 /// (`ОбработкаОбъект.Метод`), который знает граф вызовов языка процессора.
-/// Для репо без процессора — пустая карта.
+/// Для репо без процессора — пусто.
 pub(crate) fn bound_callees_of(
     entry: &RepoEntry,
     storage: &crate::storage::Storage,
     caller_path: &str,
     caller: &str,
-) -> std::collections::HashMap<String, (String, String)> {
+) -> crate::storage::BoundCallees {
     match entry.processor.as_ref() {
         Some(p) => p.bound_callees(storage, caller_path, caller),
-        None => std::collections::HashMap::new(),
+        None => Default::default(),
     }
 }
 
@@ -805,6 +812,13 @@ pub(crate) fn declarative_binding_hint(
         return Some(format!(
             "У «{}» есть привязка вне кода, вызова в коде нет. {}",
             candidate, next
+        ));
+    }
+    if found.iter().all(is_registered_in_code) {
+        return Some(format!(
+            "Имя «{candidate}» код передаёт платформе строкой (ОписаниеОповещения, \
+             ПодключитьОбработчикОжидания), и вызывает процедуру она. Где — \
+             get_callers(function_name='{candidate}')."
         ));
     }
     Some(format!(
@@ -1004,7 +1018,16 @@ fn indexed_symbol(storage: &crate::storage::Storage, name: String) -> String {
         {
             canonical
         }
-        _ => name,
+        // До версии данных 29 метод из `class << self` в Ruby назывался `self#метод`.
+        _ => match name.strip_prefix("self#") {
+            Some(method)
+                if !storage.symbol_known(&name, None).unwrap_or(false)
+                    && storage.symbol_known(method, None).unwrap_or(false) =>
+            {
+                method.to_string()
+            }
+            _ => name,
+        },
     }
 }
 
@@ -2128,6 +2151,10 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
                 declarative_callers_of(entry, &storage, &function_name)
             }
             .into_iter()
+            // Место привязки по имени — код 1С, на другом языке его нет.
+            .filter(|d| {
+                language.as_deref().is_none_or(|lang| lang == "bsl") || !is_registered_in_code(d)
+            })
             .filter(|d| match &matcher {
                 Some(m) => d
                     .get("path")
@@ -2146,6 +2173,11 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
             let total = r.len() + declarative.len();
             let skip = offset.unwrap_or(0);
             let in_code = r.len();
+            let listed = r
+                .iter()
+                .map(|c| (c.file_id, c.caller.as_str()))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             page::slice(&mut r, skip, cap);
             declarative.drain(..skip.saturating_sub(in_code).min(declarative.len()));
             let shown = r.len() + declarative.len().min(cap - r.len());
@@ -2219,6 +2251,25 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
                 {
                     let message = match extra.get("hint").and_then(|v| v.as_str()) {
                         Some(previous) => format!("{previous} {hint}"),
+                        None => hint,
+                    };
+                    extra.insert("hint".into(), message.into());
+                }
+            }
+            if language.as_deref().is_none_or(|lang| lang == "bsl") {
+                let accept = |path: &str| target.as_ref().is_none_or(|t| matches_with(t, path));
+                let caller = |path: &str| matcher.as_ref().is_none_or(|m| matches_with(m, path));
+                let hints = entry.processor.as_ref().map(|p| {
+                    let by_name = (target.is_none() && listed > 0)
+                        .then(|| p.unaddressed_call_hint(&storage, &function_name, listed, &caller))
+                        .flatten();
+                    let unproven = p.unproven_call_hint(&storage, &function_name, &accept);
+                    [by_name, unproven]
+                });
+                for hint in hints.into_iter().flatten().flatten() {
+                    // Первыми: остальные подсказки советуют, эти называют пропуск.
+                    let message = match extra.get("hint").and_then(|v| v.as_str()) {
+                        Some(previous) => format!("{hint} {previous}"),
                         None => hint,
                     };
                     extra.insert("hint".into(), message.into());
@@ -2326,7 +2377,7 @@ async fn get_callees_ready(
             // вызов стоил тысячи запросов на обходе графа.
             let mut bound_cache: std::collections::HashMap<
                 (i64, String),
-                std::collections::HashMap<String, (String, String)>,
+                crate::storage::BoundCallees,
             > = std::collections::HashMap::new();
             // Обогащаем каждую запись путём файла-источника (file_id → path).
             let mut enriched: Vec<serde_json::Value> = Vec::with_capacity(r.len());
@@ -2343,7 +2394,7 @@ async fn get_callees_ready(
                 // Граф точнее эвристики по имени, поэтому спрашиваем первым:
                 // вызов с приёмником (`ОбработкаОбъект.Метод`) он уже привязал
                 // к модулю объекта формы.
-                let bound = bound_cache
+                let addresses = bound_cache
                     .entry((cr.file_id, cr.caller.clone()))
                     .or_insert_with(|| {
                         bound_callees_of(
@@ -2352,10 +2403,9 @@ async fn get_callees_ready(
                             &lookup_path(&storage, cr.file_id),
                             &cr.caller,
                         )
-                    })
-                    .get(&cr.callee)
-                    .cloned();
-                if let Some((def_path, def_name)) = bound {
+                    });
+                let mut bound = addresses.at(&cr.callee, cr.line as i64).into_iter();
+                if let Some((def_name, def_path)) = bound.next() {
                     if let Some(obj) = rec.as_object_mut() {
                         // Строка — из определения этой же процедуры в том
                         // файле, куда указал граф. Не нашлась — путь всё
@@ -2371,11 +2421,25 @@ async fn get_callees_ready(
                         if crate::parser::bsl::is_proceed_call(&cr.callee) {
                             obj.insert("override_target".into(), serde_json::json!(def_name));
                         }
+                        // Модуль в переменной зависит от ветки: вызов ведёт ещё и сюда.
+                        let others: Vec<serde_json::Value> = bound
+                            .map(|(name, path)| {
+                                let line = storage.definition_line(&name, &path).ok().flatten();
+                                deps.push(path.clone());
+                                serde_json::json!({"callee_path": path, "callee_line": line})
+                            })
+                            .collect();
+                        if !others.is_empty() {
+                            obj.insert("callee_alternatives".into(), others.into());
+                        }
                     }
                     // Строка определения читается из другого файла: без него в
                     // зависимостях ответ из кэша пережил бы правку этого файла.
                     deps.push(def_path);
-                } else if let Some(Some((def_path, def_line))) = defs.get(&cr.callee) {
+                } else if let Some(Some((def_path, def_line))) = defs
+                    .get(&cr.callee)
+                    .filter(|_| !addresses.is_foreign(&cr.callee))
+                {
                     if let Some(obj) = rec.as_object_mut() {
                         obj.insert("callee_path".into(), serde_json::json!(def_path));
                         obj.insert("callee_line".into(), serde_json::json!(def_line));
@@ -2451,8 +2515,7 @@ fn find_bsl_path(
     // вместо запроса на каждый вызов. Узлы раскрываются по одному, поэтому помнить
     // достаточно последний.
     // Файлы других языков в той же папке граф 1С не знает: там переходы по имени.
-    type Bound = HashMap<String, (String, String)>;
-    let bound: RefCell<(i64, String, bool, Bound)> = Default::default();
+    let bound: RefCell<(i64, String, bool, crate::storage::BoundCallees)> = Default::default();
     let by_name = storage.steps_by_name(language);
     let file_ids: RefCell<HashMap<String, Option<i64>>> = Default::default();
     let own: RefCell<HashMap<(i64, String), bool>> = Default::default();
@@ -2483,14 +2546,16 @@ fn find_bsl_path(
         if !bound.2 {
             return by_name(site, namesakes);
         }
-        if let Some((path, name)) = bound.3.get(site.callee) {
+        let mut found: Vec<(String, i64)> = Vec::new();
+        for (name, path) in bound.3.at(site.callee, site.line) {
             let id = *file_ids
                 .borrow_mut()
-                .entry(path.clone())
+                .entry(path)
                 .or_insert_with_key(|p| storage.get_file_id_by_path(p).ok().flatten());
-            if let Some(id) = id {
-                return Ok(CallStep::Definition(name.clone(), id, true));
-            }
+            found.extend(id.map(|id| (name, id)));
+        }
+        if !found.is_empty() {
+            return Ok(CallStep::Definitions(found));
         }
         if site.callee.contains('.') {
             return Ok(CallStep::Leaf);
@@ -2685,9 +2750,8 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
     let root = declared_symbol(&storage, &root, bsl_bound);
     let tree = if bsl_bound {
         // Привязки берём целиком на процедуру и файл — см. find_path.
-        type Bound = std::collections::HashMap<String, crate::storage::CallTarget>;
-        let bound: std::cell::RefCell<std::collections::HashMap<(i64, String), Bound>> =
-            Default::default();
+        type Bound = std::collections::HashMap<(i64, String), crate::storage::BoundCallees>;
+        let bound: std::cell::RefCell<Bound> = Default::default();
         storage.call_tree_walk(
             &root,
             down,
@@ -2712,17 +2776,14 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
                 ));
                 recs
             },
-            &|file_id, caller, callee| {
+            &|file_id, caller, callee, line| {
                 let mut cache = bound.borrow_mut();
                 let map = cache
                     .entry((file_id, caller.to_string()))
                     .or_insert_with(|| {
                         bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
-                            .into_iter()
-                            .map(|(written, (path, name))| (written, (name, path)))
-                            .collect()
                     });
-                map.get(callee).cloned()
+                map.at(callee, line)
             },
         )
     } else {
@@ -2907,8 +2968,13 @@ fn call_tree_cut_hint(
     } else {
         "все вызывающие одного узла — get_callers с limit".to_string()
     });
+    let root_file = if down {
+        ""
+    } else {
+        " Файл определения корня у рёбер первого уровня (callee_path) опущен."
+    };
     format!(
-        "Ответ сокращён по размеру: показано {shown} из {total} рёбер, ближние уровни — первыми; поля tree нет. Сузить запрос: {}.",
+        "Ответ сокращён по размеру: показано {shown} из {total} рёбер, ближние уровни — первыми; поля tree нет.{root_file} Сузить запрос: {}.",
         steps.join("; ")
     )
 }
@@ -2948,13 +3014,18 @@ fn fit_call_tree_to_budget(
         return (edges, Some(tree));
     }
     edges.sort_by_key(|e| e.depth);
+    // Файл определения корня стоит у каждого его вызова. В сокращённом ответе место
+    // нужнее рёбрам: корень известен из вопроса.
+    let bytes = |edges: &[_]| serde_json::to_vec(edges).map_or(usize::MAX, |v| v.len());
+    if !down && bytes(&edges) > limit {
+        for edge in edges.iter_mut().filter(|e| e.depth == 1) {
+            edge.callee_path = None;
+        }
+    }
     let (mut lo, mut hi) = (1usize, edges.len());
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let fits = serde_json::to_vec(&edges[..mid])
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX)
-            <= limit;
+        let fits = bytes(&edges[..mid]) <= limit;
         if fits {
             lo = mid;
         } else {
@@ -4901,7 +4972,12 @@ pub async fn grep_code(
                     .unwrap_or_else(|| grep_code_empty_hint(entry.language.as_deref()));
                 Some(with_oversize_note(base, usage.oversize))
             } else {
-                declarative
+                let skipped = (usage.oversize > 0)
+                    .then(|| with_oversize_note("Список может быть неполным.", usage.oversize));
+                match (declarative, skipped) {
+                    (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                    (a, b) => a.or(b),
+                }
             };
             let mut hint = hint;
             let mut other = None;
@@ -6229,6 +6305,35 @@ mod tests {
         );
     }
 
+    /// Файл определения корня не отнимает место у рёбер: в сокращённом ответе их
+    /// столько же, сколько без него, а у дальних уровней файл остаётся.
+    #[test]
+    fn call_tree_up_cut_drops_the_file_of_the_root() {
+        let edges = |root_file: Option<&str>| {
+            let mut edges = wide_tree();
+            for edge in &mut edges {
+                let file = if edge.depth == 1 {
+                    root_file
+                } else {
+                    Some("дальний")
+                };
+                edge.callee_path = file.map(Into::into);
+            }
+            edges
+        };
+        let fit = |edges, budget| fit_call_tree_to_budget("Корень", false, false, edges, budget).0;
+        let file = Some("base/CommonModules/ДлинноеИмяМодуля/Ext/Module.bsl");
+        let whole = fit(edges(file), 10_000_000);
+        assert!(whole.iter().all(|e| e.callee_path.is_some()));
+        for budget in [5_000, 20_000] {
+            let kept = fit(edges(file), budget);
+            assert_eq!(kept.len(), fit(edges(None), budget).len());
+            assert!(kept
+                .iter()
+                .all(|e| e.callee_path.is_none() == (e.depth == 1)));
+        }
+    }
+
     #[test]
     fn call_tree_cut_keeps_at_least_one_edge() {
         let (kept, tree) = fit_call_tree_to_budget("Корень", true, false, wide_tree(), 100);
@@ -6792,6 +6897,7 @@ mod tests {
                 assert_eq!(indexed_symbol(&storage, name.to_string()), stored);
             }
             assert_eq!(indexed_symbol(&storage, "run".into()), "run");
+            assert_eq!(indexed_symbol(&storage, "self#none".into()), "self#none");
         }
     }
 
@@ -7227,14 +7333,14 @@ mod tests {
             _storage: &Storage,
             _caller_path: &str,
             caller: &str,
-        ) -> std::collections::HashMap<String, (String, String)> {
-            let target = ("base/М.bsl".to_string(), "Цель".to_string());
-            match caller {
-                "Расш_Цель" | "Вторая" => ["продолжитьвызов", "Перем.Цель"]
-                    .map(|callee| (callee.to_string(), target.clone()))
-                    .into(),
-                _ => Default::default(),
+        ) -> crate::storage::BoundCallees {
+            let mut out = crate::storage::BoundCallees::default();
+            if ["Расш_Цель", "Вторая"].contains(&caller) {
+                for callee in ["продолжитьвызов", "Перем.Цель"] {
+                    out.insert(callee.to_string(), None, "base/М.bsl", "Цель");
+                }
             }
+            out
         }
     }
 
@@ -7362,16 +7468,73 @@ mod tests {
             _storage: &Storage,
             caller_path: &str,
             caller: &str,
-        ) -> std::collections::HashMap<String, (String, String)> {
-            NAMESAKE_CALLS
+        ) -> crate::storage::BoundCallees {
+            let mut out = crate::storage::BoundCallees::default();
+            for call in NAMESAKE_CALLS
                 .iter()
                 .filter(|call| call.0 == caller_path && call.1 == caller && !call.3.is_empty())
-                .map(|call| {
-                    let name = call.2.rsplit('.').next().unwrap();
-                    (call.2.to_string(), (call.3.to_string(), name.to_string()))
-                })
-                .collect()
+            {
+                let name = call.2.rsplit('.').next().unwrap();
+                out.insert(call.2.to_string(), None, call.3, name);
+            }
+            out
         }
+    }
+
+    struct Handlers;
+
+    impl crate::extension::LanguageProcessor for Handlers {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn declarative_callers(&self, _storage: &Storage, name: &str) -> Vec<serde_json::Value> {
+            let mut found = vec![serde_json::json!({
+                "caller": "Открыть", "kind": "callback_registration", "callee": name, "line": 7, "path": "a.bsl"
+            })];
+            if name == "ПриОткрытии" {
+                found.push(serde_json::json!({
+                    "caller": "Форма: OnOpen", "kind": "form_event", "callee": name, "path": "a.xml"
+                }));
+            }
+            found
+        }
+    }
+
+    /// Обработчик, имя которого код передал платформе, — запись `get_callers` на языке
+    /// 1С: не ребро дерева и не «запись в описании объекта».
+    #[tokio::test]
+    async fn callback_registration_is_bsl_and_not_an_edge() {
+        let entry = crate::mcp::RepoEntry {
+            processor: Some(std::sync::Arc::new(Handlers)),
+            ..variables_repo(&[])
+        };
+        let kinds = |language: Option<&str>| {
+            let params = serde_json::json!({"repo": "r", "function_name": "ПриОткрытии", "language": language});
+            let params = serde_json::from_value(params).unwrap();
+            let entry = &entry;
+            async move {
+                let raw = get_callers_ready(entry, params).await;
+                let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let rows = answer["result"].as_array().unwrap().clone();
+                rows.iter()
+                    .map(|r| r["kind"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let both = ["callback_registration", "form_event"];
+        assert_eq!(kinds(None).await, both);
+        assert_eq!(kinds(Some("bsl")).await, both);
+        assert_eq!(kinds(Some("xml_1c")).await, ["form_event"]);
+
+        let storage = Storage::open_in_memory().unwrap();
+        let edges = declarative_call_records(&entry, &storage, "ПриОткрытии", None);
+        let callers: Vec<&str> = edges.iter().map(|e| e.caller.as_str()).collect();
+        assert_eq!(callers, ["Форма: OnOpen"]);
+
+        let hint = |name| declarative_binding_hint(&entry, &storage, name).unwrap();
+        assert!(hint("ПослеВопроса").contains("ОписаниеОповещения"));
+        assert!(hint("ПриОткрытии").contains("в описании"));
     }
 
     fn namesake_repo() -> crate::mcp::RepoEntry {
@@ -7500,8 +7663,8 @@ mod tests {
         assert_eq!(
             up,
             [
-                "1 Goods: Check -> End",
-                "1 Prices: Check -> End",
+                "1 Goods: Check -> End @Shared",
+                "1 Prices: Check -> End @Shared",
                 "2 Pair: Both -> Check @Goods",
                 "2 Pair: Both -> Check @Prices",
                 "2 Pair: OnlyGoods -> Check @Goods",

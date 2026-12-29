@@ -234,6 +234,30 @@ pub trait LanguageProcessor: Send + Sync {
     /// длинный список, а одну запись о том, что имя неоднозначно.
     fn add_event_xml(&self, _storage: &Storage, _bindings: &mut [serde_json::Value]) {}
 
+    /// Вызовы, которые могут вести в процедуру `name` из файлов `accept_path`, но в
+    /// список не попали: адрес не доказан. Нужна и при пустом списке.
+    fn unproven_call_hint(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+        _accept_path: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Список вызывающих собран по имени: `listed` процедур из файлов
+    /// `accept_caller`. Пояснение, у скольких из них адрес вызова ведёт в процедуру
+    /// `name`, если не у всех.
+    fn unaddressed_call_hint(
+        &self,
+        _storage: &Storage,
+        _name: &str,
+        _listed: usize,
+        _accept_caller: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        None
+    }
+
     /// Advisory for references that are not proven call edges.
     fn indirect_call_hint(&self, _storage: &Storage, _name: &str) -> Option<String> {
         None
@@ -311,7 +335,7 @@ pub trait LanguageProcessor: Send + Sync {
     }
 
     /// Все вызовы процедуры `caller` файла `caller_path`, которым граф вызовов
-    /// языка проставил адрес: вызов как записан → `(путь файла определения, имя)`.
+    /// языка проставил адрес.
     /// Одним запросом на процедуру: обход графа спрашивает это на каждом узле.
     /// Default — пусто.
     fn bound_callees(
@@ -319,8 +343,8 @@ pub trait LanguageProcessor: Send + Sync {
         _storage: &Storage,
         _caller_path: &str,
         _caller: &str,
-    ) -> std::collections::HashMap<String, (String, String)> {
-        std::collections::HashMap::new()
+    ) -> crate::storage::BoundCallees {
+        Default::default()
     }
 
     /// Сборщик extras для фазы ПАРАЛЛЕЛЬНОГО парсинга (только полный путь

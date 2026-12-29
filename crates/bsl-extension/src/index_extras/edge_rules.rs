@@ -52,6 +52,13 @@ impl Edge {
         }
     }
 
+    /// Строка того же вызывающего с готовым адресом: вызов с несколькими адресами.
+    pub(crate) fn addressed(&self, callee: &str, key: &str) -> Self {
+        let mut edge = Edge::new(0, self.path.clone(), &self.caller, callee);
+        edge.key = Some(key.into());
+        edge
+    }
+
     /// Адреса ещё нет, и ребро не отнесено к платформе или балласту.
     pub(crate) fn open(&self) -> bool {
         self.key.is_none() && self.fate == Fate::Direct
@@ -97,6 +104,48 @@ impl NameSet {
             self.exact.contains(name)
         }
     }
+}
+
+/// Приёмник — `ЭтотОбъект` или `ЭтаФорма`.
+fn is_this(receiver: &str) -> bool {
+    is_this_object(receiver) || is_this_form(receiver)
+}
+
+fn is_this_object(receiver: &str) -> bool {
+    matches!(
+        receiver.to_lowercase().as_str(),
+        "этотобъект" | "thisobject"
+    )
+}
+
+fn is_this_form(receiver: &str) -> bool {
+    matches!(receiver.to_lowercase().as_str(), "этаформа" | "thisform")
+}
+
+/// Модуль формы, в том числе внешней обработки.
+pub(crate) fn is_any_form(path: &str) -> bool {
+    crate::form_bindings::is_form_module_path(path) || path.ends_with("/Form.obj.bsl")
+}
+
+/// Обычная ли это форма. У внешней обработки оба вида лежат в `Form.obj.bsl`, вид
+/// назван в `Form.json`. Нет описания — управляемую выдают директивы компиляции.
+pub(crate) fn is_ordinary_form(conn: &rusqlite::Connection, path: &str) -> Result<bool> {
+    if path.ends_with("/Form.bin") {
+        return Ok(true);
+    }
+    if !path.ends_with("/Form.obj.bsl") {
+        return Ok(false);
+    }
+    if let Some(ordinary) = is_ordinary_by_description(conn, path)? {
+        return Ok(ordinary);
+    }
+    let managed = conn
+        .prepare_cached(
+            "SELECT 1 FROM files f JOIN functions p ON p.file_id = f.id \
+             WHERE f.path = ?1 AND p.docstring GLOB '*&[НнAa]*' LIMIT 1",
+        )?
+        .exists([path])?;
+    Ok(!managed)
 }
 
 /// Порядок `(caller_proc_key, callee_proc_name)` — тот же, что у текста
@@ -190,13 +239,13 @@ pub(crate) fn store_edge_sources(conn: &rusqlite::Connection, edges: &[Edge]) ->
     Ok(count)
 }
 
+const INSERT_EDGE: &str = "INSERT OR IGNORE INTO proc_call_graph \
+     (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
+     VALUES (?1, ?2, ?3, ?4, ?5)";
+
 /// Записать выжившие рёбра полного пересбора в граф.
 pub(crate) fn store_all_edges(conn: &rusqlite::Connection, edges: &[Edge]) -> Result<usize> {
-    let mut insert = conn.prepare(
-        "INSERT OR IGNORE INTO proc_call_graph \
-         (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
+    let mut insert = conn.prepare(INSERT_EDGE)?;
     let mut count = 0;
     for e in edges {
         let call_type = match e.fate {
@@ -254,7 +303,19 @@ fn store_batch_edges(conn: &rusqlite::Connection, edges: &[Edge]) -> Result<()> 
     let mut platform =
         conn.prepare("UPDATE proc_call_graph SET call_type = 'platform' WHERE id = ?1")?;
     let mut drop_row = conn.prepare("DELETE FROM proc_call_graph WHERE id = ?1")?;
-    for e in edges {
+    // Строки вызовов с несколькими адресами в графе ещё не лежат.
+    let (old, added): (Vec<&Edge>, Vec<&Edge>) = edges.iter().partition(|e| e.id != 0);
+    let mut insert = conn.prepare(INSERT_EDGE)?;
+    for e in added {
+        insert.execute(params![
+            REPO_DEFAULT,
+            e.caller_key(),
+            &*e.callee,
+            e.key.as_deref(),
+            "direct"
+        ])?;
+    }
+    for e in old {
         match (e.fate, &e.key) {
             (Fate::Direct, Some(key)) => address.execute(params![e.id, &**key])?,
             (Fate::Direct, None) => 0,
@@ -282,6 +343,13 @@ struct Lookups {
     exported: HashMap<String, Box<str>>,
     /// Имена общих модулей из путей, в том числе без экспортных процедур.
     common_modules: NameSet,
+    /// Имя общего модуля → где оно занято: `<путь>::<процедура>` — параметром,
+    /// `<путь>::` — переменной модуля. Всё в нижнем регистре.
+    shadowed: HashMap<String, HashSet<String>>,
+    /// Обычные формы среди вызывающих ([`is_ordinary_form`]).
+    ordinary_forms: HashSet<Arc<str>>,
+    /// Неглобальные общие модули ([`closed_modules`]).
+    closed: HashSet<String>,
     /// Все процедуры `(модуль, имя)`; при точечном обновлении пуст.
     functions: Vec<(Arc<str>, Box<str>)>,
 }
@@ -322,13 +390,45 @@ impl Lookups {
             manager: HashMap::new(),
             exported: HashMap::new(),
             common_modules: common_modules(conn)?,
+            shadowed: HashMap::new(),
+            ordinary_forms: ordinary_forms(conn, edges)?,
+            closed: closed_modules(conn)?,
             functions: match scope {
                 EdgeScope::All => functions,
                 EdgeScope::Batch => Vec::new(),
             },
         };
         this.load_exports(conn, scope, edges)?;
+        this.shadowed = shadowed_modules(conn, scope, edges, &this.common_modules)?;
         Ok(this)
+    }
+
+    /// Адрес `key` годится для голого вызова из модуля `caller`.
+    fn reachable(&self, caller: &str, key: &str) -> bool {
+        key.rsplit_once("::")
+            .is_some_and(|(target, _)| reachable_by_name(&self.closed, caller, target))
+    }
+
+    /// Указывает ли приёмник вызова на сам модуль `path`.
+    ///
+    /// `ЭтаФорма` вне модуля формы — обычное имя параметра. В обычной форме
+    /// `ЭтотОбъект` — объект, а не форма: такой вызов остаётся правилу (д).
+    fn is_own_module(&self, path: &str, receiver: &str) -> bool {
+        if is_this_form(receiver) {
+            return is_any_form(path);
+        }
+        is_this_object(receiver) && !self.ordinary_forms.contains(path)
+    }
+
+    /// Занято ли имя общего модуля `receiver` в процедуре вызова: тогда
+    /// `Имя.Метод` — вызов метода параметра или переменной, а не модуля.
+    fn is_shadowed(&self, e: &Edge, receiver: &str) -> bool {
+        let Some(places) = self.shadowed.get(&receiver.to_lowercase()) else {
+            return false;
+        };
+        let path = e.path.to_lowercase();
+        places.contains(&format!("{path}::"))
+            || places.contains(&format!("{path}::{}", e.caller.to_lowercase()))
     }
 
     /// Справочник экспортных процедур. При точечном обновлении — только имена
@@ -421,10 +521,10 @@ impl Lookups {
     ///   (а) локальный вызов: голое имя объявлено в модуле вызывателя;
     ///   (а2) вызыватель лежит в расширении, а процедура объявлена в том же
     ///        модуле основной конфигурации, в том числе не экспортная;
-    ///   (б) имя принадлежит ровно одной экспортной процедуре конфигурации;
-    ///   (в) `Модуль.Метод` — экспортный метод общего модуля;
-    ///   (в2) `ЭтотОбъект.Метод`, `ЭтаФорма.Метод` — экспортный метод модуля
-    ///        вызывателя;
+    ///   (б) имя принадлежит ровно одной экспортной процедуре конфигурации, и её
+    ///        можно вызвать без имени модуля ([`reachable_by_name`]);
+    ///   (в) `Модуль.Метод` — экспортный метод общего модуля; `ЭтотОбъект.Метод` и
+    ///        `ЭтаФорма.Метод` — экспортный метод своего модуля или модуля основы;
     ///   (г) `Коллекция.Объект.Метод` — экспортный метод модуля менеджера.
     ///        Платформенные методы менеджера (`ПустаяСсылка`) не экспортны.
     fn address(
@@ -439,15 +539,21 @@ impl Lookups {
             return self
                 .procedure(&e.path, &folded)
                 .or_else(|| self.procedure(self.base.get(&*e.path)?, &folded))
-                .or_else(|| self.unique.get(&folded).cloned().flatten());
+                .or_else(|| {
+                    let key = self.unique.get(&folded)?.as_ref()?;
+                    self.reachable(&e.path, key).then(|| key.clone())
+                });
         };
         let Some(third) = segments.next() else {
-            let common = self.common.get(&e.callee.to_lowercase()).cloned().flatten();
-            return common.or_else(|| {
-                is_own_module(&e.path, first)
-                    .then(|| format!("{}::{}", e.path, second.to_lowercase()))
-                    .and_then(|method| self.exported.get(&method).cloned())
-            });
+            if self.is_shadowed(e, first) {
+                return None;
+            }
+            if self.is_own_module(&e.path, first) {
+                let method = second.to_lowercase();
+                let own = |path: &str| self.exported.get(&format!("{path}::{method}")).cloned();
+                return own(&e.path).or_else(|| own(self.base.get(&*e.path)?));
+            }
+            return self.common.get(&e.callee.to_lowercase()).cloned().flatten();
         };
         if segments.next().is_some() {
             return None;
@@ -464,19 +570,21 @@ impl Lookups {
     }
 }
 
-/// Указывает ли приёмник вызова на сам модуль `path`.
-///
-/// `ЭтаФорма` вне модуля формы — обычное имя параметра. В обычной форме
-/// (`Form.bin`) `ЭтотОбъект` — объект, а не форма: такой вызов остаётся
-/// правилу (д).
-fn is_own_module(path: &str, receiver: &str) -> bool {
-    match receiver.to_lowercase().as_str() {
-        "этотобъект" | "thisobject" => !path.ends_with("/Form.bin"),
-        "этаформа" | "thisform" => {
-            crate::form_bindings::is_form_module_path(path) || path.ends_with("/Form.obj.bsl")
+/// Обычные формы, из которых зовут через `ЭтотОбъект`.
+fn ordinary_forms(conn: &rusqlite::Connection, edges: &[Edge]) -> Result<HashSet<Arc<str>>> {
+    let paths: HashSet<&Arc<str>> = edges
+        .par_iter()
+        .filter(|e| e.path.ends_with("/Form.bin") || e.path.ends_with("/Form.obj.bsl"))
+        .filter(|e| e.receiver_call().is_some_and(|(r, _)| is_this_object(r)))
+        .map(|e| &e.path)
+        .collect();
+    let mut out = HashSet::new();
+    for path in paths {
+        if is_ordinary_form(conn, path)? {
+            out.insert(path.clone());
         }
-        _ => false,
     }
+    Ok(out)
 }
 
 /// Процедуры всего репозитория: `(модуль, имя)`.
@@ -488,6 +596,74 @@ fn all_functions(conn: &rusqlite::Connection) -> Result<Vec<(Arc<str>, Box<str>)
     while let Some(row) = rows.next()? {
         if let Some(path) = paths.get(&row.get::<_, i64>(0)?) {
             out.push((path.clone(), row.get_ref(1)?.as_str()?.into()));
+        }
+    }
+    Ok(out)
+}
+
+/// Имена параметров из `functions.args`: `(Знач Имя, Режим = "а, б") Экспорт`.
+/// Имя — последнее слово перед `=`, `,` или скобкой.
+pub(crate) fn parameter_names(args: &str) -> impl Iterator<Item = &str> {
+    let list = args.rsplit_once(')').map_or(args, |(list, _)| list);
+    list.split([',', '(', ')']).filter_map(|part| {
+        let name = part.split('=').next().unwrap_or_default();
+        name.split_whitespace().last()
+    })
+}
+
+/// Где имена общих модулей заняты параметрами процедур и переменными модулей
+/// ([`Lookups::shadowed`]). При точечном обновлении — только по модулям пакета.
+fn shadowed_modules(
+    conn: &rusqlite::Connection,
+    scope: EdgeScope,
+    edges: &[Edge],
+    modules: &NameSet,
+) -> Result<HashMap<String, HashSet<String>>> {
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    let taken = |name: &str| modules.folded.contains(name) || is_this(name);
+    let mut parameters = |path: &str, caller: &str, args: &str| {
+        for name in parameter_names(args) {
+            let name = name.to_lowercase();
+            if taken(&name) {
+                let place = format!("{path}::{caller}").to_lowercase();
+                out.entry(name).or_default().insert(place);
+            }
+        }
+    };
+    const ARGS: &str = "SELECT f.path, p.name, p.args FROM files f \
+                        CROSS JOIN functions p ON p.file_id = f.id \
+                        WHERE length(p.args) > 2";
+    const VARIABLES: &str = "SELECT f.path, v.name FROM files f \
+                             CROSS JOIN variables v ON v.file_id = f.id \
+                             WHERE f.language = 'bsl'";
+    let paths: HashSet<&str> = match scope {
+        EdgeScope::All => HashSet::new(),
+        EdgeScope::Batch => edges.iter().map(|e| &*e.path).collect(),
+    };
+    let selections: Vec<(String, Vec<&str>)> = match scope {
+        EdgeScope::All => vec![(String::new(), Vec::new())],
+        EdgeScope::Batch => paths
+            .into_iter()
+            .map(|path| (" AND f.path = ?1".to_string(), vec![path]))
+            .collect(),
+    };
+    for (filter, bound) in &selections {
+        let mut stmt = conn.prepare_cached(&format!("{ARGS} AND f.language = 'bsl'{filter}"))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
+        while let Some(row) = rows.next()? {
+            let (path, name) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+            parameters(path, name, row.get_ref(2)?.as_str()?);
+        }
+    }
+    for (filter, bound) in &selections {
+        let mut stmt = conn.prepare_cached(&format!("{VARIABLES}{filter}"))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?.to_lowercase();
+            if taken(&name) {
+                let path = row.get_ref(0)?.as_str()?.to_lowercase();
+                out.entry(name).or_default().insert(format!("{path}::"));
+            }
         }
     }
     Ok(out)
@@ -552,7 +728,7 @@ fn common_modules(conn: &rusqlite::Connection) -> Result<NameSet> {
 pub(crate) fn resolve_and_prune_edges(
     conn: &rusqlite::Connection,
     scope: EdgeScope,
-    edges: &mut [Edge],
+    edges: &mut Vec<Edge>,
 ) -> Result<()> {
     // Времена шагов — на уровне отладки: по общей строке «граф вызовов» не
     // видно, какой именно шаг сколько занял.
@@ -571,10 +747,10 @@ pub(crate) fn resolve_and_prune_edges(
     step("вызовы модулей через фабрику");
     resolve_by_form_owner(conn, scope, &lookups, edges)?;
     step("вызовы из форм в модуль своего объекта");
-    // Регистронезависимый добор — последним из правил резолва: он берёт только
-    // то, что не взяли точные правила, и только при единственном кандидате.
+    // Код на других языках — последним из правил резолва: только то, что не взяли
+    // точные правила, и только при единственном кандидате.
     resolve_by_unique_definition(conn, scope, &lookups, edges)?;
-    step("регистронезависимый добор");
+    step("вызовы на других языках");
     // Классификация — ПОСЛЕ резолва (адресуемые рёбра уже адресованы) и ДО
     // отсева: отсев ищет балласт среди direct-рёбер, и платформенные вызовы
     // ему не принадлежат — их место в графе сохраняется, меняется только класс.
@@ -703,9 +879,14 @@ fn resolve_by_form_owner(
                 EdgeScope::Batch => known.query_row(params![REPO_DEFAULT, object], |r| r.get(0))?,
             };
             if exists {
-                let client = client_of
-                    .query_map([&*path], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
+                // В обычной форме директива ничего не значит: объект доступен всегда.
+                let client = if is_ordinary_form(conn, &path)? {
+                    HashSet::new()
+                } else {
+                    client_of
+                        .query_map([&*path], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
                 forms.insert(path, (object, client));
                 break;
             }
@@ -731,7 +912,11 @@ fn resolve_by_form_owner(
                 .strip_prefix(prefix)
                 .is_some_and(|m| modules.contains(m))
         });
+        // `ЭтотОбъект` и `ЭтаФорма` в форме — сама форма: своего метода в ней не
+        // нашлось, и это метод платформы. Обычная форма отличается.
+        let this_form = lookups.is_own_module(&e.path, receiver);
         if named_module
+            || this_form
             || modules.contains(&folded)
             || collections.folded.contains(&folded)
             || client.contains(&*e.caller)
@@ -744,7 +929,9 @@ fn resolve_by_form_owner(
     Ok(())
 }
 
-/// Регистронезависимый резолв адресов — для BSL, где регистр имени не значим.
+/// Адрес по единственному определению имени без учёта регистра — для кода на
+/// других языках. Вызовам из модулей 1С хватает правил (а)–(б): процедура чужого
+/// модуля видна им, только если она экспортная.
 ///
 /// Правило «пустой адрес лучше ложного» соблюдается дважды: имя берётся только
 /// из числа уже неразрешённых, и адрес ставится, только если нижнему регистру
@@ -758,7 +945,7 @@ fn resolve_by_unique_definition(
 ) -> Result<()> {
     let wanted: HashSet<String> = edges
         .par_iter()
-        .filter(|e| e.open())
+        .filter(|e| e.open() && !is_bsl_module(std::path::Path::new(&*e.path)))
         .map(|e| e.callee.to_lowercase())
         .collect();
     if wanted.is_empty() {
@@ -816,7 +1003,11 @@ fn resolve_by_unique_definition(
         }
     }
     edges.par_iter_mut().filter(|e| e.open()).for_each(|e| {
-        e.key = map.get(&e.callee.to_lowercase()).cloned().flatten();
+        if let Some(Some(key)) = map.get(&e.callee.to_lowercase()) {
+            if !is_bsl_module(std::path::Path::new(&*e.path)) && lookups.reachable(&e.path, key) {
+                e.key = Some(key.clone());
+            }
+        }
     });
     Ok(())
 }
@@ -952,12 +1143,16 @@ fn prune_unresolved(
         .for_each(|e| {
             let dropped = match e.callee.split_once('.') {
                 None => balast.has(e, &e.callee),
+                Some((receiver, method)) if !method.contains('.') => {
+                    let collection = collections.has(e, receiver);
+                    let module = lookups.common_modules.has(e, receiver)
+                        && !lookups.is_shadowed(e, receiver);
+                    balast.has(e, method) || !(collection || module)
+                }
                 Some((receiver, method)) => {
-                    // Одна точка — `Объект.Метод`; больше — объектная цепочка или
-                    // платформенный метод менеджера, не найденный правилом (г).
-                    let collection = !method.contains('.') && collections.has(e, receiver);
-                    balast.has(e, method)
-                        || !(collection || lookups.common_modules.has(e, receiver))
+                    // Больше одной точки — объектная цепочка или платформенный
+                    // метод менеджера, не найденный правилом (г).
+                    balast.has(e, method) || !lookups.common_modules.has(e, receiver)
                 }
             };
             if dropped {

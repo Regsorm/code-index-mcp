@@ -188,9 +188,11 @@ fn call_path_and_tree_fold_case_only_for_bsl() {
     assert_eq!(path("run", "load"), Some(1));
 
     // Адрес вызова ищется по объявленному имени вызывающей, а не по запросу.
-    let bind = |_: i64, caller: &str, callee: &str| {
+    let bind = |_: i64, caller: &str, callee: &str, _: i64| -> Vec<CallTarget> {
         (caller == "Средняя" && callee == "Модуль.ЦЕЛЬ")
             .then(|| ("Цель".to_string(), "m.bsl".to_string()))
+            .into_iter()
+            .collect()
     };
     let (edges, _) = storage
         .call_tree_walk("СРЕДНЯЯ", true, 1, 10, &|_, _| Vec::new(), &bind)
@@ -582,6 +584,134 @@ impl PrefetchRow {
     }
 }
 
+/// Можно ли искать строки с совпадением по тексту целиком. `\\A`, `\\z` и снятый
+/// флаг `m` привязаны к краям текста: у отдельной строки они сработали бы, а в
+/// тексте нет.
+fn matches_lines_in_place(pattern: &str) -> bool {
+    let clears_multi_line = pattern.split("(?").skip(1).any(|flags| {
+        let flags = flags.split([')', ':', '<']).next().unwrap_or_default();
+        flags
+            .split_once('-')
+            .is_some_and(|(_, off)| off.contains('m'))
+    });
+    !(clears_multi_line || pattern.contains(r"\A") || pattern.contains(r"\z"))
+}
+
+/// Строки текста, подходящие под выражение по отдельности, по порядку: номер с нуля
+/// и сама строка. То же, что проверка каждой из `content.lines()`, но строки между
+/// совпадениями пропускаются: в модуле на 8 МБ их сотни тысяч.
+struct MatchingLines<'a> {
+    content: &'a str,
+    compiled: &'a regex::Regex,
+    /// Начало очередной строки и её номер.
+    at: usize,
+    number: usize,
+    in_place: bool,
+}
+
+impl<'a> MatchingLines<'a> {
+    fn new(content: &'a str, compiled: &'a regex::Regex, in_place: bool) -> Self {
+        MatchingLines {
+            content,
+            compiled,
+            at: 0,
+            number: 0,
+            // `lines()` отбрасывает `\r` в конце строки, а в тексте он мешает `$`.
+            in_place: in_place && !content.contains("\r\n"),
+        }
+    }
+}
+
+impl<'a> Iterator for MatchingLines<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.at < self.content.len() {
+            if self.in_place {
+                // До первого совпадения в тексте подходящих строк нет.
+                let found = self.compiled.find_at(self.content, self.at)?;
+                let skipped = &self.content[self.at..found.start()];
+                if let Some(end) = skipped.rfind('\n') {
+                    self.number += skipped.bytes().filter(|b| *b == b'\n').count();
+                    self.at += end + 1;
+                }
+                // Совпадение на несколько строк пришлось бы искать заново с каждой из них.
+                self.in_place = !found.as_str().contains('\n');
+                if self.at >= self.content.len() {
+                    return None;
+                }
+            }
+            let rest = &self.content[self.at..];
+            let (line, next) = match rest.find('\n') {
+                Some(end) => (&rest[..end], end + 1),
+                None => (rest, rest.len()),
+            };
+            let ended = next > line.len();
+            let line = line.strip_suffix('\r').filter(|_| ended).unwrap_or(line);
+            let number = self.number;
+            self.at += next;
+            self.number += 1;
+            if self.compiled.is_match(line) {
+                return Some((number, line));
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn matching_lines_are_the_same_as_line_by_line() {
+    let texts = [
+        "",
+        "\n",
+        "a\n",
+        "a\n\nb",
+        "\n\na b\n\n",
+        "x\r\ny a\r\n",
+        "a\r",
+        "Процедура А()\n\tБ();\nКонецПроцедуры\n\nаб\nаБ\n",
+        "if a\n  b\nend\nif a b end\n",
+    ];
+    let patterns = [
+        "a",
+        "^$",
+        "^",
+        "$",
+        "^a",
+        "b$",
+        r"a\s+b",
+        r"a[\s\S]*b",
+        r"\Aa",
+        r"b\z",
+        "(?-m)^a",
+        "(?-m:b$)",
+        "(?i)аб",
+        r"\bБ\b",
+        "",
+        r"\n",
+        r"\s",
+        "[^a]",
+        "нет",
+    ];
+    for pattern in patterns {
+        let compiled = regex::RegexBuilder::new(pattern)
+            .multi_line(true)
+            .build()
+            .unwrap();
+        let in_place = matches_lines_in_place(pattern);
+        for text in texts {
+            let plain: Vec<_> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| compiled.is_match(line))
+                .collect();
+            let found: Vec<_> = MatchingLines::new(text, &compiled, in_place).collect();
+            assert_eq!(found, plain, "{pattern:?} в {text:?}");
+        }
+    }
+    assert!(matches_lines_in_place("(?i)a") && !matches_lines_in_place("(?i-m)a"));
+}
+
 /// Файл выборки grep, распакованный и проверенный regex заранее, до учёта бюджета.
 struct PrefetchedFile {
     path: String,
@@ -770,6 +900,68 @@ impl PrefetchedFile {
 /// Адрес вызова в дереве: имя процедуры и путь файла её определения.
 pub type CallTarget = (String, String);
 
+/// Адреса вызовов одной процедуры, которые знает граф языка: вызов, как записан, →
+/// определения. Одно написание (`Модуль.Метод` через переменную) на разных строках
+/// бывает вызовом разных процедур, и у одного вызова их бывает несколько — по одной
+/// на ветку, в которой переменной присвоен модуль.
+#[derive(Default, Debug)]
+pub struct BoundCallees {
+    known: std::collections::HashMap<String, Vec<BoundCallee>>,
+    /// Вызовы, которые граф хранит без адреса.
+    unresolved: std::collections::HashSet<String>,
+    /// Граф построен и правила языка полны: чего в нём нет, того искать по имени нельзя.
+    pub complete: bool,
+}
+
+#[derive(Debug)]
+struct BoundCallee {
+    /// Строки вызовов; `None` — все вызовы с этим написанием.
+    lines: Option<Vec<i64>>,
+    target: CallTarget,
+}
+
+impl BoundCallees {
+    /// Вызов `written` на строках `lines` ведёт в процедуру `name` файла `path`.
+    pub fn insert(&mut self, written: String, lines: Option<Vec<i64>>, path: &str, name: &str) {
+        let target = (name.to_string(), path.to_string());
+        self.known
+            .entry(written)
+            .or_default()
+            .push(BoundCallee { lines, target });
+    }
+
+    /// Вызов `written` есть в графе, но адреса у него нет.
+    pub fn insert_unresolved(&mut self, written: String) {
+        self.unresolved.insert(written);
+    }
+
+    /// Граф построен, а адреса у вызова нет, и искать определение по имени нельзя.
+    /// Без имени модуля — это функция платформы. `Приёмник.Метод`, которого в графе
+    /// нет вовсе, — метод параметра или переменной, даже если так же называется
+    /// общий модуль.
+    pub fn is_foreign(&self, written: &str) -> bool {
+        self.complete
+            && !self.known.contains_key(written)
+            && !(written.contains('.') && self.unresolved.contains(written))
+    }
+
+    /// Все известные адреса.
+    pub fn targets(&self) -> impl Iterator<Item = &CallTarget> {
+        self.known.values().flatten().map(|b| &b.target)
+    }
+
+    /// Куда ведёт вызов `written` на строке `line`.
+    pub fn at(&self, written: &str, line: i64) -> Vec<CallTarget> {
+        let known = self.known.get(written).into_iter().flatten();
+        let mut out: Vec<CallTarget> = known
+            .filter(|b| b.lines.as_ref().is_none_or(|lines| lines.contains(&line)))
+            .map(|b| b.target.clone())
+            .collect();
+        out.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+        out
+    }
+}
+
 /// Узел обхода графа вызовов: имя и файл определения. Без файла — все функции с
 /// этим именем.
 pub type CallNode = (String, Option<i64>);
@@ -812,6 +1004,8 @@ pub enum CallStep {
     /// Определение: имя, файл. `false` — вызвана могла быть и другая функция с этим
     /// именем, поэтому «пути нет» надо перепроверить вторым проходом.
     Definition(String, i64, bool),
+    /// Один вызов ведёт в несколько определений: имя, файл.
+    Definitions(Vec<(String, i64)>),
     /// Функций с этим именем несколько, и какая вызвана — неизвестно.
     Namesakes,
     /// Определений с этим именем нет, спутать не с чем: дальше идём по имени.
@@ -2030,6 +2224,8 @@ impl Storage {
             .build()
             .context("grep: невалидный regex")?;
 
+        let in_place = matches_lines_in_place(regex_pattern);
+
         let mut conds: Vec<String> = base_conds.iter().map(|c| (*c).to_string()).collect();
         let mut params_dyn: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(g) = path_glob {
@@ -2253,11 +2449,13 @@ impl Storage {
                     if !has_match {
                         continue;
                     }
-                    let lines: Vec<&str> = content.lines().collect();
-                    for (i, line) in lines.iter().enumerate() {
-                        if !compiled.is_match(line) {
-                            continue;
-                        }
+                    // Все строки нужны только соседям совпадения.
+                    let lines: Vec<&str> = if context_lines == 0 {
+                        Vec::new()
+                    } else {
+                        content.lines().collect()
+                    };
+                    for (i, line) in MatchingLines::new(content, &compiled, in_place) {
                         // Прежние страницы: совпадение не отдаётся и предел не тратит.
                         if to_skip > 0 {
                             to_skip -= 1;
@@ -3936,49 +4134,59 @@ impl Storage {
                     callee: &call.callee,
                     line: call.line as i64,
                 };
-                let (next, onward) = match step(&site, namesakes)? {
+                let by_name = || (call.callee.clone(), None);
+                let targets = match step(&site, namesakes)? {
                     CallStep::Definition(name, file, certain) => {
                         uncertain |= !certain;
-                        ((name, Some(file)), true)
+                        vec![((name, Some(file)), true)]
                     }
-                    CallStep::Name => ((call.callee.clone(), None), true),
-                    CallStep::Leaf => ((call.callee.clone(), None), false),
+                    CallStep::Definitions(found) => found
+                        .into_iter()
+                        .map(|(name, file)| ((name, Some(file)), true))
+                        .collect(),
+                    CallStep::Name => vec![(by_name(), true)],
+                    CallStep::Leaf => vec![(by_name(), false)],
                     CallStep::Namesakes => {
                         uncertain = true;
-                        ((call.callee.clone(), None), namesakes)
+                        vec![(by_name(), namesakes)]
                     }
                 };
-                // Корень без файла уже раскрыт по всем своим определениям.
-                if (next.0 == from.0 && from.1.is_none()) || visited.contains(&next) {
-                    continue;
-                }
-                let found = match to.1 {
-                    None => {
-                        let same = |name: &str| self.same_name_in(call.file_id, name, &to.0);
-                        same(&next.0) || same(&call.callee)
+                for (next, onward) in targets {
+                    // Корень без файла уже раскрыт по всем своим определениям.
+                    if (next.0 == from.0 && from.1.is_none()) || visited.contains(&next) {
+                        continue;
                     }
-                    Some(file) => next.0 == to.0 && next.1.map_or(onward, |f| f == file),
-                };
-                if !found && !onward {
-                    continue;
-                }
-                visited.insert(next.clone());
-                parent.insert(
-                    next.clone(),
-                    (node.clone(), call.file_id, call.line as i64, call.callee),
-                );
-                if found {
-                    hit = Some(next);
-                    break 'bfs;
-                }
-                if visited.len() >= NODE_CAP {
-                    nodes_capped = true;
-                    break 'bfs;
-                }
-                if near.as_ref().is_some_and(|n| n.contains(&next)) {
-                    ready.push_back((next, d + 1));
-                } else {
-                    queue.push_back((next, d + 1));
+                    let found = match to.1 {
+                        None => {
+                            let same = |name: &str| self.same_name_in(call.file_id, name, &to.0);
+                            same(&next.0) || same(&call.callee)
+                        }
+                        Some(file) => next.0 == to.0 && next.1.map_or(onward, |f| f == file),
+                    };
+                    if !found && !onward {
+                        continue;
+                    }
+                    visited.insert(next.clone());
+                    let came = (
+                        node.clone(),
+                        call.file_id,
+                        call.line as i64,
+                        call.callee.clone(),
+                    );
+                    parent.insert(next.clone(), came);
+                    if found {
+                        hit = Some(next);
+                        break 'bfs;
+                    }
+                    if visited.len() >= NODE_CAP {
+                        nodes_capped = true;
+                        break 'bfs;
+                    }
+                    if near.as_ref().is_some_and(|n| n.contains(&next)) {
+                        ready.push_back((next, d + 1));
+                    } else {
+                        queue.push_back((next, d + 1));
+                    }
                 }
             }
         }
@@ -4188,7 +4396,8 @@ impl Storage {
     /// многих модулей, и по имени без файла в дерево попадали чужие ветви (#151).
     /// Корень задан только именем, поэтому первый уровень собирается по всем
     /// определениям этого имени. Вниз — вызовы из файла узла, адрес даёт `bind`
-    /// (имя и файл определения); вызов без адреса остаётся листом. Вверх —
+    /// (имя и файл определения) по файлу, вызывающей, записи вызова и строке;
+    /// вызов без адреса остаётся листом, с несколькими — даёт ребро на каждый. Вверх —
     /// `callers_of(имя, file_id)`: вызывающие именно этого определения, а для
     /// корня (`None`) — добавка к вызовам по имени.
     ///
@@ -4201,12 +4410,13 @@ impl Storage {
         max_depth: i64,
         max_nodes: i64,
         callers_of: &dyn Fn(&str, Option<i64>) -> Vec<CallRecord>,
-        bind: &dyn Fn(i64, &str, &str) -> Option<CallTarget>,
+        bind: &dyn Fn(i64, &str, &str, i64) -> Vec<CallTarget>,
     ) -> Result<(Vec<CallTreeEdge>, bool)> {
         use std::collections::{HashMap, HashSet};
         type Node = (String, Option<i64>);
         // Вниз с вызовом хранится и вызывающая, как она объявлена: по ней ищется адрес.
-        type Written = Option<(String, String)>;
+        // Число — какой по счёту из адресов вызова.
+        type Written = Option<(String, String, usize)>;
         type Row = (String, String, i64, i64, Written, Option<i64>);
         let depth = max_depth.clamp(1, 10);
         let cap = max_nodes.clamp(1, CALL_TREE_MAX_EDGES);
@@ -4226,21 +4436,20 @@ impl Storage {
                         None => self.get_callees(node, None)?,
                     };
                     for cr in calls {
-                        let shown = cr
-                            .callee
-                            .contains('.')
-                            .then(|| bind(cr.file_id, &cr.caller, &cr.callee))
-                            .flatten()
-                            .map_or_else(|| cr.callee.clone(), |(name, _)| name);
-                        let written = Some((cr.caller, cr.callee));
-                        level.push((
-                            node.clone(),
-                            shown,
-                            cr.line as i64,
-                            cr.file_id,
-                            written,
-                            None,
-                        ));
+                        let line = cr.line as i64;
+                        let bound = if cr.callee.contains('.') {
+                            bind(cr.file_id, &cr.caller, &cr.callee, line)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut shown: Vec<String> = bound.into_iter().map(|t| t.0).collect();
+                        if shown.is_empty() {
+                            shown.push(cr.callee.clone());
+                        }
+                        for (n, shown) in shown.into_iter().enumerate() {
+                            let written = Some((cr.caller.clone(), cr.callee.clone(), n));
+                            level.push((node.clone(), shown, line, cr.file_id, written, None));
+                        }
                     }
                 } else {
                     let mut callers = match file {
@@ -4255,12 +4464,18 @@ impl Storage {
                     }
                     for cr in callers {
                         let line = cr.line as i64;
-                        level.push((cr.caller, node.clone(), line, cr.file_id, None, *file));
+                        // Определений корня бывает несколько: какое вызвано, скажет
+                        // адрес вызова.
+                        let written = (file.is_none()).then(|| (cr.caller.clone(), cr.callee, 0));
+                        level.push((cr.caller, node.clone(), line, cr.file_id, written, *file));
                     }
                 }
             }
             level.sort();
-            level.dedup();
+            // Вверх два написания одного вызова в строке — одно ребро.
+            level.dedup_by(|a, b| {
+                (&a.0, &a.1, a.2, a.3, a.5) == (&b.0, &b.1, b.2, b.3, b.5) && (!down || a.4 == b.4)
+            });
             // Рёбер больше, чем разрешено, — дальше обход не продолжаем.
             let room = cap as usize - edges.len();
             let truncated = level.len() > room;
@@ -4268,18 +4483,31 @@ impl Storage {
             frontier.clear();
             for (caller, mut callee, line, file_id, written, mut def) in level {
                 let path = self.get_path_by_file_id(file_id).ok().flatten();
-                let next = if let Some((declared, written)) = written {
-                    if let Some((name, target)) = bind(file_id, &declared, &written) {
+                let mut file_of = |target: String| {
+                    *file_ids
+                        .entry(target)
+                        .or_insert_with_key(|p| self.get_file_id_by_path(p).ok().flatten())
+                };
+                let next = if !down {
+                    if let Some((declared, written, _)) = written {
+                        let named = callee.to_lowercase();
+                        def = bind(file_id, &declared, &written, line)
+                            .into_iter()
+                            .find(|(name, _)| name.to_lowercase() == named)
+                            .and_then(|(_, target)| file_of(target));
+                    }
+                    Some((caller.clone(), Some(file_id)))
+                } else if let Some((declared, written, n)) = written {
+                    let bound = bind(file_id, &declared, &written, line).into_iter().nth(n);
+                    if let Some((name, target)) = bound {
                         callee = name;
-                        def = *file_ids
-                            .entry(target)
-                            .or_insert_with_key(|p| self.get_file_id_by_path(p).ok().flatten());
+                        def = file_of(target);
                     } else if !self.functions_in_file(file_id, &callee)?.is_empty() {
                         def = Some(file_id);
                     }
                     def.map(|def| (callee.clone(), Some(def)))
                 } else {
-                    Some((caller.clone(), Some(file_id)))
+                    None
                 };
                 let callee_path = def
                     .filter(|def| *def != file_id)
@@ -8528,7 +8756,7 @@ mod tests {
         };
 
         let (edges, trunc) = storage
-            .call_tree_walk("Б", false, 1, 100, &extra, &|_, _, _| None)
+            .call_tree_walk("Б", false, 1, 100, &extra, &|_, _, _, _| Vec::new())
             .unwrap();
         assert!(!trunc);
         assert_eq!(edges.len(), 2, "точный вызыватель + вызов с квалификатором");
@@ -8553,8 +8781,12 @@ mod tests {
         let fb = storage.upsert_file(&make_file("/b.bsl")).unwrap();
         seed_calls(&storage, fa, &[("А", "Объект.Б")]);
         seed_calls(&storage, fb, &[("Б", "В")]);
-        let bind = |_: i64, caller: &str, callee: &str| {
-            (caller == "А" && callee == "Объект.Б").then(|| ("Б".to_string(), "/b.bsl".to_string()))
+        let bind = |_: i64, caller: &str, callee: &str, _: i64| -> Vec<CallTarget> {
+            let bound = caller == "А" && callee == "Объект.Б";
+            bound
+                .then(|| ("Б".to_string(), "/b.bsl".to_string()))
+                .into_iter()
+                .collect()
         };
         let no_extra = |_: &str, _: Option<i64>| -> Vec<CallRecord> { Vec::new() };
 
@@ -8570,7 +8802,7 @@ mod tests {
             .any(|e| e.caller == "Б" && e.callee == "В" && e.depth == 2));
 
         let (raw, _) = storage
-            .call_tree_walk("А", true, 2, 100, &no_extra, &|_, _, _| None)
+            .call_tree_walk("А", true, 2, 100, &no_extra, &|_, _, _, _| Vec::new())
             .unwrap();
         assert_eq!(
             raw.len(),
@@ -8604,10 +8836,10 @@ mod tests {
                 .insert_functions(&[make_function(file, name)])
                 .unwrap();
         }
-        let bind = |_: i64, _: &str, callee: &str| match callee {
-            "Goods.Fill" => Some(("Fill".to_string(), "/goods.bsl".to_string())),
-            "Main" => Some(("Main".to_string(), "/start.bsl".to_string())),
-            _ => None,
+        let bind = |_: i64, _: &str, callee: &str, _: i64| match callee {
+            "Goods.Fill" => vec![("Fill".to_string(), "/goods.bsl".to_string())],
+            "Main" => vec![("Main".to_string(), "/start.bsl".to_string())],
+            _ => Vec::new(),
         };
         let none = |_: &str, _: Option<i64>| Vec::new();
         let (edges, _) = storage

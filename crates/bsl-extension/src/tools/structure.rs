@@ -293,7 +293,7 @@ impl IndexTool for QueryCallSitesTool {
 
     fn description(&self) -> &str {
         "Вызовы процедур с фильтром по МЕСТУ вызова: в цикле (in_loop=true), в \
-         Попытке/Исключении (in_exception=true), не глубже min_depth, в конкретной \
+         Попытке/Исключении (in_exception=true), на глубине от min_depth, в конкретной \
          процедуре или файле. Отвечает на вопросы «что крутится в цикле» и «что \
          делается в обработчике исключения», которые get_callees не различает. \
          СУЖЕНИЕ ОБЯЗАТЕЛЬНО: укажите хотя бы одно из callee (имя вызываемого), \
@@ -323,8 +323,8 @@ impl IndexTool for QueryCallSitesTool {
                     "type": "string",
                     "description": "Путь модуля: сузить поиск одним файлом"
                 },
-                "in_loop": { "type": "boolean", "description": "Только вызовы внутри цикла" },
-                "in_exception": { "type": "boolean", "description": "Только вызовы внутри Попытки" },
+                "in_loop": { "type": "boolean", "description": "Только вызовы, которые цикл повторяет: тело и условие Пока. Выборка в заголовке «Для Каждого» выполняется один раз и сюда не входит" },
+                "in_exception": { "type": "boolean", "description": "Только вызовы внутри Попытки, включая обработчик Исключение" },
                 "min_depth": {
                     "type": "integer",
                     "description": "Минимальная глубина вложенности блоков (0 — любой уровень)"

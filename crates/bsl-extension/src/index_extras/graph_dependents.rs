@@ -152,12 +152,6 @@ fn bare_name_dependents(
         .into_iter()
         .collect();
     let names: BTreeSet<&String> = delta.keys().chain(exports.keys()).collect();
-    // Своя процедура важнее любой чужой: такие вызовы правка не затрагивает.
-    let mut callers = conn.prepare(
-        "SELECT DISTINCT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \
-         WHERE c.callee = ?1 AND c.caller IS NOT NULL AND NOT EXISTS ( \
-             SELECT 1 FROM functions p WHERE p.file_id = c.file_id AND +p.name = ?1)",
-    )?;
     for name in names {
         let many = |now: i64, change: i64| now >= 2 && now - change >= 2;
         let exported = count_named(conn, "export", COUNT_EXPORTS, name)?;
@@ -179,11 +173,23 @@ fn bare_name_dependents(
         if unchanged && !platform.contains(name) {
             continue;
         }
-        for spelling in bsl_spellings(conn, "callee", name)? {
-            let rows = callers.query_map([&spelling], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for row in rows {
-                out.insert(row?);
-            }
+        bare_callers(conn, name, out)?;
+    }
+    Ok(())
+}
+
+/// Кто зовёт `name` без имени модуля. Своя процедура важнее любой чужой: такие
+/// вызовы правка другого модуля не затрагивает.
+fn bare_callers(conn: &rusqlite::Connection, name: &str, out: &mut BTreeSet<Caller>) -> Result<()> {
+    let mut callers = conn.prepare_cached(
+        "SELECT DISTINCT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \
+         WHERE c.callee = ?1 AND c.caller IS NOT NULL AND NOT EXISTS ( \
+             SELECT 1 FROM functions p WHERE p.file_id = c.file_id AND +p.name = ?1)",
+    )?;
+    for spelling in bsl_spellings(conn, "callee", name)? {
+        let rows = callers.query_map([&spelling], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for row in rows {
+            out.insert(row?);
         }
     }
     Ok(())
@@ -277,13 +283,15 @@ fn form_owner_dependents(
 ///
 /// `affected` — полные имена квалифицированных вызовов, чья цель изменилась
 /// ([`update_exported_procs_for_file`]), `exports_by_file` — имена, у которых в
-/// файле изменилась экспортность.
+/// файле изменилась экспортность, `rescoped` — общие модули, ставшие глобальными
+/// или переставшие ими быть ([`refresh_closed_modules`]).
 pub(crate) fn dependents_by_rule(
     conn: &rusqlite::Connection,
     batch: &[String],
     before: &ModulesBefore,
     affected: &HashSet<String>,
     exports_by_file: &HashMap<String, HashSet<String>>,
+    rescoped: &[String],
 ) -> Result<Option<BTreeSet<Caller>>> {
     let mut exports: HashMap<String, i64> = HashMap::new();
     let mut is_exported =
@@ -309,6 +317,13 @@ pub(crate) fn dependents_by_rule(
     bare_name_dependents(conn, &delta, &exports, &mut out)?;
     module_presence_dependents(conn, batch, before, &mut out)?;
     form_owner_dependents(conn, exports_by_file, &mut out)?;
+    let mut exported =
+        conn.prepare("SELECT name FROM exported_procs WHERE repo = ?1 AND path = ?2")?;
+    for module in rescoped {
+        for name in exported.query_map(params![REPO_DEFAULT, module], |r| r.get::<_, String>(0))? {
+            bare_callers(conn, &name?, &mut out)?;
+        }
+    }
     // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
     let mut callers = conn.prepare(
         "SELECT DISTINCT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \

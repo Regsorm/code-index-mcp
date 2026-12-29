@@ -90,8 +90,8 @@ impl IndexTool for FindReferencesTool {
          строк цель в поле to_object (например, функциональная опция, в состав которой \
          входит 'Document.X.Attribute.Y'); в sample сначала идут ссылки на сам объект. \
          Для имени вне перечня на входе (например, табличной части) ссылки на его реквизиты не \
-         собираются: ищется только точное имя. При collapsed_composites_in_repo=true в data_refs могут отсутствовать \
-         поля с более чем 30 разными ссылочными целями, свёрнутые в '*Multiple'. \
+         собираются: ищется только точное имя. collapsed_composites_in_repo=true — индекс прежней версии: в data_refs могут отсутствовать \
+         поля с более чем 30 разными ссылочными целями, нужна перестройка. \
          ",
             super::data_link_scope!(),
             "code_usages — обращения В КОДЕ (менеджер коллекции, тип-ссылка, \
@@ -733,6 +733,16 @@ mod tests {
                 assert!(result["hint"].as_str().unwrap().contains("*Multiple"));
                 assert_eq!(result["items_has_more"], true);
                 assert_eq!(result["items_total"], 3);
+                // Рядом записаны сами цели — предупреждать не о чем.
+                conn.execute(
+                    "INSERT INTO data_links (repo,from_object,from_path,to_object,link_kind)
+                     VALUES ('default','Document.A','Field','Catalog.B','attr')",
+                    [],
+                )
+                .unwrap();
+                result = page.clone();
+                super::super::warn_collapsed_refs(&conn, &mut result);
+                assert_eq!(result, page);
             } else {
                 assert_eq!(result, page);
             }

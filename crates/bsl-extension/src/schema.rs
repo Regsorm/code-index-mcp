@@ -553,6 +553,10 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         UNIQUE(repo, file, caller, qualifier, literal, variable)
     );
     ",
+    // Кто кладёт этот модуль в переменную: без индекса `get_callers` читал бы таблицу
+    // целиком на каждый вопрос. Без `repo`: иначе его могли бы взять запросы, которым
+    // нужна вся таблица.
+    "CREATE INDEX IF NOT EXISTS idx_mvu_literal ON module_variable_users(literal);",
     "
     CREATE TABLE IF NOT EXISTS module_variable_state (
         repo TEXT NOT NULL,

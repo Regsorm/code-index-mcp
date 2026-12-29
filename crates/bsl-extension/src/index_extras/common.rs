@@ -49,6 +49,9 @@ pub(crate) const OBJECT_FOLDERS: &[(&str, &str)] = &[
     // Регламентные задания: реквизитов нет, но в шапке лежит имя вызываемой
     // процедуры (MethodName) — связь «задание → код», и параметры перезапуска.
     ("ScheduledJobs", "ScheduledJob"),
+    // Журналы документов: команды. Последовательности: измерения.
+    ("DocumentJournals", "DocumentJournal"),
+    ("Sequences", "Sequence"),
 ];
 
 /// Полный маппинг «папка (plural) → meta_type» для ВСЕХ типов верхнего уровня,
