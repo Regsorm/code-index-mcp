@@ -77,11 +77,10 @@ pub struct AstFacts {
 ///    за ней объявления до конца модуля. Пробел между литералами меняем на `+`
 ///    (1 байт → 1 байт) — та же склейка, но понятная грамматике.
 ///
-/// Остаётся один дефект, который так обойти НЕЛЬЗЯ (длина изменится): обращение
-/// к результату тернарного оператора — `?(У, А, Б).Метод()`. Он даёт локальный
-/// `ERROR`, объявления и вызовы вокруг не теряются, а сам метод обезвреживается
-/// в `collect_facts` проверкой точки слева от вызова, иначе он выглядел бы
-/// глобальной функцией.
+/// 8. **Обращение к результату тернарного оператора** — `?(У, А, Б).Метод()`:
+///    грамматика его не знает и внутри выражения теряет вызов. Знак вопроса меняем
+///    на `_` (1 байт → 1 байт): получается вызов функции, у результата которой берут
+///    член. В исходном тексте имя этого «вызова» — `?`, по нему он и отсеивается.
 ///
 /// Если ни один случай не встретился, копия не создаётся.
 ///
@@ -103,12 +102,18 @@ fn normalize<'a>(source: &'a str, insertions: &mut Vec<usize>) -> std::borrow::C
     let has_preproc_gap = find_preproc_gap(bytes, 0).is_some();
     let has_neg_default = !negative_defaults(bytes).is_empty();
     let adjacent = adjacent_literal_gaps(bytes);
+    let ternary = if bytes.contains(&b'?') {
+        ternary_receivers(bytes)
+    } else {
+        Vec::new()
+    };
     if !has_yo
         && !has_nbsp
         && !has_ternary_gap
         && !has_bare_raise
         && !has_preproc_gap
         && !has_neg_default
+        && ternary.is_empty()
         && adjacent.is_empty()
     {
         return std::borrow::Cow::Borrowed(source);
@@ -182,6 +187,12 @@ fn normalize<'a>(source: &'a str, insertions: &mut Vec<usize>) -> std::borrow::C
         } else {
             out[pos] = b'+';
         }
+    }
+
+    // ── 8. `?(А, Б, В).Метод()` → `_(А, Б, В).Метод()`: знак вопроса прежние замены
+    // не сдвигают.
+    for pos in ternary {
+        out[pos] = b'_';
     }
 
     std::borrow::Cow::Owned(String::from_utf8(out).expect("побайтные замены сохраняют UTF-8"))
@@ -289,12 +300,203 @@ fn parse_within(
 
 /// Разобрать исходник с нормализацией, сохраняя исходные координаты дерева.
 /// `None` — превышен [`PARSE_LIMIT`].
-/// Перед голым LF для оператора требуется дополнительный байт. После разбора
-/// убираем только добавленные байты из координат дерева, сохраняя узлы.
+///
+/// Область (`#Область … #КонецОбласти`) у грамматики — парная конструкция, а в 1С её
+/// границы с блоками не связаны: область, открытая до цикла, закрывается внутри него.
+/// Тогда разбор закрывает цикл раньше времени. Поэтому дерево с ошибкой сравнивается
+/// с деревом того же текста без областей внутри процедур.
 pub fn parse_with_normalization(
     parser: &mut tree_sitter::Parser,
     source: &str,
 ) -> Option<tree_sitter::Tree> {
+    let tree = parse_normalized(parser, source)?;
+    let errors = count_errors(&tree);
+    if errors == 0 {
+        return Some(tree);
+    }
+    let without_regions = blank_inner_regions(source)
+        .and_then(|text| parse_normalized(parser, &text))
+        .filter(|other| count_errors(other) < errors);
+    Some(without_regions.unwrap_or(tree))
+}
+
+/// Знаки вопроса тернарных операторов, к результату которых обращаются через точку
+/// или скобку: `?(А, Б, В).Метод()`, `?(А, Б, В)[0]`.
+fn ternary_receivers(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    // Открытые скобки; у скобки оператора — место знака вопроса.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    // Оператор закрыт, дальше решает первый знак кода.
+    let mut closed: Option<usize> = None;
+    let mut last = None;
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let at = i;
+        i += 1;
+        match byte {
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b'/' if bytes.get(i) == Some(&b'/') => {
+                i += bytes[i..]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .unwrap_or(bytes.len() - i);
+                continue;
+            }
+            b'.' | b'[' => out.extend(closed),
+            b'(' => {
+                let question = last.filter(|q: &usize| bytes[*q] == b'?');
+                open.push(question);
+            }
+            _ => {}
+        }
+        closed = None;
+        match byte {
+            b')' => closed = open.pop().flatten(),
+            // Кавычка внутри литерала удвоена и читается как два литерала подряд.
+            b'"' => {
+                i = string_end(bytes, i);
+            }
+            _ => {}
+        }
+        last = Some(at);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Конец литерала, начатого перед `from`: за кавычкой либо в конце строки, за которой
+/// нет продолжения с `|`. Пустые строки и комментарии между ними допустимы.
+fn string_end(bytes: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while let Some(&byte) = bytes.get(i) {
+        i += 1;
+        if byte == b'"' {
+            return i;
+        }
+        if byte != b'\n' {
+            continue;
+        }
+        let mut next = i;
+        loop {
+            while bytes.get(next).is_some_and(|b| b.is_ascii_whitespace()) {
+                next += 1;
+            }
+            if !bytes[next..].starts_with(b"//") {
+                break;
+            }
+            next += bytes[next..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .unwrap_or(bytes.len() - next);
+        }
+        if bytes.get(next) != Some(&b'|') {
+            return i;
+        }
+        i = next;
+    }
+    bytes.len()
+}
+
+/// Число ошибочных и пропущенных узлов.
+fn count_errors(tree: &tree_sitter::Tree) -> usize {
+    let mut stack = vec![tree.root_node()];
+    let mut errors = 0;
+    while let Some(node) = stack.pop() {
+        if !node.has_error() {
+            continue;
+        }
+        errors += usize::from(node.is_error() || node.is_missing());
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    errors
+}
+
+/// Заменить пробелами строки областей внутри процедур; длина текста прежняя.
+/// `None` — таких строк нет.
+fn blank_inner_regions(source: &str) -> Option<String> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut inside = false;
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let code = line.trim_start();
+        // Продолжение строкового литерала начинается с `|` и сюда не подходит.
+        let word = |text: &str| {
+            text.chars()
+                .take_while(|c| c.is_alphabetic())
+                .collect::<String>()
+                .to_lowercase()
+        };
+        if let Some(directive) = code.strip_prefix('#') {
+            let name = word(directive.trim_start());
+            if inside
+                && matches!(
+                    name.as_str(),
+                    "область" | "конецобласти" | "region" | "endregion"
+                )
+            {
+                let from = start + line.len() - code.len();
+                let to = start + line.trim_end_matches(['\r', '\n']).len();
+                out.get_or_insert_with(|| source.as_bytes().to_vec())[from..to].fill(b' ');
+            }
+        } else {
+            let mut first = word(code);
+            if matches!(first.as_str(), "асинх" | "async") {
+                first = word(code.trim_start_matches(char::is_alphabetic).trim_start());
+            }
+            match first.as_str() {
+                "процедура" | "функция" | "procedure" | "function" => inside = true,
+                "конецпроцедуры" | "конецфункции" | "endprocedure" | "endfunction" =>
+                {
+                    inside = false;
+                }
+                _ => {}
+            }
+        }
+        start += line.len();
+    }
+    // Заменены целые символы, поэтому текст остаётся верным UTF-8.
+    out.and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+#[test]
+fn regions_may_cross_block_borders() {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bsl::LANGUAGE.into())
+        .unwrap();
+    let source = "#Область Внешняя\r\nПроцедура П()\r\n#Область А\r\n\
+        Для Каждого Х Из Y Цикл\r\nФ();\r\n #КонецОбласти\r\n# Region Б\r\nГ();\r\n\
+        КонецЦикла;\r\n#EndRegion\r\nКонецПроцедуры\r\n#КонецОбласти\r\n";
+    let blank = blank_inner_regions(source).unwrap();
+    assert_eq!(blank.len(), source.len());
+    assert_eq!(
+        blank.matches('#').count(),
+        2,
+        "внешняя область остаётся: {blank}"
+    );
+    let tree = parse_with_normalization(&mut parser, source).unwrap();
+    assert!(!tree.root_node().has_error());
+    let call = source.find("Г();").unwrap();
+    let mut node = tree
+        .root_node()
+        .descendant_for_byte_range(call, call + 1)
+        .unwrap();
+    while node.kind() != "for_each_statement" {
+        node = node.parent().expect("вызов стоит в цикле");
+    }
+    assert_eq!(node.end_position().row, 8);
+    // Нет областей в процедурах — второго разбора нет.
+    assert_eq!(
+        blank_inner_regions("#Область А\nПерем Б;\n#КонецОбласти\n"),
+        None
+    );
+}
+
+/// Один разбор с нормализацией текста.
+/// Перед голым LF для оператора требуется дополнительный байт. После разбора
+/// убираем только добавленные байты из координат дерева, сохраняя узлы.
+fn parse_normalized(parser: &mut tree_sitter::Parser, source: &str) -> Option<tree_sitter::Tree> {
     let mut insertions = Vec::new();
     let normalized = normalize(source, &mut insertions);
     if insertions.is_empty() {
@@ -828,7 +1030,10 @@ pub fn collect_facts(source: &str) -> AstFacts {
                 if !is_member_call {
                     if let Some(id) = node.child(0) {
                         let b = id.start_byte();
-                        is_member_call = preceded_by_dot(src, b) || preceded_by_new(src, b);
+                        is_member_call = preceded_by_dot(src, b)
+                            || preceded_by_new(src, b)
+                            // `?(У, А, Б).Метод()`, см. `normalize_for_parser`.
+                            || src.get(b) == Some(&b'?');
                     }
                 }
                 if !is_member_call {
@@ -1471,6 +1676,33 @@ mod tests {
             vec!["Лог"],
             "метод результата тернарного принят за голый вызов: {names:?}"
         );
+    }
+
+    /// Член результата тернарного оператора разбирается в любом месте выражения.
+    #[test]
+    fn member_of_ternary_result_is_parsed() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bsl::LANGUAGE.into())
+            .unwrap();
+        for line in [
+            "З = (?(А, Б[1], \")\").Х.М() > 0);",
+            "Если ?(А, Ф(), В).М() Тогда КонецЕсли;",
+            "З = ?(А, Б, В)\n\t// )\n\t.М();",
+            "З = ?(А, ?(Г, Д, Е).М(), \"а\n\t|б)\").М();",
+        ] {
+            let source = format!("Процедура П()\n{line}\nКонецПроцедуры\n");
+            let tree = parse_with_normalization(&mut parser, &source).unwrap();
+            assert!(!tree.root_node().has_error(), "{line}");
+        }
+        for (text, places) in [
+            ("З = ?(А, Б, В);", vec![]),
+            ("\"?(\" + Х.У()", vec![]),
+            ("// ?(А).Б", vec![]),
+            ("?(А, Б, В)[0] + ?(А, Б, В)", vec![0]),
+        ] {
+            assert_eq!(ternary_receivers(text.as_bytes()), places, "{text}");
+        }
     }
 
     #[test]

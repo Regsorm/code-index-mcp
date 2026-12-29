@@ -354,7 +354,9 @@ fn record_method_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_f
 fn callee_of(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     let ident = find_child_by_kind(node, "identifier")?;
     let method = node_text(ident, source).to_string();
-    if method.is_empty() {
+    // `?` — тернарный оператор, к результату которого обращаются через точку:
+    // грамматике он показан вызовом (`bsl_parse::normalize_for_parser`).
+    if method.is_empty() || method == "?" {
         return None;
     }
 
@@ -867,12 +869,21 @@ pub fn parse_structure(source: &str) -> BslStructure {
 
         let mut cursor = node.walk();
         let children: Vec<_> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
+        // `Для Каждого Х Из Выбрать() Цикл`, `Для И = Начало() По …`: вызов до этого
+        // слова выполняется один раз, перед циклом.
+        let body_from = match node.kind() {
+            "for_each_statement" => Some("DO_KEYWORD"),
+            "for_statement" => Some("TO_KEYWORD"),
+            _ => None,
+        }
+        .and_then(|keyword| children.iter().position(|c| c.kind() == keyword))
+        .unwrap_or(0);
+        for (n, child) in children.into_iter().enumerate().rev() {
             stack.push(Frame {
                 node: child,
                 depth,
                 proc,
-                loops,
+                loops: loops - u32::from(n < body_from),
                 tries,
             });
         }
@@ -955,6 +966,35 @@ mod tests {
 
         // Вызыватель — процедура-контейнер, у всех вызовов одна.
         assert!(s.calls.iter().all(|c| c.caller == "Тест"));
+    }
+
+    /// Выборка в заголовке `Для Каждого` и начало `Для` вычисляются один раз, а
+    /// условие `Пока` — на каждом шаге.
+    #[test]
+    fn loop_header_is_in_loop_only_when_repeated() {
+        let source = "Процедура П()\n\
+            Для Каждого Х Из Выбрать() Цикл\n Тело1();\n\
+            Для Н = Начало() По 5 Цикл\n Тело2();\n КонецЦикла;\n КонецЦикла;\n\
+            Пока Дальше() Цикл\n Тело3();\n КонецЦикла;\n\
+            КонецПроцедуры\n";
+        let s = parse_structure(source);
+        let calls: Vec<_> = s
+            .calls
+            .iter()
+            .map(|c| (c.callee.as_str(), c.in_loop))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("Выбрать", false),
+                ("Тело1", true),
+                // Сам этот цикл стоит в теле внешнего.
+                ("Начало", true),
+                ("Тело2", true),
+                ("Дальше", true),
+                ("Тело3", true),
+            ]
+        );
     }
 
     /// Контекст строки: самый внутренний блок и признаки цикла и `Попытки`.
