@@ -285,10 +285,17 @@ fn compact_profile_runs_the_same_operations() {
     let published = list(&full);
     assert!(text.len() * 10 < published.to_string().len());
     let catalog = call_json(&ws, "catalog", json!({}));
-    assert_eq!(
-        catalog["result"]["tools"].as_array().unwrap().len(),
-        published.as_array().unwrap().len()
-    );
+    // Git-слой в этих папках выключен: операций git в каталоге нет.
+    let names = |tools: &Value| -> std::collections::BTreeSet<String> {
+        let names = tools.as_array().unwrap().iter();
+        names
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .filter(|name| !name.starts_with("git_"))
+            .collect()
+    };
+    let rows = &catalog["result"]["tools"];
+    assert_eq!(names(rows), names(&published));
+    assert_eq!(names(rows).len(), rows.as_array().unwrap().len());
 
     for (tool, args) in [
         ("get_function", json!({"repo": "py", "name": "f"})),
@@ -332,6 +339,23 @@ fn compact_profile_names_the_operation_and_the_argument() {
             json!({"repo": "py", "regex": "f", "path_glob": "["}),
             "path_glob",
         ),
+        (
+            "grep_code",
+            json!({"repos": ["py", "ut"], "regex": "f", "limit": "5"}),
+            "limit",
+        ),
+        // Неизвестный репозиторий.
+        ("get_function", json!({"repo": "zz", "name": "f"}), "repo"),
+        (
+            "grep_code",
+            json!({"repo": "zz", "regex": "f"}),
+            "алиас 'zz'",
+        ),
+        (
+            "get_data_links",
+            json!({"repo": "zz", "object": "Catalog.A"}),
+            "repo",
+        ),
         // Расширение 1С.
         (
             "get_data_links",
@@ -367,7 +391,8 @@ fn compact_profile_names_the_operation_and_the_argument() {
         assert!(
             response.get("error").is_some()
                 || response["result"]["isError"] == true
-                || text.contains("\"error\""),
+                || text.contains("\"error\"")
+                || text.contains("unknown_repo"),
             "{tool}: {response}"
         );
     }

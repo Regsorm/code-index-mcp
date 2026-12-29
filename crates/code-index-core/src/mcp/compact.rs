@@ -292,13 +292,19 @@ fn name_failure(
                 return Ok(CallToolResponse::Complete(result));
             };
             // Инструменты расширения кладут отказ внутрь `result`.
-            let refused = if payload.contains_key("error") {
+            // Неизвестный алиас инструменты ядра называют в `message`.
+            let unknown_repo = payload.get("status").is_some_and(|s| s == "unknown_repo");
+            let refused = if payload.contains_key("error") || unknown_repo {
                 Some(&mut payload)
             } else {
-                payload.get_mut("result").and_then(Value::as_object_mut)
+                payload
+                    .get_mut("result")
+                    .and_then(Value::as_object_mut)
+                    .filter(|body| body.contains_key("error"))
             };
             let Some((refused, error)) = refused.and_then(|body| {
-                let error = body.get("error")?.as_str()?.to_string();
+                let error = body.get("error").or_else(|| body.get("message"));
+                let error = error?.as_str()?.to_string();
                 Some((body, error))
             }) else {
                 return Ok(CallToolResponse::Complete(result));
@@ -396,8 +402,18 @@ impl CodeIndexServer {
     }
 
     fn catalog(&self, group: Option<&str>) -> CallToolResult {
+        // Без git-слоя операции git только отказывают. Настройки удалённой ноды
+        // отсюда не видны. Причину отказа по-прежнему называют `help` и `run`.
+        let git = self
+            .repos
+            .load()
+            .values()
+            .any(|entry| !entry.is_local || entry.git_config.enabled);
         let mut rows = Vec::new();
         for tool in self.published_tools() {
+            if !git && tool.name.starts_with("git_") {
+                continue;
+            }
             let (name, summary) = match self.entry_of(&tool) {
                 Some(entry) => (entry.group, entry.summary.to_string()),
                 None => (
@@ -595,7 +611,7 @@ mod tests {
 
     #[test]
     fn каталог_и_справка_следуют_белому_списку() {
-        let allowed = BTreeSet::from(["read_file".to_string(), "git_log".to_string()]);
+        let allowed = BTreeSet::from(["read_file".to_string(), "get_stats".to_string()]);
         let server = compact().with_allowed_tools(Some(allowed));
         let names = |group| -> Vec<String> {
             payload(server.catalog(group))["result"]["tools"]
@@ -605,8 +621,8 @@ mod tests {
                 .map(|row| row["name"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(names(None), ["read_file", "git_log"]);
-        assert_eq!(names(Some("git")), ["git_log"]);
+        assert_eq!(names(None), ["read_file", "get_stats"]);
+        assert_eq!(names(Some("service")), ["get_stats"]);
         assert_eq!(
             payload(server.help("read_file"))["result"]["group"],
             "files"
