@@ -165,6 +165,11 @@ fn visit_node(
         "field_declaration" => {
             // static/final поля — извлекаем как переменные
             visit_field(node, ctx, parent_kind);
+            // В инициализаторе бывают вызовы, лямбды и анонимные классы.
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+            }
         }
         _ => {
             let mut cursor = node.walk();
@@ -739,6 +744,42 @@ interface Config {
         let source = "public class App {\n  public void run() {\n    System.out.println(\"start\");\n    doWork();\n  }\n  private void doWork() {}\n}\n";
         let result = parser.parse(source, "App.java").unwrap();
         assert!(!result.calls.is_empty());
+    }
+
+    /// Вызовы и анонимные классы в инициализаторе поля попадают в индекс (#248).
+    #[test]
+    fn test_parse_java_field_initializer_calls() {
+        let parser = JavaParser::new();
+        let source = r#"
+class F {
+    int size = load(), rest = other(load());
+    static final Runnable TASK = () -> run();
+    Object view = new Object() {
+        public String toString() { return label(); }
+    };
+}
+"#;
+        let result = parser.parse(source, "F.java").unwrap();
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("<module>", "load"),
+                ("<module>", "other"),
+                ("<module>", "load"),
+                ("<module>", "run"),
+                ("toString", "label"),
+            ]
+        );
+        assert_eq!(result.functions.len(), 1);
+        assert_eq!(result.functions[0].name, "toString");
+        // Переменной остаётся только static/final поле.
+        assert_eq!(result.variables.len(), 1);
+        assert_eq!(result.variables[0].name, "TASK");
     }
 
     /// Слово `extends` в `bases` стоит один раз.

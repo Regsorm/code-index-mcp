@@ -150,6 +150,11 @@ fn visit_node(
         }
         "field_declaration" => {
             visit_field(node, ctx);
+            // В инициализаторе бывают вызовы и лямбды.
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, depth + 1);
+            }
         }
         "invocation_expression" => {
             visit_call(node, ctx, current_func);
@@ -515,5 +520,34 @@ enum Color { Red, Green }
             imports,
             [(Some("System"), None), (Some("Foo.Bar"), Some("Alias"))]
         );
+    }
+
+    /// Вызовы в инициализаторе поля попадают в граф (#248).
+    #[test]
+    fn test_parse_field_initializer_calls() {
+        let parser = CSharpParser::new();
+        let source = r#"
+class G {
+    int size = Load(), rest = Other(Load());
+    static readonly Action Task = () => Run();
+}
+"#;
+        let result = parser.parse(source, "G.cs").unwrap();
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("<module>", "Load"),
+                ("<module>", "Other"),
+                ("<module>", "Load"),
+                ("<module>", "Run"),
+            ]
+        );
+        let variables: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(variables, ["size", "rest", "Task"]);
     }
 }

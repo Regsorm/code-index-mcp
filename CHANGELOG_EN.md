@@ -10,6 +10,7 @@ Versioning — [SemVer](https://semver.org/).
 ### Fixed
 
 - In Java an `@interface` declaration is indexed as a class, its elements as functions, and interface constants as variables. Previously `find_symbol` did not find them (#247).
+- In Java and C# calls in a field initializer are part of the call graph, and methods of an anonymous class there are indexed as functions. Previously `get_callers` did not show them (#248).
 
 ## [1.29.1] - 2026-12-29
 
