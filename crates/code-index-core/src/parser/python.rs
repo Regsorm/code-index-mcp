@@ -166,11 +166,32 @@ fn visit_node(
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
             }
         }
-        _ => {
-            // Рекурсивно обходим дочерние узлы
+        "type_alias_statement" => {
+            visit_type_alias(node, ctx, current_func);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+            }
+        }
+        _ => {
+            // `if`, `try` и `with` на уровне модуля своей области видимости не создают.
+            let transparent = parent_kind == "module"
+                && matches!(
+                    node.kind(),
+                    "if_statement"
+                        | "elif_clause"
+                        | "else_clause"
+                        | "try_statement"
+                        | "except_clause"
+                        | "finally_clause"
+                        | "with_statement"
+                        | "block"
+                );
+            let kind = if transparent { "module" } else { node.kind() };
+            // Рекурсивно обходим дочерние узлы
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, kind, depth + 1);
             }
         }
     }
@@ -201,7 +222,7 @@ fn visit_function(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
     class_name: Option<&str>,
-    _current_func: Option<&str>,
+    current_func: Option<&str>,
     parent_kind: &str,
     depth: usize,
 ) {
@@ -267,6 +288,8 @@ fn visit_function(
     };
     ctx.functions.push(func);
 
+    visit_signature(node, ctx, class_name, current_func, depth);
+
     // Рекурсивно обходим тело функции (для вложенных вызовов, переменных и т.д.)
     if let Some(body_node) =
         find_child_by_field(node, "body").or_else(|| find_child_by_kind(node, "block"))
@@ -305,6 +328,60 @@ fn is_async_function(node: tree_sitter::Node, source: &[u8], _parent_kind: &str)
         }
     }
     false
+}
+
+/// Значения параметров по умолчанию и аннотации вычисляются при объявлении, их
+/// вызывает окружающий код.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_signature(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    for field in ["type_parameters", "parameters", "return_type"] {
+        if let Some(part) = node.child_by_field_name(field) {
+            visit_node(part, ctx, class_name, current_func, node.kind(), depth + 1);
+        }
+    }
+}
+
+/// `type Alias = int` (Python 3.12) — тип, как псевдонимы в других языках.
+///
+/// `type(obj).поле = 1` грамматика отдаёт так же, но это вызов функции `type`.
+fn visit_type_alias(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+    let source = ctx.source;
+    if node
+        .child_by_field_name("left")
+        .is_some_and(|left| node_text(left, source).starts_with('('))
+    {
+        ctx.calls.push(ParsedCall {
+            caller: current_func.unwrap_or("<module>").to_string(),
+            callee: "type".to_string(),
+            line: node.start_position().row + 1,
+        });
+        return;
+    }
+    let text = |field| {
+        node.child_by_field_name(field)
+            .map(|n| node_text(n, source).to_string())
+    };
+    // У обобщённого псевдонима слева стоит `Alias[T]`.
+    let name = text("left")
+        .and_then(|left| left.split('[').next().map(|n| n.trim().to_string()))
+        .filter(|name| !name.is_empty());
+    let Some(name) = name else { return };
+    let body = node_text(node, source).to_string();
+    ctx.classes.push(ParsedClass {
+        name,
+        line_start: node.start_position().row + 1,
+        line_end: node.end_position().row + 1,
+        bases: text("right"),
+        docstring: None,
+        node_hash: sha256_hex(&body),
+        body,
+    });
 }
 
 /// Обработать class_definition
@@ -353,6 +430,18 @@ fn visit_class(
         body,
         node_hash,
     });
+
+    // `class A(make_base(), metaclass=meta())`
+    if let Some(superclasses) = node.child_by_field_name("superclasses") {
+        visit_node(
+            superclasses,
+            ctx,
+            None,
+            current_func,
+            node.kind(),
+            depth + 1,
+        );
+    }
 
     // Рекурсивно обходим тело класса, передавая имя класса
     if let Some(body_node) =
@@ -514,6 +603,17 @@ fn visit_assignment(node: tree_sitter::Node, ctx: &mut VisitContext) {
 
     // Левая часть: поле left или первый дочерний узел
     let name_node = node.child_by_field_name("left").or_else(|| node.child(0));
+    // `a = b = load()`: второе присваивание лежит в правой части первого.
+    let mut value_node = node.child_by_field_name("right");
+    while let Some(next) = value_node.filter(|n| n.kind() == "assignment") {
+        value_node = next.child_by_field_name("right");
+    }
+    if let Some(next) = node
+        .child_by_field_name("right")
+        .filter(|n| n.kind() == "assignment")
+    {
+        visit_assignment(next, ctx);
+    }
     let name = match name_node {
         Some(n) => {
             let text = node_text(n, source).to_string();
@@ -526,8 +626,7 @@ fn visit_assignment(node: tree_sitter::Node, ctx: &mut VisitContext) {
     };
 
     // Правая часть: поле right или третий дочерний элемент
-    let value = node
-        .child_by_field_name("right")
+    let value = value_node
         .or_else(|| {
             // assignment: left "=" right — right это child(2)
             node.child(2)
@@ -542,6 +641,22 @@ fn visit_assignment(node: tree_sitter::Node, ctx: &mut VisitContext) {
             }
         });
 
+    // `a, b = 1, 2`: каждое имя — своя переменная.
+    if let Some(list) =
+        name_node.filter(|n| matches!(n.kind(), "pattern_list" | "tuple_pattern" | "list_pattern"))
+    {
+        let mut cursor = list.walk();
+        for item in list.named_children(&mut cursor) {
+            if item.kind() == "identifier" {
+                ctx.variables.push(ParsedVariable {
+                    name: node_text(item, source).to_string(),
+                    value: value.clone(),
+                    line,
+                });
+            }
+        }
+        return;
+    }
     ctx.variables.push(ParsedVariable { name, value, line });
 }
 

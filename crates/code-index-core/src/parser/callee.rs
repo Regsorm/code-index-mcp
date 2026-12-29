@@ -24,29 +24,38 @@ use tree_sitter::Node;
 /// Один список на все языки — виды узлов у грамматик tree-sitter различаются
 /// написанием, но не смыслом.
 const NAME_FIELD_BY_KIND: &[(&str, &str)] = &[
-    ("attribute", "attribute"),           // Python: obj.method
-    ("member_expression", "property"),    // JavaScript/TypeScript: obj.method
-    ("member_access_expression", "name"), // C#: obj.Method
-    ("member_call_expression", "name"),   // PHP: $obj->method()
-    ("scoped_call_expression", "name"),   // PHP: Cls::method()
-    ("field_expression", "field"),        // Rust: a.b; C: s.f и s->f
-    ("scoped_identifier", "name"),        // Rust: Self::method, Java: p.q.Cls
-    ("generic_function", "function"),     // Rust: parse::<T>
-    ("selector_expression", "field"),     // Go: pkg.Func
-    ("qualified_name", "name"),           // Java, PHP: Ns\func
-    ("navigation_expression", "suffix"),  // Swift: obj.method
-    ("navigation_suffix", "suffix"),      // Swift: хвост navigation_expression
-    ("qualified_identifier", "name"),     // C++: ns::func
-    ("template_function", "name"),        // C++: func<T>
-    ("template_method", "name"),          // C++: obj.func<T>
-    ("prefix_expression", "target"),      // Swift: !func(x) разобрано как (!func)(x)
-    ("additive_expression", "rhs"),       // Swift: a + func(x) разобрано как (a + func)(x)
+    ("attribute", "attribute"),            // Python: obj.method
+    ("member_expression", "property"),     // JavaScript/TypeScript: obj.method
+    ("member_access_expression", "name"),  // C#: obj.Method
+    ("member_binding_expression", "name"), // C#: хвост a?.Method
+    ("member_call_expression", "name"),    // PHP: $obj->method()
+    ("scoped_call_expression", "name"),    // PHP: Cls::method()
+    ("field_expression", "field"),         // Rust: a.b; C: s.f и s->f
+    ("scoped_identifier", "name"),         // Rust: Self::method, Java: p.q.Cls
+    ("generic_function", "function"),      // Rust: parse::<T>
+    ("selector_expression", "field"),      // Go: pkg.Func
+    ("qualified_name", "name"),            // Java, PHP: Ns\func
+    ("navigation_expression", "suffix"),   // Swift: obj.method
+    ("navigation_suffix", "suffix"),       // Swift: хвост navigation_expression
+    ("qualified_identifier", "name"),      // C++: ns::func
+    ("template_function", "name"),         // C++: func<T>
+    ("template_method", "name"),           // C++: obj.func<T>
+    ("prefix_expression", "target"),       // Swift: !func(x) разобрано как (!func)(x)
+    ("additive_expression", "rhs"),        // Swift: a + func(x) разобрано как (a + func)(x)
 ];
 
 /// Узлы-обёртки, у которых имя лежит глубже и берётся без выбора поля.
 fn unwrap_transparent(node: Node) -> Option<Node> {
     match node.kind() {
         "parenthesized_expression" | "non_null_expression" => node.named_child(0),
+        // Python: в `print(1, *a.b())` звёздочку грамматика относит к имени функции
+        "list_splat" => node.named_child(0),
+        // C#: Load<T>(); C++: x.template load<int>()
+        "generic_name" | "dependent_name" => node.named_child(0),
+        // C#: a?.Load()
+        "conditional_access_expression" => {
+            node.named_child(node.named_child_count().saturating_sub(1))
+        }
         _ => None,
     }
 }
@@ -78,7 +87,13 @@ pub fn callee_name(node: Node, source: &[u8]) -> Option<String> {
             .find(|(kind, _)| *kind == cur.kind())
             .map(|(_, field)| *field)
         {
-            Some(field) => cur = cur.child_by_field_name(field)?,
+            // У PHP имя в `\\Ns\\func` стоит последним и поля не имеет.
+            Some(field) => {
+                cur = cur.child_by_field_name(field).or_else(|| {
+                    let last = cur.named_child(cur.named_child_count().checked_sub(1)?)?;
+                    (cur.kind() == "qualified_name" && last.kind() == "name").then_some(last)
+                })?;
+            }
             None => break,
         }
     }

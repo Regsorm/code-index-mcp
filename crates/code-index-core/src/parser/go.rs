@@ -134,8 +134,12 @@ fn visit_node(
                 visit_node(child, ctx, current_func, false, depth + 1);
             }
         }
-        "call_expression" => {
-            visit_call_expr(node, ctx, current_func);
+        "call_expression" | "type_conversion_expression" => {
+            if node.kind() == "call_expression" {
+                visit_call_expr(node, ctx, current_func);
+            } else {
+                visit_generic_call(node, ctx, current_func);
+            }
             // Обходим ВСЕХ детей: вложенный вызов бывает и в получателе
             // цепочки (`f(x).Method()`), не только в аргументах.
             let mut cur = node.walk();
@@ -361,7 +365,8 @@ fn visit_type_spec(
     let bases = match type_node.kind() {
         "struct_type" => None,
         "interface_type" => Some("interface".to_string()),
-        _ => return, // Алиасы, generics и прочее — пропускаем
+        // `type UserID int`, `type Handler func(…) error`, `type Old = New`
+        _ => Some(node_text(type_node, source).chars().take(200).collect()),
     };
 
     let line_start = node.start_position().row + 1;
@@ -454,8 +459,18 @@ fn visit_var_or_const_decl(node: tree_sitter::Node, ctx: &mut VisitContext) {
     // var_declaration содержит var_spec; const_declaration содержит const_spec
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if matches!(child.kind(), "var_spec" | "const_spec") {
-            collect_var_spec(child, source, ctx);
+        match child.kind() {
+            "var_spec" | "const_spec" => collect_var_spec(child, source, ctx),
+            // `var ( a = 1; b = 2 )`
+            "var_spec_list" => {
+                let mut list = child.walk();
+                for spec in child.children(&mut list) {
+                    if spec.kind() == "var_spec" {
+                        collect_var_spec(spec, source, ctx);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -464,34 +479,13 @@ fn visit_var_or_const_decl(node: tree_sitter::Node, ctx: &mut VisitContext) {
 fn collect_var_spec(node: tree_sitter::Node, source: &[u8], ctx: &mut VisitContext) {
     let line = node.start_position().row + 1;
 
-    // Имена: поле name (identifier_list) или непосредственно identifier
-    // В tree-sitter-go поле называется "name"
-    let names: Vec<String> = if let Some(name_node) = node.child_by_field_name("name") {
-        // Может быть несколько идентификаторов в identifier_list
-        if name_node.kind() == "identifier" {
-            vec![node_text(name_node, source).to_string()]
-        } else {
-            // identifier_list
-            let mut ids = Vec::new();
-            let mut cur = name_node.walk();
-            for id in name_node.children(&mut cur) {
-                if id.kind() == "identifier" {
-                    ids.push(node_text(id, source).to_string());
-                }
-            }
-            ids
-        }
-    } else {
-        // Альтернатива: ищем identifier напрямую среди дочерних
-        let mut ids = Vec::new();
-        let mut cur = node.walk();
-        for child in node.children(&mut cur) {
-            if child.kind() == "identifier" {
-                ids.push(node_text(child, source).to_string());
-            }
-        }
-        ids
-    };
+    // `x, y = 1, 2`: у каждого имени своё поле name.
+    let mut cursor = node.walk();
+    let names: Vec<String> = node
+        .children_by_field_name("name", &mut cursor)
+        .filter(|n| n.kind() == "identifier")
+        .map(|n| node_text(n, source).to_string())
+        .collect();
 
     // Значение: поле value (expression_list или одно выражение)
     let value = node.child_by_field_name("value").map(|n| {
@@ -512,6 +506,66 @@ fn collect_var_spec(node: tree_sitter::Node, source: &[u8], ctx: &mut VisitConte
             });
         }
     }
+}
+
+/// Обобщённый вызов с одним аргументом, `Load[int](1)`: грамматика отдаёт его как
+/// преобразование типа. Так же записан вызов элемента `handlers[i](1)`, поэтому в
+/// скобках должен стоять тип: встроенный, составной, с большой буквы или не один.
+fn visit_generic_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+    const BUILTIN: &[&str] = &[
+        "any",
+        "bool",
+        "byte",
+        "complex64",
+        "complex128",
+        "error",
+        "float32",
+        "float64",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "rune",
+        "string",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+    ];
+    let source = ctx.source;
+    let generic = node
+        .child_by_field_name("type")
+        .filter(|n| n.kind() == "generic_type");
+    let Some((function, types)) = generic.and_then(|n| {
+        Some((
+            n.child_by_field_name("type")?,
+            n.child_by_field_name("type_arguments")?,
+        ))
+    }) else {
+        return;
+    };
+    let is_type = |elem: tree_sitter::Node| {
+        let Some(inner) = elem.named_child(0) else {
+            return false;
+        };
+        let name = inner.child_by_field_name("name").unwrap_or(inner);
+        let text = node_text(name, source);
+        name.kind() != "type_identifier"
+            || BUILTIN.contains(&text)
+            || text.starts_with(char::is_uppercase)
+    };
+    if types.named_child_count() < 2 && !types.named_child(0).is_some_and(is_type) {
+        return;
+    }
+    let name = function.child_by_field_name("name").unwrap_or(function);
+    ctx.calls.push(ParsedCall {
+        caller: current_func.unwrap_or("<module>").to_string(),
+        callee: node_text(name, source).to_string(),
+        line: node.start_position().row + 1,
+    });
 }
 
 /// Обработать call_expression → calls
@@ -779,6 +833,6 @@ type Handler interface {\n\tHandle()\n}\n";
             )
             .unwrap();
         let names: Vec<_> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["R"]);
+        assert_eq!(names, ["R", "S"]);
     }
 }

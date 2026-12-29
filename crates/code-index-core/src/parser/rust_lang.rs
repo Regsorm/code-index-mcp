@@ -144,6 +144,16 @@ fn visit_node(
         "struct_item" | "union_item" => {
             visit_type_decl(node, ctx, None);
         }
+        // Псевдоним типа. Внутри `impl` и типажа это тип, связанный с ними.
+        "type_item" if impl_type.is_none() => {
+            let alias = node.child_by_field_name("type").map(|n| {
+                node_text(n, ctx.source)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            });
+            visit_type_decl(node, ctx, alias.as_deref());
+        }
         "enum_item" => {
             visit_type_decl(node, ctx, Some("enum"));
         }

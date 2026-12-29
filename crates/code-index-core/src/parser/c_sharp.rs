@@ -148,7 +148,10 @@ fn visit_node(
         "using_directive" => {
             visit_using(node, ctx);
         }
-        "field_declaration" => {
+        "delegate_declaration" => {
+            push_delegate(node, ctx);
+        }
+        "field_declaration" | "event_field_declaration" => {
             visit_field(node, ctx);
             // В инициализаторе бывают вызовы и лямбды.
             let mut cursor = node.walk();
@@ -226,6 +229,16 @@ fn visit_function(
         ..Default::default()
     });
 
+    // `: base(Load())` у конструктора стоит вне тела.
+    visit_part(
+        node,
+        "constructor_initializer",
+        ctx,
+        class_name,
+        Some(&name),
+        depth,
+    );
+
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
@@ -267,12 +280,48 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
         node_hash,
     });
 
+    // Аргументы базового типа: `record Point(int x) : Base(Load(x))`.
+    visit_part(node, "base_list", ctx, Some(&name), None, depth);
+
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
             visit_node(child, ctx, Some(&name), None, depth + 1);
         }
     }
+}
+
+/// Обойти часть объявления вне тела, если она есть.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_part(
+    node: tree_sitter::Node,
+    kind: &str,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    if let Some(part) = find_child_by_kind(node, kind) {
+        visit_node(part, ctx, class_name, current_func, depth + 1);
+    }
+}
+
+/// `delegate int Handler(int a);` объявляет тип.
+fn push_delegate(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let source = ctx.source;
+    let Some(name) = node.child_by_field_name("name") else {
+        return;
+    };
+    let body = node_text(node, source).to_string();
+    ctx.classes.push(ParsedClass {
+        name: node_text(name, source).to_string(),
+        line_start: node.start_position().row + 1,
+        line_end: node.end_position().row + 1,
+        bases: Some("delegate".to_string()),
+        docstring: extract_doc(node, source),
+        node_hash: sha256_hex(&body),
+        body,
+    });
 }
 
 /// Обработать using_directive (`using System.Text;`, `using X = Foo.Bar;`)
@@ -549,5 +598,27 @@ class G {
         );
         let variables: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(variables, ["size", "rest", "Task"]);
+    }
+
+    /// Вызовы вне тел методов: `: base(…)` конструктора и базовый тип записи (#248).
+    #[test]
+    fn calls_in_base_arguments_are_kept() {
+        let source = "class G : B {\n    G(int a) : base(Check(a)) { Init(); }\n    \
+                      G() : this(Load()) { }\n}\nrecord P(int X) : Q(Wrap(X));\n";
+        let result = CSharpParser::new().parse(source, "G.cs").unwrap();
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("G", "Check", 2),
+                ("G", "Init", 2),
+                ("G", "Load", 3),
+                ("<module>", "Wrap", 5),
+            ]
+        );
     }
 }

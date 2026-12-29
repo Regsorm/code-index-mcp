@@ -149,6 +149,10 @@ fn visit_node(
         "import_declaration" => {
             visit_import(node, ctx);
         }
+        // Псевдоним типа. Внутри типа это его часть.
+        "typealias_declaration" if class_name.is_none() && current_func.is_none() => {
+            push_alias(node, ctx);
+        }
         "property_declaration" => {
             if top_level {
                 visit_property(node, ctx);
@@ -237,6 +241,8 @@ fn visit_function(
         ..Default::default()
     });
 
+    visit_default_values(node, ctx, class_name, &name, depth);
+
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
@@ -295,6 +301,40 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
             visit_node(child, ctx, Some(&name), None, false, depth + 1);
         }
     }
+}
+
+/// Значения параметров по умолчанию: `func f(a: Int = load())`.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_default_values(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    name: &str,
+    depth: usize,
+) {
+    let mut cursor = node.walk();
+    for value in node.children_by_field_name("default_value", &mut cursor) {
+        visit_node(value, ctx, class_name, Some(name), false, depth + 1);
+    }
+}
+
+fn push_alias(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let source = ctx.source;
+    let Some(name) = node.child_by_field_name("name") else {
+        return;
+    };
+    let body = node_text(node, source).to_string();
+    ctx.classes.push(ParsedClass {
+        name: node_text(name, source).to_string(),
+        line_start: node.start_position().row + 1,
+        line_end: node.end_position().row + 1,
+        bases: node
+            .child_by_field_name("value")
+            .map(|n| node_text(n, source).to_string()),
+        docstring: extract_doc(node, source),
+        node_hash: sha256_hex(&body),
+        body,
+    });
 }
 
 /// Обработать import_declaration (`import Foundation`)

@@ -322,10 +322,39 @@ fn visit_function(
         ..Default::default()
     });
 
+    visit_outside_body(node, ctx, class_name, &name, depth);
+
     if let Some(body_node) = body_node {
         let mut cursor = body_node.walk();
         for child in body_node.children(&mut cursor) {
             visit_node(child, ctx, class_name, Some(&name), depth + 1);
+        }
+    }
+}
+
+/// Вне тела вызывают список инициализации конструктора и значения параметров.
+/// Остальное объявление не обходится: `struct A *a` в параметрах — не новый тип.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_outside_body(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    name: &str,
+    depth: usize,
+) {
+    if let Some(list) = find_child_by_kind(node, "field_initializer_list") {
+        visit_node(list, ctx, class_name, Some(name), depth + 1);
+    }
+    let Some(parameters) = node
+        .child_by_field_name("declarator")
+        .and_then(|d| find_descendant_by_kind(d, "parameter_list", 0))
+    else {
+        return;
+    };
+    let mut cursor = parameters.walk();
+    for parameter in parameters.named_children(&mut cursor) {
+        if let Some(value) = parameter.child_by_field_name("default_value") {
+            visit_node(value, ctx, class_name, Some(name), depth + 1);
         }
     }
 }
@@ -420,6 +449,11 @@ fn visit_type_name(
         _ => Some(node),
     };
     let record = holder.and_then(record_with_body);
+    // `typedef int UserId;` и `using UserId = int;`. Псевдонимы внутри класса и
+    // функции — их части, а `typedef struct A A;` второго имени не даёт.
+    if record.is_none() && class_name.is_none() && current_func.is_none() {
+        push_alias(node, ctx);
+    }
     let first = record.and_then(|r| push_type_names(node, r, ctx));
     let owner = first.as_deref().or(class_name);
     let mut cursor = node.walk();
@@ -428,6 +462,31 @@ fn visit_type_name(
             Some(r) if child == r || Some(child) == holder => visit_record(r, ctx, owner, depth),
             _ => visit_node(child, ctx, class_name, current_func, depth + 1),
         }
+    }
+}
+
+/// Псевдоним типа без тела структуры.
+fn push_alias(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let source = ctx.source;
+    let field = match node.kind() {
+        "alias_declaration" => "name",
+        _ => "declarator",
+    };
+    let tag = node
+        .child_by_field_name("type")
+        .and_then(|t| t.child_by_field_name("name"))
+        .map(|n| node_text(n, source));
+    let mut cursor = node.walk();
+    let names: Vec<String> = node
+        .children_by_field_name(field, &mut cursor)
+        .filter_map(|n| match n.kind() {
+            "type_identifier" => Some(node_text(n, source).to_string()),
+            _ => declarator_name(n, source, 0),
+        })
+        .filter(|name| !name.is_empty() && !is_reserved(name) && Some(name.as_str()) != tag)
+        .collect();
+    for name in names {
+        push_class(node, &name, node, ctx);
     }
 }
 
@@ -620,7 +679,7 @@ int add(int a, int b) {
             names.sort();
             assert_eq!(
                 names,
-                ["Kind", "Later", "Named", "Point", "Same", "Tag", "Value"]
+                ["Kind", "Later", "Named", "Number", "Point", "Same", "Tag", "Value"]
             );
             let point = parsed.classes.iter().find(|c| c.name == "Point").unwrap();
             assert_eq!((point.line_start, point.line_end), (2, 4));
@@ -749,7 +808,7 @@ void run() {
         let parsed = parse_c(source, true).unwrap();
         let mut names: Vec<&str> = parsed.classes.iter().map(|c| c.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["Holder", "Inner", "Nm", "U1", "U2", "U3"]);
+        assert_eq!(names, ["Holder", "Inner", "Nm", "U1", "U2", "U3", "U4"]);
         let functions: Vec<_> = parsed
             .functions
             .iter()

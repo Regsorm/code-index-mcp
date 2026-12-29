@@ -353,6 +353,148 @@ mod tests {
         assert!(get_parser_for_extension("cob").is_none());
     }
 
+    /// Вызовы вне тел функций и имена, которые объявляют не только функции и классы:
+    /// значения параметров, базовые типы, псевдонимы, группы переменных.
+    #[test]
+    fn calls_outside_bodies_and_rare_declarations_are_kept() {
+        type Row<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str);
+        // Расширение, текст, вызовы `кто>кого`, функции, типы, переменные.
+        let rows: [Row; 12] = [
+            (
+                "py",
+                "def f(a=load()) -> kind(int):\n    body()\nclass A(base(), metaclass=meta()):\n    pass\n\
+                 type Alias = int\na, b = 1, 2\nc = d = 3\nif c:\n    e = 4\n\
+                 type(c).x = made()\nprint(1, *c.parts())\n",
+                "<module>>base <module>>kind <module>>load <module>>made <module>>meta <module>>parts <module>>print <module>>type f>body",
+                "f",
+                "A Alias",
+                "a b c d e",
+            ),
+            (
+                "js",
+                "function f(a = load()) {}\nclass A extends mixin(B) { [key()]() {} }\n\
+                 exports.g = function () { inner(); };\nconst o = { h: () => deep() };\n",
+                "<module>>key <module>>mixin f>load g>inner h>deep",
+                "[key()] f g h",
+                "A",
+                "o",
+            ),
+            (
+                "ts",
+                "declare function ext(a: string): void;\n\
+                 function over(a: string): void;\nfunction over(a: any) {}\n\
+                 namespace N { export function f(a = load()) {} }\n\
+                 abstract class A extends mixin(B) { abstract m(): void; }\n@deco(arg()) class C {}\n\
+                 exports.g = function () { inner(); };\n",
+                "<module>>arg <module>>deco <module>>mixin f>load g>inner",
+                "ext f g m over",
+                "A C N",
+                "",
+            ),
+            (
+                "go",
+                "package a\ntype ID int\ntype H func(int) error\nvar (\n\tx = 1\n\ty, z = 2, 3\n)\n\
+                 func f() { Load[int](1); p.Get[Row](x); Two[a, b](x); handlers[i](2); _ = []byte(s) }\n",
+                "f>Get f>Load f>Two",
+                "f",
+                "H ID",
+                "x y z",
+            ),
+            (
+                "rs",
+                "type Id = u32;\ntrait T { type Out; }\nimpl T for u8 { type Out = u8; }\n",
+                "",
+                "",
+                "Id T",
+                "",
+            ),
+            (
+                "c",
+                "typedef int Id;\ntypedef int (*Cb)(int);\n",
+                "",
+                "",
+                "Cb Id",
+                "",
+            ),
+            (
+                "cpp",
+                "using Id = int;\nstruct A : B { A(int a) : B(load(a)), m(make()) {} void g(int a = dflt()) {} };\n\
+                 int h() { return x.template get<int>(); }\n",
+                "A>load A>make g>dflt h>get",
+                "A g h",
+                "A Id",
+                "",
+            ),
+            (
+                "cs",
+                "delegate int H(int a);\nclass A { event System.Action Done;\n\
+                 int f() { Load<int>(1); return a?.Get().B(); } }\n",
+                "f>B f>Get f>Load",
+                "f",
+                "A H",
+                "Done",
+            ),
+            (
+                "php",
+                "<?php\nconst LIMIT = 5;\nclass A { const MAX = 1; function f() { \\Ns\\run(); } }\n",
+                "f>run",
+                "f",
+                "A",
+                "LIMIT MAX",
+            ),
+            (
+                "rb",
+                "class A < base(1)\n  LIMIT = 5\n  def f(a = init()) = body(a)\nend\nx, y = 1, 2\n",
+                "<module>>base f>body f>init",
+                "f",
+                "A",
+                "LIMIT x y",
+            ),
+            (
+                "swift",
+                "typealias ID = Int\nfunc f(a: Int = load()) {}\n",
+                "f>load",
+                "f",
+                "ID",
+                "",
+            ),
+            (
+                "java",
+                "class A { static final int SIZE = load(); }\n@interface Mark {}\n",
+                "<module>>load",
+                "",
+                "A Mark",
+                "SIZE",
+            ),
+        ];
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names.join(" ")
+        };
+        for (ext, source, calls, functions, types, variables) in rows {
+            let parser = get_parser_for_extension(ext).unwrap();
+            let r = parser.parse(source, &format!("a.{ext}")).unwrap();
+            let got = (
+                sorted(
+                    r.calls
+                        .iter()
+                        .map(|c| format!("{}>{}", c.caller, c.callee))
+                        .collect(),
+                ),
+                sorted(r.functions.iter().map(|f| f.name.clone()).collect()),
+                sorted(r.classes.iter().map(|c| c.name.clone()).collect()),
+                sorted(r.variables.iter().map(|v| v.name.clone()).collect()),
+            );
+            let want = (
+                calls.into(),
+                functions.into(),
+                types.into(),
+                variables.into(),
+            );
+            assert_eq!(got, want, ".{ext}");
+        }
+    }
+
     /// Стек потока для глубокой вложенности. Файлы разбирают потоки rayon и
     /// `spawn_blocking`, у них 2 МБ: в сборке с оптимизацией проверяется этот стек.
     /// В отладочной кадры в разы крупнее, там проверяется сам предел глубины.
@@ -452,6 +594,10 @@ mod tests {
             ("js", "", "class A{f(){", "}}", ""),
             ("ts", "", "class A{f(){", "}}", ""),
             ("js", "", "const f=()=>{", "}", ""),
+            ("js", "", "a.f=function(){", "}", ""),
+            ("ts", "", "a.f=function(){", "}", ""),
+            ("js", "", "a={f:()=>{", "}}", ""),
+            ("ts", "", "a={f:()=>{", "}}", ""),
             ("ts", "", "const f=()=>{", "}", ""),
             ("rs", "fn m(){ call!(", "g(", ")", "); }"),
         ] {

@@ -127,7 +127,13 @@ fn visit_node(
             }
         }
         "assignment" => {
-            if top_level {
+            // Константа класса: `LIMIT = 5` в его теле.
+            let constant = class_name.is_some()
+                && current_func.is_none()
+                && node
+                    .child_by_field_name("left")
+                    .is_some_and(|left| left.kind() == "constant");
+            if top_level || constant {
                 visit_assignment(node, ctx);
             }
             let mut cursor = node.walk();
@@ -196,10 +202,20 @@ fn visit_method(
         ..Default::default()
     });
 
+    // `def f(a = load)`
+    if let Some(parameters) = node.child_by_field_name("parameters") {
+        visit_node(parameters, ctx, class_name, Some(&name), false, depth + 1);
+    }
+
     if let Some(body_node) = body_node {
-        let mut cursor = body_node.walk();
-        for child in body_node.children(&mut cursor) {
-            visit_node(child, ctx, class_name, Some(&name), false, depth + 1);
+        if body_node.kind() == "body_statement" {
+            let mut cursor = body_node.walk();
+            for child in body_node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, Some(&name), false, depth + 1);
+            }
+        } else {
+            // `def f = load(1)`: телом стоит само выражение.
+            visit_node(body_node, ctx, class_name, Some(&name), false, depth + 1);
         }
     }
 }
@@ -239,6 +255,11 @@ fn visit_class(node: tree_sitter::Node, ctx: &mut VisitContext, depth: usize) {
         body,
         node_hash,
     });
+
+    // `class A < Struct.new(:a)`
+    if let Some(superclass) = node.child_by_field_name("superclass") {
+        visit_node(superclass, ctx, None, None, false, depth + 1);
+    }
 
     if let Some(body_node) = node.child_by_field_name("body") {
         let outer = std::mem::replace(&mut ctx.in_singleton, false);
@@ -342,6 +363,23 @@ fn visit_assignment(node: tree_sitter::Node, ctx: &mut VisitContext) {
         }
     });
 
+    // `a, b = 1, 2`: каждое имя — своя переменная.
+    if let Some(list) = node
+        .child_by_field_name("left")
+        .filter(|n| n.kind() == "left_assignment_list")
+    {
+        let mut cursor = list.walk();
+        for item in list.named_children(&mut cursor) {
+            if matches!(item.kind(), "identifier" | "constant" | "global_variable") {
+                ctx.variables.push(ParsedVariable {
+                    name: node_text(item, source).to_string(),
+                    value: value.clone(),
+                    line,
+                });
+            }
+        }
+        return;
+    }
     ctx.variables.push(ParsedVariable { name, value, line });
 }
 

@@ -139,6 +139,9 @@ fn visit_node(
             // const/let/var объявления на верхнем уровне программы — переменные и стрелочные функции
             visit_variable_declaration(node, ctx, class_name, current_func, parent_kind, depth);
         }
+        "pair" | "assignment_expression" => {
+            visit_named_value(node, ctx, class_name, current_func, depth);
+        }
         "export_statement" => {
             collect_reexports(node, ctx.source, &mut ctx.imports);
             // export default function / export const / export class
@@ -174,6 +177,123 @@ fn visit_node(
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
             }
         }
+    }
+}
+
+/// `class A extends mixin(B)` и декораторы.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_heritage(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(child.kind(), "class_heritage" | "decorator") {
+            visit_node(child, ctx, None, current_func, node.kind(), depth + 1);
+        }
+    }
+}
+
+/// Значения параметров по умолчанию: `function f(a = load())`. Вызываются при
+/// вызове самой функции.
+fn visit_parameters(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    name: &str,
+    depth: usize,
+) {
+    for field in ["parameters", "parameter"] {
+        if let Some(parameters) = node.child_by_field_name(field) {
+            visit_node(
+                parameters,
+                ctx,
+                class_name,
+                Some(name),
+                node.kind(),
+                depth + 1,
+            );
+        }
+    }
+}
+
+/// Функция, которой дали имя присваиванием или ключом объекта:
+/// `exports.load = function () {…}`, `{ load: () => … }`.
+fn named_function<'t>(
+    node: tree_sitter::Node<'t>,
+    source: &[u8],
+) -> Option<(String, tree_sitter::Node<'t>)> {
+    let (target, value) = match node.kind() {
+        "pair" => (
+            node.child_by_field_name("key")?,
+            node.child_by_field_name("value")?,
+        ),
+        "assignment_expression" => {
+            let left = node.child_by_field_name("left")?;
+            let name = left.child_by_field_name("property").unwrap_or(left);
+            (name, node.child_by_field_name("right")?)
+        }
+        _ => return None,
+    };
+    let function = matches!(
+        value.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    );
+    let plain = matches!(target.kind(), "identifier" | "property_identifier");
+    (function && plain).then(|| (node_text(target, source).to_string(), value))
+}
+
+/// Ключ объекта или присваивание: функция получает их имя, остальное обходится как есть.
+/// Отдельно от обхода самой функции: её кадр повторяется на каждом уровне вложенности.
+fn visit_named_value(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    if let Some((name, value)) = named_function(node, ctx.source) {
+        visit_named_function(node, name, value, ctx, class_name, depth);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+    }
+}
+
+fn visit_named_function(
+    node: tree_sitter::Node,
+    name: String,
+    value: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    depth: usize,
+) {
+    let source = ctx.source;
+    let args = value
+        .child_by_field_name("parameters")
+        .or_else(|| value.child_by_field_name("parameter"))
+        .map(|n| node_text(n, source).to_string());
+    let body = node_text(node, source).to_string();
+    ctx.functions.push(ParsedFunction {
+        name: name.clone(),
+        qualified_name: None,
+        line_start: node.start_position().row + 1,
+        line_end: node.end_position().row + 1,
+        args,
+        return_type: None,
+        docstring: extract_jsdoc(node, source),
+        is_async: is_async_node(value, source),
+        node_hash: sha256_hex(&body),
+        body,
+        ..Default::default()
+    });
+    visit_parameters(value, ctx, class_name, &name, depth);
+    if let Some(body) = value.child_by_field_name("body") {
+        visit_node(body, ctx, class_name, Some(&name), value.kind(), depth + 1);
     }
 }
 
@@ -230,6 +350,8 @@ fn visit_function_declaration(
     };
     ctx.functions.push(func);
 
+    visit_parameters(node, ctx, class_name, &name, depth);
+
     // Рекурсивно обходим тело функции
     if let Some(body_node) = node.child_by_field_name("body") {
         let mut cursor = body_node.walk();
@@ -251,7 +373,7 @@ fn visit_method_definition(
     node: tree_sitter::Node,
     ctx: &mut VisitContext,
     class_name: Option<&str>,
-    _current_func: Option<&str>,
+    current_func: Option<&str>,
     depth: usize,
 ) {
     let source = ctx.source;
@@ -296,6 +418,15 @@ fn visit_method_definition(
         node_hash,
         ..Default::default()
     });
+
+    // `[key()]() {}`: имя вычисляется при объявлении класса.
+    if let Some(key) = node
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "computed_property_name")
+    {
+        visit_node(key, ctx, class_name, current_func, node.kind(), depth + 1);
+    }
+    visit_parameters(node, ctx, class_name, &name, depth);
 
     // Рекурсивно обходим тело метода
     if let Some(body_node) = node.child_by_field_name("body") {
@@ -401,6 +532,8 @@ fn visit_variable_declarator(
                     ..Default::default()
                 });
 
+                visit_parameters(val, ctx, class_name, &var_name, depth);
+
                 // Рекурсивно обходим тело
                 if let Some(body_node) = val.child_by_field_name("body") {
                     // Обходим сам узел, а не его детей: телом бывает и
@@ -477,6 +610,8 @@ fn visit_class(
             node_hash,
         });
     }
+
+    visit_heritage(node, ctx, current_func, depth);
 
     // Рекурсивно обходим тело класса
     if let Some(class_body) = node.child_by_field_name("body") {

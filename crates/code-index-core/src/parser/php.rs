@@ -162,6 +162,14 @@ fn visit_node(
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
             }
         }
+        // Константы файла и класса: `const LIMIT = 5;`
+        "const_declaration" => {
+            visit_constants(node, ctx);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
+            }
+        }
         "expression_statement" => {
             // Присваивания переменных на уровне модуля (parent == "program")
             if parent_kind == "program" {
@@ -237,6 +245,18 @@ fn visit_function(
         node_hash,
         ..Default::default()
     });
+
+    // `function f($a = new Foo(load()))`
+    if let Some(parameters) = find_child_by_field(node, "parameters") {
+        visit_node(
+            parameters,
+            ctx,
+            class_name,
+            Some(&name),
+            node.kind(),
+            depth + 1,
+        );
+    }
 
     // Рекурсивно обходим тело функции — вложенные вызовы, переменные и т.д.
     if let Some(body_node) = body_node {
@@ -394,6 +414,28 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
         callee,
         line,
     });
+}
+
+fn visit_constants(node: tree_sitter::Node, ctx: &mut VisitContext) {
+    let source = ctx.source;
+    let mut cursor = node.walk();
+    for element in node.named_children(&mut cursor) {
+        if element.kind() != "const_element" {
+            continue;
+        }
+        let Some(name) = find_child_by_kind(element, "name") else {
+            continue;
+        };
+        let value = element
+            .named_child(element.named_child_count().saturating_sub(1))
+            .filter(|n| n.id() != name.id())
+            .map(|n| node_text(n, source).chars().take(200).collect());
+        ctx.variables.push(ParsedVariable {
+            name: node_text(name, source).to_string(),
+            value,
+            line: element.start_position().row + 1,
+        });
+    }
 }
 
 /// Обработать присваивание переменной на уровне модуля (`$x = ...;`)
