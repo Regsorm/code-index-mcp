@@ -24,7 +24,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::page::PageInfo;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -53,6 +53,14 @@ impl IndexTool for GetRegisterWritersTool {
          found показывает наличие имени в перечне метаданных. При отсутствии \
          имени и движений похожие имена приводятся в did_you_mean. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Регистраторы регистра или движения документа",
+            example: json!({"object": "AccumulationRegister.Stock"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

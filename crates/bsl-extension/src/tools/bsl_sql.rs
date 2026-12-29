@@ -27,7 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params, params_from_iter, ErrorCode};
 use serde_json::{json, Value};
@@ -174,6 +174,14 @@ impl IndexTool for BslSqlTool {
          fl.path FROM functions f JOIN files fl ON fl.id=f.file_id WHERE f.override_type \
          IS NOT NULL LIMIT 100. Blob-колонки (zstd-контент) отдаются как {_blob_bytes: N}, \
          текст брать через get_function/grep_body/read_file. \n         Формат результата: {columns:[имена], rows:[[значения по порядку columns], ...], row_count, truncated, limit}; \n         rows COLUMNAR — массивы значений по позициям columns, имена колонок не дублируются (экономия контекста). \n         For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Произвольный SELECT по таблицам индекса 1С: подсчёты и выборки",
+            example: json!({"sql": "SELECT COUNT(*) AS count FROM metadata_objects"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

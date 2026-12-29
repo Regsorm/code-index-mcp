@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -101,6 +101,14 @@ impl IndexTool for GetRoleRightsTool {
          метаданных (подчинённое имя — среди членов владельца), ни в правах ролей \
          (вероятна опечатка, см. did_you_mean); пустой список при found=true — явных \
          прав нет. For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Права ролей на объект или все права роли",
+            example: json!({"object": "Document.SalesOrder"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

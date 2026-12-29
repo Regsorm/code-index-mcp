@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::cap::{next_call_hint, page_by_bytes, resolve_request_budget};
 use code_index_core::mcp::page;
 use rusqlite::{params, params_from_iter, OptionalExtension};
@@ -182,6 +182,14 @@ impl IndexTool for PostingMapTool {
           registers_without_code учитывает обращения за пределами видимых строк. \
           registers_without_code_complete=false означает неполное покрытие исходных данных. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Проведение документа: регистры и код, который их пишет",
+            example: json!({"object": "Document.SalesOrder"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

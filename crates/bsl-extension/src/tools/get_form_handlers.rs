@@ -16,7 +16,7 @@ use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::cap::{fold_to_budget, next_call_hint, resolve_request_budget};
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -39,6 +39,14 @@ impl IndexTool for GetFormHandlersTool {
          Крупные формы отдают сотни записей: сузить выдачу параметром element. \
          Если Form.xml не разобран, возвращает form_xml_errors с путём и диагностикой. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Обработчики событий формы и её элементов",
+            example: json!({"owner_full_name": "Document.SalesOrder"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

@@ -15,7 +15,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,6 +45,14 @@ impl IndexTool for FindDataPathTool {
          или узлом графа связей ('*CatalogRef' и т.п.); при false путь не найдётся \
          ни при какой max_depth, и советов про глубину и типы ответ не даёт. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Путь между двумя объектами по ссылочным реквизитам",
+            example: json!({"from": "Document.SalesOrder", "to": "Catalog.Customer"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

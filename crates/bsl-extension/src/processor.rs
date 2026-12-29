@@ -497,6 +497,29 @@ mod tests {
         assert_eq!(tools.len(), 17);
     }
 
+    /// Профиль `compact`: у операции есть группа, строка каталога и пример,
+    /// в котором заданы все обязательные параметры и нет лишних.
+    #[test]
+    fn tools_have_catalog_entries() {
+        for tool in BslLanguageProcessor::new().additional_tools() {
+            let name = tool.name();
+            let entry = tool
+                .catalog_entry()
+                .unwrap_or_else(|| panic!("{name}: нет catalog_entry"));
+            assert!(["metadata", "calls", "search", "code"].contains(&entry.group));
+            assert!(!entry.summary.is_empty());
+            let schema = tool.input_schema();
+            let example = entry.example.as_object().unwrap();
+            for key in example.keys() {
+                assert!(schema["properties"].get(key).is_some(), "{name}: {key}");
+            }
+            for key in schema["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                assert!(key == "repo" || example.contains_key(key), "{name}: {key}");
+            }
+        }
+    }
+
     #[test]
     fn all_tools_are_bsl_specific() {
         // Каждый tool должен заявлять applicable_languages = ["bsl"]

@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::cap;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -63,6 +63,14 @@ impl IndexTool for GetDcsSchemaTool {
          'fields_count'), затем секции целиком ('<секция>_omitted' + '<секция>_count'). \
          Нужен полный текст — повтори вызов с большим 'max_response_bytes'; \
          'include_query=false' отдаёт только длины запросов. For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Схема компоновки данных отчёта: наборы, поля, запросы",
+            example: json!({"full_name": "Report.SalesReport"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

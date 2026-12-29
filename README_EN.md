@@ -328,6 +328,15 @@ To use Git tools over stdio, run `code-index serve --config /path/to/daemon.toml
 
 Outside federation, pass `--config` to apply `[tools]`, `[mcp]`, and `[cap]` from `daemon.toml`. When only `--path` is passed and the file in `CODE_INDEX_HOME` contains those sections, the server warns in its log and in `health.mcp.config_warning`.
 
+If the client passes every tool description to the model up front, enable the `compact` profile in `daemon.toml`:
+
+```toml
+[tools]
+profile = "compact"
+```
+
+`tools/list` then has three tools: `catalog` lists the operations, `help` returns the schema and an example of one operation, and `run` executes it and answers just as a direct call does. `enabled` in the same section still limits the available operations, and calling an operation directly by name keeps working. The default is `profile = "full"`.
+
 In HTTP mode, if `--config` is provided, aliases are taken from `[[paths]]` entries of `daemon.toml`: explicit `alias = "..."`, or derived from the path's last segment (lowercased, spaces → `_`) when not set. CLI `--path` takes precedence over the config file.
 
 For a shared HTTP server on a dedicated machine there is a [repository admin web panel](deploy/admin-panel/README_EN.md): repositories with status and sizes, adding from git, ZIP or a directory, deletion — without editing `daemon.toml` by hand.

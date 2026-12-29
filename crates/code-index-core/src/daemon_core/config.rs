@@ -188,6 +188,30 @@ pub struct ToolsSection {
     /// ограничение не применяется (все зарегистрированные tools доступны).
     #[serde(default)]
     pub enabled: Vec<String>,
+
+    /// Что уходит в `tools/list`. См. [`ToolsProfile`].
+    #[serde(default)]
+    pub profile: ToolsProfile,
+}
+
+/// Профиль выдачи инструментов.
+///
+/// ```toml
+/// [tools]
+/// profile = "compact"
+/// ```
+///
+/// Профиль меняет только публикацию. Доступ к операциям задаёт `enabled`: прямой
+/// вызов операции по имени работает и в `compact`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolsProfile {
+    /// Полные схемы всех доступных инструментов.
+    #[default]
+    Full,
+    /// Три инструмента: `catalog`, `help` и `run`. Схему операции клиент
+    /// получает через `help`.
+    Compact,
 }
 
 /// Секция `[mcp]` — управление массовым режимом инструментов (v0.28.0).
@@ -1055,6 +1079,15 @@ mod tests {
         "#;
         let cfg = parse_str(text).unwrap();
         assert!(cfg.tools.enabled.is_empty());
+    }
+
+    #[test]
+    fn parses_tools_profile() {
+        assert_eq!(parse_str("").unwrap().tools.profile, ToolsProfile::Full);
+        let cfg = parse_str("[tools]\nprofile = \"compact\"\n").unwrap();
+        assert_eq!(cfg.tools.profile, ToolsProfile::Compact);
+        assert!(cfg.tools.enabled.is_empty());
+        assert!(parse_str("[tools]\nprofile = \"slim\"\n").is_err());
     }
 
     #[test]

@@ -650,6 +650,39 @@ def run_acceptance(url: str, timeout: float) -> dict[str, Any]:
     return report
 
 
+def run_compact_acceptance(url: str, full_url: str, timeout: float) -> None:
+    """The compact profile (#230): three tools, and every help example runs as a direct call does."""
+    session = connect_when_ready(url, timeout)
+    full_tools = mcp_list_tools(full_url, mcp_connect(full_url))
+    tools = mcp_list_tools(url, session)
+    if [tool["name"] for tool in tools] != ["catalog", "help", "run"]:
+        raise RuntimeError(f"compact tools/list: {[tool['name'] for tool in tools]}")
+    size, full_size = (len(json.dumps(t, ensure_ascii=False).encode("utf-8")) for t in (tools, full_tools))
+    print(f"tools/list: compact {size} B, full {full_size} B")
+
+    def answer(target: str, name: str, args: dict[str, Any]) -> Any:
+        # A session of its own: repeated rows are not elided.
+        payload, _, error = mcp_call(target, mcp_connect(target), name, args, 500)
+        error = error or response_error(payload)
+        if error:
+            raise RuntimeError(f"{name} {args}: {error}")
+        return payload
+
+    rows = unwrap(answer(url, "catalog", {}))["tools"]
+    if {row["name"] for row in rows} != EXPECTED_TOOLS or any(row["group"] == "other" for row in rows):
+        raise RuntimeError(f"catalog mismatch: {rows}")
+    for row in rows:
+        name = row["name"]
+        example = unwrap(answer(url, "help", {"tool": name}))["example"]
+        payload = answer(url, "run", example)
+        if "unknown_params" in payload:
+            raise RuntimeError(f"help example of {name} has unknown parameters: {payload}")
+        # health and get_stats report uptime and counters that change between calls.
+        if name not in {"health", "get_stats"} and payload != answer(full_url, name, example["args"]):
+            raise RuntimeError(f"run and the direct call of {name} differ")
+    print(f"PASS: {len(rows)}/{len(rows)} help examples of the compact profile")
+
+
 class AcceptanceFailure(RuntimeError):
     def __init__(self, report: dict[str, Any]):
         self.report = report
@@ -705,6 +738,8 @@ def main() -> int:
     serve: subprocess.Popen[bytes] | None = None
     daemon_log_handle = None
     serve_log_handle = None
+    compact: subprocess.Popen[bytes] | None = None
+    compact_log_handle = None
 
     try:
         if args.url:
@@ -754,10 +789,25 @@ def main() -> int:
         smoke = [sys.executable, str(repo_root / "scripts" / "test_phase1_e2e.py"), "--url", url]
         if subprocess.run(smoke, check=False).returncode != 0:
             raise RuntimeError("scripts/test_phase1_e2e.py failed")
+        if not args.url:
+            config = home / "compact.toml"
+            write_text(config, (home / "daemon.toml").read_text(encoding="utf-8") + '\n[tools]\nprofile = "compact"\n')
+            port = free_port()
+            compact_log = workspace / "compact.log"
+            compact, compact_log_handle = start_process(
+                [str(binary), "serve", "--transport", "http", "--host", "127.0.0.1", "--port", str(port), "--config", str(config)],
+                env,
+                compact_log,
+            )
+            wait_for_port(port, compact, args.timeout, compact_log)
+            run_compact_acceptance(f"http://127.0.0.1:{port}/mcp", url, args.timeout)
         return 0
     finally:
+        stop_process(compact)
         stop_process(serve)
         stop_process(daemon)
+        if compact_log_handle is not None:
+            compact_log_handle.close()
         if serve_log_handle is not None:
             serve_log_handle.close()
         if daemon_log_handle is not None:

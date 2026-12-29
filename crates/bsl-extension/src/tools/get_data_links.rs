@@ -30,7 +30,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::cap::{next_call_hint, page_window, resolve_request_budget};
 use rusqlite::params;
 use serde_json::{json, Map, Value};
@@ -81,6 +81,14 @@ impl IndexTool for GetDataLinksTool {
          похожие имена приводятся в did_you_mean. \
          For BSL/1C repositories only."
         )
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Связи объекта с другими по ссылочным реквизитам",
+            example: json!({"object": "Document.SalesOrder"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

@@ -20,7 +20,7 @@ use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -73,6 +73,14 @@ impl IndexTool for SearchTermsTool {
          через get_function. Точное написание символа известно → \
          get_function/find_symbol; regex по коду → grep_body/grep_code. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "search",
+            summary: "Процедуры 1С по смыслу: слова вместо точного имени",
+            example: json!({"query": "process order"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

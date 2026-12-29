@@ -23,7 +23,7 @@ use super::subscription_sources::{is_extension, SourceResolver};
 use crate::xml::event_subscriptions::{
     event_to_russian, parse_raw_event_subscription_xml, SourceTypes,
 };
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::storage::Storage;
 use serde_json::{json, Value};
 
@@ -114,6 +114,14 @@ impl IndexTool for GetEventSubscriptionsTool {
          Полный список обходится по offset; одним вызовом — с max_response_bytes \
          и limit побольше. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Подписки на события и их обработчики",
+            example: json!({"limit": 10}),
+        })
     }
 
     fn input_schema(&self) -> Value {

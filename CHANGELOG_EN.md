@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The `compact` profile (`[tools] profile = "compact"` in `daemon.toml`): `tools/list` has three tools instead of every schema. `catalog` lists the operations by group, `help` returns the schema and an example of one operation, and `run` executes it and answers just as a direct call does. A `run` refusal names the operation and the field. By default all tools are published, as before (#230).
+
 ## [1.29.1] - 2026-12-29
 
 ### Fixed

@@ -15,7 +15,7 @@ use code_index_core::mcp::page;
 use std::future::Future;
 use std::pin::Pin;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::mcp::cap;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -42,6 +42,14 @@ impl IndexTool for GetObjectStructureTool {
          Это единственный источник структуры объекта — XML объектов НЕ индексируется как \
          текст, не ищите его через list_files/grep_text. For BSL/1C repositories only. \
          МАССОВЫЙ РЕЖИМ ('full_names'): батчи список ТОЛЬКО когда точно нужен ВЕСЬ набор и структура одного объекта не отменит надобность в остальных (например, разбираешь уже подтверждённый список). Если ОТБИРАЕШЬ, какие из объектов релевантны, или результат одного может сделать остальные ненужными — НЕ батчи, запрашивай по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в том же порядке. КРИТЕРИЙ-СЕЛЕКТОР ('name_like' + опц. 'meta_type'): когда нужны структуры ВСЕХ объектов одной темы — не зови по одному и не перечисляй имена, передай подстроку имени: name_like='ЭДО' вернёт структуры всех объектов, чьё имя ИЛИ синоним (включая подписи на других языках) содержит 'ЭДО', ОДНИМ вызовом. Совпадение Unicode-регистронезависимое (кириллица тоже), '%' и '_' работают как в LIKE, причина совпадения приходит в 'matched_by'. Сочетай с sections= (узкие секции на каждый объект). Лимит 50 объектов (truncated=true, если совпало больше — уточни критерий). Ответ — {matched:N, truncated, results:[...]}. РАЗМЕР ОТВЕТА: опознание найденного (full_name/meta_type/name/synonym) сохраняется всегда — при нехватке бюджета опускаются тяжёлые секции ВНУТРИ элементов (`<секция>_omitted` + `<секция>_count`), список объектов не пропадает. Дёшево искать — 'names_only=true' (только паспорта); нужны полные секции — повтори вызов с 'max_response_bytes' побольше."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Структура объекта 1С: реквизиты, табличные части и свойства",
+            example: json!({"full_name": "Document.SalesOrder", "sections": ["attributes"]}),
+        })
     }
 
     fn input_schema(&self) -> Value {

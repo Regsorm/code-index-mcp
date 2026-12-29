@@ -22,7 +22,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -57,6 +57,14 @@ impl IndexTool for GetObjectProfileTool {
          Параметр sections=['structure'|'forms'|'modules'|'data_links'] сужает ответ \
          (по умолчанию все секции) — удешевляет вызов, когда нужна только часть. For \
          BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Обзор объекта одним вызовом: состав, связи, использование",
+            example: json!({"full_name": "Document.SalesOrder"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

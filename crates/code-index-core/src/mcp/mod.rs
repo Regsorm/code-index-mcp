@@ -33,6 +33,7 @@ use crate::storage::{PoolConfig, Storage, StoragePool};
 
 mod args;
 pub mod cap;
+mod compact;
 pub mod config_watch;
 pub mod git_tools;
 pub mod multi_repo;
@@ -887,6 +888,9 @@ pub struct CodeIndexServer {
     /// `tools/list` (из системного промпта/CLAUDE.md) — фильтр в `list_tools`
     /// её не остановит, без проверки в `call_tool` это уйдёт в router.
     pub allowed_tools: Arc<Option<BTreeSet<String>>>,
+    /// Профиль `compact` из `daemon.toml [tools].profile`: в `tools/list` уходят
+    /// только `catalog`, `help` и `run` (см. [`compact`]).
+    pub(crate) compact: bool,
     /// Белый список инструментов, публикующих массовый режим (`names[]`/
     /// `full_names[]`). Пустой (дефолт с v0.28.0) → массовый режим выключен у
     /// всех: `list_tools` убирает plural-параметр из схемы, `call_tool`
@@ -954,6 +958,7 @@ impl CodeIndexServer {
             registry: Arc::new(None),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
+            compact: false,
             mass_mode_tools: Arc::new(BTreeSet::new()),
             default_repo: Arc::new(None),
             tool_timeout: Some(Duration::from_secs(120)),
@@ -988,6 +993,7 @@ impl CodeIndexServer {
             registry: Arc::new(Some(registry)),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
+            compact: false,
             mass_mode_tools: Arc::new(BTreeSet::new()),
             default_repo: Arc::new(None),
             tool_timeout: Some(Duration::from_secs(120)),
@@ -1039,6 +1045,7 @@ impl CodeIndexServer {
             registry: Arc::new(registry),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
+            compact: false,
             mass_mode_tools: Arc::new(BTreeSet::new()),
             default_repo: Arc::new(None),
             tool_timeout: Some(Duration::from_secs(120)),
@@ -1199,6 +1206,18 @@ impl CodeIndexServer {
             allowed.len(),
         );
         self.with_allowed_tools(Some(allowed))
+    }
+
+    /// Применить профиль выдачи инструментов из `daemon.toml [tools].profile`.
+    pub fn apply_tools_profile(
+        mut self,
+        profile: crate::daemon_core::config::ToolsProfile,
+    ) -> Self {
+        self.compact = profile == crate::daemon_core::config::ToolsProfile::Compact;
+        if self.compact {
+            tracing::info!("[tools].profile = compact: в tools/list только catalog, help и run");
+        }
+        self
     }
 
     /// Builder: белый список инструментов с массовым режимом
@@ -3185,6 +3204,51 @@ impl CodeIndexServer {
         tool
     }
 
+    /// Инструменты, доступные в этой конфигурации сервера, со схемами в том виде,
+    /// в каком их проверяет вызов: `tools/list` обычного профиля и источник
+    /// `catalog` и `help` профиля compact.
+    pub(crate) fn published_tools(&self) -> Vec<Tool> {
+        let mut tools = self.tool_router.list_all();
+        let extension_snapshot = self.extension_tools.load();
+        for ext in extension_snapshot.iter() {
+            tools.push(extension_tool_to_rmcp(ext.as_ref()));
+        }
+        // Если задан whitelist через `daemon.toml [tools].enabled` —
+        // оставляем только перечисленные tools. Модель видит ровно тот
+        // набор, который оператор разрешил; без whitelist (`None`) фильтр
+        // не применяется (поведение до v0.10.x).
+        if let Some(allowed) = self.allowed_tools.as_ref().as_ref() {
+            tools.retain(|t| allowed.contains(t.name.as_ref()));
+        }
+        // Массовый режим: инструмент не в `[mcp].mass_mode_tools` → убираем его
+        // plural-параметр (`names`/`full_names`) из схемы, чтобы модель не
+        // видела опцию пачки. Дефолт — пустой список → выключено у всех.
+        for (name, plural) in MASS_MODE_PARAMS {
+            if !self.mass_mode_tools.contains(*name) {
+                if let Some(tool) = tools.iter_mut().find(|t| t.name.as_ref() == *name) {
+                    strip_mass_mode_param(tool, plural);
+                }
+            }
+        }
+        // Параметр `repo`: в описании — перечень доступных алиасов; если
+        // умолчание задано (или репозиторий единственный) — `repo` убирается
+        // из `required`, потому что сервер подставляет его сам (шаг «0c»).
+        let repo_aliases = self.repo_aliases();
+        let default_repo = self.effective_default_repo();
+        for tool in tools.iter_mut() {
+            if schema_declares_repo(&tool.input_schema) {
+                annotate_repo_param(tool, &repo_aliases, default_repo.as_deref());
+            }
+        }
+        tools = tools
+            .into_iter()
+            .map(|tool| self.effective_search_schema(tool))
+            .collect();
+        // Стабильный порядок (как у tool_router::list_all): по имени.
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+    }
+
     /// Подсказка, если файлов на запрошенном языке в индексе нет (#210): иначе
     /// опечатка в `language` неотличима от «ничего не нашлось».
     async fn unknown_language(&self, repo: &str, language: &str) -> Option<String> {
@@ -3492,44 +3556,11 @@ impl ServerHandler for CodeIndexServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut tools = self.tool_router.list_all();
-        let extension_snapshot = self.extension_tools.load();
-        for ext in extension_snapshot.iter() {
-            tools.push(extension_tool_to_rmcp(ext.as_ref()));
-        }
-        // Если задан whitelist через `daemon.toml [tools].enabled` —
-        // оставляем только перечисленные tools. Модель видит ровно тот
-        // набор, который оператор разрешил; без whitelist (`None`) фильтр
-        // не применяется (поведение до v0.10.x).
-        if let Some(allowed) = self.allowed_tools.as_ref().as_ref() {
-            tools.retain(|t| allowed.contains(t.name.as_ref()));
-        }
-        // Массовый режим: инструмент не в `[mcp].mass_mode_tools` → убираем его
-        // plural-параметр (`names`/`full_names`) из схемы, чтобы модель не
-        // видела опцию пачки. Дефолт — пустой список → выключено у всех.
-        for (name, plural) in MASS_MODE_PARAMS {
-            if !self.mass_mode_tools.contains(*name) {
-                if let Some(tool) = tools.iter_mut().find(|t| t.name.as_ref() == *name) {
-                    strip_mass_mode_param(tool, plural);
-                }
-            }
-        }
-        // Параметр `repo`: в описании — перечень доступных алиасов; если
-        // умолчание задано (или репозиторий единственный) — `repo` убирается
-        // из `required`, потому что сервер подставляет его сам (шаг «0c»).
-        let repo_aliases = self.repo_aliases();
-        let default_repo = self.effective_default_repo();
-        for tool in tools.iter_mut() {
-            if schema_declares_repo(&tool.input_schema) {
-                annotate_repo_param(tool, &repo_aliases, default_repo.as_deref());
-            }
-        }
-        tools = tools
-            .into_iter()
-            .map(|tool| self.effective_search_schema(tool))
-            .collect();
-        // Стабильный порядок (как у tool_router::list_all): по имени.
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        let tools = if self.compact {
+            self.compact_tools()
+        } else {
+            self.published_tools()
+        };
         Ok(ListToolsResult {
             tools,
             meta: None,
@@ -3543,6 +3574,11 @@ impl ServerHandler for CodeIndexServer {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Профиль compact: `catalog` и `help` отвечают сами, `run` возвращается
+        // сюда же с именем и аргументами операции.
+        if let Some(own) = self.compact_tool(request.name.as_ref()) {
+            return self.call_compact(own, request, context).await;
+        }
         // Session id из HTTP-заголовка `mcp-session-id`: rmcp вкладывает
         // `http::request::Parts` в `context.extensions` (tower.rs), а оттуда оно
         // попадает в `RequestContext.extensions`. Нужен для сессионного дедупа
@@ -4083,6 +4119,9 @@ impl ServerHandler for CodeIndexServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if let Some(own) = self.compact_tool(name) {
+            return Some(own);
+        }
         if !multi_repo::supports_multi_repo(name) {
             return self.tool_router.get(name).cloned().or_else(|| {
                 self.extension_tools

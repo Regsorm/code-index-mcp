@@ -1078,6 +1078,7 @@ async fn cmd_serve(
             serve_cfg.pool.resolve(),
         )?
         .apply_tools_whitelist(&daemon_cfg.tools.enabled)
+        .apply_tools_profile(daemon_cfg.tools.profile)
         .apply_mass_mode_tools(&daemon_cfg.mcp.mass_mode_tools)
         .apply_dedup_enabled(daemon_cfg.mcp.dedup_enabled)
         .apply_default_repo(daemon_cfg.mcp.default_repo.as_deref())
@@ -1215,6 +1216,7 @@ async fn cmd_serve(
     let mut server = match &daemon_cfg {
         Some(cfg) => server
             .apply_tools_whitelist(&cfg.tools.enabled)
+            .apply_tools_profile(cfg.tools.profile)
             .apply_mass_mode_tools(&cfg.mcp.mass_mode_tools)
             .apply_dedup_enabled(cfg.mcp.dedup_enabled)
             .apply_default_repo(cfg.mcp.default_repo.as_deref())

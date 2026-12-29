@@ -27,7 +27,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::storage::bsl_spellings;
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -64,6 +64,14 @@ impl IndexTool for FindPathBslTool {
          выполняется: путь не найдётся ни при какой max_depth. \
          BSL-вариант (с видом вызова) универсального find_path. \
          For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "calls",
+            summary: "Цепочка вызовов между двумя процедурами 1С",
+            example: json!({"from": "ProcessOrder", "to": "CalculateTotal"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

@@ -7,7 +7,7 @@
 use serde_json::{Map, Value};
 
 /// Как значение названо в тексте ошибки: не длиннее 60 знаков.
-fn shown(value: &Value) -> String {
+pub(super) fn shown(value: &Value) -> String {
     let text = value.to_string();
     match text.char_indices().nth(60) {
         Some((end, _)) => format!("{}…", &text[..end]),
@@ -62,6 +62,32 @@ pub(super) fn check_schema(schema: &Value, args: &Map<String, Value>) -> Result<
         }
     }
     Ok(())
+}
+
+/// Первый аргумент, который не подходит схеме, и текст ошибки. В отличие от
+/// [`check_schema`] понимает `"type": ["integer", "null"]` схем ядра. Вызов не
+/// останавливает: по ней `run` называет поле в уже полученном отказе.
+pub(super) fn first_mismatch(
+    schema: &Map<String, Value>,
+    args: &Map<String, Value>,
+) -> Option<(String, String)> {
+    args.iter().find_map(|(name, value)| {
+        let mut spec = schema.get("properties")?.get(name)?.clone();
+        if value.is_null() {
+            return None;
+        }
+        if let Some(types) = spec["type"].as_array() {
+            let mut types = types.iter().filter(|t| *t != "null");
+            let only = types.next().cloned().unwrap_or_default();
+            spec["type"] = if types.next().is_none() {
+                only
+            } else {
+                Value::Null
+            };
+        }
+        let error = check_value(name, &spec, value).err()?;
+        Some((name.clone(), error))
+    })
 }
 
 /// Отрицательных значений нет ни у одного параметра: это пределы, глубины, смещения

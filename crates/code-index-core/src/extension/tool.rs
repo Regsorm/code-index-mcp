@@ -16,6 +16,17 @@ use serde_json::Value;
 
 use super::context::ToolContext;
 
+/// Строка каталога операций профиля `compact` и пример для его справки.
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    /// Группа, по которой `catalog` отбирает операции, например `metadata`.
+    pub group: &'static str,
+    /// Одна строка: на какой вопрос отвечает операция.
+    pub summary: &'static str,
+    /// Аргументы примера без `repo`: его подставляет `help`.
+    pub example: Value,
+}
+
 /// Описание одного MCP-инструмента, поставляемого расширением.
 ///
 /// Реализации должны быть `Send + Sync` — один экземпляр шарится
@@ -38,6 +49,12 @@ pub trait IndexTool: Send + Sync {
     /// параметр. Вызывается до проверки аргументов, поэтому такой ключ не
     /// считается неизвестным. По умолчанию имена ключей не меняются.
     fn adopt_object_name(&self, _args: &mut serde_json::Map<String, Value>) {}
+
+    /// Запись каталога профиля `compact`. Без неё операция попадает в группу
+    /// `other` с первым предложением описания и без примера.
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        None
+    }
 
     /// Какие языки поддерживает инструмент.
     /// `None` — универсальный (применим к любому репо).

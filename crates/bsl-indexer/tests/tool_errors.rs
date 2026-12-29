@@ -110,8 +110,8 @@ fn start_fake_daemon(home: &Path) {
     std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
 }
 
-/// Вызвать инструмент в новой сессии `serve` и вернуть текст ответа.
-fn call(ws: &Workspace, tool: &str, args: Value) -> String {
+/// Выполнить запрос MCP в новой сессии `serve` и вернуть ответ целиком.
+fn request(ws: &Workspace, method: &str, params: Value) -> Value {
     let home = ws.home();
     let mut child = Command::new(BIN)
         .arg("serve")
@@ -129,8 +129,7 @@ fn call(ws: &Workspace, tool: &str, args: Value) -> String {
             "protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": tool, "arguments": args}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -142,7 +141,12 @@ fn call(ws: &Workspace, tool: &str, args: Value) -> String {
         .find(|value| value["id"] == 2);
     let _ = child.kill();
     let _ = child.wait();
-    let response = response.expect("serve закрыл вывод без ответа");
+    response.expect("serve закрыл вывод без ответа")
+}
+
+/// Вызвать инструмент в новой сессии `serve` и вернуть текст ответа.
+fn call(ws: &Workspace, tool: &str, args: Value) -> String {
+    let response = request(ws, "tools/call", json!({"name": tool, "arguments": args}));
     response["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("{tool}: ответ без текста: {response}"))
@@ -243,4 +247,128 @@ fn imports_of_a_missing_file_are_refused() {
         missing["error"].as_str().unwrap().contains("b.py"),
         "{missing}"
     );
+}
+
+impl Workspace {
+    /// Та же папка с профилем `compact` и дополнительными строками `[tools]`.
+    fn compact(name: &str, tools: &str) -> Self {
+        let ws = Self::new(name);
+        let path = ws.home().join("daemon.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{config}[tools]\nprofile = \"compact\"\n{tools}"),
+        )
+        .unwrap();
+        ws
+    }
+}
+
+/// #230: в профиле `compact` список инструментов короткий, а `run` отвечает так же,
+/// как прямой вызов.
+#[test]
+fn compact_profile_runs_the_same_operations() {
+    let full = Workspace::new("compact-full");
+    let ws = Workspace::compact("compact", "");
+    let list = |ws: &Workspace| request(ws, "tools/list", json!({}))["result"]["tools"].take();
+    let tools = list(&ws);
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["catalog", "help", "run"]);
+    let text = tools.to_string();
+    assert!(!text.contains("full_name") && !text.contains("path_glob"));
+
+    let published = list(&full);
+    assert!(text.len() * 10 < published.to_string().len());
+    let catalog = call_json(&ws, "catalog", json!({}));
+    assert_eq!(
+        catalog["result"]["tools"].as_array().unwrap().len(),
+        published.as_array().unwrap().len()
+    );
+
+    for (tool, args) in [
+        ("get_function", json!({"repo": "py", "name": "f"})),
+        // Синоним параметра и ключ, которого у инструмента нет.
+        (
+            "get_callers",
+            json!({"repo": "py", "name": "f", "чужой": 1}),
+        ),
+        ("grep_code", json!({"repos": ["py", "ut"], "regex": "f|А"})),
+        ("bsl_sql", json!({"repo": "ut", "sql": "SELECT 1 AS x"})),
+    ] {
+        let run = call(&ws, "run", json!({"tool": tool, "args": args}));
+        assert_eq!(run, call(&ws, tool, args), "{tool}");
+    }
+}
+
+/// #230: отказ `run` называет операцию и поле.
+#[test]
+fn compact_profile_names_the_operation_and_the_argument() {
+    let ws = Workspace::compact(
+        "compact-errors",
+        "enabled = [\"get_function\", \"get_callers\", \"grep_code\", \"get_data_links\", \"get_node_structure\"]\n",
+    );
+    for (tool, args, field) in [
+        // Ядро: разбор serde поля не называет.
+        (
+            "get_callers",
+            json!({"repo": "py", "function_name": "f", "limit": "5"}),
+            "limit",
+        ),
+        ("get_callers", json!({"repo": "py"}), "function_name"),
+        ("get_callers", json!({"function_name": "f"}), "repo"),
+        // Поиск по набору репозиториев.
+        (
+            "grep_code",
+            json!({"repo": "py", "regex": "f", "limit": "5"}),
+            "limit",
+        ),
+        (
+            "grep_code",
+            json!({"repo": "py", "regex": "f", "path_glob": "["}),
+            "path_glob",
+        ),
+        // Расширение 1С.
+        (
+            "get_data_links",
+            json!({"repo": "ut", "object": "Catalog.A", "limit": "5"}),
+            "limit",
+        ),
+        ("get_data_links", json!({"repo": "ut"}), "object"),
+        ("get_node_structure", json!({"repo": "ut"}), "name"),
+        (
+            "read_file",
+            json!({"repo": "py", "path": "a.py"}),
+            "[tools].enabled",
+        ),
+        ("нет", json!({}), "catalog"),
+        ("run", json!({"tool": "get_function"}), "catalog"),
+    ] {
+        let response = request(
+            &ws,
+            "tools/call",
+            json!({"name": "run", "arguments": {"tool": tool, "args": args}}),
+        );
+        let text = match response.get("error") {
+            Some(error) => error["message"].as_str().unwrap().to_string(),
+            None => response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        };
+        assert!(
+            text.contains(tool) && text.contains(field),
+            "{tool}: {response}"
+        );
+        assert!(
+            response.get("error").is_some()
+                || response["result"]["isError"] == true
+                || text.contains("\"error\""),
+            "{tool}: {response}"
+        );
+    }
 }

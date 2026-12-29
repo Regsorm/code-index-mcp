@@ -47,7 +47,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
@@ -116,6 +116,14 @@ impl IndexTool for FindReferencesTool {
          метаданных. У подчинённых объектов вне перечня тоже бывают ссылки. Если \
          имя отсутствует и все секции пусты, см. did_you_mean. For BSL/1C repositories only."
         )
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "metadata",
+            summary: "Где используется объект: реквизиты, код и права ролей",
+            example: json!({"object": "Catalog.Customer"}),
+        })
     }
 
     fn input_schema(&self) -> Value {

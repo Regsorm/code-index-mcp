@@ -27,4 +27,4 @@ pub use processor::{
     LanguageProcessor, ParseExtrasCollector, ParsedFileCtx, ProcessorRegistry,
     StandardLanguageProcessor,
 };
-pub use tool::IndexTool;
+pub use tool::{CatalogEntry, IndexTool};

@@ -26,7 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use code_index_core::extension::{IndexTool, ToolContext};
+use code_index_core::extension::{CatalogEntry, IndexTool, ToolContext};
 use code_index_core::parser::bsl::{parse_structure, BslBlockKind, BslStructure};
 use code_index_core::storage::bsl_spellings;
 use rusqlite::params;
@@ -306,6 +306,14 @@ impl IndexTool for QueryCallSitesTool {
          при обрезке — truncated=true. For BSL/1C repositories only."
     }
 
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "calls",
+            summary: "Места вызова процедуры: в цикле, в Попытке, по глубине",
+            example: json!({"callee": "CalculateTotal"}),
+        })
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -547,6 +555,14 @@ impl IndexTool for GetNodeStructureTool {
          хранимого артефакта нет. For BSL/1C repositories only."
     }
 
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "code",
+            summary: "Скелет процедуры 1С: циклы, Попытки и ветки",
+            example: json!({"name": "ProcessOrder"}),
+        })
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
@@ -731,6 +747,14 @@ impl IndexTool for GetLineContextTool {
          без чтения модуля. Параметры: path — путь модуля, line — номер строки \
          (от 1). line_found=false — такой строки в модуле нет (всего строк — \
          lines_total). Модуль разбирается на месте. For BSL/1C repositories only."
+    }
+
+    fn catalog_entry(&self) -> Option<CatalogEntry> {
+        Some(CatalogEntry {
+            group: "code",
+            summary: "Процедура и блоки, в которые попадает строка модуля",
+            example: json!({"path": "CommonModules/OrderService/Ext/Module.bsl", "line": 7}),
+        })
     }
 
     fn input_schema(&self) -> Value {
