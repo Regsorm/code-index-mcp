@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.29.1] - 2026-12-29
+
 ### Fixed
 
 - Session deduplication no longer removes rows of a different `bsl_sql` query. Previously, when the values matched already delivered ones, for example two different `COUNT(*)` queries returning 1, the second response had no rows.
@@ -19,6 +21,10 @@ Versioning — [SemVer](https://semver.org/).
 - Imports that `get_imports` used to lose or store without a module name: a `use Foo\{A, B}` group in PHP, `export … from` and `import("m")` in JavaScript and TypeScript, `import fs = require("fs")` in TypeScript, `from __future__ import …` in Python, and a backquoted path in Go (#237).
 - `grep_body` called with both `pattern` and `regex` reports the lines that match `pattern`. Previously `pattern` selected the functions while the expression searched for lines in them, so a hit came without line numbers. The criterion that was not applied is named in `search_param_conflict`, as in `grep_code` and `grep_text`, and an empty one gives way to a filled one (#239).
 - 1C tools accept the Russian kind name for any object: `ОбщийМодуль.X`, `Роль.X`, `Подсистема.X`, `ОпределяемыйТип.X` and others. Previously only objects with a manager were found this way, for example `Документ.X`, while for the rest `get_object_structure`, `get_object_profile`, `find_references` and `get_data_links` answered that there is no such object. The same names work in the `meta_type` filter of `get_object_structure`, in `get_role_rights`, `get_event_subscriptions` and `bsl_sql` literals (#240).
+
+### Index update
+
+The data version is 28. A full reindex is needed for 1C dumps and for projects in Rust, C, C++, PHP, JavaScript, TypeScript, Python and Go: the new imports and types do not appear without it. Older indexes remain readable and are marked stale. The table structure has not changed. Until a full pass the call graph lacks the address of form and subscription handlers and of methods whose name is written in a different case in the call than in the declaration.
 
 ## [1.29.0] - 2026-12-27
 
