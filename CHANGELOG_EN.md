@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In Java and C# calls in a field initializer are part of the call graph, and methods of an anonymous class there are indexed as functions. Previously `get_callers` did not show them (#248).
+
 ## [1.29.1] - 2026-12-29
 
 ### Fixed
