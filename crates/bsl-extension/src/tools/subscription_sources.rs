@@ -14,10 +14,37 @@ pub(crate) fn is_extension(owner: &str) -> bool {
 
 fn normalized(value: &str) -> String {
     let value = value.trim().trim_start_matches("cfg:");
-    if let Some(name) = value.strip_prefix("ОпределяемыйТип.") {
-        return format!("definedtype.{}", name.to_lowercase());
+    if let Some((kind, name)) = value.split_once('.') {
+        if let Some(kind) = english_source_kind(&kind.to_lowercase()) {
+            return format!("{kind}.{}", name.to_lowercase());
+        }
     }
     crate::code_usages::normalize_object_ref(value).to_lowercase()
+}
+
+/// Русский вид источника в написании индекса: `документобъект` → `documentobject`,
+/// `регистрнакоплениянаборзаписей` → `accumulationregisterrecordset`. Вид без
+/// окончания разбирает общий словарь, здесь — `None`.
+fn english_source_kind(kind: &str) -> Option<String> {
+    match kind {
+        "определяемыйтип" => return Some("definedtype".into()),
+        "константаменеджерзначения" => {
+            return Some("constantvaluemanager".into())
+        }
+        _ => {}
+    }
+    let (base, role) = [
+        ("наборзаписей", "recordset"),
+        ("менеджер", "manager"),
+        ("объект", "object"),
+        ("ссылка", "ref"),
+    ]
+    .into_iter()
+    .find_map(|(ru, en)| kind.strip_suffix(ru).map(|base| (base, en)))?;
+    let probe = format!("{base}.x");
+    let english = crate::code_usages::normalize_object_ref(&probe).to_lowercase();
+    let base = english.strip_suffix(".x")?;
+    known_family(base).then(|| format!("{base}{role}"))
 }
 
 fn family(kind: &str) -> (&str, Option<&str>) {
@@ -307,5 +334,48 @@ impl SourceResolver {
             source: value.to_string(),
             defined_type: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn russian_source_kinds_have_index_spelling() {
+        for (given, stored) in [
+            ("ДокументОбъект.Заказ", "documentobject.заказ"),
+            ("ДокументМенеджер.Заказ", "documentmanager.заказ"),
+            (
+                "РегистрНакопленияНаборЗаписей.Остатки",
+                "accumulationregisterrecordset.остатки",
+            ),
+            (
+                "РЕГИСТРСВЕДЕНИЙНАБОРЗАПИСЕЙ.Цены",
+                "informationregisterrecordset.цены",
+            ),
+            (
+                "ПланВидовХарактеристикОбъект.Виды",
+                "chartofcharacteristictypesobject.виды",
+            ),
+            ("ПланОбменаОбъект.Узел", "exchangeplanobject.узел"),
+            (
+                "БизнесПроцессОбъект.Задание",
+                "businessprocessobject.задание",
+            ),
+            ("ЗадачаОбъект.Задача", "taskobject.задача"),
+            (
+                "КонстантаМенеджерЗначения.Курс",
+                "constantvaluemanager.курс",
+            ),
+            ("определяемыйТип.Владелец", "definedtype.владелец"),
+            ("cfg:ДокументСсылка.Заказ", "documentref.заказ"),
+            ("Документы.Заказ", "document.заказ"),
+            // не вид источника: остаётся как написано
+            ("БизнесОбъект.Заказ", "бизнесобъект.заказ"),
+            ("Объект.Заказ", "объект.заказ"),
+        ] {
+            assert_eq!(normalized(given), stored, "{given}");
+        }
     }
 }

@@ -134,7 +134,7 @@ impl IndexTool for GetEventSubscriptionsTool {
                 },
                 "source": {
                     "type": "string",
-                    "description": "Опционально: фильтр по объекту-источнику подписки. Принимает 'Document.ЗаказКлиента', 'DocumentObject.ЗаказКлиента' или короткое имя 'ЗаказКлиента'"
+                    "description": "Опционально: фильтр по объекту-источнику подписки. Принимает 'Document.ЗаказКлиента', 'DocumentObject.ЗаказКлиента', то же по-русски или короткое имя 'ЗаказКлиента'"
                 },
                 "limit": {
                     "type": "integer",
@@ -931,6 +931,12 @@ mod tests {
         assert!(source_matches(&sources, "ЗаказКлиента"));
         assert!(source_matches(&sources, "cfg:Document.ЗаказКлиента"));
         assert!(source_matches(&sources, "documentobject.заказклиента"));
+        assert!(source_matches(&sources, "ДокументОбъект.ЗаказКлиента"));
+        assert!(source_matches(&sources, "документобъект.заказклиента"));
+        assert!(source_matches(&sources, "СправочникОбъект.Контрагенты"));
+        // Окончание ограничивает вид и по-русски.
+        assert!(!source_matches(&sources, "ДокументМенеджер.ЗаказКлиента"));
+        assert!(!source_matches(&sources, "СправочникОбъект.ЗаказКлиента"));
         assert!(source_matches(&sources, "Catalog.Контрагенты"));
     }
 
