@@ -316,6 +316,8 @@ fn set_stmt_cache(conn: &Connection) {
 /// Кеширует скомпилированный Regex через RefCell — компиляция один раз за запрос.
 fn register_regexp(conn: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    use std::borrow::Cow;
     use std::cell::RefCell;
 
     // Кеш: (паттерн, скомпилированный Regex)
@@ -327,15 +329,24 @@ fn register_regexp(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         move |ctx| {
             let pattern: String = ctx.get(0)?;
-            let text: String = ctx.get(1)?;
+            // Проверка UTF-8 из std на кириллице идёт побайтово и занимала больше
+            // времени, чем само выражение, а копия тела не нужна вовсе.
+            let text: Cow<str> = match ctx.get_raw(1) {
+                ValueRef::Text(raw) => match simdutf8::basic::from_utf8(raw) {
+                    Ok(text) => text.into(),
+                    // Ошибку чтения даёт тот же путь, что и раньше.
+                    Err(_) => ctx.get::<String>(1)?.into(),
+                },
+                _ => ctx.get::<String>(1)?.into(),
+            };
             // H-2: тело с окончаниями строк CRLF. Здесь выражение применяется к
             // тексту ЦЕЛИКОМ (отсев), а построчный поиск выше идёт по строкам из
             // `lines()`, где `\r` уже убран. В многострочном режиме `$` совпадает
             // прямо перед `\n`, а там стоит `\r` — тело отсеивалось целиком, и
             // поиск молча давал ноль. Нормализуем; копия делается, только если
             // возврат каретки реально есть.
-            let text = if text.contains('\r') {
-                text.replace("\r\n", "\n")
+            let text = if memchr::memchr(b'\r', text.as_bytes()).is_some() {
+                text.replace("\r\n", "\n").into()
             } else {
                 text
             };
@@ -801,16 +812,15 @@ fn decode_sized_frame(
             .filter(|_| decoded.len() < max_decoded)
             .map(|_| {
                 let mut has_match = false;
-                let content = std::str::from_utf8(decoded).ok().map(|raw| {
+                let content = simdutf8::basic::from_utf8(decoded).ok().map(|raw| {
                     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
                     text.clear();
-                    let mut rest = raw;
-                    while let Some(at) = rest.find("\r\n") {
-                        text.push_str(&rest[..at]);
-                        text.push('\n');
-                        rest = &rest[at + 2..];
+                    let mut last = 0;
+                    for at in memchr::memmem::find_iter(raw.as_bytes(), b"\r\n") {
+                        text.push_str(&raw[last..at]);
+                        last = at + 1;
                     }
-                    text.push_str(rest);
+                    text.push_str(&raw[last..]);
                     has_match = compiled.is_match(text);
                     let text = if has_match {
                         text.clone()
@@ -10827,6 +10837,24 @@ mod tests {
             .grep_body(None, Some(r"^    return x \+ y$"), None, 100)
             .unwrap();
         assert_eq!(m.len(), 1, "$ обязан совпадать и в теле с CRLF");
+    }
+
+    /// Отсев тел читает текст без копии: переводы строк, NULL и негодный UTF-8
+    /// ведут себя так же, как при чтении в `String`.
+    #[test]
+    fn test_regexp_reads_text_without_copy() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_sql_functions(&conn).unwrap();
+        let check = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, bool>(0));
+        assert!(
+            check("SELECT 'Возврат Истина;' || char(13, 10) || 'х' REGEXP 'Истина;$'").unwrap()
+        );
+        assert!(!check("SELECT 'Возврат Истина;' REGEXP 'Ложь'").unwrap());
+        // Одиночный возврат каретки остаётся на месте.
+        assert!(check("SELECT 'а' || char(13) || 'б' REGEXP 'а\\rб'").unwrap());
+        assert!(check("SELECT CAST(x'D0' AS TEXT) REGEXP 'а'").is_err());
+        assert!(check("SELECT NULL REGEXP 'а'").is_err());
+        assert!(check("SELECT x'D0B0' REGEXP 'а'").is_err());
     }
 
     /// Подстрока с кириллицей в другом регистре. Отсев стоял на LIKE, а он
