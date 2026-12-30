@@ -2531,6 +2531,9 @@ fn is_cacheable_tool(tool: &str) -> bool {
 /// «ничего не найдено» продолжает отдаваться после того, как данные появились.
 /// Такие ответы дёшевы в пересчёте, поэтому храним их недолго.
 const DEPLESS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Ответ по стольким файлам считается зависящим от всего репозитория. Имена файлов в нём
+/// и в обратном индексе кэша занимали бы десятки мегабайт на один вопрос.
+const MAX_TRACKED_FILES: usize = 512;
 
 /// Статусы служебных отказов `ToolUnavailable`. Отдаются как ОБЫЧНАЯ успешная
 /// строка (в теле ответа), поэтому по `is_error` их не отличить.
@@ -3095,6 +3098,13 @@ impl CodeIndexServer {
             // module appears. Neither file has to be in the cached answer.
             self.cache
                 .insert_if_epoch(k.clone(), Arc::new(s), repo, &[], None, epoch_before);
+            return;
+        }
+        if deps.len() > MAX_TRACKED_FILES {
+            // Без списка файлов ответ сносит любая правка репозитория, как у графа выше.
+            let (payload, _) = strip_meta(&s);
+            self.cache
+                .insert_if_epoch(k.clone(), Arc::new(payload), repo, &[], None, epoch_before);
             return;
         }
         if deps.is_empty() {
@@ -5838,6 +5848,53 @@ mod unknown_params_tests {
             assert!(server.cache.get(&format!("rust|{tool}|example")).is_some());
         }
         assert!(server.cache.get("bsl|get_callees|example").is_some());
+    }
+
+    /// Поиск по всей базе зависит от каждого файла: список имён в кэше не хранится, а
+    /// ответ сносит любая правка репозитория.
+    #[test]
+    fn answer_over_many_files_is_cached_without_their_names() {
+        let server = CodeIndexServer::with_repos(Default::default());
+        let answer = |files: usize| {
+            let files: Vec<String> = (0..files).map(|i| format!("src/f{i}.py")).collect();
+            let mtimes: serde_json::Map<String, serde_json::Value> =
+                files.iter().map(|f| (f.clone(), 1.into())).collect();
+            let meta = serde_json::json!({"dependent_files": files, "file_mtimes": mtimes});
+            Ok(CallToolResult::structured(
+                serde_json::json!({"result": ["found"], "_meta": meta}),
+            ))
+        };
+        let put = |key: &str, files: usize| {
+            let epoch = server.cache.epoch("r");
+            server.maybe_cache(&Some(key.to_string()), "r", &answer(files), epoch);
+            server.cache.get(key).map(|payload| payload.to_string())
+        };
+        let (wide, narrow) = ("r|grep_code|wide", "r|grep_code|narrow");
+        let payload = put(wide, MAX_TRACKED_FILES + 1).unwrap();
+        assert!(payload.contains("found") && !payload.contains("src/f0.py"));
+        assert!(put(narrow, MAX_TRACKED_FILES)
+            .unwrap()
+            .contains("src/f0.py"));
+
+        // Файла нет ни в одном из ответов: он мог появиться и попасть бы в поиск.
+        server
+            .cache
+            .mark_dirty("r", &[("src/new.py".to_string(), 2)]);
+        assert!(server.cache.get(wide).is_none());
+        assert!(server.cache.get(narrow).is_some());
+        // Пока индекс не догнал правку файла из ответа, ответ в кэш не попадает.
+        server
+            .cache
+            .mark_dirty("r", &[("src/f0.py".to_string(), 2)]);
+        assert!(put(wide, MAX_TRACKED_FILES + 1).is_none());
+        server
+            .cache
+            .invalidate_files("r", &["src/f0.py".to_string()]);
+        assert!(put(wide, MAX_TRACKED_FILES + 1).is_some());
+        server
+            .cache
+            .invalidate_files("r", &["src/other.py".to_string()]);
+        assert!(server.cache.get(wide).is_none());
     }
 
     #[test]
