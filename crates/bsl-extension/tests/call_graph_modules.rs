@@ -565,7 +565,7 @@ fn this_object_and_this_form_lead_to_their_own_module() {
     ]);
     // Управляемая форма внешней обработки лежит так же, но `ЭтотОбъект` в ней — форма.
     assert_eq!(callers(&storage, "Общая", managed), ["Команда"]);
-    let bindings = BslLanguageProcessor::new().declarative_callers(&storage, "Общая");
+    let bindings = BslLanguageProcessor::new().registered_callers(&storage, "Общая");
     let callback = bindings
         .iter()
         .find(|b| b["kind"] == "callback_registration");
@@ -672,7 +672,7 @@ fn check_callback_registrations(files: &[(&str, &str)], form: &str, client: &str
     let (_tmp, storage) = index(files);
     let bsl = BslLanguageProcessor::new();
     let list = |name: &str| -> Vec<(String, i64, String)> {
-        bsl.declarative_callers(&storage, name)
+        bsl.registered_callers(&storage, name)
             .into_iter()
             .filter(|b| b["kind"] == "callback_registration")
             .map(|b| {

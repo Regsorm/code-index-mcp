@@ -2046,10 +2046,8 @@ impl Storage {
     /// когда нужен только PK (например, в backfill `file_contents`).
     pub fn get_file_id_by_path(&self, path: &str) -> Result<Option<i64>> {
         self.conn
-            .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()
+            .prepare_cached("SELECT id FROM files WHERE path = ?1")
+            .and_then(|mut st| st.query_row([path], |r| r.get(0)).optional())
             .context("get_file_id_by_path")
     }
 
@@ -4442,14 +4440,18 @@ impl Storage {
                         } else {
                             Vec::new()
                         };
-                        let mut shown: Vec<String> = bound.into_iter().map(|t| t.0).collect();
-                        if shown.is_empty() {
-                            shown.push(cr.callee.clone());
+                        // У частого корня вызовов десятки тысяч: лишних копий не делаем.
+                        if bound.len() > 1 {
+                            for (n, (shown, _)) in bound.into_iter().enumerate() {
+                                let written = Some((cr.caller.clone(), cr.callee.clone(), n));
+                                level.push((node.clone(), shown, line, cr.file_id, written, None));
+                            }
+                            continue;
                         }
-                        for (n, shown) in shown.into_iter().enumerate() {
-                            let written = Some((cr.caller.clone(), cr.callee.clone(), n));
-                            level.push((node.clone(), shown, line, cr.file_id, written, None));
-                        }
+                        let shown = bound.into_iter().next();
+                        let shown = shown.map_or_else(|| cr.callee.clone(), |(name, _)| name);
+                        let written = Some((cr.caller, cr.callee, 0));
+                        level.push((node.clone(), shown, line, cr.file_id, written, None));
                     }
                 } else {
                     let mut callers = match file {
@@ -4471,7 +4473,7 @@ impl Storage {
                     }
                 }
             }
-            level.sort();
+            level.sort_unstable();
             // Вверх два написания одного вызова в строке — одно ребро.
             level.dedup_by(|a, b| {
                 (&a.0, &a.1, a.2, a.3, a.5) == (&b.0, &b.1, b.2, b.3, b.5) && (!down || a.4 == b.4)

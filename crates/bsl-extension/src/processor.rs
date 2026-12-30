@@ -295,6 +295,10 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::declarative_bindings::declarative_bindings(storage, function_name)
     }
 
+    fn registered_callers(&self, storage: &Storage, name: &str) -> Vec<serde_json::Value> {
+        crate::callback_bindings::callback_bindings(storage, name)
+    }
+
     fn function_overrides(
         &self,
         storage: &Storage,

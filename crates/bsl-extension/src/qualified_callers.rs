@@ -545,53 +545,52 @@ fn file_lines(
 /// Ошибки SQL не пробрасываются: при сбое пишем `tracing::warn!` и отдаём то,
 /// что успели собрать (как в `qualified_callers`).
 pub fn bound_callees(storage: &Storage, caller_path: &str, caller: &str) -> BoundCallees {
-    let caller_key = format!("{caller_path}::{caller}");
     let mut out = BoundCallees::default();
+    if let Err(e) = read_bound_callees(storage, caller_path, caller, &mut out) {
+        tracing::warn!("bound_callees({}, {}): {}", caller_path, caller, e);
+        return BoundCallees::default();
+    }
+    out
+}
+
+fn read_bound_callees(
+    storage: &Storage,
+    caller_path: &str,
+    caller: &str,
+    out: &mut BoundCallees,
+) -> Result<()> {
     // Запрос кэшируется: обход `find_path` зовёт его на каждый узел графа, и
     // подготовка заново на каждом шаге стоила секунды на крупной базе.
-    let rows = match storage
-        .conn()
-        .prepare_cached(
-            "SELECT callee_proc_name, callee_proc_key FROM proc_call_graph \
-             WHERE repo = ?1 AND call_type = 'direct' AND caller_proc_key = ?2",
-        )
-        .and_then(|mut st| {
-            let v = st
-                .query_map(params![REPO_DEFAULT, caller_key], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(v)
-        }) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!("bound_callees({}, {}): {}", caller_path, caller, e);
-            return out;
-        }
-    };
-    out.complete = is_bsl_module(std::path::Path::new(caller_path))
-        && (!rows.is_empty() || graph_is_built(storage.conn()));
-    for (callee_name, key) in rows {
-        let Some(key) = key else {
-            out.insert_unresolved(callee_name);
+    let mut st = storage.conn().prepare_cached(
+        "SELECT callee_proc_name, callee_proc_key FROM proc_call_graph \
+         WHERE repo = ?1 AND call_type = 'direct' AND caller_proc_key = ?2",
+    )?;
+    let mut rows = st.query(params![REPO_DEFAULT, format!("{caller_path}::{caller}")])?;
+    let mut known = false;
+    while let Some(row) = rows.next()? {
+        known = true;
+        let callee_name = row.get_ref(0)?.as_str()?;
+        let Some(key) = row.get_ref(1)?.as_str_or_null()? else {
+            out.insert_unresolved(callee_name.to_owned());
             continue;
         };
         // `callee_proc_key` = `<путь файла>::<имя>` — режем по ПОСЛЕДНЕМУ `::`
         // (в самом пути разделитель тоже может встретиться).
-        let (path, name) = match key.rsplit_once("::") {
-            Some(v) => v,
-            None => continue,
+        let Some((path, name)) = key.rsplit_once("::") else {
+            continue;
         };
-        let Some((written, lines)) = split_site_callee(&callee_name) else {
-            out.insert(callee_name, None, path, name);
+        let Some((written, lines)) = split_site_callee(callee_name) else {
+            out.insert(callee_name.to_owned(), None, path, name);
             continue;
         };
         match file_lines(storage.conn(), caller_path, caller, &lines) {
-            Ok(lines) => out.insert(written.to_string(), Some(lines), path, name),
+            Ok(lines) => out.insert(written.to_owned(), Some(lines), path, name),
             Err(e) => tracing::warn!("bound_callees({}, {}): {}", caller_path, caller, e),
         }
     }
-    out
+    out.complete = is_bsl_module(std::path::Path::new(caller_path))
+        && (known || graph_is_built(storage.conn()));
+    Ok(())
 }
 
 fn graph_is_built(conn: &rusqlite::Connection) -> bool {
@@ -640,29 +639,63 @@ pub fn unproven_callers(
     let mut users = conn.prepare_cached(MODULE_USERS)?;
     // Процедуры по переменной: вызов ищется точным написанием `Переменная.Метод`,
     // а не чтением всех вызовов каждого модуля.
-    let mut by_variable: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    let mut by_variable: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
     let mut rows = users.query(params![REPO_DEFAULT, serde_json::to_string(&owners)?])?;
     while let Some(row) = rows.next()? {
         let users = by_variable.entry(row.get(2)?).or_default();
-        users.insert((row.get(0)?, row.get(1)?));
+        let callers: &mut HashSet<String> = users.entry(row.get(0)?).or_default();
+        callers.insert(row.get(1)?);
     }
     let mut calls = conn.prepare_cached(
-        "SELECT f.path, c.caller, c.line FROM calls c JOIN files f ON f.id = c.file_id \
-         WHERE c.callee = ?1 AND f.language = 'bsl' AND c.caller IS NOT NULL",
+        "SELECT file_id, caller, line FROM calls WHERE callee = ?1 AND caller IS NOT NULL",
+    )?;
+    // Обычно у вызова в графе одна строка. Все вызовы процедуры читаются, только когда
+    // адреса записаны по строкам (`М.Метод@Модуль:3,7`): имя с `@` стоит сразу за именем.
+    let mut edges = conn.prepare_cached(
+        "SELECT callee_proc_name <> ?3, callee_proc_key IS NOT NULL FROM proc_call_graph \
+         WHERE repo = ?1 AND caller_proc_key = ?2 AND call_type = 'direct' \
+           AND (callee_proc_name = ?3 OR callee_proc_name >= ?3 || '@' AND callee_proc_name < ?3 || 'A')",
     )?;
     let mut out = Vec::new();
     for (variable, users) in by_variable {
-        for callee in bsl_spellings(conn, "callee", &format!("{variable}.{name}"))? {
+        let spellings = bsl_spellings(conn, "callee", &format!("{variable}.{name}"))?;
+        if spellings.is_empty() {
+            continue;
+        }
+        // Вызовов с таким написанием бывают тысячи, а нужны только из этих процедур:
+        // файл сверяется по номеру, до чтения пути и имени вызывающей.
+        let mut files: HashMap<i64, (&str, &HashSet<String>)> = HashMap::new();
+        for (path, callers) in &users {
+            if let Some(id) = storage.get_file_id_by_path(path)? {
+                files.insert(id, (path, callers));
+            }
+        }
+        for callee in spellings {
             let mut rows = calls.query([&callee])?;
             while let Some(row) = rows.next()? {
-                let place: (String, String) = (row.get(0)?, row.get(1)?);
+                let Some((path, callers)) = files.get(&row.get(0)?) else {
+                    continue;
+                };
+                let caller = row.get_ref(1)?.as_str()?;
+                if !callers.contains(caller) {
+                    continue;
+                }
                 let line: i64 = row.get(2)?;
-                if users.contains(&place)
-                    && bound_callees(storage, &place.0, &place.1)
+                let (mut by_lines, mut addressed) = (false, false);
+                let key = format!("{path}::{caller}");
+                let mut found = edges.query(params![REPO_DEFAULT, key, callee])?;
+                while let Some(edge) = found.next()? {
+                    match edge.get(0)? {
+                        true => by_lines = true,
+                        false => addressed |= edge.get::<_, bool>(1)?,
+                    }
+                }
+                addressed |= by_lines
+                    && !bound_callees(storage, path, caller)
                         .at(&callee, line)
-                        .is_empty()
-                {
-                    out.push((place.0, place.1, usize::try_from(line)?));
+                        .is_empty();
+                if !addressed {
+                    out.push((path.to_string(), caller.to_owned(), usize::try_from(line)?));
                 }
             }
         }
@@ -718,11 +751,13 @@ fn count_addressed(
     accept_caller: &dyn Fn(&str) -> bool,
 ) -> Result<usize> {
     let mut st = storage.conn().prepare_cached(
-        "SELECT caller_proc_key FROM proc_call_graph \
-         WHERE repo = ?1 AND call_type = 'direct' AND callee_proc_key IN \
-             (SELECT f.path || '::' || fn.name FROM functions fn \
-              JOIN files f ON f.id = fn.file_id \
-              WHERE fn.name IN (SELECT value FROM json_each(?2)))",
+        // Порядок соединения задан: определения перебираются по одному, и счёт можно
+        // остановить, не собрав ключи тысяч одноимённых процедур.
+        "SELECT g.caller_proc_key FROM json_each(?2) n \
+         CROSS JOIN functions fn ON fn.name = n.value \
+         CROSS JOIN files f ON f.id = fn.file_id \
+         CROSS JOIN proc_call_graph g ON g.repo = ?1 AND g.callee_proc_key = f.path || '::' || fn.name \
+         WHERE g.call_type = 'direct'",
     )?;
     let names = crate::declarative_bindings::spellings_json(storage.conn(), name);
     let mut rows = st.query(params![REPO_DEFAULT, names])?;
@@ -746,6 +781,11 @@ pub(crate) fn unaddressed_hint(
     accept_caller: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if name.contains('.') || !graph_is_built(storage.conn()) {
+        return None;
+    }
+    // У имени события (`ПриОткрытии`) объявлений тысячи: пояснять, чей это список, нечему.
+    let names = crate::declarative_bindings::spellings_json(storage.conn(), name);
+    if crate::callback_bindings::is_widespread(storage.conn(), &names).ok()? {
         return None;
     }
     let proven = count_addressed(storage, name, listed.min(ENOUGH), accept_caller).ok()?;

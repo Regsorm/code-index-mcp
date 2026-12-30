@@ -716,10 +716,12 @@ pub(crate) fn declarative_callers_of(
     storage: &crate::storage::Storage,
     function_name: &str,
 ) -> Vec<serde_json::Value> {
-    match entry.processor.as_ref() {
-        Some(p) => p.declarative_callers(storage, function_name),
-        None => Vec::new(),
-    }
+    let Some(p) = entry.processor.as_ref() else {
+        return Vec::new();
+    };
+    let mut found = p.declarative_callers(storage, function_name);
+    found.extend(p.registered_callers(storage, function_name));
+    found
 }
 
 /// Имя процедуры передано платформе в коде (#251): запись `get_callers`, а не ребро.
@@ -740,13 +742,15 @@ pub(crate) fn declarative_call_records(
     function_name: &str,
     path: Option<&str>,
 ) -> Vec<CallRecord> {
-    let bindings = match (path, entry.processor.as_ref()) {
-        (Some(path), Some(p)) => p.bindings_of_definition(storage, function_name, path),
-        _ => declarative_callers_of(entry, storage, function_name),
+    let Some(p) = entry.processor.as_ref() else {
+        return Vec::new();
+    };
+    let bindings = match path {
+        Some(path) => p.bindings_of_definition(storage, function_name, path),
+        None => p.declarative_callers(storage, function_name),
     };
     bindings
         .into_iter()
-        .filter(|v| !is_registered_in_code(v))
         .filter_map(|v| {
             let caller = v.get("caller")?.as_str()?.to_string();
             let file_id = v
@@ -2750,8 +2754,12 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
     let root = declared_symbol(&storage, &root, bsl_bound);
     let tree = if bsl_bound {
         // Привязки берём целиком на процедуру и файл — см. find_path.
-        type Bound = std::collections::HashMap<(i64, String), crate::storage::BoundCallees>;
-        let bound: std::cell::RefCell<Bound> = Default::default();
+        type Key = (i64, String);
+        type Addresses = std::rc::Rc<crate::storage::BoundCallees>;
+        let bound: std::cell::RefCell<std::collections::HashMap<Key, Addresses>> =
+            Default::default();
+        // Вызовы одной процедуры идут подряд.
+        let last: std::cell::RefCell<Option<(Key, Addresses)>> = Default::default();
         storage.call_tree_walk(
             &root,
             down,
@@ -2777,13 +2785,20 @@ async fn get_call_tree_ready(entry: &RepoEntry, options: CallTreeOptions, repo: 
                 recs
             },
             &|file_id, caller, callee, line| {
+                if let Some((key, map)) = last.borrow().as_ref() {
+                    if key.0 == file_id && key.1 == caller {
+                        return map.at(callee, line);
+                    }
+                }
+                let key = (file_id, caller.to_string());
                 let mut cache = bound.borrow_mut();
-                let map = cache
-                    .entry((file_id, caller.to_string()))
-                    .or_insert_with(|| {
-                        bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
-                    });
-                map.at(callee, line)
+                let map = cache.entry(key.clone()).or_insert_with(|| {
+                    let path = lookup_path(&storage, file_id);
+                    bound_callees_of(entry, &storage, &path, caller).into()
+                });
+                let found = map.at(callee, line);
+                *last.borrow_mut() = Some((key, map.clone()));
+                found
             },
         )
     } else {
@@ -7489,15 +7504,16 @@ mod tests {
         }
 
         fn declarative_callers(&self, _storage: &Storage, name: &str) -> Vec<serde_json::Value> {
-            let mut found = vec![serde_json::json!({
+            let event = serde_json::json!({
+                "caller": "Форма: OnOpen", "kind": "form_event", "callee": name, "path": "a.xml"
+            });
+            Vec::from_iter((name == "ПриОткрытии").then_some(event))
+        }
+
+        fn registered_callers(&self, _storage: &Storage, name: &str) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
                 "caller": "Открыть", "kind": "callback_registration", "callee": name, "line": 7, "path": "a.bsl"
-            })];
-            if name == "ПриОткрытии" {
-                found.push(serde_json::json!({
-                    "caller": "Форма: OnOpen", "kind": "form_event", "callee": name, "path": "a.xml"
-                }));
-            }
-            found
+            })]
         }
     }
 
@@ -7522,7 +7538,7 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        let both = ["callback_registration", "form_event"];
+        let both = ["form_event", "callback_registration"];
         assert_eq!(kinds(None).await, both);
         assert_eq!(kinds(Some("bsl")).await, both);
         assert_eq!(kinds(Some("xml_1c")).await, ["form_event"]);
