@@ -2677,10 +2677,8 @@ fn extra_usages(lines: &[ScannedLine], owner_ref: Option<&str>) -> Vec<CodeUsage
 }
 
 /// Извлечь обращения к объектам метаданных из ТЕКСТА ЗАПРОСА (не из тела
-/// модуля). В отличие от [`extract_code_usages`] здесь нет разбора литералов и
-/// комментариев — на вход приходит уже чистый текст запроса (например, из
-/// `<query>` макета схемы компоновки), поэтому пути метаданных ищутся по ВСЕЙ
-/// строке, построчно.
+/// модуля). На вход приходит сам текст запроса, без литерала вокруг него
+/// (например, из `<query>` макета схемы компоновки).
 ///
 /// Отличия от `extract_code_usages`:
 ///   * сопоставление только через [`query_map`] (единственная форма типа —
@@ -2695,8 +2693,8 @@ fn extra_usages(lines: &[ScannedLine], owner_ref: Option<&str>) -> Vec<CodeUsage
 ///     своей области запроса (пакет до `;`, часть `ОБЪЕДИНИТЬ`, подзапрос в
 ///     скобках) и во вложенных подзапросах, в том числе до места объявления.
 ///
-/// Комментарии и строковые литералы внутри запроса разбираются как раньше —
-/// без учёта псевдонимов.
+/// Комментарии `// …` пропускаются. Строковые литералы внутри запроса
+/// разбираются без учёта псевдонимов; `//` внутри литерала — его текст.
 pub fn extract_query_usages(text: &str) -> Vec<CodeUsage> {
     let mut found: Vec<(usize, usize, String, String, Option<String>)> = Vec::new();
     let (tokens, side) = query_tokens(text);
@@ -2756,7 +2754,7 @@ fn query_tokens(text: &str) -> (Vec<QueryToken>, Vec<(usize, usize, String)>) {
     let mut side = Vec::new();
     let mut line = 1usize;
     let mut i = 0usize;
-    // Кусок комментария или литерала одной строки текста.
+    // Кусок литерала одной строки текста.
     let push_side =
         |side: &mut Vec<(usize, usize, String)>, from: usize, to: usize, line: usize| {
             if to > from {
@@ -2771,11 +2769,10 @@ fn query_tokens(text: &str) -> (Vec<QueryToken>, Vec<(usize, usize, String)>) {
         } else if c.is_whitespace() {
             i += 1;
         } else if c == '/' && chars.get(i + 1) == Some(&'/') {
-            let st = i;
+            // Закомментированная часть запроса таблиц не читает.
             while i < n && chars[i] != '\n' {
                 i += 1;
             }
-            push_side(&mut side, st, i, line);
         } else if c == '"' {
             // Литерал запроса: кавычка внутри удваивается.
             i += 1;
@@ -4519,6 +4516,31 @@ mod tests {
     }
 
     #[test]
+    fn comments_in_query_text_are_not_usages() {
+        // Текст запроса схемы компоновки: комментарий никто не вырезал заранее.
+        let refs = |q: &str| -> Vec<(String, usize)> {
+            extract_query_usages(q)
+                .into_iter()
+                .map(|u| (u.object_ref, u.line))
+                .collect()
+        };
+        assert_eq!(
+            refs(
+                "ВЫБРАТЬ Т.Ссылка // ИЗ Документ.Акт\n// СОЕДИНЕНИЕ Справочник.Скидки \"\nИЗ Документ.Заказ КАК Т\n\t//Справочник.Цены"
+            ),
+            vec![("Document.Заказ".to_string(), 3)]
+        );
+        // `//` внутри строковой константы запроса комментария не начинает.
+        assert_eq!(
+            refs("ВЫБРАТЬ \"http://x\", ЗНАЧЕНИЕ(Справочник.Цены.Опт) ИЗ Документ.Заказ // Документ.Акт"),
+            vec![
+                ("Catalog.Цены".to_string(), 1),
+                ("Document.Заказ".to_string(), 1)
+            ]
+        );
+    }
+
+    #[test]
     fn commented_query_lines_are_not_usages() {
         // #142: соединение закомментировано в тексте запроса и в самом модуле.
         for commented in [
@@ -4805,13 +4827,10 @@ mod tests {
             qkinds("ВЫБРАТЬ * ИЗ Справочник.Номенклатура. КАК Т"),
             vec![("Catalog.Номенклатура".to_string(), None, "query")]
         );
-        // Комментарий и литерал с оборванным именем — как прежде.
+        // Оборванное имя в комментарии и в литерале.
         assert_eq!(
             qkinds("ВЫБРАТЬ * ИЗ Справочник.Номенклатура // Документ.Заказ.\n"),
-            vec![
-                ("Catalog.Номенклатура".to_string(), None, "query"),
-                ("Document.Заказ".to_string(), None, "query"),
-            ]
+            vec![("Catalog.Номенклатура".to_string(), None, "query")]
         );
         assert_eq!(
             qkinds("ВЫБРАТЬ \"Документ.\" ИЗ Справочник.Номенклатура"),
@@ -4931,14 +4950,11 @@ mod tests {
                 ("AccumulationRegister.Остатки".to_string(), None, "query"),
             ]
         );
-        // Комментарий и параметр разбираются как раньше.
+        // Параметр — не источник, таблица из комментария не читается.
         let q = "ВЫБРАТЬ &Документ.Дата // ИЗ Справочник.Старый\nИЗ Справочник.Новый КАК Документ";
         assert_eq!(
             qkinds(q),
-            vec![
-                ("Catalog.Старый".to_string(), None, "query"),
-                ("Catalog.Новый".to_string(), None, "query"),
-            ]
+            vec![("Catalog.Новый".to_string(), None, "query")]
         );
     }
 
