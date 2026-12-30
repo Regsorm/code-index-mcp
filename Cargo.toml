@@ -29,8 +29,7 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 
 # MCP протокол
-# До выпуска SDK с опциональным chrono: https://github.com/modelcontextprotocol/rust-sdk/pull/1474
-rmcp = { version = "3.11.0", git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "9043cdfa8694d83bf506c2f3eb0313ec173edd7e", default-features = false, features = ["base64", "server", "transport-io", "transport-streamable-http-server", "macros"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "server", "transport-io", "transport-streamable-http-server", "macros"] }
 
 # Парсинг AST
 tree-sitter = "0.25"

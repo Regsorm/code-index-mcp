@@ -1745,8 +1745,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.11.0"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=9043cdfa8694d83bf506c2f3eb0313ec173edd7e#9043cdfa8694d83bf506c2f3eb0313ec173edd7e"
+version = "3.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1781,8 +1782,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.11.0"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=9043cdfa8694d83bf506c2f3eb0313ec173edd7e#9043cdfa8694d83bf506c2f3eb0313ec173edd7e"
+version = "3.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
 dependencies = [
  "darling",
  "proc-macro2",

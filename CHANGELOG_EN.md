@@ -10,6 +10,7 @@ Versioning — [SemVer](https://semver.org/).
 ### Changed
 
 - `grep_code`, `grep_text` and `grep_body` scan Cyrillic text faster: UTF-8 is checked with vector instructions, and `grep_body` no longer copies procedure bodies. The answers and the index do not change (#259).
+- The MCP protocol library `rmcp` comes from crates.io, version 3.12.1, instead of git: the program builds without network access when the dependencies are fetched in advance (#260). The server answers a malformed HTTP request body with 400 and an error description instead of 415.
 
 ### Fixed
 
