@@ -19,6 +19,7 @@ use std::path::Path;
 use anyhow::Result;
 use code_index_core::storage::Storage;
 use rusqlite::params;
+use unicode_normalization::UnicodeNormalization;
 
 mod call_graph;
 mod common;
@@ -580,6 +581,8 @@ fn run_edt_metadata_layer(
             if !mdo.is_file() {
                 continue;
             }
+            // Папка бывает в NFD, а в перечне и связях имена собранные.
+            let obj_name: String = obj_name.nfc().collect();
             let content = match crate::xml::read_text(&mdo) {
                 Ok(c) => c,
                 Err(e) => {
@@ -882,8 +885,8 @@ fn run_edt_role_rights(
         if !role_dir.is_dir() {
             continue;
         }
-        let role_name = match role_dir.file_name().and_then(|s| s.to_str()) {
-            Some(s) => s.to_string(),
+        let role_name: String = match role_dir.file_name().and_then(|s| s.to_str()) {
+            Some(s) => s.nfc().collect(),
             None => continue,
         };
         let rights_file = role_dir.join("Rights.rights");

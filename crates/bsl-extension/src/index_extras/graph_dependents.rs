@@ -11,6 +11,7 @@ use code_index_core::indexer::form_bin::is_bsl_module;
 use code_index_core::storage::{bsl_prefix_spellings, bsl_spellings};
 use rusqlite::params;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
 
@@ -212,6 +213,7 @@ fn module_presence_dependents(
         let Some(owner) = common_module_name(path) else {
             continue;
         };
+        let owner: String = owner.nfc().collect();
         // Перечню модулей верить нельзя: полный проход снимает его с диска и видит
         // файл, которого ядро ещё не записало, а граф строится по базе.
         let known = before.procs_of(path).is_some_and(|p| !p.is_empty());
