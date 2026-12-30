@@ -59,6 +59,15 @@ impl StructureCache {
     }
 }
 
+/// Ответ на путь файла, который не модуль 1С: разбор нашёл бы в нём пустоту.
+fn not_a_module(path: &str) -> Option<Value> {
+    let ext = path.rsplit(['/', '\\']).next()?.rsplit_once('.')?.1;
+    let known = ["bsl", "os"].iter().any(|e| ext.eq_ignore_ascii_case(e));
+    (!known).then(|| {
+        json!({ "error": format!("«{path}» - не модуль 1С: инструмент разбирает файлы .bsl и .os") })
+    })
+}
+
 /// Прочитать модуль: сперва из базы (там он лежит сжатым), при отсутствии —
 /// с диска. Возвращает текст и признак источника.
 fn read_module(
@@ -231,6 +240,13 @@ fn paths_for_name(
             total = all;
         }
     }
+    // За последней страницей строк нет, а вместе с ними и счёта.
+    if paths.is_empty() && skip > 0 {
+        let count = format!("SELECT COUNT(*) FROM ({paths_sql})");
+        total = conn
+            .query_row(&count, params![name], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+    }
     (paths, total)
 }
 
@@ -355,14 +371,12 @@ impl IndexTool for QueryCallSitesTool {
                              где эта процедура вызывается в циклах."
                 });
             }
+            if let Some(error) = path.and_then(not_a_module) {
+                return error;
+            }
             let want_loop = args.get("in_loop").and_then(|v| v.as_bool());
             let want_exc = args.get("in_exception").and_then(|v| v.as_bool());
-            // Глубина в разборе упирается в 255, большее значение значит то же.
-            let min_depth = args
-                .get("min_depth")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(u64::from(u8::MAX)) as u8;
+            let min_depth = args.get("min_depth").and_then(|v| v.as_u64()).unwrap_or(0);
             let offset = crate::tools::offset_arg(&args);
             let files_offset = args
                 .get("files_offset")
@@ -432,7 +446,7 @@ impl IndexTool for QueryCallSitesTool {
                             continue;
                         }
                     }
-                    if call.depth < min_depth {
+                    if u64::from(call.depth) < min_depth {
                         continue;
                     }
                     if to_skip > 0 {
@@ -572,11 +586,14 @@ impl IndexTool for GetNodeStructureTool {
                 return json!({ "error": "нужно имя процедуры: name" });
             };
             let explicit_path = args.get("path").and_then(|v| v.as_str());
+            if let Some(error) = explicit_path.and_then(not_a_module) {
+                return error;
+            }
             let max_depth = args
                 .get("max_depth")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3)
-                .clamp(1, 32) as u8;
+                .clamp(1, 32) as u32;
             let offset = crate::tools::offset_arg(&args);
             let limit = limit_of(&args);
 
@@ -754,6 +771,9 @@ impl IndexTool for GetLineContextTool {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return json!({ "error": "нужен путь модуля: path" });
             };
+            if let Some(error) = not_a_module(path) {
+                return error;
+            }
             let Some(line) = args.get("line").and_then(|v| v.as_u64()) else {
                 return json!({ "error": "нужен номер строки: line (от 1)" });
             };
@@ -889,6 +909,11 @@ mod tests {
             "в кандидаты обязан попасть только настоящий модуль"
         );
         assert_eq!(total, 1, "синтетический ключ не считается кандидатом");
+        // За последним модулем список пуст, а счёт тот же.
+        assert_eq!(
+            files_calling(&storage, "Вызываемая", 50, 1),
+            (Vec::new(), 1)
+        );
     }
 
     /// Метода платформы нет в графе (он в `PLATFORM_BALAST`), но вызов записан
@@ -962,6 +987,38 @@ mod tests {
             assert_eq!(res["line_found"], true, "{res}");
             assert_eq!(res["procedure"]["name"], "Тест", "{res}");
             assert!(res.get("hint").is_none(), "{res}");
+        }
+    }
+
+    /// Файл другого вида — ошибка, а не модуль без процедур и вызовов.
+    #[tokio::test]
+    async fn a_file_that_is_not_a_module_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let path = "base/Templates/page.html";
+        let pool = code_index_core::storage::StoragePool::single(storage_with_file(&tmp, path));
+        for (tool, args) in [
+            (
+                &GetLineContextTool as &dyn IndexTool,
+                json!({ "path": path, "line": 2 }),
+            ),
+            (
+                &GetNodeStructureTool,
+                json!({ "path": path, "name": "Тест" }),
+            ),
+            (&QueryCallSitesTool, json!({ "path": path })),
+        ] {
+            let ctx = ToolContext {
+                repo: "default",
+                root_path: None,
+                language: Some("bsl"),
+                storage: &pool,
+            };
+            let res = tool.execute(args, ctx).await;
+            let error = res["error"].as_str().unwrap_or_default();
+            assert!(error.contains("не модуль 1С"), "{}: {res}", tool.name());
+        }
+        for module in ["a/Module.bsl", "tests/run.os", "a/MODULE.BSL"] {
+            assert!(not_a_module(module).is_none(), "{module}");
         }
     }
 

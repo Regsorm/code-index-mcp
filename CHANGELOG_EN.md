@@ -7,6 +7,13 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `read_file`: for a line longer than the response limit, `hint` says that only its beginning is shown, how many bytes, and how to read more. The next page no longer points past the end of the file.
+- `grep_code` and `grep_text` give the reason why a pattern was rejected. When nothing matches and the pattern contains `\n`, `hint` explains that the search goes line by line.
+- `query_call_sites` with `files_offset` past the last module returns the real number of modules in `files_candidates` instead of 0.
+- `query_call_sites`, `get_line_context` and `get_node_structure` count nesting deeper than 255 blocks and return an error for a file that is not a 1C module. Previously `page.html` looked like a module without procedures.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added

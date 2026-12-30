@@ -428,6 +428,17 @@ mod tests {
         assert!(beyond["page"].get("next_offset").is_none());
     }
 
+    /// «Есть ещё» — только если строк набралось больше страницы.
+    #[test]
+    fn a_full_page_is_not_a_cut_one() {
+        for (found, more) in [(2, false), (3, false), (4, true)] {
+            let mut rows: Vec<i32> = (0..found).collect();
+            let page = cut(&mut rows, 0, 3);
+            assert_eq!((page.shown, page.has_more), (rows.len(), more), "{found}");
+            assert!(rows.len() <= 3, "{found}");
+        }
+    }
+
     /// #232: прежний узел молча отбросил бы `path` и показал импорты всех файлов.
     #[test]
     fn imports_path_is_refused_when_the_node_ignores_it() {

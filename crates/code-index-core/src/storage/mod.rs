@@ -5346,6 +5346,7 @@ impl Storage {
                 hard_cap_bytes,
             )?;
             return Ok(Some(ReadFileResult {
+                hint: cut_line_hint(&content, line_start, &sliced, truncated),
                 content: sliced,
                 lines_returned,
                 lines_total,
@@ -5356,7 +5357,6 @@ impl Storage {
                 file_size,
                 mtime,
                 size_limit: None,
-                hint: None,
             }));
         }
 
@@ -5426,6 +5426,7 @@ impl Storage {
                     hard_cap_bytes,
                 )?;
                 Ok(Some(ReadFileResult {
+                    hint: cut_line_hint(&content, line_start, &sliced, truncated),
                     content: sliced,
                     lines_returned,
                     lines_total,
@@ -5436,7 +5437,6 @@ impl Storage {
                     file_size,
                     mtime,
                     size_limit: None,
-                    hint: None,
                 }))
             }
             Some((None, false)) => {
@@ -6601,6 +6601,24 @@ pub(crate) fn slice_with_caps(
 
     let body: String = all_lines[start_idx..start_idx + take_n].join("\n");
     Ok((body, take_n, truncated))
+}
+
+/// Пояснение к строке, от которой `slice_with_caps` отдал только начало.
+fn cut_line_hint(
+    content: &str,
+    line_start: Option<usize>,
+    shown: &str,
+    truncated: bool,
+) -> Option<String> {
+    let number = line_start.unwrap_or(1).max(1);
+    let line = content.lines().nth(number - 1).filter(|_| truncated)?;
+    (shown.len() < line.len()).then(|| {
+        format!(
+            "Строка {number} длиннее предела ответа: показано её начало, {} байт из {}.",
+            shown.len(),
+            line.len()
+        )
+    })
 }
 
 // ── Вспомогательные функции маппинга строк ───────────────────────────────────
@@ -8566,6 +8584,25 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    /// Обход не идёт глубже десяти вызовов, сколько бы ни попросили.
+    #[test]
+    fn find_call_path_depth_has_a_ceiling() {
+        let storage = Storage::open_in_memory().unwrap();
+        let fid = storage.upsert_file(&make_file("/g.py")).unwrap();
+        let names: Vec<String> = (0..=11).map(|i| format!("f{i}")).collect();
+        let edges: Vec<(&str, &str)> = names.windows(2).map(|w| (&*w[0], &*w[1])).collect();
+        seed_calls(&storage, fid, &edges);
+        let to = |name: &str| {
+            storage
+                .find_call_path(&any("f0"), &any(name), 50, None)
+                .unwrap()
+        };
+        assert_eq!(to("f10").path.unwrap().len(), 10);
+        let beyond = to("f11");
+        assert!(beyond.path.is_none());
+        assert!(beyond.depth_exhausted);
     }
 
     #[test]
