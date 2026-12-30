@@ -83,8 +83,11 @@ fn code_of_an_ordinary_form_is_indexed() {
         &repo,
         FORM,
         &form_bin(
-            "{27,{70001,e1692cc2-605b-4535-84dd-28440238746c,\r\n{3,\"ПриОткрытии\",{1}}}}",
-            "\u{feff}// форма\r\nПроцедура ПриОткрытии()\r\n\tShared.Общая();\r\nКонецПроцедуры\r\n",
+            "{27,{70001,e1692cc2-605b-4535-84dd-28440238746c,\r\n{3,\"ПриОткрытии\",{1}}},\
+             {6,d4472289-3ce7-43d3-a718-3c9c4c0d2a59,1,e1692cc2-605b-4535-84dd-28440238746c,\r\n\
+             {3,\"Заполнить\",\r\n{1,\"ДействиеЗаполнить\",{1}}}}}",
+            "\u{feff}// форма\r\nПроцедура ПриОткрытии()\r\n\tShared.Общая();\r\nКонецПроцедуры\r\n\
+             Процедура Заполнить(Кнопка)\r\nКонецПроцедуры\r\n",
         ),
     );
     let out = Command::new(env!("CARGO_BIN_EXE_bsl-indexer"))
@@ -107,7 +110,7 @@ fn code_of_an_ordinary_form_is_indexed() {
             .unwrap_or_else(|e| panic!("{sql}: {e}"))
     };
     assert_eq!(
-        text("SELECT fl.path || '|' || fl.language || '|' || f.name || '|' || f.line_start FROM functions f JOIN files fl ON fl.id = f.file_id WHERE fl.path LIKE '%Form.bin'"),
+        text("SELECT fl.path || '|' || fl.language || '|' || f.name || '|' || f.line_start FROM functions f JOIN files fl ON fl.id = f.file_id WHERE fl.path LIKE '%Form.bin' AND f.name = 'ПриОткрытии'"),
         format!("{FORM}|bsl|ПриОткрытии|2")
     );
     assert_eq!(
@@ -118,8 +121,13 @@ fn code_of_an_ordinary_form_is_indexed() {
     assert!(handlers.contains("ПриОткрытии"), "{handlers}");
     // Событие формы ведёт к процедуре, а процедура — к общему модулю.
     assert_eq!(
-        text("SELECT callee_proc_key FROM proc_call_graph WHERE caller_proc_key LIKE 'form::%'"),
+        text("SELECT callee_proc_key FROM proc_call_graph WHERE caller_proc_key LIKE 'form::%::ПриОткрытии%'"),
         format!("{FORM}::ПриОткрытии")
+    );
+    // Кнопка командной панели ведёт к своей процедуре.
+    assert_eq!(
+        text("SELECT callee_proc_key FROM proc_call_graph WHERE caller_proc_key LIKE 'form::%::ДействиеЗаполнить%'"),
+        format!("{FORM}::Заполнить")
     );
     assert_eq!(
         text(&format!("SELECT callee_proc_key FROM proc_call_graph WHERE caller_proc_key = '{FORM}::ПриОткрытии'")),

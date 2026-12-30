@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Command bar buttons of an ordinary form (`Form.bin`) are reported as commands: `get_form_handlers` names their procedures, and `get_callers` shows that a button calls the procedure. Such records used to be skipped, and the procedure looked unused. An existing index gets the buttons after `index --force`.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added
