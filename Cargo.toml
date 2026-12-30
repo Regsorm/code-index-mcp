@@ -80,6 +80,9 @@ sha2 = "0.10"
 # Регулярные выражения (для grep_body REGEXP)
 regex = "1"
 regex-syntax = "0.8"
+# Проверка UTF-8 и поиск байтов векторными инструкциями: в std кириллица идёт побайтово
+simdutf8 = "0.1"
+memchr = "2"
 
 # Glob-матчинг (для exclude_file_patterns)
 globset = "0.4"
