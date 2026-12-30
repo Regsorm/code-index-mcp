@@ -7,6 +7,10 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `grep_code`, `grep_text` and `grep_body` scan Cyrillic text faster: UTF-8 is checked with vector instructions, and `grep_body` no longer copies procedure bodies. The answers and the index do not change (#259).
+
 ### Fixed
 
 - An empty `repo` or `repos` next to a filled one no longer blocks the call: `null` counts as absent, an empty `repos` gives way to `repo`, and an empty string in `repo` gives way to `repos`. A model that filled both fields used to get error `-32602`. Two filled selectors are still refused (#258).
