@@ -123,9 +123,11 @@ Template engines (Jinja/Django/EJS): `{{ … }}` and `{% … %}` are tolerated a
 
 ## Quick Start
 
-### Upgrading to 1.29.1
+### Upgrading to 1.30.0
 
-The data version is 28. When upgrading from 1.29.0, a full pass is needed for 1C dumps, where the call graph no longer depends on the case of names, and for projects in Rust, C, C++, PHP, JavaScript, TypeScript, Python and Go, where the index gains imports and types it used to miss. Other indexes are also marked stale until a pass, but their data has not changed.
+The data version is 29. When upgrading from 1.29.1, a full pass is needed for 1C dumps: new links and call addresses appear and false addresses go away. Projects in other languages need it to get the new types, methods and calls, and the rest only if they contain files larger than 5 MB.
+
+When upgrading from 1.29.0, a full pass is also needed because in data version 28 the 1C call graph stopped depending on the case of names, and for projects in Rust, C, C++, PHP, JavaScript, TypeScript, Python and Go, where the index gains imports and types it used to miss. Other indexes are also marked stale until a pass, but their data has not changed.
 
 When upgrading from earlier versions, every repository needs a full pass: in data version 27 the parsing of C, C++, JavaScript and TypeScript and the labels in 1C data have changed, and the code of ordinary forms has been added. If you run `bsl-indexer enrich` on a schedule, add `--confirm`: without it no texts are sent to the model.
 
@@ -135,7 +137,7 @@ Full reindex:
 
 1. Stop the daemon (`bsl-indexer daemon stop`) or remove the path from its configuration and wait for the database to be released. Write commands and the daemon share an OS lock: while the path is held, `index --force` exits without modifying the database.
 2. Run `bsl-indexer index <path> --force` for each repository in turn.
-3. Restore the path in the configuration or start the daemon, wait for `ready` and check `get_stats`: `data_version.built` and `data_version.current` equal 28, `stale=false`.
+3. Restore the path in the configuration or start the daemon, wait for `ready` and check `get_stats`: `data_version.built` and `data_version.current` equal 29, `stale=false`.
 
 If `get_line_context` returns `line_found=false`, check the number against `lines_total`. For an empty `get_callers` result with `callee_path_glob`, inspect `callee_path_found` and `definitions`. In `get_event_subscriptions`, `ОбщийМодуль.Обмен_Сервер` matches literally. The `handler_module_found` field distinguishes a typo from a module with no subscriptions.
 

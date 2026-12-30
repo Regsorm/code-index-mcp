@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.30.0] - 2026-12-30
+
 ### Added
 
 - `get_callers` names calls through a variable that are not in the list: the variable holds the requested module, but another procedure could have changed it between the assignment and the call. The `hint` gives their number, files and lines.
