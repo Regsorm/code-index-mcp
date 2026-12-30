@@ -291,7 +291,7 @@ fn visit_method_decl(
 }
 
 /// Извлечь имя типа получателя из поля receiver метода.
-/// Пример: `(s *Server)` → "Server", `(h Handler)` → "Handler"
+/// Пример: `(s *Server)` → "Server", `(h Handler)` → "Handler", `(s *Set[K])` → "Set"
 fn extract_receiver_type(method_node: tree_sitter::Node, source: &[u8]) -> Option<String> {
     // Поле receiver — это parameter_list: (s *Server) или (s Server)
     let receiver = method_node.child_by_field_name("receiver")?;
@@ -308,18 +308,20 @@ fn extract_receiver_type(method_node: tree_sitter::Node, source: &[u8]) -> Optio
         let found = param_decl.children(&mut cursor).find(|c| {
             matches!(
                 c.kind(),
-                "type_identifier" | "pointer_type" | "qualified_type"
+                "type_identifier" | "pointer_type" | "qualified_type" | "generic_type"
             )
         });
         found
     })?;
 
-    if type_node.kind() == "pointer_type" {
-        // *Server → находим вложенный type_identifier
-        find_child_by_kind(type_node, "type_identifier").map(|n| node_text(n, source).to_string())
-    } else {
-        Some(node_text(type_node, source).to_string())
+    let mut named = type_node;
+    if named.kind() == "pointer_type" {
+        named = named.named_child(0)?;
     }
+    if named.kind() == "generic_type" {
+        named = named.child_by_field_name("type")?;
+    }
+    Some(node_text(named, source).to_string())
 }
 
 /// Обработать type_declaration → classes (struct или interface)
@@ -665,6 +667,19 @@ mod tests {
             Some("Server.Start".to_string()),
             "qualified_name должен быть Server.Start"
         );
+    }
+
+    /// Метод обобщённого типа принадлежит типу без его параметров.
+    #[test]
+    fn test_parse_go_generic_receiver() {
+        let source = "package a\n\ntype Set[K any] struct{}\n\nfunc (s *Set[K]) Add() {}\nfunc (s Set[K]) Len() {}\nfunc (*Pair[K, V]) Swap() {}\n";
+        let result = GoParser::new().parse(source, "a.go").unwrap();
+        let names: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| f.qualified_name.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(names, ["Set.Add", "Set.Len", "Pair.Swap"]);
     }
 
     /// P-5: комментарий перед объявлением — штатный способ документирования в Go.

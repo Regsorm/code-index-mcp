@@ -52,6 +52,8 @@ fn unwrap_transparent(node: Node) -> Option<Node> {
         "list_splat" => node.named_child(0),
         // C#: Load<T>(); C++: x.template load<int>()
         "generic_name" | "dependent_name" => node.named_child(0),
+        // TypeScript: sql<A, B>`…`
+        "instantiation_expression" => node.named_child(0),
         // C#: a?.Load()
         "conditional_access_expression" => {
             node.named_child(node.named_child_count().saturating_sub(1))

@@ -214,6 +214,8 @@ fn visit_node(
             }
         }
         _ => {
+            // Без своей ветки: кадр этой функции повторяется на каждом уровне вложенности.
+            visit_tagged_template(node, ctx, current_func);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 visit_node(child, ctx, class_name, current_func, node.kind(), depth + 1);
@@ -327,11 +329,12 @@ fn visit_namespace(
 }
 
 /// Функция, которой дали имя присваиванием или ключом объекта:
-/// `exports.load = function () {…}`, `{ load: () => … }`.
+/// `exports.load = function () {…}`, `{ load: () => … }`. Третье значение —
+/// приклеенные к функции узлы, см. `detached_arrow`.
 fn named_function<'t>(
     node: tree_sitter::Node<'t>,
     source: &[u8],
-) -> Option<(String, tree_sitter::Node<'t>)> {
+) -> Option<(String, tree_sitter::Node<'t>, Vec<tree_sitter::Node<'t>>)> {
     let (target, value) = match node.kind() {
         "pair" => (
             node.child_by_field_name("key")?,
@@ -344,12 +347,43 @@ fn named_function<'t>(
         }
         _ => return None,
     };
+    let (value, glued) = super::javascript::detached_arrow(value);
     let function = matches!(
         value.kind(),
         "arrow_function" | "function_expression" | "generator_function"
     );
     let plain = matches!(target.kind(), "identifier" | "property_identifier");
-    (function && plain).then(|| (node_text(target, source).to_string(), value))
+    (function && plain).then(|| (node_text(target, source).to_string(), value, glued))
+}
+
+/// Обойти инструкцию, которую грамматика приклеила к стрелочной функции: её вызовы
+/// принадлежат коду вокруг функции.
+fn visit_glued(
+    glued: Vec<tree_sitter::Node>,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    for outer in glued {
+        if outer.kind() == "call_expression" {
+            visit_call(outer, ctx, current_func);
+        }
+        let function = super::javascript::glued_to(outer);
+        let mut cursor = outer.walk();
+        for child in outer.children(&mut cursor) {
+            if Some(child) != function {
+                visit_node(
+                    child,
+                    ctx,
+                    class_name,
+                    current_func,
+                    outer.kind(),
+                    depth + 1,
+                );
+            }
+        }
+    }
 }
 
 /// Ключ объекта или присваивание: функция получает их имя, остальное обходится как есть.
@@ -361,8 +395,9 @@ fn visit_named_value(
     current_func: Option<&str>,
     depth: usize,
 ) {
-    if let Some((name, value)) = named_function(node, ctx.source) {
+    if let Some((name, value, glued)) = named_function(node, ctx.source) {
         visit_named_function(node, name, value, ctx, class_name, depth);
+        visit_glued(glued, ctx, class_name, current_func, depth);
         return;
     }
     let mut cursor = node.walk();
@@ -384,12 +419,12 @@ fn visit_named_function(
         .child_by_field_name("parameters")
         .or_else(|| value.child_by_field_name("parameter"))
         .map(|n| node_text(n, source).to_string());
-    let body = node_text(node, source).to_string();
+    let body = super::javascript::declaration_text(node, value, source);
     ctx.functions.push(ParsedFunction {
         name: name.clone(),
         qualified_name: None,
         line_start: node.start_position().row + 1,
-        line_end: node.end_position().row + 1,
+        line_end: value.end_position().row + 1,
         args,
         return_type: value.child_by_field_name("return_type").map(|n| {
             node_text(n, source)
@@ -716,10 +751,11 @@ fn visit_variable_declarator(
     let value_node = node.child_by_field_name("value");
 
     if let Some(val) = value_node {
+        let (val, glued) = super::javascript::detached_arrow(val);
         match val.kind() {
             "arrow_function" | "function_expression" | "generator_function" => {
                 let line_start = node.start_position().row + 1;
-                let line_end = node.end_position().row + 1;
+                let line_end = val.end_position().row + 1;
 
                 let qualified_name = class_name.map(|cn| format!("{}.{}", cn, var_name));
 
@@ -744,7 +780,7 @@ fn visit_variable_declarator(
                 } else {
                     None
                 };
-                let body = node_text(node, source).to_string();
+                let body = super::javascript::declaration_text(node, val, source);
                 let node_hash = sha256_hex(&body);
 
                 ctx.functions.push(ParsedFunction {
@@ -775,6 +811,7 @@ fn visit_variable_declarator(
                         depth + 1,
                     );
                 }
+                visit_glued(glued, ctx, class_name, current_func, depth);
             }
             _ => {
                 if parent_kind == "program"
@@ -895,6 +932,46 @@ fn visit_import(node: tree_sitter::Node, ctx: &mut VisitContext) {
             alias: None,
             line,
             kind: "import".to_string(),
+        });
+    }
+}
+
+/// Вызов `sql<Row>`…`` с одним параметром типа грамматика разбирает как два сравнения:
+/// `(sql < Row) > `…``. Продолжение (`.execute()`) она относит к самой строке.
+fn visit_tagged_template(
+    node: tree_sitter::Node,
+    ctx: &mut VisitContext,
+    current_func: Option<&str>,
+) {
+    let compares = |n: tree_sitter::Node, sign: &str| {
+        n.kind() == "binary_expression"
+            && n.child_by_field_name("operator")
+                .is_some_and(|operator| operator.kind() == sign)
+    };
+    if !compares(node, ">") {
+        return;
+    }
+    let (Some(typed), Some(mut text)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if !compares(typed, "<") {
+        return;
+    }
+    while let Some(inner) = super::javascript::glued_to(text) {
+        text = inner;
+    }
+    let callee = typed
+        .child_by_field_name("left")
+        .filter(|_| text.kind() == "template_string")
+        .and_then(|n| callee_name(n, ctx.source));
+    if let Some(callee) = callee {
+        ctx.calls.push(ParsedCall {
+            caller: current_func.unwrap_or("<module>").to_string(),
+            callee,
+            line: node.start_position().row + 1,
         });
     }
 }
@@ -1163,6 +1240,66 @@ async function p() { return (await handler)(1); }\n";
         );
         assert!(result.functions.iter().any(|f| f.name == "h"));
         assert!(result.variables.is_empty(), "{:?}", result.variables);
+    }
+
+    /// Стрелочная функция без точки с запятой, за которой строка со скобки: функция своя,
+    /// а вызовы той строки принадлежат коду вокруг.
+    #[test]
+    fn test_parse_ts_arrow_before_a_bracket() {
+        let source = "const load = async (a) => { inLoad() }\n(function(){ inNext() })()\nexports.save = () => { inSave() }\n[1, 2].forEach(step(3))\nconst value = make(1)(2)\n";
+        let result = TypeScriptParser::new().parse(source, "a").unwrap();
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.body.as_str(), f.line_end))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                ("load", "load = async (a) => { inLoad() }", 1),
+                ("save", "exports.save = () => { inSave() }", 3),
+            ]
+        );
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("load", "inLoad"),
+                ("<module>", "inNext"),
+                ("save", "inSave"),
+                ("<module>", "forEach"),
+                ("<module>", "step"),
+                ("<module>", "make"),
+            ]
+        );
+        let variables: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(variables, ["value"]);
+    }
+
+    /// Шаблонная строка с параметрами типа — вызов, сравнения вызовом не становятся.
+    #[test]
+    fn test_parse_ts_tagged_templates_with_types() {
+        let source = "async function run() {\n  await sql<User>`one`.execute(db());\n  const two = db.query<A, B>`two`;\n  plain`three`;\n  return left < mid > right;\n}\n";
+        let result = TypeScriptParser::new().parse(source, "a.ts").unwrap();
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("run", "sql", 2),
+                ("run", "execute", 2),
+                ("run", "db", 2),
+                ("run", "query", 3),
+                ("run", "plain", 4),
+            ]
+        );
     }
 
     /// Повторный экспорт, `import()`, `import x = require()` и псевдоним пространства имён.

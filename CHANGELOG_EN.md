@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- TypeScript: a template string with a type argument, ``sql<User>`…` ``, gets into the call graph.
+- JavaScript, TypeScript: an arrow function without a semicolon, followed by a line that starts with a bracket (`const load = () => {…}` and `(function () {…})()` below), stays a function and does not become a variable.
+- Go: a method of a generic type, `func (s *Set[K]) Add()`, has the full name `Set.Add`.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added

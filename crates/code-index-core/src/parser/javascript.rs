@@ -219,12 +219,47 @@ fn visit_parameters(
     }
 }
 
+/// К чему приклеен вызов или обращение: `f` в `f(1)` и в `f.x`.
+pub(super) fn glued_to(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    node.child_by_field_name("function")
+        .or_else(|| node.child_by_field_name("object"))
+}
+
+/// `const f = () => {…}` без точки с запятой, а следующая строка начата скобкой:
+/// грамматика читает её как вызов функции, хотя стрелочную функцию без скобок вызвать
+/// нельзя. Возвращает функцию и приклеенные к ней узлы.
+pub(super) fn detached_arrow(
+    value: tree_sitter::Node,
+) -> (tree_sitter::Node, Vec<tree_sitter::Node>) {
+    let (mut inner, mut glued) = (value, Vec::new());
+    while let Some(next) = glued_to(inner) {
+        glued.push(inner);
+        inner = next;
+    }
+    if inner.kind() != "arrow_function" {
+        return (value, Vec::new());
+    }
+    glued.reverse();
+    (inner, glued)
+}
+
+/// Текст объявления `node` до конца его функции `value`.
+pub(super) fn declaration_text(
+    node: tree_sitter::Node,
+    value: tree_sitter::Node,
+    source: &[u8],
+) -> String {
+    let text = &source[node.start_byte()..value.end_byte()];
+    std::str::from_utf8(text).unwrap_or_default().to_string()
+}
+
 /// Функция, которой дали имя присваиванием или ключом объекта:
-/// `exports.load = function () {…}`, `{ load: () => … }`.
+/// `exports.load = function () {…}`, `{ load: () => … }`. Третье значение —
+/// приклеенные к функции узлы, см. `detached_arrow`.
 fn named_function<'t>(
     node: tree_sitter::Node<'t>,
     source: &[u8],
-) -> Option<(String, tree_sitter::Node<'t>)> {
+) -> Option<(String, tree_sitter::Node<'t>, Vec<tree_sitter::Node<'t>>)> {
     let (target, value) = match node.kind() {
         "pair" => (
             node.child_by_field_name("key")?,
@@ -237,12 +272,43 @@ fn named_function<'t>(
         }
         _ => return None,
     };
+    let (value, glued) = detached_arrow(value);
     let function = matches!(
         value.kind(),
         "arrow_function" | "function_expression" | "generator_function"
     );
     let plain = matches!(target.kind(), "identifier" | "property_identifier");
-    (function && plain).then(|| (node_text(target, source).to_string(), value))
+    (function && plain).then(|| (node_text(target, source).to_string(), value, glued))
+}
+
+/// Обойти инструкцию, которую грамматика приклеила к стрелочной функции: её вызовы
+/// принадлежат коду вокруг функции.
+fn visit_glued(
+    glued: Vec<tree_sitter::Node>,
+    ctx: &mut VisitContext,
+    class_name: Option<&str>,
+    current_func: Option<&str>,
+    depth: usize,
+) {
+    for outer in glued {
+        if outer.kind() == "call_expression" {
+            visit_call(outer, ctx, current_func);
+        }
+        let function = glued_to(outer);
+        let mut cursor = outer.walk();
+        for child in outer.children(&mut cursor) {
+            if Some(child) != function {
+                visit_node(
+                    child,
+                    ctx,
+                    class_name,
+                    current_func,
+                    outer.kind(),
+                    depth + 1,
+                );
+            }
+        }
+    }
 }
 
 /// Ключ объекта или присваивание: функция получает их имя, остальное обходится как есть.
@@ -254,8 +320,9 @@ fn visit_named_value(
     current_func: Option<&str>,
     depth: usize,
 ) {
-    if let Some((name, value)) = named_function(node, ctx.source) {
+    if let Some((name, value, glued)) = named_function(node, ctx.source) {
         visit_named_function(node, name, value, ctx, class_name, depth);
+        visit_glued(glued, ctx, class_name, current_func, depth);
         return;
     }
     let mut cursor = node.walk();
@@ -277,12 +344,12 @@ fn visit_named_function(
         .child_by_field_name("parameters")
         .or_else(|| value.child_by_field_name("parameter"))
         .map(|n| node_text(n, source).to_string());
-    let body = node_text(node, source).to_string();
+    let body = declaration_text(node, value, source);
     ctx.functions.push(ParsedFunction {
         name: name.clone(),
         qualified_name: None,
         line_start: node.start_position().row + 1,
-        line_end: node.end_position().row + 1,
+        line_end: value.end_position().row + 1,
         args,
         return_type: None,
         docstring: extract_jsdoc(node, source),
@@ -491,11 +558,12 @@ fn visit_variable_declarator(
     }
 
     if let Some(val) = value_node {
+        let (val, glued) = detached_arrow(val);
         match val.kind() {
             "arrow_function" | "function_expression" | "generator_function" => {
                 // Стрелочная функция или function expression — трактуем как функцию
                 let line_start = node.start_position().row + 1;
-                let line_end = node.end_position().row + 1;
+                let line_end = val.end_position().row + 1;
 
                 let qualified_name = class_name.map(|cn| format!("{}.{}", cn, var_name));
 
@@ -515,7 +583,7 @@ fn visit_variable_declarator(
                     node
                 };
                 let docstring = extract_jsdoc(doc_node, source);
-                let body = node_text(node, source).to_string();
+                let body = declaration_text(node, val, source);
                 let node_hash = sha256_hex(&body);
 
                 ctx.functions.push(ParsedFunction {
@@ -547,6 +615,7 @@ fn visit_variable_declarator(
                         depth + 1,
                     );
                 }
+                visit_glued(glued, ctx, class_name, current_func, depth);
             }
             _ => {
                 // Обычная переменная — сохраняем только на верхнем уровне программы
@@ -1114,6 +1183,44 @@ module.exports = class { stop() { inExports(); } };\n";
         let names: Vec<&str> = result.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["render", "run", "stop"]);
         assert!(result.classes.is_empty(), "{:?}", result.classes);
+    }
+
+    /// Стрелочная функция без точки с запятой, за которой строка со скобки: функция своя,
+    /// а вызовы той строки принадлежат коду вокруг.
+    #[test]
+    fn test_parse_js_arrow_before_a_bracket() {
+        let source = "const load = async (a) => { inLoad() }\n(function(){ inNext() })()\nexports.save = () => { inSave() }\n[1, 2].forEach(step(3))\nconst value = make(1)(2)\n";
+        let result = JavaScriptParser::new().parse(source, "a").unwrap();
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.body.as_str(), f.line_end))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                ("load", "load = async (a) => { inLoad() }", 1),
+                ("save", "exports.save = () => { inSave() }", 3),
+            ]
+        );
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("load", "inLoad"),
+                ("<module>", "inNext"),
+                ("save", "inSave"),
+                ("<module>", "forEach"),
+                ("<module>", "step"),
+                ("<module>", "make"),
+            ]
+        );
+        let variables: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(variables, ["value"]);
     }
 
     /// Повторный экспорт и `import()` подключают модуль.
