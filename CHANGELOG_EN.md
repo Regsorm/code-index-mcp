@@ -14,7 +14,7 @@ Versioning — [SemVer](https://semver.org/).
 - `get_object_structure` shows the commands of document journals.
 - `get_callers` shows where the code passes a procedure name to the platform: `New NotifyDescription("Name", ThisObject)` and `AttachIdleHandler("Name", …)`. Such a row is marked `kind: callback_registration`; the call graph and `find_path` do not change (#251).
 - `git_diff` names both paths of a renamed file, `old_path` and `new_path`; `git_changes_by_object` gives the previous name of the object in `renamed_from`.
-- `get_callers` by a name without a module says in `hint` how many of the calling procedures have a call address that leads to the declared procedure. For `Состояние` or `ПолучитьМакет` almost all calls belong to the platform function, and the answer used to be silent about it.
+- `get_callers` by a name without a module says in `hint` how many of the calling procedures have a call address that leads to the declared procedure. For `Состояние` or `ПолучитьМакет` almost all calls belong to the platform function, and the answer used to be silent about it. Names declared in more than 200 places (`ПриОткрытии`) get no such note.
 
 ### Changed
 
@@ -24,6 +24,7 @@ Versioning — [SemVer](https://semver.org/).
 
 ### Fixed
 
+- The memory of `serve` no longer grows by tens of megabytes with every new `grep_code` over a whole repository: the answer cache kept the names of all scanned files.
 - Calls to a common module through a variable are no longer lost when different modules are assigned to one variable in turn, when the procedure contains `#If`, `Execute` or `Eval`, when the module comes from a local `CommonModule` function or from `Eval("Name")`, or when the variable is passed to a local procedure that does not change it.
 - A call without a module name leads only where the platform allows it: to its own module, the base module, the object module of its form, a global common module or an application module. Previously a call to a platform function got the address of a procedure with the same name: `Состояние(…)` led to an HTTP service and `ПолучитьМакет(…)` to an unrelated form.
 - A common module name taken by a procedure parameter or a module variable is not treated as a call to that module.
