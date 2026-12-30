@@ -7,6 +7,16 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- An empty `repo` or `repos` next to a filled one no longer blocks the call: `null` counts as absent, an empty `repos` gives way to `repo`, and an empty string in `repo` gives way to `repos`. A model that filled both fields used to get error `-32602`. Two filled selectors are still refused (#258).
+- `get_dcs_schema`, `get_data_links`, `find_references` and `find_data_path` no longer treat a table as read when it is named only in a commented-out line of a data composition schema query.
+- `get_event_subscriptions` accepts Russian source kinds in `source`: `ДокументОбъект.X`, `СправочникОбъект.X`, `РегистрНакопленияНаборЗаписей.X` and others. It used to answer that the object is not in the index.
+
+### Updating the index
+
+The data version is 30. A full re-index is needed for 1C dumps with data composition schemas: without it the extra links from schemas to tables in comments remain. The data of other indexes has not changed.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added
