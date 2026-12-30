@@ -487,6 +487,8 @@ fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
                     out.incomplete = Some(format!(
                         "файл прав оборван: не закрыто элементов — {depth}, права после обрыва не прочитаны"
                     ));
+                } else if content.trim().is_empty() {
+                    out.incomplete = Some("файл прав пуст".to_owned());
                 }
                 break;
             }

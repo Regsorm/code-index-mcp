@@ -26,7 +26,8 @@
 
 use std::borrow::Cow;
 
-use quick_xml::events::BytesText;
+use quick_xml::events::{BytesText, Event};
+use quick_xml::Reader;
 
 pub(crate) use code_index_core::parser::xml_1c::general_ref_text;
 
@@ -76,6 +77,42 @@ pub fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes, "UTF-16LE"),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes, "UTF-16BE"),
         _ => String::from_utf8(bytes).map_err(|e| format!("не UTF-8 и нет метки UTF-16: {e}")),
+    }
+}
+
+/// Повреждён ли файл выгрузки: не читается, пуст, оборван или с ошибкой разметки.
+/// `None` — файл цел или его нет.
+pub(crate) fn file_damage(path: &std::path::Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    match read_text(path) {
+        Ok(content) => markup_damage(&content),
+        Err(e) => Some(format!("файл не прочитан: {e}")),
+    }
+}
+
+fn markup_damage(content: &str) -> Option<String> {
+    let mut reader = Reader::from_str(content);
+    let (mut depth, mut empty) = (0usize, true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(_)) => {
+                depth += 1;
+                empty = false;
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Empty(_)) => empty = false,
+            Ok(Event::Eof) if depth > 0 => {
+                return Some(format!("файл оборван: не закрыто элементов — {depth}"));
+            }
+            Ok(Event::Eof) => return empty.then(|| "файл пуст".to_owned()),
+            Ok(_) => {}
+            Err(e) => {
+                let at = reader.buffer_position();
+                return Some(format!("ошибка разметки на позиции {at}: {e}"));
+            }
+        }
     }
 }
 

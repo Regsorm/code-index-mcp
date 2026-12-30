@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
-use super::{rel_path, RepoScan, REPO_DEFAULT};
+use super::{note_file_damage, rel_path, RepoScan, ISSUE_SUBSCRIPTION, REPO_DEFAULT};
 use crate::xml::event_subscriptions::{parse_source_types, EventSubscription, SourceTypes};
 
 pub(crate) fn subscription_owner(repo_root: &Path, path: &Path) -> String {
@@ -12,6 +12,16 @@ pub(crate) fn subscription_owner(repo_root: &Path, path: &Path) -> String {
         .and_then(Path::parent)
         .map(|root| rel_path(repo_root, root))
         .unwrap_or_default()
+}
+
+/// Отметить повреждённое описание подписки: её могло не оказаться в перечне.
+pub(crate) fn note_subscription_damage(
+    repo_root: &Path,
+    conn: &Connection,
+    path: &Path,
+) -> rusqlite::Result<()> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    note_file_damage(repo_root, conn, path, ISSUE_SUBSCRIPTION, &name)
 }
 
 pub(crate) fn insert_event_subscription(

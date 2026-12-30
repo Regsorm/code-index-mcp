@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Damaged dump files are named in the answer. When `Configuration.xml` is truncated, empty or has a markup error, `get_object_structure` and `get_object_profile` give `parse_incomplete` with the path and the reason for an object that is not found: they used to say that there is no such object. `get_event_subscriptions` names a damaged subscription description in `warnings` and sets `complete: false`, `get_role_rights` marks an empty rights file.
+- A truncated `Configuration.xml` no longer makes the running daemon drop the objects that are missing from the rest of the file.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added

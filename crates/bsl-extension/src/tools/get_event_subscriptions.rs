@@ -268,6 +268,14 @@ impl IndexTool for GetEventSubscriptionsTool {
             if built < code_index_core::storage::schema::ROLES_AND_EVENTS_SINCE {
                 warnings.insert("reindex_required: source sets, configuration owners and subscriptions adopted by extensions may be missing; rebuild the index with index --force".to_string());
             }
+            // Подписки из повреждённого описания в ответе может не быть.
+            for (_, path, message) in crate::index_extras::parse_issues(
+                conn,
+                crate::index_extras::ISSUE_SUBSCRIPTION,
+                None,
+            ) {
+                warnings.insert(format!("subscription_incomplete: {path}: {message}"));
+            }
 
             // Динамический WHERE для опциональных фильтров.
             let mut filter_parts: Vec<&str> = Vec::new();

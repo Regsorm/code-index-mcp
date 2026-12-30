@@ -13095,6 +13095,147 @@ async fn partial_xml_is_reported_and_cleared() {
     );
 }
 
+/// Оборванный `Configuration.xml`, оборванное описание подписки и пустой файл прав
+/// называются в ответе. Исправление файлов снимает признаки, а новый обрыв состава
+/// не убирает уже известные объекты.
+#[tokio::test]
+async fn damaged_listing_subscription_and_rights_are_reported() {
+    use code_index_core::extension::{IndexTool, ToolContext};
+    use code_index_core::storage::StoragePool;
+    use serde_json::{json, Value};
+
+    async fn ask(db: &std::path::Path, tool: &dyn IndexTool, args: Value) -> Value {
+        let storage = StoragePool::single(Storage::open_file(db).unwrap());
+        let ctx = ToolContext {
+            repo: "default",
+            root_path: None,
+            language: Some("bsl"),
+            storage: &storage,
+        };
+        tool.execute(args, ctx).await["result"].clone()
+    }
+    use crate::tools::{
+        GetEventSubscriptionsTool, GetObjectProfileTool, GetObjectStructureTool, GetRoleRightsTool,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let put = |file: &str, text: &str| {
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    const LISTING: &str = "<MetaDataObject><Configuration><ChildObjects>\
+        <Catalog>Склады</Catalog><Catalog>Товары</Catalog><Role>Кладовщик</Role>\
+        <EventSubscription>Запись</EventSubscription></ChildObjects></Configuration></MetaDataObject>";
+    const SUBSCRIPTION: &str =
+        "<MetaDataObject xmlns:v8=\"urn:v8\"><EventSubscription><Properties>\
+        <Name>Запись</Name><Source><v8:Type>cfg:CatalogObject.Товары</v8:Type></Source>\
+        <Event>OnWrite</Event><Handler>CommonModule.Цены.ПриЗаписи</Handler></Properties>\
+        </EventSubscription></MetaDataObject>";
+    // Обрыв между элементами: разбор доходит до конца файла без ошибки.
+    let cut = &LISTING[..LISTING.find("<Catalog>Товары").unwrap()];
+    put("Configuration.xml", cut);
+    put(
+        "Catalogs/Товары.xml",
+        "<MetaDataObject><Catalog><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>",
+    );
+    let torn = &SUBSCRIPTION[..SUBSCRIPTION.find("<Handler>").unwrap()];
+    put("EventSubscriptions/Запись.xml", torn);
+    put("Roles/Кладовщик/Ext/Rights.xml", "");
+
+    let db = tmp.path().join("test.db");
+    let open = || {
+        let storage = Storage::open_file(&db).unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        storage
+    };
+    run_index_extras(&repo, &mut open()).unwrap();
+    // У индекса без единого файла своя подсказка, она заменила бы проверяемую.
+    open()
+        .conn()
+        .execute(
+            "INSERT INTO files (path, content_hash, language) VALUES ('Configuration.xml', 'h', 'xml')",
+            [],
+        )
+        .unwrap();
+
+    let goods = json!({"full_name": "Catalog.Товары"});
+    for tool in [
+        &GetObjectStructureTool as &dyn IndexTool,
+        &GetObjectProfileTool,
+    ] {
+        let answer = ask(&db, tool, goods.clone()).await;
+        let issue = &answer["parse_incomplete"][0];
+        assert_eq!(issue["path"], "Configuration.xml", "{answer}");
+        let message = issue["message"].as_str().unwrap_or_default();
+        assert!(message.contains("оборван"), "{answer}");
+        let hint = answer["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("parse_incomplete"), "{answer}");
+    }
+    // Прочитанный объект отвечает без признака.
+    let stores = json!({"full_name": "Catalog.Склады"});
+    let answer = ask(&db, &GetObjectStructureTool, stores).await;
+    assert!(answer.get("parse_incomplete").is_none(), "{answer}");
+
+    let source = json!({"source": "Catalog.Товары"});
+    let answer = ask(&db, &GetEventSubscriptionsTool, source.clone()).await;
+    assert_eq!(answer["complete"], false, "{answer}");
+    let warnings = answer["warnings"].to_string();
+    assert!(
+        warnings.contains("subscription_incomplete: EventSubscriptions/Запись.xml"),
+        "{answer}"
+    );
+    let role = json!({"role": "Кладовщик"});
+    let answer = ask(&db, &GetRoleRightsTool, role.clone()).await;
+    assert_eq!(
+        answer["parse_incomplete"][0]["message"], "файл прав пуст",
+        "{answer}"
+    );
+
+    let fixed = [
+        put("Configuration.xml", LISTING),
+        put("EventSubscriptions/Запись.xml", SUBSCRIPTION),
+        put(
+            "Roles/Кладовщик/Ext/Rights.xml",
+            "<Rights><object><name>Catalog.Товары</name><right><name>Read</name>\
+             <value>true</value></right></object></Rights>",
+        ),
+    ];
+    run_incremental_extras(&repo, &mut open(), &fixed, &[]).unwrap();
+    let answer = ask(&db, &GetObjectStructureTool, goods.clone()).await;
+    assert_eq!(answer["name"], "Товары", "{answer}");
+    let answer = ask(&db, &GetEventSubscriptionsTool, source).await;
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert!(
+        !answer["warnings"]
+            .to_string()
+            .contains("subscription_incomplete"),
+        "{answer}"
+    );
+    let answer = ask(&db, &GetRoleRightsTool, role).await;
+    assert_eq!(answer["objects_count"], 1, "{answer}");
+    assert!(answer.get("parse_incomplete").is_none(), "{answer}");
+
+    let torn = put("Configuration.xml", cut);
+    run_incremental_extras(&repo, &mut open(), &[torn], &[]).unwrap();
+    let answer = ask(&db, &GetObjectStructureTool, goods).await;
+    assert_eq!(answer["name"], "Товары", "{answer}");
+    let answer = ask(
+        &db,
+        &GetObjectStructureTool,
+        json!({"full_name": "Catalog.Новый"}),
+    )
+    .await;
+    assert_eq!(
+        answer["parse_incomplete"][0]["path"], "Configuration.xml",
+        "{answer}"
+    );
+}
+
 /// Состав плана обмена (`Ext/Content.xml`) и запросы схем компоновки
 /// (`Templates/…`) описаны в своих файлах: правка XML самого объекта их связей
 /// не стирает.

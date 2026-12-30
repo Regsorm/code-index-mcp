@@ -801,11 +801,13 @@ fn resolve_metadata(
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
             let suggestions = crate::tools::similar_object_names(conn, full_name);
-            json!({
+            let mut value = json!({
                 "error": format!("object '{}' not found in repo '{}'", full_name, repo_label),
                 "did_you_mean": suggestions,
                 "hint": "Формат '<MetaType>.<Name>': MetaType англ. (Catalog/Document/AccumulationRegister/InformationRegister/ChartOfAccounts/…), Name — точное имя из конфигурации. Список объектов типа — через MCP 1c list_metadata_objects."
-            })
+            });
+            crate::tools::note_unread_listing(conn, &mut value);
+            value
         }
         Err(e) => json!({
             "error": format!("database error: {}", e)

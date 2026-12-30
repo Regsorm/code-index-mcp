@@ -42,7 +42,12 @@ impl<'a> ListedObjects<'a> {
             .get_or_init(|| {
                 let mut out = HashMap::new();
                 for root in self.roots {
-                    match parse_configuration_file(&root.join("Configuration.xml")) {
+                    let path = root.join("Configuration.xml");
+                    if let Some(reason) = crate::xml::file_damage(&path) {
+                        tracing::warn!("состав конфигурации {}: {}", root.display(), reason);
+                        return None;
+                    }
+                    match parse_configuration_file(&path) {
                         Ok(objects) => out.extend(
                             objects
                                 .into_iter()
@@ -216,6 +221,10 @@ pub(crate) fn sync_listed_objects(
     roots: &[PathBuf],
     listed: &ListedObjects<'_>,
 ) -> Result<Vec<PathBuf>> {
+    for root in roots {
+        let path = root.join("Configuration.xml");
+        note_file_damage(repo_root, conn, &path, ISSUE_CONFIGURATION, "Configuration")?;
+    }
     let Some(set) = listed.get().filter(|_| !roots.is_empty()) else {
         return Ok(Vec::new());
     };

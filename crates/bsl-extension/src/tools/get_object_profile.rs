@@ -208,6 +208,9 @@ impl IndexTool for GetObjectProfileTool {
                 }
             };
             crate::tools::note_namesakes(&mut value, &namesakes);
+            if value["found"] != true {
+                crate::tools::note_unread_listing(conn, &mut value);
+            }
             if let Some(offset) = list {
                 let mut items = Vec::new();
                 flatten_profile(&mut value, &mut items);
