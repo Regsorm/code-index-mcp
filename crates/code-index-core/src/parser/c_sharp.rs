@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use anyhow::{anyhow, Result};
 
 use super::callee::callee_name;
@@ -418,6 +421,145 @@ fn visit_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Opt
     });
 }
 
+/// Сколько веток одного условия разбирать порознь: каждая — ещё один разбор файла.
+const MAX_BRANCHES: usize = 4;
+
+/// Разобрать `text` — `source` со скрытыми местами. Второе значение: в тексте есть
+/// синтаксическая ошибка.
+fn visit_text<'a>(
+    ts_parser: &mut tree_sitter::Parser,
+    source: &'a str,
+    text: &[u8],
+) -> Result<(VisitContext<'a>, bool)> {
+    let tree = ts_parser
+        .parse(text, None)
+        .ok_or_else(|| anyhow!("tree-sitter не смог распарсить файл"))?;
+    let root = tree.root_node();
+    let mut ctx = VisitContext::new(source.as_bytes());
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        visit_node(child, &mut ctx, None, None, 0);
+    }
+    Ok((ctx, root.has_error()))
+}
+
+/// Директива условной компиляции в строке: 0 — `#if`, 1 — новая ветка, 2 — `#endif`.
+fn conditional_directive(line: &str) -> Option<usize> {
+    let line = line.trim_start();
+    [&["#if"][..], &["#elif", "#else"], &["#endif"]]
+        .iter()
+        .position(|names| names.iter().any(|name| line.starts_with(name)))
+}
+
+/// Число веток у каждого `#if` в порядке открытия. Второе значение: какая-то ветка — не
+/// целые объявления, скобки в ней не сходятся либо последняя строка не закончена.
+fn conditional_branches(source: &str) -> (Vec<usize>, bool) {
+    let (mut branches, mut torn) = (Vec::new(), false);
+    // У открытых условий: номер, разность скобок и последний знак текущей ветки.
+    let mut open: Vec<(usize, i32, u8)> = Vec::new();
+    for line in source.lines() {
+        let directive = conditional_directive(line);
+        if directive == Some(0) {
+            open.push((branches.len(), 0, b';'));
+            branches.push(1);
+            continue;
+        }
+        let Some((at, balance, last)) = open.last_mut() else {
+            continue;
+        };
+        if directive.is_some() {
+            torn |= *balance != 0 || !b";}]".contains(last);
+            (*balance, *last) = (0, b';');
+        }
+        match directive {
+            Some(1) => branches[*at] += 1,
+            Some(_) => {
+                open.pop();
+            }
+            None if line.trim_start().starts_with('#') => {}
+            None => {
+                let code = line.split("//").next().unwrap_or_default().trim();
+                for byte in code.bytes() {
+                    *balance += i32::from(b"([{".contains(&byte));
+                    *balance -= i32::from(b")]}".contains(&byte));
+                }
+                *last = *code.as_bytes().last().unwrap_or(last);
+            }
+        }
+    }
+    (branches, torn)
+}
+
+/// Текст, где от каждого `#if` осталась ветка `kept`, а если их меньше — последняя.
+/// Директивы и прочие ветки закрыты пробелами: смещения и номера строк прежние.
+fn one_branch(source: &str, branches: &[usize], kept: usize) -> Vec<u8> {
+    let mut text = source.as_bytes().to_vec();
+    // У открытых условий: текущая ветка и та, что остаётся.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let (mut start, mut seen) = (0, 0);
+    for line in source.split_inclusive('\n') {
+        let directive = conditional_directive(line);
+        match directive {
+            Some(0) => {
+                open.push((0, kept.min(branches[seen] - 1)));
+                seen += 1;
+            }
+            Some(1) => {
+                if let Some((now, _)) = open.last_mut() {
+                    *now += 1;
+                }
+            }
+            Some(_) => {
+                open.pop();
+            }
+            None => {}
+        }
+        let end = start + line.len();
+        if directive.is_some() || open.iter().any(|(now, kept)| now != kept) {
+            for byte in &mut text[start..end] {
+                if !matches!(byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+        }
+        start = end;
+    }
+    text
+}
+
+/// Сложить разборы веток: общее объявление остаётся одно, порядок — по строкам.
+fn merge_branches(parts: Vec<VisitContext>) -> Option<VisitContext> {
+    fn extend<T, K: Eq + Hash>(all: &mut Vec<T>, more: Vec<T>, key: impl Fn(&T) -> K) {
+        let known: HashSet<K> = all.iter().map(&key).collect();
+        all.extend(more.into_iter().filter(|item| !known.contains(&key(item))));
+    }
+    let mut parts = parts.into_iter();
+    let mut all = parts.next()?;
+    for part in parts {
+        extend(&mut all.functions, part.functions, |f| {
+            (f.name.clone(), f.line_start)
+        });
+        extend(&mut all.classes, part.classes, |c| {
+            (c.name.clone(), c.line_start)
+        });
+        extend(&mut all.imports, part.imports, |i| {
+            (i.module.clone(), i.line)
+        });
+        extend(&mut all.calls, part.calls, |c| {
+            (c.caller.clone(), c.callee.clone(), c.line)
+        });
+        extend(&mut all.variables, part.variables, |v| {
+            (v.name.clone(), v.line)
+        });
+    }
+    all.functions.sort_by_key(|f| f.line_start);
+    all.classes.sort_by_key(|c| c.line_start);
+    all.imports.sort_by_key(|i| i.line);
+    all.calls.sort_by_key(|c| c.line);
+    all.variables.sort_by_key(|v| v.line);
+    Some(all)
+}
+
 /// Главная функция парсинга C#-файла
 fn parse_csharp(source: &str) -> Result<ParseResult> {
     let mut ts_parser = tree_sitter::Parser::new();
@@ -430,19 +572,28 @@ fn parse_csharp(source: &str) -> Result<ParseResult> {
     #[allow(deprecated)]
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
 
-    let tree = ts_parser
-        .parse(source, None)
-        .ok_or_else(|| anyhow!("tree-sitter не смог распарсить файл"))?;
-
-    let root = tree.root_node();
-    let source_bytes = source.as_bytes();
-
     let lines_total = source.lines().count();
 
-    let mut ctx = VisitContext::new(source_bytes);
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        visit_node(child, &mut ctx, None, None, 0);
+    let (mut ctx, broken) = visit_text(&mut ts_parser, source, source.as_bytes())?;
+    let (branches, torn) = conditional_branches(source);
+    let most = branches.iter().copied().max().unwrap_or(1);
+    // Два заголовка одного блока в `#if` и `#else` открывают скобку дважды, а
+    // закрывается она один раз. Ветки такого файла разбираются порознь. Целые ветки
+    // грамматика понимает сама, ошибка тогда в другом месте.
+    if broken && torn && most <= MAX_BRANCHES {
+        let mut parts = Vec::new();
+        for kept in 0..most {
+            let text = one_branch(source, &branches, kept);
+            let (part, broken) = visit_text(&mut ts_parser, source, &text)?;
+            if broken {
+                parts.clear();
+                break;
+            }
+            parts.push(part);
+        }
+        if let Some(whole) = merge_branches(parts) {
+            ctx = whole;
+        }
     }
 
     Ok(ParseResult {
@@ -500,6 +651,106 @@ namespace App.Core
             .functions
             .iter()
             .any(|f| f.qualified_name.as_deref() == Some("OrderService.OrderService")));
+    }
+
+    /// Заголовок метода в `#if` и в `#else`: класс и оба метода на месте, вызовы общего
+    /// тела записаны за обоими.
+    #[test]
+    fn test_parse_headers_in_conditional_branches() {
+        let parser = CSharpParser::new();
+        let source = r#"
+class Store {
+#if NET8
+  void Load(int id) {
+#else
+  void LoadOld(long id) {
+#endif
+    Open();
+  }
+  void Close() { Free(); }
+}
+class Next { void Run() { Step(); } }
+"#;
+        let result = parser.parse(source, "a.cs").unwrap();
+        let classes: Vec<_> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.line_start, c.line_end))
+            .collect();
+        assert_eq!(classes, [("Store", 2, 11), ("Next", 12, 12)]);
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| {
+                (
+                    f.qualified_name.as_deref().unwrap(),
+                    f.line_start,
+                    f.line_end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                ("Store.Load", 4, 9),
+                ("Store.LoadOld", 6, 9),
+                ("Store.Close", 10, 10),
+                ("Next.Run", 12, 12),
+            ]
+        );
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("Load", "Open"),
+                ("LoadOld", "Open"),
+                ("Close", "Free"),
+                ("Run", "Step"),
+            ]
+        );
+    }
+
+    /// Часть заголовка под `#if` без второй ветки тоже не прячет класс.
+    #[test]
+    fn test_parse_part_of_a_header_in_a_condition() {
+        let source = "class A : B\n#if NET\n  , IC\n#endif\n{\n  void F() { G(); }\n}\n";
+        let result = CSharpParser::new().parse(source, "a.cs").unwrap();
+        assert_eq!(result.classes.len(), 1);
+        let names: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| f.qualified_name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, ["A.F"]);
+    }
+
+    /// Ветки, которые разбираются целиком, видны все, как и раньше, а вложенное условие
+    /// принадлежит своей ветке.
+    #[test]
+    fn test_conditional_text_keeps_one_branch() {
+        let source =
+            "#if A\r\na\r\n#if B\r\nb\r\n#endif\r\n#elif C\r\nc\r\n#else\r\nd\r\n#endif\r\ne\r\n";
+        let (branches, torn) = conditional_branches(source);
+        assert_eq!((branches.as_slice(), torn), ([3, 1].as_slice(), true));
+        for (kept, expected) in [(0, "abe"), (1, "ce"), (2, "de"), (3, "de")] {
+            let text = String::from_utf8(one_branch(source, &branches, kept)).unwrap();
+            assert_eq!(text.len(), source.len());
+            assert_eq!(text.split_whitespace().collect::<String>(), expected);
+        }
+        let source =
+            "class A {\n#if X\n#region R\n  void F() {} // f\n#else\n  void G() {}\n#endif\n}\n";
+        assert_eq!(conditional_branches(source), (vec![2], false));
+        for part in [", IB", "void H()", "if (a) { G();", "} H();"] {
+            let source = format!("#if X\n{part}\n#endif\n");
+            assert_eq!(conditional_branches(&source), (vec![1], true), "{part}");
+        }
+        let result = CSharpParser::new().parse(source, "a.cs").unwrap();
+        let names: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["F", "G"]);
     }
 
     #[test]

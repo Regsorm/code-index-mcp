@@ -7,6 +7,11 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- C, C++: the macros `FMT_BEGIN_NAMESPACE` and `G_BEGIN_DECLS`, `class EXPORT Buffer` and `void read() LOCKS_EXCLUDED(mu_)` no longer hide the class and do not become the name of the function.
+- C#: when `#if` and `#else` hold different headers of one method, the class is not lost, and the method after them belongs to the class.
+
 ## [1.30.0] - 2026-12-30
 
 ### Added

@@ -130,6 +130,104 @@ void m(int a, int b) {
         assert_eq!(calls, [("m", "g"), ("m", "g"), ("m", "h")]);
     }
 
+    /// Макросы вокруг объявлений не прячут класс и не становятся именем функции.
+    #[test]
+    fn test_parse_cpp_macros_around_declarations() {
+        let source = r#"
+#include <vector>
+FMT_BEGIN_NAMESPACE
+class EXPORT Buffer { void grow() { inGrow(); } };
+struct MY_API Row final : public Base { void read() const LOCKS_EXCLUDED(mu_) { inRead(); } };
+class URL final : public Base { int size() NOEXCEPT { return 1; } };
+void work(int a) EXCLUSIVE(mu_,
+                           other_) noexcept { inWork(); }
+FMT_END_NAMESPACE  // конец
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let classes: Vec<_> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.bases.as_deref(), c.line_start))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("Buffer", None, 4),
+                ("Row", Some("Base"), 5),
+                ("URL", Some("Base"), 6),
+            ]
+        );
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.return_type.as_deref(), f.line_end))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                ("grow", Some("void"), 4),
+                ("read", Some("void"), 5),
+                ("size", Some("int"), 6),
+                ("work", Some("void"), 8),
+            ]
+        );
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [("grow", "inGrow"), ("read", "inRead"), ("work", "inWork")]
+        );
+        // Текст в индексе — исходный, вместе с макросом.
+        assert!(result.functions[1].body.contains("LOCKS_EXCLUDED(mu_)"));
+    }
+
+    /// Имя прописными буквами само по себе не макрос.
+    #[test]
+    fn test_parse_cpp_upper_case_names_are_kept() {
+        let source = r#"
+class FOO { };
+struct POINT { int x; };
+struct POINT origin { };
+struct __attribute__((packed)) HEADER { int x; };
+class alignas(8) CELL { explicit(true) CELL(int a) { fill(a); } };
+void loop(int a) {
+    if (a) FOR_EACH(i, a) { step(i); }
+    while (a &&
+        LAST_END
+        && ready(a)) { CHECK(a); }
+    use(new (a) ROW { make() });
+}
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let named = |name: &str| result.classes.iter().any(|c| c.name == name);
+        assert!(named("FOO") && named("POINT") && !named("origin"));
+        assert!(named("HEADER") && named("CELL"));
+        assert!(result.functions.iter().any(|f| f.name == "CELL"));
+        let calls: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(
+            calls,
+            ["fill", "FOR_EACH", "step", "ready", "CHECK", "use", "make"]
+        );
+    }
+
+    /// Скобки в `#if` и в комментарии к макросу строкой ниже не относятся.
+    #[test]
+    fn test_parse_cpp_macro_below_other_brackets() {
+        let source = r#"
+#if !defined(NO_THROW)
+TEST_CASE("one") { inOne(); }
+#endif
+// как в g(x)
+TEST_CASE("two") { inTwo(); }
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let calls: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(calls, ["TEST_CASE", "inOne", "TEST_CASE", "inTwo"]);
+    }
+
     /// Код глубже предела обхода отмечен как разобранный не полностью (#194).
     #[test]
     fn too_deep_file_is_marked_incomplete() {
