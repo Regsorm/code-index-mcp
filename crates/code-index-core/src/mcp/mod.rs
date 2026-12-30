@@ -3582,6 +3582,7 @@ impl ServerHandler for CodeIndexServer {
             .cloned();
         if let Some(arguments) = request.arguments.as_mut() {
             args::normalize(arguments);
+            multi_repo::drop_empty_selectors(arguments);
             if let Some(tool) = &extension {
                 tool.adopt_object_name(arguments);
             }

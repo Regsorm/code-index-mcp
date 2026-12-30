@@ -199,6 +199,49 @@ fn floats_are_not_changed_on_the_way_to_the_client() {
     assert!(text.contains("92.69364161849711"), "{text}");
 }
 
+/// Пустой `repo` или `repos` рядом с заполненным не мешает вызову (#258), а два
+/// заполненных селектора по-прежнему спорят.
+#[test]
+fn empty_repo_selectors_do_not_block_the_call() {
+    let ws = Workspace::new("selectors");
+    let ask = |selectors: Value| {
+        let mut args = json!({"pattern": "def f"});
+        for (key, value) in selectors.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        call_json(&ws, "grep_code", args)
+    };
+    let one = ask(json!({"repo": "py"}));
+    assert!(one["result"]["files"]["a.py"].is_array(), "{one}");
+    for selectors in [
+        json!({"repo": "py", "repos": null}),
+        json!({"repo": "py", "repos": []}),
+    ] {
+        let answer = ask(selectors.clone());
+        assert_eq!(
+            answer["result"]["files"], one["result"]["files"],
+            "{selectors}"
+        );
+        assert!(answer.get("unknown_params").is_none(), "{answer}");
+    }
+    let set = |answer: &Value| answer["result"]["repos"][0]["payload"]["result"]["files"].clone();
+    let many = ask(json!({"repos": ["py"]}));
+    assert!(set(&many)["a.py"].is_array(), "{many}");
+    for selectors in [
+        json!({"repo": null, "repos": ["py"]}),
+        json!({"repo": "", "repos": ["py"]}),
+    ] {
+        assert_eq!(set(&ask(selectors.clone())), set(&many), "{selectors}");
+    }
+    // Инструмент одного репозитория тоже не спотыкается о пустой repos.
+    let body = call_json(
+        &ws,
+        "get_function",
+        json!({"repo": "py", "name": "f", "repos": null}),
+    );
+    assert_eq!(body["result"][0]["name"], "f", "{body}");
+}
+
 /// Отрицательное число - ошибка и у инструмента ядра, и у инструмента 1С, а не
 /// ответ с молча подставленным значением.
 #[test]

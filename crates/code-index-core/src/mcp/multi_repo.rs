@@ -82,6 +82,32 @@ fn selector_error(message: &str, registered: &[String]) -> SelectorError {
     ))
 }
 
+/// Убрать из вызова пустые селекторы (#258): модель видит `repo` и `repos` двумя
+/// необязательными полями и часто заполняет оба. `null` — параметр не передан. Пустой
+/// список рядом с непустым `repo` и пустая строка рядом с непустым `repos` не выбирают
+/// ничего и уступают второму селектору. Одинокие `repos: []` и `repo: ""` остаются:
+/// их отказ объясняет ошибку. Два непустых селектора — по-прежнему конфликт.
+pub fn drop_empty_selectors(args: &mut serde_json::Map<String, Value>) {
+    for key in ["repo", "repos"] {
+        if args.get(key).is_some_and(Value::is_null) {
+            args.remove(key);
+        }
+    }
+    let blank_repo = match args.get("repo") {
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => return,
+    };
+    let empty_list = match args.get("repos") {
+        Some(Value::Array(items)) => items.is_empty(),
+        _ => return,
+    };
+    match (blank_repo, empty_list) {
+        (false, true) => args.remove("repos"),
+        (true, false) => args.remove("repo"),
+        _ => None,
+    };
+}
+
 /// Разобрать селектор репозиториев из аргументов вызова.
 ///
 /// `Ok(None)` — селектора нет вовсе (прежнее одиночное поведение с
@@ -1243,6 +1269,46 @@ mod tests {
                 resolve_repo_selector(&args(bad.clone()), &aliases()).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn empty_selectors_give_way() {
+        for (given, left) in [
+            (json!({"repo": "ut", "repos": null}), json!({"repo": "ut"})),
+            (json!({"repo": "ut", "repos": []}), json!({"repo": "ut"})),
+            (
+                json!({"repo": null, "repos": ["ut"]}),
+                json!({"repos": ["ut"]}),
+            ),
+            (
+                json!({"repo": " ", "repos": ["ut"]}),
+                json!({"repos": ["ut"]}),
+            ),
+            (
+                json!({"repo": null, "repos": null, "x": null}),
+                json!({"x": null}),
+            ),
+            // одному селектору уступать нечему, два непустых спорят
+            (json!({"repos": []}), json!({"repos": []})),
+            (json!({"repo": ""}), json!({"repo": ""})),
+            (
+                json!({"repo": "", "repos": []}),
+                json!({"repo": "", "repos": []}),
+            ),
+            (json!({"repo": null, "repos": []}), json!({"repos": []})),
+            (
+                json!({"repo": "ut", "repos": ["ut"]}),
+                json!({"repo": "ut", "repos": ["ut"]}),
+            ),
+            (
+                json!({"repo": 7, "repos": []}),
+                json!({"repo": 7, "repos": []}),
+            ),
+        ] {
+            let mut got = args(given.clone());
+            drop_empty_selectors(&mut got);
+            assert_eq!(Value::Object(got), left, "{given}");
         }
     }
 
