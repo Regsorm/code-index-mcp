@@ -75,7 +75,11 @@ fn not_a_module(path: &str) -> Option<Value> {
     let known = ext.eq_ignore_ascii_case("os")
         || code_index_core::indexer::form_bin::is_bsl_module(Path::new(&path_unified));
     (!known).then(|| {
-        json!({ "error": format!("«{path}» - не модуль 1С: инструмент разбирает файлы .bsl, .os и Form.bin обычных форм") })
+        json!({ "error": format!(
+            "«{path}» - не модуль 1С: инструмент разбирает файлы .bsl, .os и Form.bin обычных \
+             форм. Границы и текст функции из другого файла даёт get_function, её вызовы - \
+             get_callees, строки файла - read_file"
+        ) })
     })
 }
 
@@ -1027,7 +1031,9 @@ mod tests {
             };
             let res = tool.execute(args, ctx).await;
             let error = res["error"].as_str().unwrap_or_default();
-            assert!(error.contains("не модуль 1С"), "{}: {res}", tool.name());
+            for part in ["не модуль 1С", "get_function", "get_callees", "read_file"] {
+                assert!(error.contains(part), "{}: {res}", tool.name());
+            }
         }
         for module in [
             "a/Module.bsl",
