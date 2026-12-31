@@ -199,13 +199,16 @@ class API_EXPORT Message {
     Stream(char* buf, int len) : std::ostream(nullptr), buf_(buf, len) { rdbuf(&buf_); }
     Stream(Stream&& other) noexcept : std::ostream(nullptr) { swap(other); }
     int ctr() const { return ctr_; }
+    using value_type = int;
   };
+  template <class K = int, If<Bound<K, true>> = 0>
+  Iter put(K&& key CAPTURED_BY_THIS, int n) LIFETIME_BOUND { return place(key); }
   void flush() { send(); }
 };
 "#;
         let result = CppParser::new().parse(source, "a.cpp").unwrap();
         let classes: Vec<_> = result.classes.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(classes, ["Message", "Stream"]);
+        assert_eq!(classes, ["Message", "Stream", "value_type"]);
         let functions: Vec<_> = result
             .functions
             .iter()
@@ -213,8 +216,17 @@ class API_EXPORT Message {
             .collect();
         assert_eq!(
             functions,
-            [("Stream", 9), ("Stream", 10), ("ctr", 11), ("flush", 13)]
+            [
+                ("Stream", 9),
+                ("Stream", 10),
+                ("ctr", 11),
+                ("put", 15),
+                ("flush", 16)
+            ]
         );
+        let placed =
+            |c: &crate::parser::types::ParsedCall| c.caller == "put" && c.callee == "place";
+        assert!(result.calls.iter().any(placed));
     }
 
     /// Имя прописными буквами само по себе не макрос.

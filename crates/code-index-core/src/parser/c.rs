@@ -453,9 +453,9 @@ fn visit_type_name(
         _ => Some(node),
     };
     let record = holder.and_then(record_with_body);
-    // `typedef int UserId;` и `using UserId = int;`. Псевдонимы внутри класса и
-    // функции — их части, а `typedef struct A A;` второго имени не даёт.
-    if record.is_none() && class_name.is_none() && current_func.is_none() {
+    // `typedef int UserId;` и `using UserId = int;`, в том числе внутри класса. Псевдоним
+    // внутри функции — её часть, а `typedef struct A A;` второго имени не даёт.
+    if record.is_none() && current_func.is_none() {
         push_alias(node, ctx);
     }
     let first = record.and_then(|r| push_type_names(node, r, ctx));
@@ -631,7 +631,10 @@ fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
 
     let mut hidden = Vec::new();
     for found in SCOPE.captures_iter(text) {
-        hidden.push(found.get(1).expect("группа обязательна").range());
+        let name = found.get(1).expect("группа обязательна").range();
+        if !continues_directive(text, name.start) {
+            hidden.push(name);
+        }
     }
     for found in RECORD.captures_iter(text) {
         // `class URL final {`: класс называется `URL`.
@@ -678,6 +681,9 @@ fn blanked(text: &[u8], hidden: Vec<Range<usize>>) -> Vec<u8> {
 ///   становится функцией `TEST_BEGIN`;
 /// - `DISABLE_WARNING(4275)` перед `class Имя {` и перед `public:`;
 /// - `ATTR_USED` перед конструктором класса, объявленного в этом же файле.
+///
+/// И пометка у параметра, `f(T&& value LIFETIME_BOUND) {`: с ней грамматика теряет
+/// тело функции.
 fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
     static ALONE: LazyLock<Regex> = LazyLock::new(|| {
         pattern(r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[ \t]*\r?\n[ \t]*\r?$")
@@ -698,6 +704,16 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
         )
     });
 
+    static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"[\w>&*][\s&*]+([a-z_]\w*)[ \t]+([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\s*[,)]")
+    });
+    // После этих слов прописными записан тип или имя: `(const FOO_T)`, `(int FOO_BAR)`.
+    const NOT_A_NAME: [&str; 23] = [
+        "const", "volatile", "struct", "class", "enum", "union", "typename", "sizeof", "return",
+        "case", "new", "register", "unsigned", "signed", "int", "long", "short", "char", "bool",
+        "float", "double", "void", "auto",
+    ];
+
     let group = |found: &Captures, n: usize| found.get(n).expect("группа обязательна").range();
     let mut hidden: Vec<_> = CALL.captures_iter(text).map(|c| group(&c, 1)).collect();
     let mut records: Option<HashSet<&[u8]>> = None;
@@ -716,7 +732,20 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
             hidden.push(name);
         }
     }
+    for found in PARAMETER.captures_iter(text) {
+        let word = &text[group(&found, 1)];
+        if !NOT_A_NAME.iter().any(|other| word == other.as_bytes()) {
+            hidden.push(group(&found, 2));
+        }
+    }
+    hidden.retain(|range| !continues_directive(text, range.start));
     hidden
+}
+
+/// Продолжает ли строка с этим местом директиву: предыдущая кончается на `\`.
+fn continues_directive(text: &[u8], at: usize) -> bool {
+    let line = text[..at].iter().rposition(|c| *c == b'\n').unwrap_or(0);
+    text[..line].trim_ascii_end().ends_with(b"\\")
 }
 
 /// Закончено ли на этом месте предыдущее объявление: иначе имя на своей строке —
@@ -870,6 +899,22 @@ int add(int a, int b) {
             without_macros(b"int limits[] = {\n    HIGH_LIMIT\n\n};\n"),
             None
         );
+        // Продолжение `#define` остаётся на месте, иначе он забирает строку ниже.
+        for text in [
+            "#define MMAP \\\n\tDO_IOCTL(a, b)\n\nstruct mmap_args {\n\tint a;\n};\n",
+            "#define LAST \\\n\tLIST_END\nstruct list {\n\tint a;\n};\n",
+            "#define MASK \\\n\tFLAG_ONE\n\nstruct mask {\n\tint a;\n};\n",
+        ] {
+            assert_eq!(without_macros(text.as_bytes()), None, "{text}");
+            let result = CParser::new().parse(text, "test.h").unwrap();
+            assert_eq!(result.classes.len(), 1, "{text}");
+        }
+        for text in [
+            "int f(const FOO_T);\n",
+            "int f(unsigned A_B, struct C_D);\n",
+        ] {
+            assert_eq!(without_macros(text.as_bytes()), None, "{text}");
+        }
     }
 
     /// Имя из `typedef struct {…} Имя;` — имя типа, как у `struct Имя {…}`.
