@@ -430,9 +430,29 @@ fn ordinary_form_event(code: &str) -> Option<&'static str> {
     })
 }
 
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `6,<идентификатор кнопки>,1` — начало записи о кнопке командной панели.
+fn is_panel_button(code: &str) -> bool {
+    let mut fields = code.split(',');
+    let start = (fields.next(), fields.next(), fields.next(), fields.next());
+    matches!(start, (Some(version), Some(id), Some(count), None)
+        if is_number(version) && is_number(count) && id.len() == 36 && id.split('-').count() == 5)
+}
+
 /// Обработчики событий обычной формы из её разметки:
 /// `{<код события>,<тип>,{3,"<процедура>",…`. Код события элемента зависит от вида
 /// элемента, поэтому имя такого события не называется, остаётся код.
+///
+/// У кнопки командной панели на месте кода стоит её идентификатор:
+/// `{6,<идентификатор>,1,<тип>,{3,"<процедура>",{1,"<действие>",…`. Это команда формы,
+/// и называется она именем действия.
 pub fn parse_ordinary_form(layout: &str) -> Vec<FormHandler> {
     let mut handlers = Vec::new();
     for (at, _) in layout.match_indices(ORDINARY_HANDLER) {
@@ -440,21 +460,25 @@ pub fn parse_ordinary_form(layout: &str) -> Vec<FormHandler> {
         let Some((_, code)) = before.rsplit_once('{') else {
             continue;
         };
-        let name = layout[at + ORDINARY_HANDLER.len()..]
-            .split('"')
-            .nth(1)
-            .unwrap_or("");
-        let is_number = !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit());
-        let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-        if !is_number || !is_name {
+        let mut quoted = layout[at + ORDINARY_HANDLER.len()..].split('"');
+        let name = quoted.nth(1).unwrap_or("");
+        let is_button = is_panel_button(code);
+        if !(is_button || is_number(code)) || !is_name(name) {
             continue;
         }
+        let (event, kind) = if is_button {
+            let action = quoted.nth(1).filter(|action| is_name(action));
+            (action.unwrap_or(name).to_owned(), "command")
+        } else {
+            let event = ordinary_form_event(code)
+                .map_or_else(|| format!("событие элемента, код {code}"), str::to_owned);
+            (event, "event")
+        };
         handlers.push(FormHandler {
-            event: ordinary_form_event(code)
-                .map_or_else(|| format!("событие элемента, код {code}"), str::to_owned),
+            event,
             handler: name.to_owned(),
             element: None,
-            kind: "event",
+            kind,
         });
     }
     handlers
@@ -496,6 +520,40 @@ mod tests {
                     "СписокПриВыводеСтроки".to_string()
                 ),
                 ("ПередОткрытием".to_string(), "ПроверитьПрава".to_string()),
+            ]
+        );
+    }
+
+    /// Кнопка командной панели: на месте кода события — идентификатор кнопки.
+    #[test]
+    fn panel_buttons_of_an_ordinary_form_are_commands() {
+        const ID: &str = "d4472289-3ce7-43d3-a718-3c9c4c0d2a59";
+        let entry = |code: &str, handler: &str, action: &str| {
+            format!(
+                "{{{code},{ORDINARY_HANDLER},\r\n{{3,\"{handler}\",\r\n{{1,\"{action}\",\r\n\
+                 {{1,1,\r\n{{\"ru\",\"Начать запись\"}}\r\n}}}}}}}}"
+            )
+        };
+        let layout = [
+            entry(&format!("6,{ID},1"), "НачатьЗапись", "ДействиеЗаписи"),
+            entry("0", "КнопкаНажатие", "КнопкаНажатие"),
+            // Не кнопка: короткий идентификатор, лишнее поле, буква вместо числа.
+            entry("6,d4472289,1", "Чужая", "Чужая"),
+            entry(&format!("6,{ID},1,1"), "Чужая", "Чужая"),
+            entry(&format!("a,{ID},1"), "Чужая", "Чужая"),
+            entry("70001", "ПриОткрытии", "ПриОткрытии"),
+        ]
+        .join(",");
+        let got: Vec<_> = parse_ordinary_form(&layout)
+            .into_iter()
+            .map(|h| format!("{} {}: {}", h.kind, h.event, h.handler))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "command ДействиеЗаписи: НачатьЗапись",
+                "event событие элемента, код 0: КнопкаНажатие",
+                "event ПриОткрытии: ПриОткрытии",
             ]
         );
     }

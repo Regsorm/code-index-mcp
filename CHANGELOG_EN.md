@@ -17,6 +17,7 @@ Versioning — [SemVer](https://semver.org/).
 - An empty `repo` or `repos` next to a filled one no longer blocks the call: `null` counts as absent, an empty `repos` gives way to `repo`, and an empty string in `repo` gives way to `repos`. A model that filled both fields used to get error `-32602`. Two filled selectors are still refused (#258).
 - `get_dcs_schema`, `get_data_links`, `find_references` and `find_data_path` no longer treat a table as read when it is named only in a commented-out line of a data composition schema query.
 - `get_event_subscriptions` accepts Russian source kinds in `source`: `ДокументОбъект.X`, `СправочникОбъект.X`, `РегистрНакопленияНаборЗаписей.X` and others. It used to answer that the object is not in the index.
+- Command bar buttons of an ordinary form (`Form.bin`) are reported as commands: `get_form_handlers` names their procedures, and `get_callers` shows that a button calls the procedure. Such records used to be skipped, and the procedure looked unused. An existing index gets the buttons after `index --force`.
 
 ### Updating the index
 
