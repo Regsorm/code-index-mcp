@@ -184,6 +184,39 @@ FMT_END_NAMESPACE  // конец
         assert!(result.functions[1].body.contains("LOCKS_EXCLUDED(mu_)"));
     }
 
+    /// Макросы на своей строке перед классом, перед `public:` и перед конструктором
+    /// не прячут ни класс, ни его конструкторы (glog).
+    #[test]
+    fn test_parse_cpp_macro_lines_inside_a_class() {
+        let source = r#"
+class API_EXPORT Message {
+ public:
+  DISABLE_WARNING(4275)
+  class API_EXPORT Stream : public std::ostream {
+    WARNING_POP()
+   public:
+    ATTR_USED
+    Stream(char* buf, int len) : std::ostream(nullptr), buf_(buf, len) { rdbuf(&buf_); }
+    Stream(Stream&& other) noexcept : std::ostream(nullptr) { swap(other); }
+    int ctr() const { return ctr_; }
+  };
+  void flush() { send(); }
+};
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let classes: Vec<_> = result.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(classes, ["Message", "Stream"]);
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.line_start))
+            .collect();
+        assert_eq!(
+            functions,
+            [("Stream", 9), ("Stream", 10), ("ctr", 11), ("flush", 13)]
+        );
+    }
+
     /// Имя прописными буквами само по себе не макрос.
     #[test]
     fn test_parse_cpp_upper_case_names_are_kept() {

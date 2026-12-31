@@ -1,8 +1,10 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, Result};
-use regex::bytes::Regex;
+use regex::bytes::{Captures, Regex};
 
 use super::callee::callee_name;
 use super::types::too_deep;
@@ -649,9 +651,17 @@ fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
             hidden.extend(macros.map(|m| tail.start() + m.start()..tail.start() + m.end()));
         }
     }
-    if hidden.is_empty() {
-        return None;
+    let first = (!hidden.is_empty()).then(|| blanked(text, hidden));
+    let seen = first.as_deref().unwrap_or(text);
+    let lines = macro_lines(seen);
+    if lines.is_empty() {
+        return first;
     }
+    Some(blanked(seen, lines))
+}
+
+/// Текст, в котором эти места закрыты пробелами, а переводы строк остались.
+fn blanked(text: &[u8], hidden: Vec<Range<usize>>) -> Vec<u8> {
     let mut text = text.to_vec();
     for range in hidden {
         for byte in &mut text[range] {
@@ -660,7 +670,67 @@ fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(text)
+    text
+}
+
+/// Макросы на своей строке, которые грамматика приклеивает к следующему объявлению:
+/// - `DIAGNOSTIC_POP` и пустая строка после него: иначе `TEST_BEGIN(имя) {` ниже
+///   становится функцией `TEST_BEGIN`;
+/// - `DISABLE_WARNING(4275)` перед `class Имя {` и перед `public:`;
+/// - `ATTR_USED` перед конструктором класса, объявленного в этом же файле.
+fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
+    static ALONE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[ \t]*\r?\n[ \t]*\r?$")
+    });
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+[ \t]*\([^(){};]*\))[ \t]*\r?\n(?:\s*(?:class|struct)[ \t]+[A-Za-z_][\w \t]*(?:\{|:[^:])|[ \t]*(?:public|private|protected)[ \t]*:)",
+        )
+    });
+    static BEFORE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[ \t]*\r?\n[ \t]*(?:explicit[ \t]+)?([A-Za-z_]\w*)[ \t]*\(",
+        )
+    });
+    static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"\b(?:class|struct)[ \t]+(?:[A-Z][A-Z0-9_]*[ \t]+)?([A-Za-z_]\w*)(?:[ \t]+final)?\s*(?:\{|:[^:])",
+        )
+    });
+
+    let group = |found: &Captures, n: usize| found.get(n).expect("группа обязательна").range();
+    let mut hidden: Vec<_> = CALL.captures_iter(text).map(|c| group(&c, 1)).collect();
+    let mut records: Option<HashSet<&[u8]>> = None;
+    for found in BEFORE_NAME.captures_iter(text) {
+        let records = records.get_or_insert_with(|| {
+            let names = RECORD.captures_iter(text);
+            names.map(|c| &text[group(&c, 1)]).collect()
+        });
+        if records.contains(&text[group(&found, 2)]) {
+            hidden.push(group(&found, 1));
+        }
+    }
+    for found in ALONE.captures_iter(text) {
+        let name = group(&found, 1);
+        if ends_declaration(&text[..name.start]) {
+            hidden.push(name);
+        }
+    }
+    hidden
+}
+
+/// Закончено ли на этом месте предыдущее объявление: иначе имя на своей строке —
+/// продолжение перечисления или выражения.
+fn ends_declaration(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let line = before.rsplit(|c| *c == b'\n').next().unwrap_or(before);
+    let line = line.trim_ascii_start();
+    before.is_empty()
+        || before.ends_with(b";")
+        || before.ends_with(b"}")
+        || before.ends_with(b"*/")
+        || line.starts_with(b"#")
+        || line.starts_with(b"//")
 }
 
 fn pattern(text: &str) -> Regex {
@@ -777,6 +847,29 @@ int add(int a, int b) {
         let result = CParser::new().parse(source, "test.c").unwrap();
         let names: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["basic"]);
+    }
+
+    /// Макрос один на строке не забирает имя у следующей функции (jemalloc).
+    #[test]
+    fn test_parse_c_macro_on_its_own_line() {
+        let source = "TEST_BEGIN(first) {\n    one();\n}\nTEST_END\n\n/* снова включить */\nDIAGNOSTIC_POP\n\nTEST_BEGIN(second) {\n    two();\n}\nTEST_END\n\nint limits[] = {\n    LOW_LIMIT,\n    HIGH_LIMIT\n\n};\n";
+        let result = CParser::new().parse(source, "test.c").unwrap();
+        let names: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.line_start))
+            .collect();
+        assert_eq!(names, [("first", 1), ("second", 9)]);
+        let calls: Vec<_> = result
+            .calls
+            .iter()
+            .map(|c| (c.caller.as_str(), c.callee.as_str()))
+            .collect();
+        assert_eq!(calls, [("first", "one"), ("second", "two")]);
+        assert_eq!(
+            without_macros(b"int limits[] = {\n    HIGH_LIMIT\n\n};\n"),
+            None
+        );
     }
 
     /// Имя из `typedef struct {…} Имя;` — имя типа, как у `struct Имя {…}`.
