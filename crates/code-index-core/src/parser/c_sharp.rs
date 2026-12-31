@@ -575,12 +575,17 @@ fn parse_csharp(source: &str) -> Result<ParseResult> {
     let lines_total = source.lines().count();
 
     let (mut ctx, broken) = visit_text(&mut ts_parser, source, source.as_bytes())?;
-    let (branches, torn) = conditional_branches(source);
+    // Файл без ошибок разбора не просматривается второй раз.
+    let (branches, torn) = if broken {
+        conditional_branches(source)
+    } else {
+        (Vec::new(), false)
+    };
     let most = branches.iter().copied().max().unwrap_or(1);
     // Два заголовка одного блока в `#if` и `#else` открывают скобку дважды, а
     // закрывается она один раз. Ветки такого файла разбираются порознь. Целые ветки
     // грамматика понимает сама, ошибка тогда в другом месте.
-    if broken && torn && most <= MAX_BRANCHES {
+    if torn && most <= MAX_BRANCHES {
         let mut parts = Vec::new();
         for kept in 0..most {
             let text = one_branch(source, &branches, kept);
