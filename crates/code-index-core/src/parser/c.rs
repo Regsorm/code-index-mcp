@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use anyhow::{anyhow, Result};
-use regex::bytes::{Captures, Regex};
+use regex::bytes::{Captures, Regex, RegexBuilder};
 
 use super::callee::callee_name;
 use super::types::too_deep;
@@ -792,8 +792,11 @@ fn ends_declaration(before: &[u8]) -> bool {
         || line.starts_with(b"//")
 }
 
+/// Имена макросов латинские, поэтому классы `\w`, `\s` и `\b` здесь без Юникода.
 fn pattern(text: &str) -> Regex {
-    Regex::new(text).expect("выражение постоянно и верно")
+    let mut builder = RegexBuilder::new(text);
+    let built = builder.unicode(false).build();
+    built.expect("выражение постоянно и верно")
 }
 
 /// Стоит ли перед скобками, которые закрылись на `end`, имя функции. Перед
