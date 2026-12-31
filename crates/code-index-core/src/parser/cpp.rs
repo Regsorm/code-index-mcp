@@ -229,6 +229,54 @@ class API_EXPORT Message {
         assert!(result.calls.iter().any(placed));
     }
 
+    /// Несколько макросов у класса, макрос перед `template` и перед конструктором на той
+    /// же строке (abseil, fmt).
+    #[test]
+    fn test_parse_cpp_macros_before_declarations() {
+        let source = r#"
+class NULLABLE ATTR_OWNER Callable : private Base { using Impl = Base; void call() { run(); } };
+class API URL final { int port() { return 1; } };
+API_EXPORT
+template <typename T> struct is_adaptor { static auto check(T* p) -> int { return probe(p); } };
+class View {
+ public:
+  LIB_CONSTEXPR View(const char* s) : data_(s) { size_ = length(s); }
+  LIB_INLINE explicit View(int n) { fill(n); }
+};
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let classes: Vec<_> = result
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c.line_start))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("Callable", 2),
+                ("Impl", 2),
+                ("URL", 3),
+                ("is_adaptor", 5),
+                ("View", 6)
+            ]
+        );
+        let functions: Vec<_> = result
+            .functions
+            .iter()
+            .map(|f| f.qualified_name.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                "Callable::call",
+                "URL::port",
+                "is_adaptor::check",
+                "View::View",
+                "View::View"
+            ]
+        );
+    }
+
     /// Имя прописными буквами само по себе не макрос.
     #[test]
     fn test_parse_cpp_upper_case_names_are_kept() {

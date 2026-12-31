@@ -618,7 +618,7 @@ fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
     // У `struct` имя макроса обязано иметь `_`: `struct POINT p {1, 2};` — переменная.
     static RECORD: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"\b(?:class[ \t]+([A-Z][A-Z0-9_]*)|struct[ \t]+([A-Z][A-Z0-9]*_[A-Z0-9_]*))[ \t]+([A-Za-z_]\w*)(?:[ \t]+final)?\s*(?:\{|:[^:])",
+            r"\b(?:class((?:[ \t]+[A-Z][A-Z0-9_]*)+)|struct((?:[ \t]+[A-Z][A-Z0-9]*_[A-Z0-9_]*)+))[ \t]+([A-Za-z_]\w*)(?:[ \t]+final)?\s*(?:\{|:[^:])",
         )
     });
     static TAIL: LazyLock<Regex> = LazyLock::new(|| {
@@ -637,10 +637,16 @@ fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
         }
     }
     for found in RECORD.captures_iter(text) {
-        // `class URL final {`: класс называется `URL`.
-        if &found[3] != b"final" {
-            hidden.extend(found.get(1).or(found.get(2)).map(|name| name.range()));
+        let Some(macros) = found.get(1).or(found.get(2)) else {
+            continue;
+        };
+        let mut range = macros.range();
+        // `class API URL final {`: класс называется `URL`.
+        if &found[3] == b"final" {
+            let name = macros.as_bytes().iter().rposition(|c| b" \t".contains(c));
+            range.end = range.start + name.unwrap_or(0);
         }
+        hidden.push(range);
     }
     for found in TAIL.captures_iter(text) {
         let tail = found.get(1).expect("группа обязательна");
@@ -676,11 +682,12 @@ fn blanked(text: &[u8], hidden: Vec<Range<usize>>) -> Vec<u8> {
     text
 }
 
-/// Макросы на своей строке, которые грамматика приклеивает к следующему объявлению:
+/// Макросы в начале строки, которые грамматика приклеивает к следующему объявлению:
 /// - `DIAGNOSTIC_POP` и пустая строка после него: иначе `TEST_BEGIN(имя) {` ниже
 ///   становится функцией `TEST_BEGIN`;
 /// - `DISABLE_WARNING(4275)` перед `class Имя {` и перед `public:`;
-/// - `ATTR_USED` перед конструктором класса, объявленного в этом же файле.
+/// - `LIB_EXPORT` перед строкой, которая начинает объявление: `template <…>`, `class`;
+/// - `ATTR_USED` перед конструктором класса из этого же файла, и на одной строке с ним.
 ///
 /// И пометка у параметра, `f(T&& value LIFETIME_BOUND) {`: с ней грамматика теряет
 /// тело функции.
@@ -693,9 +700,14 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
             r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+[ \t]*\([^(){};]*\))[ \t]*\r?\n(?:\s*(?:class|struct)[ \t]+[A-Za-z_][\w \t]*(?:\{|:[^:])|[ \t]*(?:public|private|protected)[ \t]*:)",
         )
     });
+    static BEFORE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[ \t]*\r?\n[ \t]*(?:template|class|struct|enum|union|namespace|using|typedef|static|extern|inline|constexpr|explicit|virtual)\b",
+        )
+    });
     static BEFORE_NAME: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[ \t]*\r?\n[ \t]*(?:explicit[ \t]+)?([A-Za-z_]\w*)[ \t]*\(",
+            r"(?m)^[ \t]*([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:[ \t]*\r?\n[ \t]*|[ \t]+)(?:explicit[ \t]+)?([A-Za-z_]\w*)[ \t]*\(",
         )
     });
     static RECORD: LazyLock<Regex> = LazyLock::new(|| {
@@ -715,7 +727,10 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
     ];
 
     let group = |found: &Captures, n: usize| found.get(n).expect("группа обязательна").range();
-    let mut hidden: Vec<_> = CALL.captures_iter(text).map(|c| group(&c, 1)).collect();
+    let before_declaration = CALL
+        .captures_iter(text)
+        .chain(BEFORE_WORD.captures_iter(text));
+    let mut hidden: Vec<_> = before_declaration.map(|c| group(&c, 1)).collect();
     let mut records: Option<HashSet<&[u8]>> = None;
     for found in BEFORE_NAME.captures_iter(text) {
         let records = records.get_or_insert_with(|| {
