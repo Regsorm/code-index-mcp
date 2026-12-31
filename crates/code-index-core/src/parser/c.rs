@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use anyhow::{anyhow, Result};
+use regex::bytes::Regex;
 
 use super::callee::callee_name;
 use super::types::too_deep;
@@ -600,6 +602,112 @@ fn without_directive_tails(source: &str) -> Cow<'_, [u8]> {
     text
 }
 
+/// Макросы, которые грамматика принимает за имена, закрыты пробелами: разбор теряет из-за
+/// них класс или называет функцию именем макроса. Смещения и номера строк не меняются.
+/// - `FMT_BEGIN_NAMESPACE`, `G_END_DECLS` на своей строке;
+/// - `class EXPORT Имя {`;
+/// - `void f() LOCKS_EXCLUDED(mu_) {`.
+///
+/// Без таких макросов в тексте — `None`.
+fn without_macros(text: &[u8]) -> Option<Vec<u8>> {
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"(?m)^[ \t]*([A-Z0-9_]*_(?:BEGIN|END)(?:_[A-Z0-9_]*)?)[ \t]*(?:/[/*].*)?\r?$")
+    });
+    // У `struct` имя макроса обязано иметь `_`: `struct POINT p {1, 2};` — переменная.
+    static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"\b(?:class[ \t]+([A-Z][A-Z0-9_]*)|struct[ \t]+([A-Z][A-Z0-9]*_[A-Z0-9_]*))[ \t]+([A-Za-z_]\w*)(?:[ \t]+final)?\s*(?:\{|:[^:])",
+        )
+    });
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"\)((?:\s|&|(?:const|volatile|override|final|noexcept)\b|[A-Z][A-Z0-9_]*\b(?:[ \t]*\([^(){};]*\))?)+)\{",
+        )
+    });
+    static MACRO: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"\b[A-Z][A-Z0-9_]*\b(?:[ \t]*\([^(){};]*\))?"));
+
+    let mut hidden = Vec::new();
+    for found in SCOPE.captures_iter(text) {
+        hidden.push(found.get(1).expect("группа обязательна").range());
+    }
+    for found in RECORD.captures_iter(text) {
+        // `class URL final {`: класс называется `URL`.
+        if &found[3] != b"final" {
+            hidden.extend(found.get(1).or(found.get(2)).map(|name| name.range()));
+        }
+    }
+    for found in TAIL.captures_iter(text) {
+        let tail = found.get(1).expect("группа обязательна");
+        let mut macros = MACRO.find_iter(tail.as_bytes()).peekable();
+        // После пустой строки идёт другое объявление: `mq_gen(…)`, ниже `TEST_BEGIN(имя) {`.
+        let near = macros.peek().is_some_and(|m| {
+            let before = &tail.as_bytes()[..m.start()];
+            before.iter().filter(|c| **c == b'\n').count() < 2
+        });
+        if near && follows_function_name(text, tail.start()) {
+            hidden.extend(macros.map(|m| tail.start() + m.start()..tail.start() + m.end()));
+        }
+    }
+    if hidden.is_empty() {
+        return None;
+    }
+    let mut text = text.to_vec();
+    for range in hidden {
+        for byte in &mut text[range] {
+            if !matches!(byte, b'\r' | b'\n') {
+                *byte = b' ';
+            }
+        }
+    }
+    Some(text)
+}
+
+fn pattern(text: &str) -> Regex {
+    Regex::new(text).expect("выражение постоянно и верно")
+}
+
+/// Стоит ли перед скобками, которые закрылись на `end`, имя функции. Перед
+/// `if (a) FOR_EACH(i) {` стоит условие, и макрос в нём — вызов, а в
+/// `struct alignas(8) FOO {` прописными буквами записано имя структуры. Скобки в `#if` и
+/// в комментарии к макросу строкой ниже не относятся.
+fn follows_function_name(text: &[u8], end: usize) -> bool {
+    const OTHER: [&str; 15] = [
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "constexpr",
+        "noexcept",
+        "new",
+        "return",
+        "explicit",
+        "requires",
+        "alignas",
+        "decltype",
+        "__attribute__",
+        "__declspec",
+    ];
+    let mut open = 0;
+    let start = text[..end].iter().rposition(|c| {
+        open += i32::from(*c == b')') - i32::from(*c == b'(');
+        open == 0
+    });
+    let before = text[..start.unwrap_or(0)].trim_ascii_end();
+    let name = before
+        .iter()
+        .rposition(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+        .map_or(0, |at| at + 1);
+    let (before, word) = before.split_at(name);
+    let line = before.rsplit(|c| *c == b'\n').next().unwrap_or(before);
+    // Слово целиком прописными — сам макрос: `DEPRECATED("…") FOO() {`.
+    word.iter().any(u8::is_ascii_lowercase)
+        && !OTHER.iter().any(|other| word == other.as_bytes())
+        && !line.trim_ascii_start().starts_with(b"#")
+        && !line.windows(2).any(|pair| pair == b"//")
+}
+
 /// Общая точка входа для C и C++ (`is_cpp` выбирает грамматику).
 pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     let mut ts_parser = tree_sitter::Parser::new();
@@ -617,8 +725,10 @@ pub(crate) fn parse_c(source: &str, is_cpp: bool) -> Result<ParseResult> {
     #[allow(deprecated)]
     ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
 
+    let text = without_directive_tails(source);
+    let text = without_macros(&text).map_or(text, Cow::Owned);
     let tree = ts_parser
-        .parse(without_directive_tails(source), None)
+        .parse(text, None)
         .ok_or_else(|| anyhow!("tree-sitter не смог распарсить файл"))?;
 
     let root = tree.root_node();
@@ -658,6 +768,15 @@ int add(int a, int b) {
         let result = parser.parse(source, "test.c").unwrap();
         assert_eq!(result.functions.len(), 1);
         assert_eq!(result.functions[0].name, "add");
+    }
+
+    /// После пустой строки макрос начинает своё объявление, а не дополняет предыдущее.
+    #[test]
+    fn test_parse_c_macro_after_an_empty_line() {
+        let source = "mq_gen(mq_, mq_t)\n\nTEST_BEGIN(basic) {\n    run();\n}\n";
+        let result = CParser::new().parse(source, "test.c").unwrap();
+        let names: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["basic"]);
     }
 
     /// Имя из `typedef struct {…} Имя;` — имя типа, как у `struct Имя {…}`.
