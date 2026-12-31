@@ -28,13 +28,13 @@ Versioning — [SemVer](https://semver.org/).
 - `query_call_sites`, `get_line_context` and `get_node_structure` count nesting deeper than 255 blocks and return an error for a file that is not a 1C module. Previously `page.html` looked like a module without procedures.
 - TypeScript: a template string with a type argument, ``sql<User>`…` ``, gets into the call graph.
 - JavaScript, TypeScript: an arrow function without a semicolon, followed by a line that starts with a bracket (`const load = () => {…}` and `(function () {…})()` below), stays a function and does not become a variable.
-- Go: a method of a generic type, `func (s *Set[K]) Add()`, has the full name `Set.Add`.
-- C, C++: the macros `FMT_BEGIN_NAMESPACE` and `G_BEGIN_DECLS`, `class EXPORT Buffer` and `void read() LOCKS_EXCLUDED(mu_)` no longer hide the class and do not become the name of the function.
+- Go: a method of a generic type, `func (s *Set[K]) Add()`, has the full name `Set.Add`. The former name, such as `Set[K].Len`, still finds the method in a request.
+- C, C++: the macros `FMT_BEGIN_NAMESPACE` and `G_BEGIN_DECLS`, `class EXPORT Buffer`, `void read() LOCKS_EXCLUDED(mu_)` and a macro on its own line before a class, a constructor or a function no longer hide the class and do not become the name of the function.
 - C#: when `#if` and `#else` hold different headers of one method, the class is not lost, and the method after them belongs to the class.
 
 ### Updating the index
 
-The data version is 30. A full re-index is needed for 1C dumps with data composition schemas: without it the extra links from schemas to tables in comments remain. The data of other indexes has not changed.
+The data version is 30. A full re-index is needed for 1C dumps with data composition schemas (without it the extra links from schemas to tables in comments remain), with ordinary forms (command bar buttons appear) and with folder names in decomposed Unicode form, and for C, C++, C#, Go, JavaScript and TypeScript projects. The data of other indexes has not changed.
 
 ## [1.30.0] - 2026-12-30
 
