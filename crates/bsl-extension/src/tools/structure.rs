@@ -23,6 +23,7 @@
 use code_index_core::mcp::page;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -68,10 +69,13 @@ fn stored_path(storage: &code_index_core::storage::Storage, path: &str) -> Strin
 
 /// Ответ на путь файла, который не модуль 1С: разбор нашёл бы в нём пустоту.
 fn not_a_module(path: &str) -> Option<Value> {
-    let ext = path.rsplit(['/', '\\']).next()?.rsplit_once('.')?.1;
-    let known = ["bsl", "os"].iter().any(|e| ext.eq_ignore_ascii_case(e));
+    let path_unified = path.replace('\\', "/");
+    let ext = path_unified.rsplit('/').next()?.rsplit_once('.')?.1;
+    // Модуль обычной формы лежит в `Ext/Form.bin`, индекс разбирает его как BSL.
+    let known = ext.eq_ignore_ascii_case("os")
+        || code_index_core::indexer::form_bin::is_bsl_module(Path::new(&path_unified));
     (!known).then(|| {
-        json!({ "error": format!("«{path}» - не модуль 1С: инструмент разбирает файлы .bsl и .os") })
+        json!({ "error": format!("«{path}» - не модуль 1С: инструмент разбирает файлы .bsl, .os и Form.bin обычных форм") })
     })
 }
 
@@ -1025,9 +1029,16 @@ mod tests {
             let error = res["error"].as_str().unwrap_or_default();
             assert!(error.contains("не модуль 1С"), "{}: {res}", tool.name());
         }
-        for module in ["a/Module.bsl", "tests/run.os", "a/MODULE.BSL"] {
+        for module in [
+            "a/Module.bsl",
+            "tests/run.os",
+            "a/MODULE.BSL",
+            "a/Forms/Форма/Ext/Form.bin",
+            "a\\Forms\\Форма\\Ext\\Form.bin",
+        ] {
             assert!(not_a_module(module).is_none(), "{module}");
         }
+        assert!(not_a_module("a/Templates/Макет/Ext/Template.bin").is_some());
     }
 
     /// Содержимое берётся из базы — и именно оно разбирается инструментами.
