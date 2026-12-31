@@ -1050,17 +1050,28 @@ fn indexed_symbol(storage: &crate::storage::Storage, name: String) -> String {
         {
             canonical
         }
-        // До версии данных 29 метод из `class << self` в Ruby назывался `self#метод`.
-        _ => match name.strip_prefix("self#") {
-            Some(method)
-                if !storage.symbol_known(&name, None).unwrap_or(false)
-                    && storage.symbol_known(method, None).unwrap_or(false) =>
+        _ => match renamed_symbol(&name) {
+            Some(now)
+                if !storage.full_name_known(&name).unwrap_or(false)
+                    && storage.full_name_known(&now).unwrap_or(false) =>
             {
-                method.to_string()
+                now
             }
             _ => name,
         },
     }
+}
+
+/// Нынешнее имя символа, который прежние версии данных называли иначе:
+/// - до 29 метод из `class << self` в Ruby — `self#метод`;
+/// - до 30 метод обобщённого типа Go — `Set[K].Len`, теперь `Set.Len`.
+fn renamed_symbol(name: &str) -> Option<String> {
+    if let Some(method) = name.strip_prefix("self#") {
+        return Some(method.to_string());
+    }
+    let (owner, method) = name.rsplit_once("].")?;
+    let (owner, _) = owner.split_once('[')?;
+    Some(format!("{owner}.{method}"))
 }
 
 // ── Реализации инструментов ─────────────────────────────────────────────────
@@ -6950,6 +6961,28 @@ mod tests {
             }
             assert_eq!(indexed_symbol(&storage, "run".into()), "run");
             assert_eq!(indexed_symbol(&storage, "self#none".into()), "self#none");
+        }
+    }
+
+    /// Метод обобщённого типа Go находится и по прежнему полному имени, с параметрами.
+    #[test]
+    fn go_method_is_found_by_its_former_name() {
+        for (stored, asked) in [
+            ("Set.Len", "Set[K].Len"),
+            ("Set[K].Len", "Set[K].Len"),
+            ("Pair.Swap", "Pair[K, V].Swap"),
+        ] {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .conn()
+                .execute_batch(&format!(
+                    "INSERT INTO files (id, path, content_hash, language) VALUES (1, 'a.go', 'h', 'go');
+                     INSERT INTO functions (file_id, name, qualified_name, line_start, line_end, body, node_hash)
+                     VALUES (1, 'f', '{stored}', 1, 1, '', 'h');"
+                ))
+                .unwrap();
+            assert_eq!(indexed_symbol(&storage, asked.into()), stored);
+            assert_eq!(indexed_symbol(&storage, "Map[K].Len".into()), "Map[K].Len");
         }
     }
 

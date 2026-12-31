@@ -3886,6 +3886,22 @@ impl Storage {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
+    /// Есть ли в индексе символ с таким именем или функция с таким полным именем.
+    pub(crate) fn full_name_known(&self, name: &str) -> Result<bool> {
+        if self.symbol_known(name, None)? {
+            return Ok(true);
+        }
+        let hit: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM functions WHERE qualified_name = ?1 LIMIT 1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
     /// Кратчайший путь A→B в универсальном графе вызовов (итеративный cycle-safe BFS по `calls`).
     ///
     /// Возвращает рёбра первого найденного пути (BFS, длина ≤ `max_depth`) или
