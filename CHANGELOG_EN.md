@@ -29,7 +29,7 @@ Versioning — [SemVer](https://semver.org/).
 - TypeScript: a template string with a type argument, ``sql<User>`…` ``, gets into the call graph.
 - JavaScript, TypeScript: an arrow function without a semicolon, followed by a line that starts with a bracket (`const load = () => {…}` and `(function () {…})()` below), stays a function and does not become a variable.
 - Go: a method of a generic type, `func (s *Set[K]) Add()`, has the full name `Set.Add`. The former name, such as `Set[K].Len`, still finds the method in a request.
-- C, C++: the macros `FMT_BEGIN_NAMESPACE` and `G_BEGIN_DECLS`, `class EXPORT Buffer`, `void read() LOCKS_EXCLUDED(mu_)` and a macro on its own line before a class, a constructor or a function no longer hide the class and do not become the name of the function.
+- C, C++: the macros `FMT_BEGIN_NAMESPACE` and `G_BEGIN_DECLS`, `class EXPORT Buffer`, `void read() LOCKS_EXCLUDED(mu_)` a macro on its own line before a declaration and a macro after a parameter no longer hide the class, the constructor and the function body and do not become the name of the function. Type aliases (`using`, `typedef`) inside a class are recorded too.
 - C#: when `#if` and `#else` hold different headers of one method, the class is not lost, and the method after them belongs to the class.
 
 ### Updating the index
