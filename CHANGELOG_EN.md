@@ -20,6 +20,8 @@ Versioning — [SemVer](https://semver.org/).
 - Command bar buttons of an ordinary form (`Form.bin`) are reported as commands: `get_form_handlers` names their procedures, and `get_callers` shows that a button calls the procedure. Such records used to be skipped, and the procedure looked unused. An existing index gets the buttons after `index --force`.
 - Damaged dump files are named in the answer. When `Configuration.xml` is truncated, empty or has a markup error, `get_object_structure` and `get_object_profile` give `parse_incomplete` with the path and the reason for an object that is not found: they used to say that there is no such object. `get_event_subscriptions` names a damaged subscription description in `warnings` and sets `complete: false`, `get_role_rights` marks an empty rights file.
 - A truncated `Configuration.xml` no longer makes the running daemon drop the objects that are missing from the rest of the file.
+- A dump whose folders are written in the decomposed Unicode form (names with "й" and "ё" can look like that after macOS) answers the same way as an ordinary one. `get_callers` finds the calls of a common module and of a manager module, `get_role_rights` finds the rights of a role, and an EDT object is found by its name. The name taken from a folder used to be compared with the name in the code byte by byte.
+- `get_line_context`, `get_node_structure` and `query_call_sites` accept `path` in any Unicode form and with backslashes.
 
 ### Updating the index
 

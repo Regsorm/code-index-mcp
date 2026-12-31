@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use rusqlite::params;
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
 
@@ -37,9 +38,12 @@ const EXPORT_MARK: &str = "%) Экспорт%";
 ///   и 1C:EDT (без него).
 /// * `other`   — прочие модули; участвуют только в проверке «это имя
 ///   где-нибудь экспортно» (отсев платформенного балласта).
+///
+/// `owner` приводится к NFC: папки, созданные на macOS, бывают в NFD, а в коде
+/// имена собранные.
 pub(crate) fn classify_module(path: &str) -> (&'static str, Option<String>, Option<String>) {
     if let Some(owner) = common_module_name(path) {
-        return ("common", Some(owner.to_owned()), None);
+        return ("common", Some(owner.nfc().collect()), None);
     }
     let Some(dir) = path.strip_suffix("/ManagerModule.bsl") else {
         return ("other", None, None);
@@ -56,7 +60,11 @@ pub(crate) fn classify_module(path: &str) -> (&'static str, Option<String>, Opti
         _ => None,
     };
     match manager {
-        Some((object, folder)) => ("manager", Some(object.to_owned()), Some(folder.to_owned())),
+        Some((object, folder)) => (
+            "manager",
+            Some(object.nfc().collect()),
+            Some(folder.to_owned()),
+        ),
         None => ("other", None, None),
     }
 }

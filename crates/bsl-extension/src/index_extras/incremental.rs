@@ -1407,7 +1407,7 @@ fn edt_object_from_mdo(path: &Path) -> Option<(String, String)> {
     }
     let folder = obj_dir.parent()?.file_name()?.to_str()?;
     edt_meta_type_by_folder(folder)?;
-    Some((folder.to_string(), stem.to_string()))
+    Some((folder.to_string(), stem.nfc().collect()))
 }
 
 /// Полное имя объекта EDT по пути его `.mdo`. Подсистема — с цепочкой
@@ -1440,7 +1440,7 @@ fn edt_role_name(path: &Path) -> Option<String> {
     if role_dir.parent()?.file_name()?.to_str()? != "Roles" {
         return None;
     }
-    Some(role.to_string())
+    Some(role.nfc().collect())
 }
 
 /// Тот же файл во всех проектах EDT, основа первой (#201). Объект, который есть в
@@ -1791,7 +1791,7 @@ fn update_edt_template_for_file(
         ) else {
             continue;
         };
-        let full_name = format!("{meta_type}.{obj_name}");
+        let full_name = format!("{meta_type}.{}", obj_name.nfc().collect::<String>());
         // У удалённого файла содержимого паспорт получит причину «нет файла
         // содержимого», у нового — размер и путь.
         row = crate::xml::edt_mdo::parse_mdo_templates(&content)

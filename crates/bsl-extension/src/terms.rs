@@ -121,13 +121,15 @@ pub fn fold_text(s: &str) -> String {
 /// `("Catalog", "Номенклатура")`. Работает и для форм
 /// (`…/Forms/ФормаЭлемента/Ext/Form/Module.bsl` — тот же объект), и для
 /// sub-config-префиксов (`base/Catalogs/…`, `extensions/X/Catalogs/…`).
-/// `None` — модуль вне объектных папок (например, `Configuration/…`).
+/// `None` — модуль вне объектных папок (например, `Configuration/…`). Имя в NFC, как
+/// в `metadata_objects`.
 pub fn object_from_module_path(path: &str) -> Option<(&'static str, String)> {
+    use unicode_normalization::UnicodeNormalization;
     let comps: Vec<&str> = path.split(['/', '\\']).collect();
     for i in 0..comps.len().saturating_sub(1) {
         for (folder, meta_type) in MODULE_FOLDERS {
             if comps[i] == *folder {
-                return Some((meta_type, comps[i + 1].to_string()));
+                return Some((meta_type, comps[i + 1].nfc().collect()));
             }
         }
     }
@@ -275,6 +277,10 @@ mod tests {
         assert_eq!(
             object_from_module_path("base/CommonModules/РаботаСоСкидками/Ext/Module.bsl"),
             Some(("CommonModule", "РаботаСоСкидками".to_string()))
+        );
+        assert_eq!(
+            object_from_module_path("Catalogs/Е\u{308}лка/Ext/ObjectModule.bsl"),
+            Some(("Catalog", "Ёлка".to_string()))
         );
         assert_eq!(
             object_from_module_path("Configuration/ManagedApplicationModule.bsl"),

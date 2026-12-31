@@ -59,6 +59,13 @@ impl StructureCache {
     }
 }
 
+/// Путь из запроса в том виде, в каком он записан в индексе: в другой форме
+/// Юникода или с обратной косой чертой это тот же файл.
+fn stored_path(storage: &code_index_core::storage::Storage, path: &str) -> String {
+    let stored = storage.resolve_user_path(path).ok().flatten();
+    stored.unwrap_or_else(|| path.to_owned())
+}
+
 /// Прочитать модуль: сперва из базы (там он лежит сжатым), при отсутствии —
 /// с диска. Возвращает текст и признак источника.
 fn read_module(
@@ -378,7 +385,7 @@ impl IndexTool for QueryCallSitesTool {
             // Кандидаты: файл, процедура-вызыватель или вызываемый — первые
             // MAX_FILES_PER_CALL и полное их число.
             let (candidates, candidates_total) = match (path, caller, callee) {
-                (Some(p), _, _) => (vec![p.to_string()], 1),
+                (Some(p), _, _) => (vec![stored_path(&storage, p)], 1),
                 (None, Some(c), _) => files_defining(&storage, c, MAX_FILES_PER_CALL, files_offset),
                 (None, None, Some(callee)) => {
                     files_calling(&storage, callee, MAX_FILES_PER_CALL, files_offset)
@@ -594,7 +601,7 @@ impl IndexTool for GetNodeStructureTool {
                 })
             };
             let mut files = match explicit_path {
-                Some(p) => vec![p.to_string()],
+                Some(p) => vec![stored_path(&storage, p)],
                 None => files_defining_any(&storage, &[name.to_string()], MAX_FILES_PER_CALL, 0).0,
             };
             let mut found = find(&files);
@@ -763,12 +770,13 @@ impl IndexTool for GetLineContextTool {
                 Ok(s) => s,
                 Err(e) => return json!({ "error": format!("хранилище недоступно: {e}") }),
             };
-            let Some((source, from)) = read_module(&storage, ctx.root_path, path) else {
+            let path = stored_path(&storage, path);
+            let Some((source, from)) = read_module(&storage, ctx.root_path, &path) else {
                 return json!({ "error": format!("модуль «{path}» не найден ни в базе, ни на диске") });
             };
             let structure = parse_structure(&source);
 
-            let procedure = procedures_of(&storage, path)
+            let procedure = procedures_of(&storage, &path)
                 .into_iter()
                 .find(|(_, start, end)| *start <= line && line <= *end)
                 .map(|(name, start, end)| json!({ "name": name, "line_start": start, "line_end": end }));
@@ -978,6 +986,41 @@ mod tests {
         assert_eq!(structure.calls[0].callee, "Вызываемая");
         assert_eq!(structure.calls[0].caller, "Тест");
         assert!(!structure.calls[0].in_loop);
+    }
+
+    /// Путь модуля в запросе бывает в другой форме Юникода, чем на диске.
+    #[tokio::test]
+    async fn module_path_in_another_unicode_form() {
+        let tmp = TempDir::new().unwrap();
+        let stored = "CommonModules/Краи\u{306}/Ext/Module.bsl";
+        let pool = code_index_core::storage::StoragePool::single(storage_with_file(&tmp, stored));
+        for path in ["CommonModules/Край/Ext/Module.bsl", stored] {
+            for (tool, args) in [
+                (
+                    &GetLineContextTool as &dyn IndexTool,
+                    json!({ "path": path, "line": 2 }),
+                ),
+                (
+                    &GetNodeStructureTool,
+                    json!({ "path": path, "name": "Тест" }),
+                ),
+                (&QueryCallSitesTool, json!({ "path": path })),
+            ] {
+                let ctx = ToolContext {
+                    repo: "default",
+                    root_path: None,
+                    language: Some("bsl"),
+                    storage: &pool,
+                };
+                let res = tool.execute(args, ctx).await;
+                assert!(res.get("error").is_none(), "{}: {res}", tool.name());
+                let found = match tool.name() {
+                    "query_call_sites" => &res["calls"][0]["path"],
+                    _ => &res["path"],
+                };
+                assert_eq!(found, stored, "{}: {res}", tool.name());
+            }
+        }
     }
 
     /// Хранилище с модулем `content`, его процедурой «Тест» и записанными вызовами.

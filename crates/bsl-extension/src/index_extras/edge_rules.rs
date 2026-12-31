@@ -14,6 +14,7 @@ use code_index_core::indexer::form_bin::is_bsl_module;
 use code_index_core::parser::bsl::RESULT_CALL_PREFIX;
 use rayon::prelude::*;
 use rusqlite::params;
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
 
@@ -718,7 +719,7 @@ fn common_modules(conn: &rusqlite::Connection) -> Result<NameSet> {
     let mut names = NameSet::default();
     while let Some(row) = rows.next()? {
         if let Some(name) = common_module_name(row.get_ref(0)?.as_str()?) {
-            names.insert(name);
+            names.insert(&name.nfc().collect::<String>());
         }
     }
     Ok(names)

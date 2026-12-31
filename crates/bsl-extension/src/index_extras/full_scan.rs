@@ -693,21 +693,21 @@ pub(crate) fn index_role_rights(scan: &RepoScan, conn: &rusqlite::Connection) ->
                 .and_then(|ext| ext.parent())
                 .and_then(|d| d.file_name())
                 .and_then(|s| s.to_str());
-            let role_name = match role_name {
-                Some(n) => n,
+            let role_name: String = match role_name {
+                Some(n) => n.nfc().collect(),
                 None => continue,
             };
             let source = rel_path(&scan.repo_root, path);
             match parse_role_access_file(path) {
                 Ok(Some(access)) => {
                     roles += 1;
-                    total += insert_role_access(conn, role_name, access, &source)?;
+                    total += insert_role_access(conn, &role_name, access, &source)?;
                 }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!("role_rights {}: {}", path.display(), e);
                     let message = format!("файл прав не прочитан: {}", e.root_cause());
-                    set_parse_issue(conn, &source, ISSUE_RIGHTS, role_name, Some(&message))?;
+                    set_parse_issue(conn, &source, ISSUE_RIGHTS, &role_name, Some(&message))?;
                 }
             }
         }

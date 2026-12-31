@@ -1224,6 +1224,71 @@ fn edt_form_name_in_nfd() {
     assert_eq!(p.count(resolved), 1);
 }
 
+/// Папки записаны на диске в NFD, как после macOS, а имена в коде и в запросах в NFC.
+#[test]
+fn folder_names_in_nfd() {
+    const MODULE: &str = "CommonModules/Краи\u{306}/Ext/Module.bsl";
+    const MANAGER: &str = "Catalogs/Е\u{308}лка/Ext/ManagerModule.bsl";
+    const RIGHTS: &str = "Roles/Бригадныи\u{306}/Ext/Rights.xml";
+    const ROLE: &str = "SELECT count(*) FROM role_rights WHERE role_name = 'Бригадный'";
+    const FOUND: &str = "SELECT count(*) FROM proc_call_graph WHERE callee_proc_key IS NOT NULL";
+    let conf = configuration(
+        "<CommonModule>Край</CommonModule><CommonModule>Вызов</CommonModule>\
+         <Catalog>Ёлка</Catalog><Role>Бригадный</Role>",
+    );
+    let rights = |right: &str| {
+        format!(
+            "<Rights><object><name>Catalog.Ёлка</name><right><name>{right}</name>\
+             <value>true</value></right></object></Rights>"
+        )
+    };
+    let body = "Процедура Проверить() Экспорт\nКонецПроцедуры\n";
+    let mut p = Project::new(&[
+        ("Configuration.xml", Some(&conf)),
+        (MODULE, Some(body)),
+        (
+            MANAGER,
+            Some("Процедура Найти() Экспорт\nКонецПроцедуры\n"),
+        ),
+        (
+            "CommonModules/Вызов/Ext/Module.bsl",
+            Some("Процедура Т() Экспорт\n\tКрай.Проверить();\n\tСправочники.Ёлка.Найти();\nКонецПроцедуры\n"),
+        ),
+        (RIGHTS, Some(&rights("Read"))),
+    ]);
+    assert_eq!((p.count(FOUND), p.count(ROLE)), (2, 1));
+    p.edit("права сменились", &[(RIGHTS, Some(&rights("Insert")))]);
+    p.edit("модуля нет", &[(MODULE, None)]);
+    assert_eq!((p.count(FOUND), p.count(ROLE)), (1, 1));
+    p.edit("модуль вернулся", &[(MODULE, Some(body))]);
+    assert_eq!(p.count(FOUND), 2);
+
+    let mdo = |kind: &str, name: &str| {
+        format!(
+            "<mdclass:{kind} xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{name}\">\
+             <name>{name}</name></mdclass:{kind}>"
+        )
+    };
+    const CATALOG: &str = "src/Catalogs/Е\u{308}лка/Е\u{308}лка.mdo";
+    const EDT_RIGHTS: &str = "src/Roles/Бригадныи\u{306}/Rights.rights";
+    const OBJECT: &str = "SELECT count(*) FROM metadata_objects WHERE full_name = 'Catalog.Ёлка'";
+    let catalog = mdo("Catalog", "Ёлка");
+    let mut p = Project::new(&[
+        (
+            "src/Configuration/Configuration.mdo",
+            Some(&mdo("Configuration", "Конф")),
+        ),
+        (CATALOG, Some(&catalog)),
+        (EDT_RIGHTS, Some(&rights("Read"))),
+    ]);
+    assert_eq!((p.count(OBJECT), p.count(ROLE)), (1, 1));
+    p.edit("права сменились", &[(EDT_RIGHTS, Some(&rights("Insert")))]);
+    p.edit("описания нет", &[(CATALOG, None)]);
+    assert_eq!((p.count(OBJECT), p.count(ROLE)), (0, 1));
+    p.edit("описание вернулось", &[(CATALOG, Some(&catalog))]);
+    assert_eq!(p.count(OBJECT), 1);
+}
+
 /// Опись выгрузки в индекс файлов не входит, поэтому её правку при остановленном
 /// демоне находит отдельная проверка, а не проход по файлам.
 #[test]
