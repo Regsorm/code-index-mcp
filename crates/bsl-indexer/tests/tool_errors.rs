@@ -33,12 +33,18 @@ impl Workspace {
         std::fs::create_dir_all(ws.home()).unwrap();
         start_fake_daemon(&ws.home());
 
+        let long = "x".repeat(40_000);
+        let long_and_end = format!("{long}\nend\n");
         let mut config = String::new();
         for (alias, language, files) in [
             (
                 "py",
                 "python",
-                &[("a.py", "def f():\n    pass\n\n\ndef g():\n    f()\n")][..],
+                &[
+                    ("a.py", "def f():\n    pass\n\n\ndef g():\n    f()\n"),
+                    ("long.py", long.as_str()),
+                    ("long.txt", long_and_end.as_str()),
+                ][..],
             ),
             (
                 "ut",
@@ -286,4 +292,54 @@ fn imports_of_a_missing_file_are_refused() {
         missing["error"].as_str().unwrap().contains("b.py"),
         "{missing}"
     );
+}
+
+/// Отказ называет причину, а пустой построчный поиск — шаблон, которому нужны две строки.
+#[test]
+fn grep_explains_the_pattern() {
+    let ws = Workspace::new("pattern");
+    for tool in ["grep_code", "grep_text", "grep_body"] {
+        let answer = call_json(&ws, tool, json!({"repo": "py", "regex": "f("}));
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert!(error.contains("unclosed group"), "{tool}: {answer}");
+    }
+    for tool in ["grep_code", "grep_text"] {
+        for (regex, two_lines) in [(r"pass\n+def", true), (r"absent[^\n]", false)] {
+            let answer = call_json(&ws, tool, json!({"repo": "py", "regex": regex}));
+            let hint = answer["hint"].as_str().unwrap_or_default();
+            assert!(hint.contains("0 совпадений"), "{tool}: {answer}");
+            let explained = hint.contains("каждой строкой отдельно");
+            assert_eq!(explained, two_lines, "{tool}: {answer}");
+        }
+    }
+}
+
+/// Строка длиннее предела ответа названа, а продолжение не ведёт за конец файла.
+#[test]
+fn a_cut_line_is_named() {
+    let ws = Workspace::new("long");
+    let read = |file: &str, range: Value| {
+        let mut args = json!({"repo": "py", "path": file});
+        args.as_object_mut()
+            .unwrap()
+            .extend(range.as_object().unwrap().clone());
+        call_json(&ws, "read_file", args)
+    };
+    for (file, next) in [("long.py", Value::Null), ("long.txt", json!(2))] {
+        let answer = read(file, json!({}));
+        let hint = answer["result"]["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains("показано её начало, 32768 байт из 40000"),
+            "{hint}"
+        );
+        assert!(hint.contains("line_start=1"), "{hint}");
+        assert_eq!(answer["page"]["next_line"], next, "{file}");
+        let whole = read(file, json!({"line_start": 1, "line_end": 1}));
+        assert_eq!(
+            whole["result"]["content"].as_str().unwrap().len(),
+            40_000,
+            "{file}"
+        );
+        assert!(whole["result"].get("hint").is_none(), "{file}");
+    }
 }

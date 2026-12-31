@@ -22,6 +22,10 @@ Versioning — [SemVer](https://semver.org/).
 - A truncated `Configuration.xml` no longer makes the running daemon drop the objects that are missing from the rest of the file.
 - A dump whose folders are written in the decomposed Unicode form (names with "й" and "ё" can look like that after macOS) answers the same way as an ordinary one. `get_callers` finds the calls of a common module and of a manager module, `get_role_rights` finds the rights of a role, and an EDT object is found by its name. The name taken from a folder used to be compared with the name in the code byte by byte.
 - `get_line_context`, `get_node_structure` and `query_call_sites` accept `path` in any Unicode form and with backslashes.
+- `read_file`: for a line longer than the response limit, `hint` says that only its beginning is shown, how many bytes, and how to read more. The next page no longer points past the end of the file.
+- `grep_code` and `grep_text` give the reason why a pattern was rejected. When nothing matches and the pattern contains `\n`, `hint` explains that the search goes line by line.
+- `query_call_sites` with `files_offset` past the last module returns the real number of modules in `files_candidates` instead of 0.
+- `query_call_sites`, `get_line_context` and `get_node_structure` count nesting deeper than 255 blocks and return an error for a file that is not a 1C module. Previously `page.html` looked like a module without procedures.
 
 ### Updating the index
 

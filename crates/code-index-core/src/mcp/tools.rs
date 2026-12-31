@@ -179,6 +179,34 @@ pub(crate) fn grep_code_empty_hint(language: Option<&str>) -> &'static str {
         HINT_GREP_CODE_EMPTY
     }
 }
+/// Дополнение к пустому grep_code и grep_text, когда в шаблоне перевод строки.
+const HINT_GREP_LINE_BREAK: &str =
+    " Шаблон сравнивается с каждой строкой отдельно, поэтому \\n в нём \
+ничего не найдёт. Код на нескольких строках функции ищет grep_body.";
+
+/// Ищет ли шаблон перевод строки: `\n` вне `[…]`.
+fn wants_line_break(regex: &str) -> bool {
+    let (mut chars, mut class) = (regex.chars(), false);
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.next() == Some('n') && !class => return true,
+            '\n' if !class => return true,
+            '[' => class = true,
+            ']' => class = false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Hint пустого построчного поиска: с пояснением, если шаблону нужны две строки.
+fn empty_line_hint(mut hint: String, regex: &str) -> String {
+    if wants_line_break(regex) {
+        hint.push_str(HINT_GREP_LINE_BREAK);
+    }
+    hint
+}
+
 /// Выбор hint'а пустого grep_body по языку репо.
 pub(crate) fn grep_body_empty_hint(language: Option<&str>) -> &'static str {
     if language == Some("bsl") {
@@ -4642,11 +4670,17 @@ pub async fn read_file(
     ) {
         Ok(Some(mut r)) => {
             r.indexed_at = indexed_at_utc(&r.indexed_at);
-            if r.truncated && r.hint.is_none() {
-                r.hint = Some(
-                    "Содержимое усечено. Укажите line_start и line_end, чтобы прочитать нужные строки."
+            if r.truncated {
+                r.hint = Some(match r.hint.take() {
+                    // Хранилище поясняет только строку длиннее предела ответа.
+                    Some(cut) if line_start.is_none() && line_end.is_none() => {
+                        format!("{cut} Больше отдаёт чтение с line_start=1 и line_end=1.")
+                    }
+                    Some(cut) => format!("{cut} Остаток строки read_file не отдаёт."),
+                    None => "Содержимое усечено. Укажите line_start и line_end, чтобы прочитать \
+                             нужные строки."
                         .into(),
-                );
+                });
             }
             if r.hint.is_none() && crate::indexer::hasher::is_lossy(&r.content) {
                 r.hint = Some(
@@ -4663,8 +4697,8 @@ pub async fn read_file(
             }
             // Продолжение — со следующей строки. Строка длиннее предела ответа
             // пропускается, иначе чтение стояло бы на месте.
-            let extra = r.truncated.then(|| {
-                let next = line_start.unwrap_or(1).max(1) + r.lines_returned.max(1);
+            let next = line_start.unwrap_or(1).max(1) + r.lines_returned.max(1);
+            let extra = (r.truncated && next <= r.lines_total).then(|| {
                 serde_json::json!({"page": {
                     "lines_shown": r.lines_returned,
                     "lines_total": r.lines_total,
@@ -4789,7 +4823,7 @@ pub async fn grep_text(
                 matches.iter().map(|m| m.path.clone()),
             );
             let mut hint = if shown == 0 {
-                Some(HINT_GREP_TEXT_EMPTY.to_string())
+                Some(empty_line_hint(HINT_GREP_TEXT_EMPTY.to_string(), &regex))
             } else {
                 None
             };
@@ -4828,7 +4862,7 @@ pub async fn grep_text(
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => serde_json::json!({"error": format!("grep_text: {e}")}).to_string(),
+        Err(e) => serde_json::json!({"error": format!("grep_text: {e:#}")}).to_string(),
     }
 }
 
@@ -4985,7 +5019,10 @@ pub async fn grep_code(
                 let base = empty_hint
                     .as_deref()
                     .unwrap_or_else(|| grep_code_empty_hint(entry.language.as_deref()));
-                Some(with_oversize_note(base, usage.oversize))
+                Some(empty_line_hint(
+                    with_oversize_note(base, usage.oversize),
+                    &regex,
+                ))
             } else {
                 let skipped = (usage.oversize > 0)
                     .then(|| with_oversize_note("Список может быть неполным.", usage.oversize));
@@ -5035,7 +5072,7 @@ pub async fn grep_code(
             let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => serde_json::json!({"error": format!("grep_code: {e}")}).to_string(),
+        Err(e) => serde_json::json!({"error": format!("grep_code: {e:#}")}).to_string(),
     }
 }
 
@@ -7333,6 +7370,67 @@ mod tests {
         // Без фильтра полей нет.
         let plain = run("НетТакой", None).await;
         assert!(plain.get("callee_path_found").is_none(), "{plain}");
+    }
+
+    /// Вызовы через имя модуля и вызовы с адресом в графе, без отбора по файлу.
+    struct EveryCaller;
+
+    impl crate::extension::LanguageProcessor for EveryCaller {
+        fn name(&self) -> &str {
+            "bsl"
+        }
+
+        fn qualified_callers(
+            &self,
+            storage: &Storage,
+            name: &str,
+        ) -> Vec<crate::storage::models::CallRecord> {
+            storage.get_callers(&format!("М.{name}"), None).unwrap()
+        }
+
+        fn resolved_callers(
+            &self,
+            storage: &Storage,
+            name: &str,
+            _accept_path: &dyn Fn(&str) -> bool,
+        ) -> anyhow::Result<Vec<crate::storage::models::CallRecord>> {
+            Ok(self.qualified_callers(storage, name))
+        }
+    }
+
+    /// `path_glob` отбирает вызывающих в любом виде вызова: по имени, через модуль и с
+    /// адресом определения.
+    #[tokio::test]
+    async fn get_callers_filters_every_kind_of_call_by_path() {
+        let mut entry = call_graph_repo(
+            "INSERT INTO files (id, path, content_hash, language) VALUES
+                (1, 'base/М.bsl', '', 'bsl'), (2, 'base/А.bsl', '', 'bsl'),
+                (3, 'ext/Б.bsl', '', 'bsl');
+             INSERT INTO functions (file_id, name) VALUES (1, 'Цель');
+             INSERT INTO calls (file_id, caller, callee, line) VALUES
+                (2, 'П', 'Цель', 1), (3, 'П', 'Цель', 1),
+                (2, 'П', 'М.Цель', 2), (3, 'П', 'М.Цель', 2);",
+            "bsl",
+        );
+        entry.processor = Some(std::sync::Arc::new(EveryCaller));
+        for (path, callee_path, lines) in [
+            (None, None, [1, 1, 2, 2].as_slice()),
+            (Some("ext/**"), None, &[1, 2]),
+            (None, Some("base/М.bsl"), &[2, 2]),
+            (Some("ext/**"), Some("base/М.bsl"), &[2]),
+        ] {
+            let params = serde_json::from_value(serde_json::json!({
+                "repo": "default", "function_name": "Цель",
+                "path_glob": path, "callee_path_glob": callee_path,
+            }));
+            let raw = get_callers_ready(&entry, params.unwrap()).await;
+            let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let rows = answer["result"].as_array().unwrap();
+            let shown: Vec<_> = rows.iter().map(|r| r["line"].as_i64().unwrap()).collect();
+            assert_eq!(shown, lines, "{answer}");
+            let foreign = rows.iter().any(|r| r["path"] != "ext/Б.bsl");
+            assert_eq!(foreign, path.is_none(), "{answer}");
+        }
     }
 
     /// Граф привязал `ПродолжитьВызов` и обычный вызов через переменную.

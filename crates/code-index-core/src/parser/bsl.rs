@@ -658,7 +658,7 @@ pub struct BslBlock {
     pub line_start: usize,
     pub line_end: usize,
     /// 0 — тело процедуры или модуль верхнего уровня.
-    pub depth: u8,
+    pub depth: u32,
 }
 
 /// Вызов вместе с контекстом: где именно он стоит в коде.
@@ -670,7 +670,7 @@ pub struct BslCallSite {
     pub in_loop: bool,
     pub in_exception: bool,
     /// Глубина вложенности блоков на строке вызова.
-    pub depth: u8,
+    pub depth: u32,
 }
 
 /// Объявленная переменная: локальная внутри процедуры или модульная.
@@ -698,10 +698,10 @@ pub struct BslStructure {
 impl BslStructure {
     /// Контекст строки: попадает ли она в цикл, в `Попытку` и как глубоко
     /// вложена. Берётся самый внутренний блок, содержащий строку.
-    pub fn context_at(&self, line: usize) -> (bool, bool, u8) {
+    pub fn context_at(&self, line: usize) -> (bool, bool, u32) {
         let mut in_loop = false;
         let mut in_exception = false;
-        let mut deepest: Option<u8> = None;
+        let mut deepest: Option<u32> = None;
         for b in &self.blocks {
             if b.line_start <= line && line <= b.line_end {
                 match b.kind {
@@ -748,7 +748,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
     /// Кадр обхода: узел и накопленный контекст.
     struct Frame<'a> {
         node: tree_sitter::Node<'a>,
-        depth: u8,
+        depth: u32,
         proc: Option<&'a str>,
         loops: u32,
         tries: u32,
@@ -792,7 +792,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
                     line_end: end,
                     depth,
                 });
-                depth = depth.saturating_add(1);
+                depth += 1;
                 loops += 1;
             }
             "try_statement" => {
@@ -802,7 +802,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
                     line_end: end,
                     depth,
                 });
-                depth = depth.saturating_add(1);
+                depth += 1;
                 tries += 1;
             }
             "if_statement" => {
@@ -812,7 +812,7 @@ pub fn parse_structure(source: &str) -> BslStructure {
                     line_end: end,
                     depth,
                 });
-                depth = depth.saturating_add(1);
+                depth += 1;
             }
             "var_statement" => {
                 // Локальное объявление внутри процедуры: грамматика даёт
@@ -1008,6 +1008,20 @@ mod tests {
         assert_eq!(s.context_at(2), (true, false, 1));
         assert_eq!(s.context_at(4), (true, true, 2));
         assert_eq!(s.context_at(9), (false, false, 0));
+    }
+
+    /// Глубокая вложенность считается целиком.
+    #[test]
+    fn structure_depth_has_no_ceiling() {
+        let source = format!(
+            "Процедура Тест()\n{}Вызов();\n{}КонецПроцедуры",
+            "Если А Тогда\n".repeat(300),
+            "КонецЕсли;\n".repeat(300)
+        );
+        let s = parse_structure(&source);
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].depth, 300);
+        assert_eq!(s.context_at(302), (false, false, 300));
     }
 
     /// Двоичный модуль поставщика не разбирается — как и при индексации.
