@@ -1209,6 +1209,25 @@ pub(crate) fn former_external_ref(conn: &rusqlite::Connection, value: &str) -> O
     })
 }
 
+/// Объекта нет в перечне, а `Configuration.xml` прочитан не до конца: отсутствие
+/// объекта в ответе тогда ничего не доказывает.
+pub(crate) fn note_unread_listing(conn: &rusqlite::Connection, value: &mut Value) {
+    use crate::index_extras::{parse_issues, parse_issues_json, ISSUE_CONFIGURATION};
+    let broken = parse_issues(conn, ISSUE_CONFIGURATION, None);
+    if broken.is_empty() {
+        return;
+    }
+    value["parse_incomplete"] = parse_issues_json(&broken, None);
+    let text = "Состав конфигурации прочитан не до конца (см. parse_incomplete): объект может \
+                быть в выгрузке, хотя в индексе его нет. Исправьте файл; после переиндексации \
+                признак снимется.";
+    let hint = match value["hint"].as_str() {
+        Some(previous) => format!("{text} {previous}"),
+        None => text.to_owned(),
+    };
+    value["hint"] = json!(hint);
+}
+
 /// Похожие имена из перечня для объекта, которого в нём нет: сначала то же имя
 /// с другим типом, затем тот же тип и начало имени, затем подстрока имени без оглядки на тип. Не больше
 /// восьми. Ловит опечатки в середине слова, напр.

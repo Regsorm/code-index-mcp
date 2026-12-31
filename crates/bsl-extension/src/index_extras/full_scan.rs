@@ -185,6 +185,7 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
         "DELETE FROM metadata_objects WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
+    clear_parse_issues(conn, ISSUE_CONFIGURATION, None)?;
     let mut stmt = conn.prepare(
         "INSERT OR IGNORE INTO metadata_objects (repo, full_name, meta_type, name, sub_config) \
          VALUES (?, ?, ?, ?, ?)",
@@ -193,6 +194,13 @@ pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connectio
     let mut sources: Vec<(String, usize)> = Vec::with_capacity(config_paths.len());
     let mut copies = ObjectCopies::new(&scan.sub_roots);
     for cfg_path in config_paths {
+        note_file_damage(
+            &scan.repo_root,
+            conn,
+            cfg_path,
+            ISSUE_CONFIGURATION,
+            "Configuration",
+        )?;
         let objects = match parse_configuration_file(cfg_path) {
             Ok(o) => o,
             Err(e) => {
@@ -1884,7 +1892,9 @@ pub(crate) fn index_event_subscriptions(
         "DELETE FROM event_subscriptions WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
+    clear_parse_issues(conn, ISSUE_SUBSCRIPTION, None)?;
     for path in &scan.event_sub_xmls {
+        note_subscription_damage(&scan.repo_root, conn, path)?;
         match parse_event_subscription_file(path) {
             Ok(Some(sub)) => {
                 insert_event_subscription(&scan.repo_root, conn, path, &sub)?;

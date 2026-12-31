@@ -18,6 +18,8 @@ Versioning — [SemVer](https://semver.org/).
 - `get_dcs_schema`, `get_data_links`, `find_references` and `find_data_path` no longer treat a table as read when it is named only in a commented-out line of a data composition schema query.
 - `get_event_subscriptions` accepts Russian source kinds in `source`: `ДокументОбъект.X`, `СправочникОбъект.X`, `РегистрНакопленияНаборЗаписей.X` and others. It used to answer that the object is not in the index.
 - Command bar buttons of an ordinary form (`Form.bin`) are reported as commands: `get_form_handlers` names their procedures, and `get_callers` shows that a button calls the procedure. Such records used to be skipped, and the procedure looked unused. An existing index gets the buttons after `index --force`.
+- Damaged dump files are named in the answer. When `Configuration.xml` is truncated, empty or has a markup error, `get_object_structure` and `get_object_profile` give `parse_incomplete` with the path and the reason for an object that is not found: they used to say that there is no such object. `get_event_subscriptions` names a damaged subscription description in `warnings` and sets `complete: false`, `get_role_rights` marks an empty rights file.
+- A truncated `Configuration.xml` no longer makes the running daemon drop the objects that are missing from the rest of the file.
 
 ### Updating the index
 

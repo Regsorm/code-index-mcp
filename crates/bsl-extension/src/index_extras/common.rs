@@ -348,6 +348,10 @@ pub(crate) fn clear_role_rights(
 pub(crate) const ISSUE_RIGHTS: &str = "rights";
 /// Слой признака неполного разбора: структура объекта (`owner` — полное имя).
 pub(crate) const ISSUE_OBJECT: &str = "object";
+/// Слой признака неполного разбора: состав конфигурации (`Configuration.xml`).
+pub(crate) const ISSUE_CONFIGURATION: &str = "configuration";
+/// Слой признака неполного разбора: описание подписки (`owner` — её имя).
+pub(crate) const ISSUE_SUBSCRIPTION: &str = "subscription";
 
 /// Записать признак неполного разбора файла (#138) или снять его (`None`).
 pub(crate) fn set_parse_issue(
@@ -369,6 +373,19 @@ pub(crate) fn set_parse_issue(
         ),
     }
     .map(|_| ())
+}
+
+/// Отметить повреждённый файл слоя или снять признак, если файл цел или удалён.
+pub(crate) fn note_file_damage(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    path: &Path,
+    layer: &str,
+    owner: &str,
+) -> rusqlite::Result<()> {
+    let damage = crate::xml::file_damage(path);
+    let source = rel_path(repo_root, path);
+    set_parse_issue(conn, &source, layer, owner, damage.as_deref())
 }
 
 /// Снять признаки слоя: у одного владельца или (`None`) у всех.

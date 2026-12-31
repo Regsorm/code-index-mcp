@@ -380,6 +380,7 @@ pub(crate) fn update_event_subscription_for_file(
     conn.execute("BEGIN", [])?;
     conn.execute("DELETE FROM event_subscriptions WHERE repo=?1 AND (source_path=?2 OR (owner=?3 AND name=?4))",
         params![REPO_DEFAULT,rel_path(repo_root,xml_path),subscription_owner(repo_root,xml_path),xml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("")])?;
+    note_subscription_damage(repo_root, conn, xml_path)?;
     if xml_path.is_file() {
         match parse_event_subscription_file(xml_path) {
             Ok(Some(sub)) => {
