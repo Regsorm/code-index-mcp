@@ -26,6 +26,9 @@ Versioning — [SemVer](https://semver.org/).
 - `grep_code` and `grep_text` give the reason why a pattern was rejected. When nothing matches and the pattern contains `\n`, `hint` explains that the search goes line by line.
 - `query_call_sites` with `files_offset` past the last module returns the real number of modules in `files_candidates` instead of 0.
 - `query_call_sites`, `get_line_context` and `get_node_structure` count nesting deeper than 255 blocks and return an error for a file that is not a 1C module. Previously `page.html` looked like a module without procedures.
+- TypeScript: a template string with a type argument, ``sql<User>`…` ``, gets into the call graph.
+- JavaScript, TypeScript: an arrow function without a semicolon, followed by a line that starts with a bracket (`const load = () => {…}` and `(function () {…})()` below), stays a function and does not become a variable.
+- Go: a method of a generic type, `func (s *Set[K]) Add()`, has the full name `Set.Add`.
 
 ### Updating the index
 
