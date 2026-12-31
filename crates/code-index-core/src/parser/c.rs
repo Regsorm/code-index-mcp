@@ -284,7 +284,16 @@ fn visit_function(
     }
     // `else if (b) {…}` сразу после `#else` грамматика отдаёт как функцию `if`
     // с типом `else`. Вызовы в нём принадлежат окружающей функции.
-    if is_reserved(&name) {
+    // Рядом с ошибкой разбора функцией становятся и `namespace detail {…}`, и условие
+    // `requires(…) {…}` перед телом.
+    let kind = node
+        .child_by_field_name("type")
+        .map(|n| node_text(n, source));
+    let not_a_function = match kind {
+        Some(kind) => kind == "namespace",
+        None => name == "requires",
+    };
+    if is_reserved(&name) || not_a_function {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             visit_node(child, ctx, class_name, current_func, depth + 1);
@@ -689,7 +698,7 @@ fn blanked(text: &[u8], hidden: Vec<Range<usize>>) -> Vec<u8> {
 /// - `LIB_EXPORT` перед строкой, которая начинает объявление: `template <…>`, `class`;
 /// - `ATTR_USED` перед конструктором класса из этого же файла, и на одной строке с ним.
 ///
-/// И пометка у параметра, `f(T&& value LIFETIME_BOUND) {`: с ней грамматика теряет
+/// Условие `requires(…)` под `#if` между заголовком и телом функции и пометка у параметра, `f(T&& value LIFETIME_BOUND) {`: с ней грамматика теряет
 /// тело функции.
 fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
     static ALONE: LazyLock<Regex> = LazyLock::new(|| {
@@ -716,6 +725,11 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
         )
     });
 
+    static REQUIRES: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"\)[ \t]*\r?\n?((?:[ \t]*[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+[ \t]*\r?\n)?[ \t]*#[ \t]*if[^\n]*\n[ \t]*requires[ \t]*\([^\n;{}]*\)[ \t]*\r?\n[ \t]*#[ \t]*endif[^\n]*\n)\s*\{",
+        )
+    });
     static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
         pattern(r"[\w>&*][\s&*]+([a-z_]\w*)[ \t]+([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\s*[,)]")
     });
@@ -729,7 +743,8 @@ fn macro_lines(text: &[u8]) -> Vec<Range<usize>> {
     let group = |found: &Captures, n: usize| found.get(n).expect("группа обязательна").range();
     let before_declaration = CALL
         .captures_iter(text)
-        .chain(BEFORE_WORD.captures_iter(text));
+        .chain(BEFORE_WORD.captures_iter(text))
+        .chain(REQUIRES.captures_iter(text));
     let mut hidden: Vec<_> = before_declaration.map(|c| group(&c, 1)).collect();
     let mut records: Option<HashSet<&[u8]>> = None;
     for found in BEFORE_NAME.captures_iter(text) {

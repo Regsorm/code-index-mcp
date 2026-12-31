@@ -277,6 +277,52 @@ class View {
         );
     }
 
+    /// `namespace` и `requires`, которые рядом с ошибкой разбора выглядят функциями,
+    /// в индекс не попадают, а их содержимое остаётся на месте (fmt, abseil).
+    #[test]
+    fn test_parse_cpp_namespace_and_requires_are_not_functions() {
+        let source = r#"
+namespace lib {
+PRAGMA_CLANG(diagnostic error "-Wreturn")
+
+API_EXPORT
+enum class format { disabled, map };
+
+namespace detail {
+using size_type = int;
+void work() { step(); }
+}
+}
+class Set {
+ public:
+  template <int N = 0>
+  Iter insert(Value v)
+      LIFETIME_BOUND
+#if CPLUSPLUS >= 202002L
+    requires(!Bound<V>::value)
+#endif
+  {
+    return emplace(v);
+  }
+  int size() { return count(); }
+};
+"#;
+        let result = CppParser::new().parse(source, "a.cpp").unwrap();
+        let functions: Vec<_> = result.functions.iter().map(|f| f.name.as_str()).collect();
+        for name in ["detail", "requires", "namespace"] {
+            assert!(!functions.contains(&name), "{functions:?}");
+        }
+        for name in ["work", "insert", "size"] {
+            assert!(functions.contains(&name), "{name}: {functions:?}");
+        }
+        let classes: Vec<_> = result.classes.iter().map(|c| c.name.as_str()).collect();
+        assert!(classes.contains(&"size_type") && classes.contains(&"Set"));
+        let calls: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        for name in ["step", "emplace", "count"] {
+            assert!(calls.contains(&name), "{name}: {calls:?}");
+        }
+    }
+
     /// Имя прописными буквами само по себе не макрос.
     #[test]
     fn test_parse_cpp_upper_case_names_are_kept() {
