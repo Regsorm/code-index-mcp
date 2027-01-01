@@ -374,9 +374,10 @@ impl IndexTool for QueryCallSitesTool {
         ctx: ToolContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
-            let callee = args.get("callee").and_then(|v| v.as_str());
-            let caller = args.get("caller").and_then(|v| v.as_str());
-            let path = args.get("path").and_then(|v| v.as_str());
+            // Пустая строка - сужение не задано.
+            let callee = crate::tools::object_value(&args, "callee");
+            let caller = crate::tools::object_value(&args, "caller");
+            let path = crate::tools::object_value(&args, "path");
             if callee.is_none() && caller.is_none() && path.is_none() {
                 return json!({
                     "error": "нужно сужение: укажите callee, caller или path",
@@ -482,6 +483,12 @@ impl IndexTool for QueryCallSitesTool {
                         "depth": call.depth,
                     }));
                 }
+            }
+
+            // Модуль назван, а прочитать его негде: пустой список значил бы, что
+            // вызовов в нём нет.
+            if let (Some(p), 0) = (path, scanned) {
+                return json!({ "error": format!("модуль «{p}» не найден ни в базе, ни на диске") });
             }
 
             let rows_shown = rows.len();

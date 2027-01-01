@@ -1258,7 +1258,8 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
             Ok(files) => files,
             Err(e) => return e.to_json(),
         };
-    let matcher = match params.path_glob.as_deref() {
+    let path_glob = super::path_glob_from_params(params.path_glob.clone(), None);
+    let matcher = match path_glob.as_deref() {
         Some(pattern) => match globset::Glob::new(pattern) {
             Ok(glob) => Some(glob.compile_matcher()),
             Err(e) => {
@@ -2555,6 +2556,12 @@ mod tests {
         write_file(&dir.path().join(module("Новый")), &(lines + "// новая\n"));
         commit_at(dir.path(), "второй", "2020-01-02T10:00:00+03:00");
         let entry = entry(dir.path(), true);
+
+        // Пустая маска - маска не задана.
+        let mut no_mask = changed("HEAD~1", "HEAD");
+        no_mask.path_glob = Some(String::new());
+        let out = parse(&git_changed_files(&entry, no_mask).await);
+        assert_eq!(out["files_changed"], 1, "{out}");
 
         let mut by_folder = changed("HEAD~1", "HEAD");
         by_folder.path_glob = Some("base/CommonModules/Старый/**".to_string());

@@ -7,6 +7,12 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `query_call_sites` refuses a path that does not exist. Previously it returned an empty list, the same as for a module without calls.
+- The hint of an empty `find_symbol` outside 1C says that the letter case matters. Previously it claimed the opposite, and the name looked absent.
+- An empty string in a filter means "not set" in `get_event_subscriptions` (`source`), `query_call_sites` (`callee`, `caller`, `path`), `git_changed_files` and `git_changed_functions` (`path_glob`) too, as in the other tools. Such a call used to return an empty list.
+
 ## [1.30.1] - 2027-01-01
 
 ### Changed

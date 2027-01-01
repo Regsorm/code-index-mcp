@@ -297,7 +297,8 @@ pub async fn git_changed_functions(
                 Ok(files) => files,
                 Err(e) => return e.to_json(),
             };
-        let matcher = match params.path_glob.as_deref() {
+        let path_glob = crate::mcp::path_glob_from_params(params.path_glob.clone(), None);
+        let matcher = match path_glob.as_deref() {
             Some(pattern) => match globset::Glob::new(pattern) {
                 Ok(glob) => Some(glob.compile_matcher()),
                 Err(e) => {
@@ -971,6 +972,7 @@ mod tests {
                 call.limit = Some(limit);
                 call.offset = Some(offset);
                 call.files_offset = Some(files_offset);
+                call.path_glob = Some(String::new()); // пустая маска - маска не задана
                 let reply: Value =
                     serde_json::from_str(&git_changed_functions(&entry, call).await).unwrap();
                 let rows = reply["functions"].as_array().unwrap();

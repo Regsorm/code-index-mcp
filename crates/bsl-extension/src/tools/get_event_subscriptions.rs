@@ -214,10 +214,8 @@ impl IndexTool for GetEventSubscriptionsTool {
             // Фильтр по объекту-источнику: применяется в Rust после выборки
             // (sources_json — JSON-массив, SQL LIKE по нему ловит ложные
             // подстроки; подписок в репо сотни, полный проход дёшев).
-            let source = args
-                .get("source")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            // Пустая строка - источник не задан.
+            let source = crate::tools::object_value(&args, "source").map(|s| s.to_string());
             let exact_only = args
                 .get("exact_only")
                 .and_then(Value::as_bool)

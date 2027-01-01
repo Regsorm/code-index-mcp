@@ -136,8 +136,10 @@ pub(crate) const MULTI_DEF_THRESHOLD: usize = 5;
 /// раздувают ответ (352 шт ≈ 32K токенов). Показываем первые, число всего — в totals.
 pub(crate) const LOCATION_CAP: usize = 50;
 /// find_symbol вернул 0 по всем категориям.
-pub(crate) const HINT_FIND_SYMBOL_EMPTY: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр игнорируется). \
-По словам ищут search_function/search_class, по коду — grep_code.";
+///
+/// Регистр не различает только 1С, у неё своя подсказка.
+pub(crate) const HINT_FIND_SYMBOL_EMPTY: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр важен). \
+Имя в другом регистре находят get_function/get_class, по словам ищут search_function/search_class, по коду — grep_code.";
 /// grep_code вернул 0 совпадений.
 ///
 /// Пустых поисков подряд бывает много, и каждый ответ остаётся в контексте модели,
@@ -8405,6 +8407,24 @@ mod call_graph_and_override_tests {
         assert!(found[0].get("parse_incomplete").is_none(), "{found}");
         let missing = function(&storage, &lost.missing[0]);
         assert_eq!(missing["hint"], HINT_GET_EMPTY, "{missing}");
+    }
+
+    /// Регистр не различает только 1С: подсказка для других языков не обещает
+    /// обратного, а get_function, который она называет, такое имя находит.
+    #[test]
+    fn find_symbol_empty_hint_says_that_case_matters_outside_bsl() {
+        let hint = find_symbol_empty_hint(Some("python"));
+        assert!(hint.contains("регистр важен"), "{hint}");
+        assert!(!hint.contains("игнорируется"), "{hint}");
+        assert!(find_symbol_empty_hint(Some("bsl")).contains("регистр игнорируется"));
+        let storage = storage_with(&[("src/a.py", "python", "alpha_py")]);
+        assert!(storage
+            .find_symbol("ALPHA_PY", None)
+            .unwrap()
+            .functions
+            .is_empty());
+        let found = functions_by_name(&storage, "ALPHA_PY", false).unwrap();
+        assert_eq!(found[0].name, "alpha_py");
     }
 
     #[test]

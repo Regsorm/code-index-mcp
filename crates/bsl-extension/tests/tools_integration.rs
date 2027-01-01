@@ -2112,6 +2112,40 @@ async fn get_event_subscriptions_lists_all_when_no_filters() {
     assert_eq!(res["subscriptions"].as_array().map(|a| a.len()), Some(2));
 }
 
+/// Модель заполняет необязательный фильтр пустой строкой: это «не задан», а не
+/// отбор, под который не подходит ничего.
+#[tokio::test]
+async fn empty_filters_are_not_set() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 1).await;
+    storage
+        .get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, sources_json) \
+             VALUES (?, 'Sub', 'ПриЗаписи', 'M', 'P', '[\"cfg:CatalogObject.Товары\"]')",
+            params![REPO],
+        )
+        .unwrap();
+    let args = serde_json::json!({"repo": REPO, "source": ""});
+    let res = run_tool(&GetEventSubscriptionsTool, &storage, args).await;
+    assert_eq!(res["count"].as_u64(), Some(1), "{res}");
+    let callee = "ЗаписьЖурналаРегистрации";
+    for filter in ["caller", "path"] {
+        let args = serde_json::json!({"callee": callee, filter: " "});
+        let res = run_query_call_sites(&storage, args).await;
+        assert_eq!(res["count"].as_u64(), Some(1), "{filter}: {res}");
+    }
+    let args = serde_json::json!({"callee": "", "caller": "", "path": ""});
+    let res = run_query_call_sites(&storage, args).await;
+    assert!(
+        res["error"].as_str().unwrap().contains("нужно сужение"),
+        "{res}"
+    );
+}
+
 #[tokio::test]
 async fn get_event_subscriptions_filters_by_handler_module() {
     let (_tmp, storage) = fresh_storage();
@@ -3209,6 +3243,24 @@ async fn query_call_sites_finds_platform_method_without_graph_edges() {
     assert_eq!(res["count"], 1, "{res}");
     assert_eq!(res["calls"][0]["in_loop"], true, "{res}");
     assert!(res.get("candidates_truncated").is_none(), "{res}");
+}
+
+/// Путь, которого нет ни в индексе, ни на диске: отказ, а не «вызовов нет».
+#[tokio::test]
+async fn query_call_sites_refuses_unknown_path() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 1).await;
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"path": "CommonModules/НетТакого/Ext/Module.bsl"}),
+    )
+    .await;
+    let error = res["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("CommonModules/НетТакого/Ext/Module.bsl"),
+        "{res}"
+    );
+    assert!(res.get("calls").is_none(), "{res}");
 }
 
 #[tokio::test]
