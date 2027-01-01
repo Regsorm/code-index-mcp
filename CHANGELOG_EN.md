@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.30.1] - 2027-01-01
+
 ### Changed
 
 - `grep_code`, `grep_text` and `grep_body` scan Cyrillic text faster: UTF-8 is checked with vector instructions, and `grep_body` no longer copies procedure bodies. The answers and the index do not change (#259).
