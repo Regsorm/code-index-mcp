@@ -529,7 +529,7 @@ In federation mode `serve` watches `serve.toml` and `daemon.toml` itself: half a
 
 ### Ordinary 1C forms (v1.29.0)
 
-Designer exports an ordinary (non-managed) form not as text but as an `Ext/Form.bin` file. The code inside is indexed like any `.bsl` module: the path in answers is `Form.bin` itself, line numbers count from the start of the form module. Form event handlers are read as well: events of the form itself have Russian names, events of controls are given by code. `git_show_file` returns the module text, `git_diff` and `git_changed_functions` compare the modules; layout changes are not shown. A protected module stays a binary file.
+Designer exports an ordinary (non-managed) form not as text but as an `Ext/Form.bin` file. The code inside is indexed like any `.bsl` module: the path in answers is `Form.bin` itself, line numbers count from the start of the form module. Form event handlers are read as well: events of the form itself have Russian names, events of controls are given by code, command bar buttons are recorded as commands. `git_show_file` returns the module text, `git_diff` and `git_changed_functions` compare the modules; layout changes are not shown. A protected module stays a binary file.
 
 ### Pages of a long answer: `offset` and `page.next_call` (v1.29.0)
 
