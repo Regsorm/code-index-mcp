@@ -295,6 +295,15 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::declarative_bindings::declarative_bindings(storage, function_name)
     }
 
+    fn declarative_callers_in(
+        &self,
+        storage: &Storage,
+        function_name: &str,
+        accept: &dyn Fn(&str) -> bool,
+    ) -> Vec<serde_json::Value> {
+        crate::declarative_bindings::bindings_where(storage, function_name, Some(accept))
+    }
+
     fn registered_callers(&self, storage: &Storage, name: &str) -> Vec<serde_json::Value> {
         crate::callback_bindings::callback_bindings(storage, name)
     }

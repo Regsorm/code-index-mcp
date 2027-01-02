@@ -609,9 +609,18 @@ fn walk_entry_points(
     let mut depth_exhausted = false;
     while let Some((path, name, depth, origin)) = queue.pop_front() {
         let mut confirmed_binding = false;
+        // По имени показаны не все привязки: своя у одного из тёзок — отдельно.
+        let namesakes = storage
+            .definition_places(&name, 0)
+            .map_or(2, |found| found.0);
+        let own = match namesakes {
+            0 | 1 => Vec::new(),
+            _ => processor.bindings_of_definition(storage, &name, &path),
+        };
         let bindings = processor
             .declarative_callers(storage, &name)
             .into_iter()
+            .chain(own)
             .chain(processor.indexed_entry_points(storage, &path, &name));
         for binding in bindings {
             let kind = binding["kind"].as_str().unwrap_or_default().to_string();
@@ -1122,6 +1131,12 @@ mod tests {
             }
         }
 
+        fn bindings_of_definition(&self, _storage: &Storage, name: &str, path: &str) -> Vec<Value> {
+            Vec::from_iter((name == "Общая" && path == "H/Module.bsl").then(
+                || json!({"kind": "platform_convention", "caller": "Платформа", "path": path}),
+            ))
+        }
+
         fn resolved_callers(
             &self,
             storage: &Storage,
@@ -1203,6 +1218,13 @@ mod tests {
         assert_eq!(section["unconfirmed_bindings"], 1);
         assert_eq!(section["incomplete"], true);
         assert_eq!(section["not_in_index"][0], "Z/Module.bsl::Удалённая");
+
+        // По имени своя привязка не показана (их больше, чем влезает), по файлу — есть.
+        let own = [("H/Module.bsl".to_string(), "Общая".to_string())];
+        let own = walk_entry_points(&storage, &Graph, &own, 3, WALK_NODE_CAP);
+        assert_eq!(own["entry_points_total"], 1, "{own}");
+        assert_eq!(own["entry_points"][0]["binding"], "Платформа");
+        assert_eq!(own["no_known_callers_total"], 0);
 
         let shared = [starts[0].clone(), ("A/Module.bsl".into(), "ЕщёОдна".into())];
         let both = walk_entry_points(&storage, &Graph, &shared, 3, WALK_NODE_CAP);

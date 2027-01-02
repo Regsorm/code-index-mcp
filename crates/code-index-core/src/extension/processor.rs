@@ -271,6 +271,19 @@ pub trait LanguageProcessor: Send + Sync {
         Vec::new()
     }
 
+    /// [`Self::declarative_callers`] с отбором по файлу привязки. Язык, который показывает
+    /// не все привязки, обязан отбирать до своего ограничения.
+    fn declarative_callers_in(
+        &self,
+        storage: &Storage,
+        function_name: &str,
+        accept: &dyn Fn(&str) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let mut found = self.declarative_callers(storage, function_name);
+        found.retain(|d| d["path"].as_str().is_some_and(accept));
+        found
+    }
+
     /// Места, где код передал имя процедуры платформе (#251). Это записи `get_callers`,
     /// а не рёбра, и дерево вызовов их не запрашивает: поиск по телам дорогой.
     fn registered_callers(

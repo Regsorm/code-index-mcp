@@ -33,23 +33,50 @@ const MAX_PER_KIND: usize = 5;
 /// Все декларативные привязки процедуры `function_name`: формы, подписки,
 /// перехваты расширений. Готовые записи для ответа `get_callers`.
 pub fn declarative_bindings(storage: &Storage, function_name: &str) -> Vec<Value> {
+    bindings_where(storage, function_name, None)
+}
+
+/// Те же привязки; `accept` — отбор по файлу привязки. Он действует до ограничения
+/// [`MAX_PER_KIND`]: после него запрос по одному модулю терял всё, что не попало в первые.
+pub fn bindings_where(
+    storage: &Storage,
+    function_name: &str,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
     if function_name.is_empty() {
         return Vec::new();
     }
     let conn = storage.conn();
-    let mut out = crate::form_bindings::form_bindings(storage, function_name);
-    out.extend(subscription_bindings(conn, function_name, None));
-    out.extend(override_bindings(conn, function_name));
-    out.extend(convention_bindings(conn, function_name));
+    let mut out = crate::form_bindings::form_bindings_where(storage, function_name, accept);
+    out.extend(subscription_bindings(conn, function_name, None, accept));
+    out.extend(override_bindings(conn, function_name, accept));
+    out.extend(convention_bindings(conn, function_name, accept));
     out
 }
+
+/// Оставить первые [`MAX_PER_KIND`] записей, а об остальных сказать строкой с их числом.
+/// `total` — сколько их всего; сами записи после первых можно не собирать.
+fn cap_kind(mut rows: Vec<Value>, total: usize, kind: &str, what: &str, hint: &str) -> Vec<Value> {
+    if total > MAX_PER_KIND {
+        rows.truncate(MAX_PER_KIND);
+        rows.push(json!({
+            "kind": kind,
+            "caller": format!("{what} больше: показаны первые {MAX_PER_KIND} из {total}"),
+            "total": total,
+            "hint": hint,
+        }));
+    }
+    rows
+}
+
+const ONE_MODULE_HINT: &str = "Нужный модуль — тот же вызов с path_glob на его файл.";
 
 /// Те же привязки, но только у процедуры, объявленной в файле `path`: по дереву
 /// вызовов вверх идут от конкретного определения, а не от имени (#151).
 pub fn bindings_of_definition(storage: &Storage, function_name: &str, path: &str) -> Vec<Value> {
     let conn = storage.conn();
     let mut out = crate::form_bindings::form_bindings_of_module(storage, function_name, path);
-    out.extend(subscription_bindings(conn, function_name, Some(path)));
+    out.extend(subscription_bindings(conn, function_name, Some(path), None));
     // Сама процедура — перехватчик, либо её перехватывает расширение.
     let own = storage
         .get_file_id_by_path(path)
@@ -121,14 +148,6 @@ fn override_target_label(ext_proc: &str, otype: Option<&str>) -> String {
     )
 }
 
-/// Сколько определений имени просматриваем, прежде чем отдать примеры.
-///
-/// Ограничение нужно, чтобы горячее имя (`ПередЗаписью` носят сотни процедур)
-/// не тянуло весь список; но слишком узкое оставляло бы без примеров те виды
-/// модулей, что идут в списке путей позже, — а ответ «платформа зовёт по
-/// соглашению» без единого примера бесполезен.
-const CONVENTION_CANDIDATES: i64 = 200;
-
 /// Обработчики, которые платформа зовёт по соглашению об имени, — их привязки
 /// не записаны нигде: ни в описании формы, ни в подписке.
 ///
@@ -136,56 +155,40 @@ const CONVENTION_CANDIDATES: i64 = 200;
 /// отвечал «вызывающих нет», хотя зовёт её платформа при каждом проведении.
 /// Описание берётся из [`crate::platform_conventions`], вид модуля — из пути
 /// файла: одно и то же имя в модуле объекта и в общем модуле значит разное.
-fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
-    // Сколько всего определений носит это имя: без числа нельзя честно сказать,
-    // показаны все привязки или только часть.
+fn convention_bindings(
+    conn: &Connection,
+    function_name: &str,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
     let names = spellings_json(conn, function_name);
-    let total: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM functions WHERE name IN (SELECT value FROM json_each(?1))",
-            params![names],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if total == 0 {
-        return Vec::new();
-    }
-
     let sql = "SELECT fl.path FROM functions fn JOIN files fl ON fl.id = fn.file_id \
-               WHERE fn.name IN (SELECT value FROM json_each(?1)) ORDER BY fl.path LIMIT ?2";
+               WHERE fn.name IN (SELECT value FROM json_each(?1)) ORDER BY fl.path";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![names, CONVENTION_CANDIDATES], |r| {
-        r.get::<_, String>(0)
-    }) else {
+    let Ok(rows) = stmt.query_map(params![names], |r| r.get::<_, String>(0)) else {
         return Vec::new();
     };
     let mut out: Vec<Value> = Vec::new();
-    let mut matched = 0usize;
-    for path in rows.flatten() {
-        if out.len() >= MAX_PER_KIND {
-            matched += 1;
-            continue;
-        }
+    let mut total = 0usize;
+    for path in rows
+        .flatten()
+        .filter(|path| accept.is_none_or(|accept| accept(path)))
+    {
         if let Some(desc) = crate::platform_conventions::convention(&path, function_name) {
-            matched += 1;
-            out.push(convention_binding(function_name, &path, desc));
+            total += 1;
+            if out.len() < MAX_PER_KIND {
+                out.push(convention_binding(function_name, &path, desc));
+            }
         }
     }
-    if matched > out.len() && !out.is_empty() {
-        out.push(json!({
-            "kind": "platform_convention",
-            "caller": format!(
-                "Обработчиков платформы с этим именем больше: показаны первые {}",
-                out.len()
-            ),
-            "hint": format!(
-                "Всего определений имени — {total}; спросите про конкретный модуль (path_glob), чтобы увидеть нужный.",
-            ),
-        }));
-    }
-    out
+    cap_kind(
+        out,
+        total,
+        "platform_convention",
+        "Обработчиков платформы с этим именем",
+        ONE_MODULE_HINT,
+    )
 }
 
 /// Подписки на события, обработчиком которых назначена эта процедура.
@@ -193,7 +196,12 @@ fn convention_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
 /// Модуль-обработчик берётся из самой подписки, поэтому привязка точная: имя
 /// процедуры в другом модуле не даёт ложного срабатывания. `only` — оставить
 /// подписки с обработчиком в этом файле.
-fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&str>) -> Vec<Value> {
+fn subscription_bindings(
+    conn: &Connection,
+    function_name: &str,
+    only: Option<&str>,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
     let sql = "SELECT s.event, s.handler_module, s.sources_json \
                FROM event_subscriptions s \
                WHERE s.repo = ?1 AND length(s.handler_proc) = length(?2) \
@@ -213,17 +221,6 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
     };
     let mut out: Vec<Value> = Vec::new();
     for (event, handler_module, sources_json) in rows.flatten() {
-        if out.len() >= MAX_PER_KIND {
-            out.push(json!({
-                "kind": "subscription",
-                "caller": format!(
-                    "Подписок на процедуру «{}» больше {} — показаны первые",
-                    function_name, MAX_PER_KIND
-                ),
-                "hint": "Полный список — в таблице event_subscriptions (bsl_sql)."
-            }));
-            break;
-        }
         // Модуль обработчика может быть записан и как `CommonModule.Имя`, и как
         // голое `Имя`; в `metadata_modules` общий модуль значится во
         // множественном числе.
@@ -257,7 +254,9 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
                 break;
             }
         }
-        if only.is_some() && path.is_none() {
+        if only.is_some() && path.is_none()
+            || accept.is_some_and(|accept| !path.as_deref().is_some_and(accept))
+        {
             continue;
         }
         let sources: Value = sources_json
@@ -285,7 +284,14 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
         }
         out.push(rec);
     }
-    out
+    let total = out.len();
+    cap_kind(
+        out,
+        total,
+        "subscription",
+        &format!("Подписок на процедуру «{function_name}»"),
+        "Полный список — в таблице event_subscriptions (bsl_sql).",
+    )
 }
 
 /// Перехваты расширением — в обе стороны.
@@ -294,26 +300,31 @@ fn subscription_bindings(conn: &Connection, function_name: &str, only: Option<&s
 /// процедуру основной конфигурации («не перехвачена ли она»). Второй вопрос
 /// важнее при правке: перехваченную процедуру недостаточно изменить в основной
 /// конфигурации — расширение подменит её исполнение.
-fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
+fn override_bindings(
+    conn: &Connection,
+    function_name: &str,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
+    let accepted = |path: &str| accept.is_none_or(|accept| accept(path));
+    let (mut own, mut targets): (Vec<Value>, Vec<Value>) = Default::default();
 
     // Сторона 1: сама процедура — перехватчик.
     if let Ok(mut stmt) = conn.prepare(
         "SELECT f.override_target, f.override_type, fl.path \
          FROM functions f JOIN files fl ON fl.id = f.file_id \
          WHERE f.name IN (SELECT value FROM json_each(?1)) AND f.override_type IS NOT NULL \
-         ORDER BY fl.path LIMIT ?2",
+         ORDER BY fl.path, f.line_start",
     ) {
         let names = spellings_json(conn, function_name);
-        if let Ok(rows) = stmt.query_map(params![names, MAX_PER_KIND as i64], |r| {
+        if let Ok(rows) = stmt.query_map(params![names], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
             ))
         }) {
-            for (target, otype, path) in rows.flatten() {
-                out.push(json!({
+            for (target, otype, path) in rows.flatten().filter(|row| accepted(&row.2)) {
+                own.push(json!({
                     "caller": override_label(target.as_deref()),
                     "kind": "extension_override",
                     "callee": function_name,
@@ -331,17 +342,17 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
          FROM functions f JOIN files fl ON fl.id = f.file_id \
          WHERE f.override_type IS NOT NULL \
            AND length(f.override_target) = length(?1) AND lower(f.override_target) = lower(?1) \
-         ORDER BY fl.path LIMIT ?2",
+         ORDER BY fl.path, f.line_start",
     ) {
-        if let Ok(rows) = stmt.query_map(params![function_name, MAX_PER_KIND as i64], |r| {
+        if let Ok(rows) = stmt.query_map(params![function_name], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
             ))
         }) {
-            for (ext_proc, otype, path) in rows.flatten() {
-                out.push(json!({
+            for (ext_proc, otype, path) in rows.flatten().filter(|row| accepted(&row.2)) {
+                targets.push(json!({
                     "caller": override_target_label(&ext_proc, otype.as_deref()),
                     "kind": "extension_override_target",
                     "callee": function_name,
@@ -353,6 +364,21 @@ fn override_bindings(conn: &Connection, function_name: &str) -> Vec<Value> {
         }
     }
 
+    let (own_total, targets_total) = (own.len(), targets.len());
+    let mut out = cap_kind(
+        own,
+        own_total,
+        "extension_override",
+        "Перехватчиков с этим именем",
+        ONE_MODULE_HINT,
+    );
+    out.extend(cap_kind(
+        targets,
+        targets_total,
+        "extension_override_target",
+        &format!("Перехватов процедуры «{function_name}»"),
+        ONE_MODULE_HINT,
+    ));
     out
 }
 
@@ -979,6 +1005,54 @@ mod tests {
                 .find(|r| r["kind"] == "platform_convention")
                 .unwrap_or_else(|| panic!("{name}: обработчик платформы не опознан"));
             assert_eq!(conv["path"], path);
+        }
+    }
+
+    /// Привязок больше пяти: сказано, сколько всего, а отбор по файлу находит любую.
+    #[test]
+    fn path_filter_works_before_the_cap() {
+        let tmp = TempDir::new().unwrap();
+        let storage = fresh_storage(&tmp);
+        let mut sql = String::new();
+        for i in 1..=8 {
+            sql += &format!(
+                "INSERT INTO files (id, path, content_hash, language, lines_total) VALUES
+                     ({i}, 'base/Documents/Д{i}/Ext/ObjectModule.bsl', 'h', 'bsl', 3),
+                     ({i}0, 'extensions/Р/Documents/Д{i}/Ext/ObjectModule.bsl', 'h', 'bsl', 3),
+                     ({i}00, 'base/Documents/Д{i}/Forms/Ф/Ext/Form/Module.bsl', 'h', 'bsl', 3),
+                     ({i}000, 'base/Documents/Д{i}/Forms/Ф/Ext/Form.xml', 'h', 'xml_1c', 3);
+                 INSERT INTO functions (file_id, name, line_start, line_end, override_type, override_target) VALUES
+                     ({i}, 'ОбработкаПроведения', 1, 3, NULL, NULL),
+                     ({i}0, 'Р_ОбработкаПроведения', 1, 3, 'После', 'ОбработкаПроведения'),
+                     ({i}00, 'ТоварВыбран', 1, 3, NULL, NULL);
+                 INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) VALUES
+                     ('default', 'Documents.Д{i}', 'Ф', '[{{\"event\":\"Выбор\",\"handler\":\"ТоварВыбран\"}}]');"
+            );
+        }
+        storage.conn().execute_batch(&sql).unwrap();
+        let kind = |rows: &[Value], kind: &str| -> Vec<Value> {
+            rows.iter().filter(|r| r["kind"] == kind).cloned().collect()
+        };
+        let base = "base/Documents/Д8/Ext/ObjectModule.bsl";
+        let ext = "extensions/Р/Documents/Д8/Ext/ObjectModule.bsl";
+        let form = "base/Documents/Д8/Forms/Ф/Ext/Form.xml";
+        for (name, binding, path) in [
+            ("ОбработкаПроведения", "platform_convention", base),
+            ("ОбработкаПроведения", "extension_override_target", ext),
+            ("Р_ОбработкаПроведения", "extension_override", ext),
+            ("ТоварВыбран", "form_binding", form),
+        ] {
+            let all = kind(&declarative_bindings(&storage, name), binding);
+            if binding != "extension_override" && binding != "form_binding" {
+                assert_eq!(all.len(), MAX_PER_KIND + 1, "{binding}: {all:?}");
+            }
+            if binding != "form_binding" {
+                assert_eq!(all.last().unwrap()["total"], 8, "{binding}");
+            }
+            let one = bindings_where(&storage, name, Some(&|p: &str| p == path));
+            assert_eq!(one.len(), 1, "{binding}: {one:?}");
+            assert_eq!(one[0]["kind"], binding);
+            assert_eq!(one[0]["path"], path);
         }
     }
 }

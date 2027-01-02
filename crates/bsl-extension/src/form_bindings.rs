@@ -25,11 +25,20 @@ use code_index_core::storage::Storage;
 ///   был бы бесполезен и огромен, поэтому отдаём одну запись: сколько таких
 ///   процедур и как спросить про нужную форму.
 pub fn form_bindings(storage: &Storage, function_name: &str) -> Vec<Value> {
+    form_bindings_where(storage, function_name, None)
+}
+
+/// Те же привязки; `accept` — отбор по файлу описания формы.
+pub(crate) fn form_bindings_where(
+    storage: &Storage,
+    function_name: &str,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Value> {
     if function_name.is_empty() {
         return Vec::new();
     }
     let conn = storage.conn();
-    let mut confirmed = confirmed_bindings(conn, function_name);
+    let mut confirmed = confirmed_bindings(conn, function_name, accept);
     match confirmed.len() {
         0 => Vec::new(),
         1 => confirmed.remove(0).1,
@@ -57,8 +66,13 @@ pub(crate) fn form_bindings_of_module(
 /// Одноимённые процедуры в модулях форм — ещё не привязка: имя может просто
 /// повторяться (локальная функция с именем процедуры общего модуля). Поэтому
 /// каждый кандидат сверяется с описанием его формы. Обход прекращается на
-/// второй подтверждённой: дальше ответ всё равно один и тот же.
-fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocation, Vec<Value>)> {
+/// второй подтверждённой: дальше ответ всё равно один и тот же. `accept` — отбор по
+/// файлу описания формы, до этой остановки.
+fn confirmed_bindings(
+    conn: &Connection,
+    function_name: &str,
+    accept: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<(FormLocation, Vec<Value>)> {
     let sql = "SELECT f.path FROM functions fn \
                JOIN files f ON f.id = fn.file_id \
                WHERE fn.name IN (SELECT value FROM json_each(?1)) \
@@ -77,6 +91,9 @@ fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocati
         let Some(form) = FormLocation::from_module_path(&path) else {
             continue;
         };
+        if accept.is_some_and(|accept| !accept(&form.descriptor_path)) {
+            continue;
+        }
         let form = form.stored(conn);
         let bindings = bindings_of_form(conn, &form, function_name);
         if bindings.is_empty() {

@@ -2211,19 +2211,25 @@ async fn get_callers_ready(entry: &RepoEntry, params: super::CallerParams) -> St
             let mut declarative: Vec<serde_json::Value> = if target.is_some() {
                 Vec::new()
             } else {
-                declarative_callers_of(entry, &storage, &function_name)
+                match (&matcher, &entry.processor) {
+                    (Some(m), Some(p)) => {
+                        let accept = |path: &str| matches_with(m, path);
+                        let mut found = p.declarative_callers_in(&storage, &function_name, &accept);
+                        let registered = p.registered_callers(&storage, &function_name);
+                        found.extend(
+                            registered
+                                .into_iter()
+                                .filter(|d| d["path"].as_str().is_some_and(accept)),
+                        );
+                        found
+                    }
+                    _ => declarative_callers_of(entry, &storage, &function_name),
+                }
             }
             .into_iter()
             // Место привязки по имени — код 1С, на другом языке его нет.
             .filter(|d| {
                 language.as_deref().is_none_or(|lang| lang == "bsl") || !is_registered_in_code(d)
-            })
-            .filter(|d| match &matcher {
-                Some(m) => d
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| matches_with(m, p)),
-                None => true,
             })
             .collect();
             let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
