@@ -35,6 +35,7 @@ type Server = Arc<CodeIndexServer>;
 /// Собрать роутер `/federate/<tool>`. Вызывается в `serve_http` при наличии
 /// `serve.toml` и ставится `merge` рядом с `/mcp`.
 pub fn federate_router(server: CodeIndexServer) -> Router {
+    let server: Server = Arc::new(server);
     let router = Router::new()
         .route("/federate/bounded_search", post(handle_bounded_search))
         .route("/federate/search_function", post(handle_search_function))
@@ -79,8 +80,57 @@ pub fn federate_router(server: CodeIndexServer) -> Router {
         // будущих расширений). Один route на все extension-tools, чтобы
         // не плодить per-tool маршруты при добавлении нового language-процессора.
         .route("/federate/extension", post(handle_extension_tool))
-        .with_state(Arc::new(server));
+        .layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            name_unknown_language,
+        ))
+        .with_state(server);
     off_worker(router)
+}
+
+/// Назвать в ответе язык, которого в базе нет. Индекс видит только этот узел: вызвавший
+/// получал пустой ответ без причины, хотя напрямую она названа (#267).
+async fn name_unknown_language(
+    State(server): State<Server>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // Столько же принимает разбор JSON в самих обработчиках.
+    const REQUEST_LIMIT: usize = 2 * 1024 * 1024;
+    let (head, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, REQUEST_LIMIT).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let args = asked
+        .get("args")
+        .filter(|args| args.is_object())
+        .unwrap_or(&asked);
+    let note = match (args["repo"].as_str(), args["language"].as_str()) {
+        (Some(repo), Some(language)) => server.unknown_language(repo, language).await,
+        _ => None,
+    };
+    let response = next
+        .run(axum::extract::Request::from_parts(head, body.into()))
+        .await;
+    let Some(note) = note.filter(|_| response.status() == StatusCode::OK) else {
+        return response;
+    };
+    let Ok(body) = axum::body::to_bytes(response.into_body(), usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut answer: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(answer) => answer,
+        Err(_) => return ok_json(String::from_utf8_lossy(&body).into_owned()),
+    };
+    let payload = match answer.get("payload").is_some_and(|p| p.is_object()) {
+        true => &mut answer["payload"],
+        false => &mut answer,
+    };
+    if let Some(fields) = payload.as_object_mut() {
+        fields.insert("unknown_language".into(), note.into());
+    }
+    ok_json(answer.to_string())
 }
 
 /// Запрос к базе выполняется синхронно. На потоке соединения он останавливал
@@ -918,5 +968,58 @@ mod off_worker_tests {
         tokio::task::spawn_blocking(move || clients.join().unwrap())
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unknown_language_tests {
+    use super::*;
+    use crate::storage::{models::FileRecord, Storage};
+    use tower::ServiceExt;
+
+    /// Узел с базой называет язык, которого в ней нет, а известный
+    /// язык пометки не получает (#267).
+    #[tokio::test]
+    async fn the_node_names_a_language_it_does_not_have() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_file(&FileRecord {
+                id: None,
+                path: "a.py".into(),
+                content_hash: "a".into(),
+                language: "python".into(),
+                lines_total: 1,
+                indexed_at: "2027-01-02".into(),
+                mtime: None,
+                file_size: Some(1),
+            })
+            .unwrap();
+        let server = CodeIndexServer::with_storage("p", "/p".into(), storage);
+        let router = federate_router(server);
+        let ask = |language: &str| {
+            let body = serde_json::json!({
+                "repo": "p", "function_name": "f", "language": language,
+            });
+            let request = axum::extract::Request::post("/federate/get_callers")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let unknown = ask("net_takogo").await;
+        let note = unknown["unknown_language"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("net_takogo") && note.contains("python"),
+            "{unknown}"
+        );
+        let known = ask("python").await;
+        assert!(known.get("unknown_language").is_none(), "{known}");
     }
 }

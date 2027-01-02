@@ -778,6 +778,11 @@ fn parse_offset(text: &str) -> Option<Offset> {
     Offset::from_seconds(sign * (hours * 3600 + minutes * 60)).ok()
 }
 
+/// Верно ли записан часовой пояс.
+pub(super) fn is_offset(text: &str) -> bool {
+    parse_offset(text).is_some()
+}
+
 /// Текущий момент и обозначение пояса для ответа инструмента.
 fn now_in(tz: Option<&str>) -> (String, String) {
     let zone = tz
@@ -1268,6 +1273,7 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
         },
         None => None,
     };
+    let in_range = files.len();
     let filtered: Vec<ChangedFile> = files
         .into_iter()
         .filter(|file| matcher.as_ref().is_none_or(|m| file.matches(m)))
@@ -1299,8 +1305,18 @@ pub async fn git_changed_files(entry: &RepoEntry, params: super::GitChangedFiles
         response["hint"] = serde_json::Value::String(
             "список обрезан по limit: увеличьте limit или сузьте path_glob/диапазон".to_string(),
         );
+    } else if let (0, Some(mask)) = (files_changed, path_glob.as_deref()) {
+        response["hint"] = mask_hint(mask, in_range).into();
     }
     ok_json(response)
+}
+
+/// Пустой ответ под маской: изменений в диапазоне нет или не подошла сама маска.
+fn mask_hint(mask: &str, in_range: usize) -> String {
+    format!(
+        "path_glob '{mask}' не подошёл ни к одному из {in_range} изменённых файлов диапазона. \
+         Путь считается от корня индекса: проверьте маску через list_files или уберите её"
+    )
 }
 
 // ── git_changes_by_object ──────────────────────────────────────────────────

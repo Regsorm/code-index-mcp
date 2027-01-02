@@ -289,6 +289,7 @@ pub async fn git_changed_functions(
     let mut skipped: Vec<Value> = Vec::new();
     let mut files_examined = 0usize;
     let mut files_total = 0usize;
+    let mut missed_mask = None;
     let files_offset = params.files_offset.unwrap_or(0);
     if !empty_range(&from_rev, &to_rev) {
         let files =
@@ -309,11 +310,15 @@ pub async fn git_changed_functions(
             None => None,
         };
         let registry = ParserRegistry::new_all();
+        let in_range = files.len();
         let files: Vec<_> = files
             .into_iter()
             .filter(|file| matcher.as_ref().is_none_or(|m| file.matches(m)))
             .collect();
         files_total = files.len();
+        if let (0, Some(mask)) = (files_total, path_glob.as_deref()) {
+            missed_mask = Some(super::mask_hint(mask, in_range));
+        }
         for file in files.into_iter().skip(files_offset).take(MAX_FILES) {
             files_examined += 1;
             let path = std::path::Path::new(&file.path);
@@ -478,6 +483,8 @@ pub async fn git_changed_functions(
     } else if truncated {
         response["hint"] =
             "список обрезан по limit: увеличьте limit или сузьте path_glob/диапазон".into();
+    } else if let Some(hint) = missed_mask {
+        response["hint"] = hint.into();
     }
     if params.include_entry_points.unwrap_or(false) {
         let mut section = entry_points_section(entry, &starts, max_depth, max_nodes).await;

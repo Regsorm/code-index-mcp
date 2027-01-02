@@ -638,6 +638,18 @@ impl IndexTool for GetEventSubscriptionsTool {
                     )
                 })
             });
+            // Источник с опечаткой: пустой ответ не должен читаться как «подписок нет».
+            let missing_source = source.as_ref().filter(|_| page.total == 0).map(|source| {
+                format!(
+                    "Подписок с источником '{source}' не нашлось: проверьте имя{}. Полное имя \
+                         вида Document.Имя сверяется с перечнем метаданных.",
+                    if exact_only {
+                        " или уберите exact_only — он отбрасывает наборы типов"
+                    } else {
+                        ""
+                    }
+                )
+            });
             // Событие с опечаткой: сверяемся с событиями самого индекса (#211).
             let missing_event = event_key
                 .as_ref()
@@ -706,7 +718,12 @@ impl IndexTool for GetEventSubscriptionsTool {
                 } else if page.total == 0 {
                     if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage)
                         .map(|hint| json!(hint))
-                        .or_else(|| missing_module.or(missing_event).map(|hint| json!(hint)))
+                        .or_else(|| {
+                            missing_module
+                                .or(missing_event)
+                                .or(missing_source)
+                                .map(|hint| json!(hint))
+                        })
                     {
                         obj.insert("hint".into(), hint);
                     }

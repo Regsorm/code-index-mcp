@@ -227,6 +227,33 @@ fn qualified_calls_hint(
     ))
 }
 
+/// Почему по имени ничего не нашлось: процедуры с таким именем нет или нет её вызовов.
+/// Модуль без вызовов, названный путём, — обычный ответ, подсказки нет.
+fn no_calls_hint(
+    storage: &code_index_core::storage::Storage,
+    callee: Option<&str>,
+    caller: Option<&str>,
+    path: Option<&str>,
+) -> Option<String> {
+    if let Some(caller) = caller {
+        if files_defining(storage, caller, 1, 0).1 == 0 {
+            return Some(format!(
+                "Процедуры '{caller}' в индексе нет: проверьте имя в caller через find_symbol \
+                 или search_terms."
+            ));
+        }
+    }
+    let callee = callee?;
+    let scope = match (caller, path) {
+        (None, None) => "во всём индексе",
+        _ => "в разобранных модулях",
+    };
+    Some(format!(
+        "Вызовов '{callee}' с этими условиями {scope} нет. Имя сверяется целиком, регистр не \
+         важен: проверьте его через find_symbol, другие написания вызова покажет get_callers."
+    ))
+}
+
 /// Первые `limit` путей (по алфавиту) из запроса `paths_sql` с параметром `?1`
 /// и полное число найденных путей — по нему видно, что кандидатов больше
 /// потолка разбора.
@@ -534,6 +561,15 @@ impl IndexTool for QueryCallSitesTool {
                      или caller) — иначе часть модулей не проверялась."
                 );
             }
+            // Пустой список по имени: назвать, что именно не найдено, иначе он читается
+            // как «вызовов нет» и при опечатке.
+            // Ничего не пропущено — совпадений не было вовсе, даже если задано смещение.
+            let none = rows_shown == 0 && to_skip == offset;
+            if none && files_offset == 0 && candidates_total <= scanned {
+                if let Some(hint) = no_calls_hint(&storage, callee, caller, path) {
+                    out["hint"] = json!(hint);
+                }
+            }
             if let Some(hint) = callee.and_then(|c| qualified_calls_hint(&storage, c)) {
                 out["qualified_calls_hint"] = json!(hint);
             }
@@ -643,8 +679,18 @@ impl IndexTool for GetNodeStructureTool {
                 found = find(&files);
             }
             let Some((declared, path, start, end, structure, from)) = found else {
+                // Модуля нет — дело в path, а не в имени процедуры.
+                if let Some(p) = explicit_path {
+                    if read_module(&storage, ctx.root_path, &files[0]).is_none() {
+                        return json!({
+                            "error": format!("модуль «{p}» не найден ни в базе, ни на диске"),
+                        });
+                    }
+                }
+                let place =
+                    explicit_path.map_or("индексе".to_string(), |p| format!("модуле «{p}»"));
                 return json!({
-                    "error": format!("процедура «{name}» не найдена в индексе"),
+                    "error": format!("процедура «{name}» не найдена в {place}"),
                     "files_checked": files.len(),
                 });
             };

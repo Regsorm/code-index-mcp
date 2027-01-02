@@ -2743,6 +2743,10 @@ struct ParamDiagnostics {
     search_conflict: Option<serde_json::Value>,
     /// Подсказка о языке, которого в репозитории нет.
     unknown_language: Option<String>,
+    /// Пустые параметры: действуют как не переданные.
+    blank: Vec<String>,
+    /// Параметры, которые перебил другой или без пары не действуют, и почему.
+    not_applied: Vec<(String, String)>,
     /// Инструмент и аргументы вызова: из них собирается вызов следующей страницы.
     call: Option<(String, serde_json::Map<String, serde_json::Value>)>,
     /// Репозиторий лежит на другом узле.
@@ -2911,6 +2915,8 @@ fn annotate_param_diagnostics(
     if unknown.names.is_empty()
         && unknown.search_conflict.is_none()
         && unknown.unknown_language.is_none()
+        && unknown.blank.is_empty()
+        && unknown.not_applied.is_empty()
     {
         return result;
     }
@@ -2936,6 +2942,13 @@ fn annotate_param_diagnostics(
     }
     if let Some(note) = &unknown.unknown_language {
         payload["unknown_language"] = serde_json::json!(note);
+    }
+    if !unknown.blank.is_empty() {
+        payload["empty_params_ignored"] = serde_json::json!(&unknown.blank);
+    }
+    if !unknown.not_applied.is_empty() {
+        let reasons: BTreeMap<_, _> = unknown.not_applied.iter().cloned().collect();
+        payload["params_not_applied"] = serde_json::json!(reasons);
     }
     let mut patched = false;
     if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
@@ -3197,7 +3210,7 @@ impl CodeIndexServer {
 
     /// Подсказка, если файлов на запрошенном языке в индексе нет (#210): иначе
     /// опечатка в `language` неотличима от «ничего не нашлось».
-    async fn unknown_language(&self, repo: &str, language: &str) -> Option<String> {
+    pub(crate) async fn unknown_language(&self, repo: &str, language: &str) -> Option<String> {
         let entry = self.repos.load().get(repo).cloned()?;
         if !entry.is_local || language.is_empty() {
             return None;
@@ -3246,9 +3259,7 @@ impl CodeIndexServer {
             names,
             allowed,
             search_conflict,
-            unknown_language: None,
-            call: None,
-            remote: false,
+            ..Default::default()
         }
     }
 
@@ -3580,14 +3591,26 @@ impl ServerHandler for CodeIndexServer {
             .iter()
             .find(|tool| tool.name() == request.name.as_ref())
             .cloned();
+        // Схема та же, что в `tools/list`: у инструментов с набором репозиториев она шире
+        // собственной схемы инструмента (`limit` у `get_object_structure`).
+        let schema = self
+            .get_tool(request.name.as_ref())
+            .map(|tool| serde_json::Value::Object(tool.input_schema.as_ref().clone()))
+            .unwrap_or_default();
+        let mut blanks = args::Blanks::default();
         if let Some(arguments) = request.arguments.as_mut() {
             args::normalize(arguments);
             multi_repo::drop_empty_selectors(arguments);
+            blanks = args::drop_blank(request.name.as_ref(), &schema, arguments);
             if let Some(tool) = &extension {
                 tool.adopt_object_name(arguments);
             }
         }
         let mut unknown = self.param_diagnostics(request.name.as_ref(), request.arguments.as_ref());
+        unknown.blank = blanks.names.clone();
+        if let Some(arguments) = &request.arguments {
+            unknown.not_applied = args::not_applied(request.name.as_ref(), arguments);
+        }
 
         // 0. Whitelist-проверка ДО router-диспетча. Модель может вызвать
         // tool, отсутствующий в `tools/list` (из системного промпта, из
@@ -3635,13 +3658,16 @@ impl ServerHandler for CodeIndexServer {
         }
         // Неверное значение — ошибка, а не пустой ответ (#210).
         if let Some(arguments) = &request.arguments {
-            let checked = match &extension {
-                Some(tool) => args::check_schema(&tool.input_schema(), arguments),
-                None => args::check_core(request.name.as_ref(), arguments),
-            }
-            .and_then(|()| args::check_negative(arguments, &unknown.names));
-            if let Err(error) = checked {
-                let result = CallToolResult::structured_error(serde_json::json!({"error": error}));
+            let problems = args::check(
+                request.name.as_ref(),
+                extension.is_some(),
+                &schema,
+                arguments,
+                &unknown.names,
+                &blanks,
+            );
+            if !problems.is_empty() {
+                let result = CallToolResult::structured_error(args::refusal(&problems));
                 return self
                     .finish(&session_id, request.name.as_ref(), Ok(result), &unknown)
                     .map(Into::into);

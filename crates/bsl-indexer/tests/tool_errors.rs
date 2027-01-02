@@ -5,9 +5,10 @@
 //! `CODE_INDEX_HOME` с поддельным демоном (он только отвечает `ready` на запрос
 //! статуса пути) передаётся им одним.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+mod fake_daemon;
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ impl Workspace {
             std::env::temp_dir().join(format!("tool-errors-{name}-{}-{nanos}", std::process::id()));
         let ws = Self { dir };
         std::fs::create_dir_all(ws.home()).unwrap();
-        start_fake_daemon(&ws.home());
+        fake_daemon::start(&ws.home());
 
         let long = "x".repeat(40_000);
         let long_and_end = format!("{long}\nend\n");
@@ -89,31 +90,6 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn start_fake_daemon(home: &Path) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for socket in listener.incoming() {
-            let Ok(mut socket) = socket else { continue };
-            let _ = socket.read(&mut [0u8; 4096]);
-            let body = r#"{"status":"ready","path":"repo"}"#;
-            let _ = write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    let info = json!({
-        "pid": std::process::id(),
-        "version": "test",
-        "http_host": "127.0.0.1",
-        "http_port": port,
-        "started_at": "2026-12-24T00:00:00Z"
-    });
-    std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
 }
 
 /// Вызвать инструмент в новой сессии `serve` и вернуть текст ответа.
@@ -246,6 +222,205 @@ fn empty_repo_selectors_do_not_block_the_call() {
         json!({"repo": "py", "name": "f", "repos": null}),
     );
     assert_eq!(body["result"][0]["name"], "f", "{body}");
+}
+
+/// Все вызовы подряд в одной сессии `serve`, ответы в том же порядке.
+fn session(ws: &Workspace, calls: &[(&str, Value)]) -> Vec<Value> {
+    let home = ws.home();
+    let mut child = Command::new(BIN)
+        .arg("serve")
+        .arg("--config")
+        .arg(home.join("daemon.toml"))
+        .env("CODE_INDEX_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut ask = |id: usize, method: &str, params: Value| -> Value {
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+        lines
+            .by_ref()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .find(|value| value["id"] == id)
+            .unwrap_or_else(|| panic!("serve закрыл вывод: {message}"))
+    };
+    ask(
+        0,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    let answers = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (tool, args))| {
+            if *tool == "tools/list" {
+                return ask(i + 1, "tools/list", json!({}))["result"]["tools"].clone();
+            }
+            let answer = ask(
+                i + 1,
+                "tools/call",
+                json!({"name": tool, "arguments": args}),
+            );
+            let text = answer["result"]["content"][0]["text"].as_str();
+            text.and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or(answer)
+        })
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    answers
+}
+
+/// Каждый параметр каждого инструмента: чужой тип, нулевой знак и пустое обязательное
+/// значение дают отказ, который называет параметр. Перечень берётся из `tools/list`, и
+/// новый инструмент проверяется сам (#267).
+#[test]
+fn every_parameter_of_every_tool_refuses_a_wrong_value() {
+    let ws = Workspace::new("every");
+    let tools = session(&ws, &[("tools/list", json!({}))]).remove(0);
+    let mut calls: Vec<(&str, Value)> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    for tool in tools.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &tool["inputSchema"];
+        for (param, spec) in schema["properties"].as_object().into_iter().flatten() {
+            if param == "repo" || param == "repos" {
+                continue;
+            }
+            let kind = spec["type"].to_string();
+            let mut wrong = vec![json!({"a": 1})];
+            if kind.contains("string") {
+                wrong.extend([json!(5), json!(true), json!(["x"]), json!("а\u{0}б")]);
+            } else if kind.contains("array") {
+                wrong.extend([json!("x"), json!(5)]);
+                if spec["items"]["type"] == "string" {
+                    wrong.extend([json!([5]), json!([null]), json!([{"a": 1}]), json!([["x"]])]);
+                }
+            } else {
+                wrong.extend([json!("net"), json!(1.5), json!([1])]);
+            }
+            let required = schema["required"].as_array().into_iter().flatten();
+            if required.clone().any(|name| name == param) {
+                wrong.extend([json!(""), json!("  "), json!([]), json!({}), json!(null)]);
+            }
+            for value in wrong {
+                let repo = if name == "get_object_structure" {
+                    "ut"
+                } else {
+                    "py"
+                };
+                calls.push((name, json!({"repo": repo, param: value})));
+                names.push(param);
+            }
+        }
+    }
+    assert!(calls.len() > 500, "{}", calls.len());
+    let silent: Vec<String> = session(&ws, &calls)
+        .into_iter()
+        .zip(calls.iter().zip(&names))
+        .filter(|(answer, (_, param))| {
+            let error = answer["error"].as_str().unwrap_or_default();
+            let listed = answer["invalid_params"].as_array();
+            !error.contains(**param)
+                || !listed.is_some_and(|items| items.iter().any(|item| item["param"] == ***param))
+        })
+        .map(|(answer, ((tool, args), _))| format!("{tool} {args} -> {answer}"))
+        .collect();
+    assert!(silent.is_empty(), "{}", silent.join("\n"));
+}
+
+/// Пустые необязательные параметры не меняют ответ, но названы в нём (#267).
+#[test]
+fn blank_optional_parameters_do_not_change_the_answer() {
+    let ws = Workspace::new("blank");
+    let plain = [
+        ("find_symbol", json!({"repo": "py", "name": "f"})),
+        ("get_function", json!({"repo": "py", "name": "f"})),
+        ("get_callers", json!({"repo": "py", "function_name": "f"})),
+        ("grep_code", json!({"repo": "py", "pattern": "def f"})),
+        ("search_function", json!({"repo": "py", "query": "f"})),
+        ("list_files", json!({"repo": "py"})),
+    ];
+    let blank = plain.clone().map(|(tool, mut args)| {
+        for key in ["language", "path_glob"] {
+            args[key] = json!("");
+        }
+        (tool, args)
+    });
+    let mut answers = session(&ws, &[plain.clone().to_vec(), blank.to_vec()].concat());
+    let blank = answers.split_off(plain.len());
+    for (((tool, _), plain), blank) in plain.iter().zip(answers).zip(blank) {
+        assert!(!plain["result"].is_null(), "{tool}: {plain}");
+        assert_eq!(plain["result"], blank["result"], "{tool}");
+        assert_eq!(
+            blank["empty_params_ignored"],
+            json!(["language", "path_glob"]),
+            "{tool}: {blank}"
+        );
+    }
+}
+
+/// Пустой ответ называет настоящую причину: неверную маску пути, а не имя, которое есть;
+/// перебитый параметр; пустой набор, а не конец страниц (#267).
+#[test]
+fn an_empty_answer_names_the_real_cause() {
+    let ws = Workspace::new("cause");
+    let hint = |answer: &Value| answer["hint"].as_str().unwrap_or_default().to_string();
+    for (tool, key) in [
+        ("find_symbol", "name"),
+        ("get_function", "name"),
+        ("search_function", "query"),
+    ] {
+        let answer = call_json(
+            &ws,
+            tool,
+            json!({"repo": "py", key: "f", "path_glob": "no/**"}),
+        );
+        assert!(hint(&answer).contains("path_glob"), "{tool}: {answer}");
+        let answer = call_json(&ws, tool, json!({"repo": "py", key: "zzz"}));
+        assert!(!hint(&answer).contains("path_glob"), "{tool}: {answer}");
+    }
+    // Маска верна, имени под ней нет: назван и отбор.
+    let answer = call_json(
+        &ws,
+        "find_symbol",
+        json!({"repo": "py", "name": "f", "path_glob": "long.py"}),
+    );
+    assert!(hint(&answer).contains("без него"), "{answer}");
+
+    let answer = call_json(
+        &ws,
+        "find_symbol",
+        json!({"repo": "py", "name": "f", "path_glob": "a.py", "path": "b.py"}),
+    );
+    assert!(answer["params_not_applied"]["path"].is_string(), "{answer}");
+
+    let answer = call_json(
+        &ws,
+        "find_symbol",
+        json!({"repo": "py", "name": "zzz", "offset": 1}),
+    );
+    assert!(!hint(&answer).contains("предыдущая страница"), "{answer}");
+    let answer = call_json(
+        &ws,
+        "find_symbol",
+        json!({"repo": "py", "name": "f", "offset": 9}),
+    );
+    assert!(hint(&answer).contains("предыдущая страница"), "{answer}");
+
+    let node = |path: &str, name: &str| {
+        let args = json!({"repo": "ut", "path": path, "name": name});
+        call_json(&ws, "get_node_structure", args)["error"].to_string()
+    };
+    assert!(node("Нет/Module.bsl", "А").contains("модуль «Нет/Module.bsl»"));
+    assert!(node("Module.bsl", "Б").contains("процедура «Б»"));
 }
 
 /// Отрицательное число - ошибка и у инструмента ядра, и у инструмента 1С, а не

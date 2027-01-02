@@ -342,7 +342,21 @@ pub fn finish(payload: &mut Value, tool: &str, args: &Map<String, Value>, remote
     }
     let applied = page_of(payload).map(|page| (page["shown"] == 0, page["has_more"] == true));
     if offset > 0 && applied == Some((true, false)) && payload["truncated"] != true {
-        payload["hint"] = json!("Смещение за концом набора: предыдущая страница была последней.");
+        // Набор пуст и без смещения: причину называет подсказка самого инструмента.
+        let total = page_of(payload).and_then(|page| page["total"].as_u64());
+        let own = payload["hint"].as_str().unwrap_or_default().to_string();
+        if total.is_none() && !own.is_empty() {
+            // Размер набора неизвестен: он мог быть пуст с самого начала.
+            payload["hint"] = json!(format!(
+                "Смещение за концом набора: предыдущая страница была последней либо ничего не \
+                 подошло и без offset. {own}"
+            ));
+        } else if total != Some(0) {
+            payload["hint"] =
+                json!("Смещение за концом набора: предыдущая страница была последней.");
+        } else if payload["hint"].is_null() && payload["result"]["hint"].is_null() {
+            payload["hint"] = json!("Набор пуст и без offset: проверьте остальные параметры.");
+        }
     }
     let had_page = applied.is_some() || payload["result"].get("repos").is_some();
     add_next_call(payload, tool, args);
@@ -553,6 +567,22 @@ mod tests {
         assert!(
             beyond["hint"].as_str().unwrap().contains("за концом"),
             "{beyond}"
+        );
+        // Причину, названную инструментом, конец страниц не заслоняет (#267).
+        assert!(
+            beyond["hint"].as_str().unwrap().contains("нет вызовов"),
+            "{beyond}"
+        );
+        let page =
+            |total: u64| json!({"offset": 20, "shown": 0, "has_more": false, "total": total});
+        let mut empty = json!({"result": [], "hint": "нет вызовов", "page": page(0)});
+        finish(&mut empty, "get_callers", &call, true);
+        assert_eq!(empty["hint"], "нет вызовов");
+        let mut passed = json!({"result": [], "hint": "нет вызовов", "page": page(7)});
+        finish(&mut passed, "get_callers", &call, true);
+        assert!(
+            !passed["hint"].as_str().unwrap().contains("нет вызовов"),
+            "{passed}"
         );
     }
 

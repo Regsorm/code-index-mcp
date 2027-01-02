@@ -140,6 +140,22 @@ pub(crate) const LOCATION_CAP: usize = 50;
 /// Регистр не различает только 1С, у неё своя подсказка.
 pub(crate) const HINT_FIND_SYMBOL_EMPTY: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр важен). \
 Имя в другом регистре находят get_function/get_class, по словам ищут search_function/search_class, по коду — grep_code.";
+/// Подсказка пустого ответа под отбором по пути. Без неё верное имя с неверной маской
+/// читалось бы как «имени нет».
+fn under_mask(storage: &crate::storage::Storage, hint: &str, path_glob: Option<&str>) -> String {
+    let Some(mask) = path_glob else {
+        return hint.to_string();
+    };
+    if matches!(storage.has_files_matching(Some(mask), None), Ok(false)) {
+        return format!(
+            "path_glob '{mask}' не подошёл ни к одному файлу индекса, поэтому само имя не \
+             проверялось. Путь считается от корня индекса: проверьте маску через list_files \
+             или уберите её."
+        );
+    }
+    format!("{hint} Действует отбор path_glob '{mask}': без него может найтись.")
+}
+
 /// grep_code вернул 0 совпадений.
 ///
 /// Пустых поисков подряд бывает много, и каждый ответ остаётся в контексте модели,
@@ -166,7 +182,7 @@ pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str =
 pub(crate) const HINT_GREP_CODE_EMPTY_BSL: &str = "0 совпадений в коде. По смыслу ищет search_terms: 1-3 слова, лучше основа слова. Тексты xml/md/yaml/json — grep_text.";
 pub(crate) const HINT_GREP_BODY_EMPTY_BSL: &str = "0 совпадений в телах функций/классов. По смыслу ищет search_terms: 1-3 слова, лучше основа слова. \
 Код вне тел и комментарии — grep_code, тексты xml/md/yaml — grep_text.";
-pub(crate) const HINT_FIND_SYMBOL_EMPTY_BSL: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр игнорируется). \
+pub(crate) const HINT_FIND_SYMBOL_EMPTY_BSL: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя; у имён 1С регистр игнорируется, у других языков важен). \
 По смыслу ищет search_terms: 1-3 слова, лучше основа слова. По коду — grep_code.";
 
 /// Дополнение к пустому grep_body, когда искали составное имя.
@@ -1650,7 +1666,8 @@ pub fn get_function_page(
                 // (префикс-LIKE + FTS, ранжирование Левенштейном). Экономит модели
                 // повторные слепые вызовы с вариациями имени.
                 let sugg = storage.suggest_function_names(&name, 5).unwrap_or_default();
-                let mut extra = serde_json::json!({ "hint": HINT_GET_EMPTY });
+                let hint = under_mask(storage, HINT_GET_EMPTY, path_glob.as_deref());
+                let mut extra = serde_json::json!({ "hint": hint });
                 if !sugg.is_empty() {
                     extra["did_you_mean"] = serde_json::json!(sugg);
                 }
@@ -1789,7 +1806,8 @@ pub fn get_class_page(
                 }
                 // did_you_mean — зеркало get_function_with.
                 let sugg = storage.suggest_class_names(&name, 5).unwrap_or_default();
-                let mut extra = serde_json::json!({ "hint": HINT_GET_EMPTY });
+                let hint = under_mask(storage, HINT_GET_EMPTY, path_glob.as_deref());
+                let mut extra = serde_json::json!({ "hint": hint });
                 if !sugg.is_empty() {
                     extra["did_you_mean"] = serde_json::json!(sugg);
                 }
@@ -3363,10 +3381,14 @@ fn find_symbol_page(
                 && r.variables.is_empty()
                 && r.imports.is_empty();
             let hint = if empty {
-                Some(
-                    empty_index_hint(&storage)
-                        .unwrap_or_else(|| find_symbol_empty_hint(entry.language.as_deref())),
-                )
+                Some(match empty_index_hint(&storage) {
+                    Some(hint) => hint.to_string(),
+                    None => under_mask(
+                        &storage,
+                        find_symbol_empty_hint(entry.language.as_deref()),
+                        path_glob.as_deref(),
+                    ),
+                })
             } else {
                 None
             };
@@ -4256,9 +4278,14 @@ async fn search_text_ready(
                 .into_iter()
                 .map(|(path, snippet)| serde_json::json!({ "path": path, "snippet": snippet }))
                 .collect();
+            let empty_hint = if items.is_empty() {
+                under_mask(&storage, HINT_SEARCH_TEXT_EMPTY, path_glob.as_deref())
+            } else {
+                String::new()
+            };
             let mut extra = search_extra(
                 &storage,
-                HINT_SEARCH_TEXT_EMPTY,
+                &empty_hint,
                 false,
                 items.len(),
                 usize::MAX,

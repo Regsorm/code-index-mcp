@@ -602,6 +602,7 @@ fn one_form_response(
     list: Option<usize>,
 ) -> Value {
     let total = len_of(&handlers);
+    let known = element_names(&handlers);
     let handlers = match (element_filter, handlers) {
         (Some(filter), Value::Array(items)) => {
             let filter = crate::tools::name_key(filter);
@@ -618,13 +619,25 @@ fn one_form_response(
         (_, other) => other,
     };
     let shown = len_of(&handlers);
+    let missing = match (shown, element_filter) {
+        (0, Some("")) => {
+            Some("У самой формы обработчиков нет, есть только у элементов.".to_string())
+        }
+        (0, Some(element)) => Some(format!(
+            "У элемента '{element}' обработчиков нет. Элементы с обработчиками: {known}."
+        )),
+        _ => None,
+    };
     if let Some(offset) = list {
-        let head = json!({
+        let mut head = json!({
             "owner_full_name": owner,
             "canonical_owner_full_name": canonical_owner(owner),
             "form_name": form_name,
             "handlers_total": total,
         });
+        if let Some(hint) = missing {
+            head["hint"] = json!(hint);
+        }
         let forms = [(form_name.to_string(), handlers)];
         return page::list_page(head, handler_items(&forms), offset, budget);
     }
@@ -688,8 +701,30 @@ fn one_form_response(
             (full_bytes + 512) / 1024,
             call
         ));
+    } else if let Some(hint) = missing {
+        value["hint"] = json!(hint);
     }
     value
+}
+
+/// Имена элементов формы, у которых есть обработчики, через запятую, первые 20.
+fn element_names(handlers: &Value) -> String {
+    const SHOWN: usize = 20;
+    let names: std::collections::BTreeSet<&str> = handlers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["element"].as_str())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return "нет".to_string();
+    }
+    let mut list: Vec<String> = names.iter().take(SHOWN).map(|n| n.to_string()).collect();
+    if names.len() > SHOWN {
+        list.push(format!("ещё {}", names.len() - SHOWN));
+    }
+    list.join(", ")
 }
 
 #[cfg(test)]
