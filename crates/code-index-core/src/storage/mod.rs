@@ -220,7 +220,10 @@ fn definition_places_fold_case_only_for_bsl() {
         (total, files)
     };
     assert_eq!(files("Delete", 9), (2, vec![1, 2]));
-    assert_eq!(files("delete", 9), (3, vec![3, 2, 1]));
+    // Порядок — по пути файла: он не зависит ни от регистра в запросе, ни от того, в какой
+    // очереди файлы попали в индекс.
+    assert_eq!(files("delete", 9), (3, vec![1, 2, 3]));
+    assert_eq!(files("DELETE", 9), (2, vec![1, 2]));
     assert_eq!(files("Delete", 1), (2, vec![1]));
     assert_eq!(files("Нет", 9), (0, vec![]));
 }
@@ -1026,6 +1029,9 @@ pub enum CallStep {
 
 /// Место определения функции: `(file_id, строка, qualified_name)`.
 pub type DefinitionPlace = (i64, i64, Option<String>);
+
+/// Со стольких определений [`Storage::definition_places`] ищет первые по индексу пути.
+const MANY_DEFINITIONS: usize = if cfg!(test) { 2 } else { 2500 };
 
 /// Все ли упоминания `name` в строке `line` (с единицы) стоят без приёмника: `save()`,
 /// а не `db.save()`. Имени в строке нет (вызов разнесён по строкам) или нет самого
@@ -4612,6 +4618,7 @@ impl Storage {
         limit: usize,
     ) -> Result<(usize, Vec<DefinitionPlace>)> {
         let (mut total, mut places) = self.definition_places_exact(name, limit)?;
+        let mut names = vec![name.to_string()];
         // Встроенный язык 1С регистр не различает: другие написания — то же имя,
         // но только в файлах BSL.
         for spelling in bsl_spellings(&self.conn, "function", name)? {
@@ -4623,12 +4630,46 @@ impl Storage {
                  JOIN files f ON f.id = p.file_id \
                  WHERE p.name = ?1 AND f.language = 'bsl'",
             )?;
-            let mut rows = stmt.query([spelling])?;
+            let mut rows = stmt.query([&spelling])?;
             while let Some(r) = rows.next()? {
                 total += 1;
                 if places.len() < limit {
                     places.push((r.get(0)?, r.get(1)?, r.get(2)?));
                 }
+            }
+            names.push(spelling);
+        }
+        // Показаны не все — значит, какие именно, решает путь, а не история индекса.
+        if total > 1 && limit > 1 {
+            let by_name = "SELECT p.file_id, p.line_start, p.qualified_name FROM json_each(?2) n \
+                 CROSS JOIN functions p ON p.name = n.value \
+                 CROSS JOIN files f ON f.id = p.file_id \
+                 WHERE p.name = ?1 OR f.language = 'bsl' \
+                 ORDER BY f.path, p.line_start, p.id LIMIT ?3";
+            // Имя события носят тысячи процедур: первые по пути быстрее найти, идя по индексу
+            // пути, чем собрать и упорядочить все (ut, 6280 определений: 0,4 мс против 22).
+            let by_path = "SELECT p.file_id, p.line_start, p.qualified_name \
+                 FROM files f INDEXED BY sqlite_autoindex_files_1 \
+                 CROSS JOIN functions p ON p.file_id = f.id \
+                 WHERE +p.name IN (SELECT value FROM json_each(?2)) \
+                   AND (+p.name = ?1 OR f.language = 'bsl') \
+                 ORDER BY f.path, p.line_start, p.id LIMIT ?3";
+            let fast = (total > MANY_DEFINITIONS)
+                .then(|| self.conn.prepare_cached(by_path).ok())
+                .flatten();
+            let mut stmt = match fast {
+                Some(stmt) => stmt,
+                None => self.conn.prepare_cached(by_name)?,
+            };
+            let names = serde_json::to_string(&names)?;
+            let ordered: Vec<DefinitionPlace> = stmt
+                .query_map(params![name, names, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            // Имя в другой форме Юникода этот запрос не находит: остаётся найденное выше.
+            if ordered.len() == places.len() {
+                places = ordered;
             }
         }
         Ok((total, places))

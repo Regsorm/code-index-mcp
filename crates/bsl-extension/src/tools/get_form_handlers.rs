@@ -274,7 +274,7 @@ impl IndexTool for GetFormHandlersTool {
                         let stmt = conn.prepare(
                             "SELECT form_name FROM metadata_forms \
                              WHERE repo = ? AND owner_full_name = ? \
-                             ORDER BY form_name LIMIT 50",
+                             ORDER BY form_name",
                         );
                         if let Ok(mut stmt) = stmt {
                             let rows =
@@ -811,6 +811,35 @@ mod tests {
             hint.contains("form_name='ФормаДокумента'"),
             "подсказка ведёт к самой крупной форме: {hint}"
         );
+    }
+
+    /// При неверном имени формы названы все формы владельца, сколько бы их ни было.
+    #[tokio::test]
+    async fn unknown_form_lists_every_form_of_the_owner() {
+        let storage = code_index_core::storage::Storage::open_in_memory().unwrap();
+        storage
+            .apply_schema_extensions(crate::schema::SCHEMA_EXTENSIONS)
+            .unwrap();
+        for i in 0..70 {
+            storage
+                .conn()
+                .execute(
+                    "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
+                     VALUES ('default', 'Documents.Т', ?1, '[]')",
+                    [format!("Форма{i}")],
+                )
+                .unwrap();
+        }
+        let pool = code_index_core::storage::StoragePool::single(storage);
+        let ctx = ToolContext {
+            repo: "default",
+            root_path: None,
+            language: Some("bsl"),
+            storage: &pool,
+        };
+        let args = json!({ "owner_full_name": "Documents.Т", "form_name": "НетТакой" });
+        let answer = GetFormHandlersTool.execute(args, ctx).await.to_string();
+        assert_eq!(answer.matches("\"Форма").count(), 70, "{answer}");
     }
 
     #[test]

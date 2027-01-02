@@ -5364,7 +5364,8 @@ fn annotate_missing(
     if !root.is_dir() {
         return;
     }
-    for path in paths.iter().take(100) {
+    let mut seen = std::collections::HashSet::new();
+    for path in paths.iter().filter(|path| seen.insert(path.as_str())) {
         let rel = std::path::Path::new(path);
         if !rel
             .components()
@@ -7717,6 +7718,24 @@ mod tests {
         let hint = |name| declarative_binding_hint(&entry, &storage, name).unwrap();
         assert!(hint("ПослеВопроса").contains("ОписаниеОповещения"));
         assert!(hint("ПриОткрытии").contains("в описании"));
+    }
+
+    /// Пропавшие файлы отмечаются все, сколько бы путей ни было в ответе.
+    #[test]
+    fn every_missing_file_is_marked() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("есть.bsl"), "").unwrap();
+        let entry = crate::mcp::RepoEntry {
+            root_path: Some(root.path().to_path_buf()),
+            ..variables_repo(&[])
+        };
+        let mut paths: Vec<String> = (0..150).map(|i| format!("нет{i}.bsl")).collect();
+        paths.push("есть.bsl".into());
+        let mut answer = serde_json::Map::new();
+        annotate_missing(&mut answer, &entry, &paths);
+        let notes = answer["file_annotations"].as_object().unwrap();
+        assert_eq!(notes.len(), 150);
+        assert_eq!(notes["нет149.bsl"]["missing_on_disk"], true);
     }
 
     fn namesake_repo() -> crate::mcp::RepoEntry {

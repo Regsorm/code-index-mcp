@@ -762,6 +762,26 @@ impl IndexTool for GetNodeStructureTool {
                     .filter(|c| c.line >= start && c.line <= end)
                     .count(),
             });
+            // Имя без path носят и другие процедуры: ответ — про одну из них.
+            if explicit_path.is_none() {
+                let (total, places) = storage.definition_places(name, 10).unwrap_or_default();
+                if total > 1 {
+                    let definitions: Vec<Value> = places
+                        .iter()
+                        .filter_map(|(file, line, _)| {
+                            let path = storage.get_path_by_file_id(*file).ok()??;
+                            Some(json!({ "path": path, "line": line }))
+                        })
+                        .collect();
+                    out["ambiguous_name"] = json!({
+                        "name": name,
+                        "definitions_total": total,
+                        "definitions": definitions,
+                        "note": "Имя носят несколько процедур, показана одна, её модуль — в path. \
+                                 Другая — тот же вызов с path нужного модуля.",
+                    });
+                }
+            }
             // Показано меньше, чем есть: числа рядом — полные (#211).
             let count_of = |owner: &str| {
                 let variables = structure.variables.iter();
@@ -1228,6 +1248,7 @@ mod tests {
         assert_eq!(declared["truncated"], true, "{declared}");
         assert_eq!(declared["page"]["has_more"], true, "{declared}");
         assert_eq!(ask("ТЕСТ").await, declared);
+        assert!(declared.get("ambiguous_name").is_none(), "{declared}");
     }
 
     /// Модуль с точным написанием имени важнее модуля, где оно отличается регистром.
@@ -1265,6 +1286,10 @@ mod tests {
                 .execute(json!({ "name": name }), ctx)
                 .await;
             assert_eq!(res["path"], path, "{name}: {res}");
+            // Показана одна из двух, и ответ об этом говорит.
+            let names = &res["ambiguous_name"];
+            assert_eq!(names["definitions_total"], 2, "{name}: {res}");
+            assert_eq!(names["definitions"][1]["path"], second, "{name}");
         }
     }
 }
