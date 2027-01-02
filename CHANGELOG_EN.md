@@ -12,6 +12,27 @@ Versioning — [SemVer](https://semver.org/).
 - `query_call_sites` refuses a path that does not exist. Previously it returned an empty list, the same as for a module without calls.
 - The hint of an empty `find_symbol` outside 1C says that the letter case matters. Previously it claimed the opposite, and the name looked absent.
 - An empty string in a filter means "not set" in `get_event_subscriptions` (`source`), `query_call_sites` (`callee`, `caller`, `path`), `git_changed_files` and `git_changed_functions` (`path_glob`) too, as in the other tools. Such a call used to return an empty list.
+- The same rule now covers every tool and parameter: an empty string, blanks, `[]`, `{}` and `null` in an optional parameter mean "not set". Previously 13 tools answered `language: ""` with an empty list, and 7 tools did so for an empty `path`, `path_glob`, `glob` or `pattern`. The answer lists such parameters in `empty_params_ignored`. The documented exception stays: `element: ""` in `get_form_handlers` means the handlers of the form itself.
+- An empty required parameter is refused with an explanation of what to pass. Previously the empty name was searched for, and the answer read as "no such thing".
+- The type of every parameter and the contents of lists are checked against the schema in all tools, not only in the 1C ones. The refusal names all invalid parameters at once: text in `error`; name, expected and received value in `invalid_params`. Previously `max_response_bytes: "net"` was silently dropped by four tools.
+- An invalid `tz` in the git tools is refused even when the call has no dates.
+- A NUL character in a parameter is refused. Previously `search_function`, `search_class` and `search_text` answered with the internal error `fts5: syntax error`.
+- A parameter overridden by another one, or useless without its pair (`glob` next to `pattern` in `list_files`, `meta_type` without `name_like`), is named in `params_not_applied`.
+- An empty answer of `query_call_sites`, `git_changed_files` and `git_changed_functions` explains what was not found: the procedure, its calls or the files under the mask.
+- An empty answer under a path filter names the filter: with a wrong mask `find_symbol`, `get_function`, `get_class` and `search_text` used to say that the name itself is missing. `get_node_structure` tells "no such module" from "no such procedure in the module".
+- `offset` of an empty set is no longer explained as the end of pages when the set is empty without it.
+- `get_form_handlers` lists the elements that have handlers when `element` is unknown, and `get_event_subscriptions` names an unknown `source`.
+- The `find_symbol` hint in a 1C repository says that the letter case is ignored only for 1C names.
+- An unknown `language` is named through federation as well as directly: the calling node used to get an empty answer without a reason.
+- `find_path_bsl` with a bare name searches from every procedure with that name. It used to take the first five and answer "no path" although there was one: in UT 369 procedures are named `ОбработкаПроведения`. If nobody calls the target, the answer says so, and `to_check.in_graph` no longer denies calls to a procedure that has a definition. The search runs from both ends, and a typical request is faster.
+- `get_callers` with `path_glob` finds an extension override, a platform handler, a subscription or a form event in any module. The filter used to run after the first five bindings, so a request for one module usually returned nothing.
+- `get_callers` without a filter gives the total number of overrides and handlers when not all of them are shown. For the most common names, such as `ПриСозданииНаСервере`, it used to say nothing about the platform calling the procedure.
+- Entry points in `git_changed_functions` keep the platform binding of procedures with common names.
+- `get_form_handlers` lists all forms of the owner for an unknown form, not the first 50.
+- `get_node_structure` called by name without `path` says that several procedures have this name and lists the modules. It used to answer about one of them without saying so.
+- The `ambiguous_name.definitions` list is ordered by file path and does not depend on the indexing order or the case of the name.
+- `missing_on_disk` is set for every file of the answer, not for the first hundred.
+- `get_event_subscriptions` with `source` is faster: the source name is normalized once, not for every type of every subscription.
 
 ## [1.30.1] - 2027-01-01
 
