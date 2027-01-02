@@ -2,8 +2,9 @@
 //! исполняется буквально, пока `has_more` не станет ложным, и склейка страниц
 //! обязана совпасть с полным списком — без повторов, пропусков и с тем же порядком.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+mod fake_daemon;
+
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -123,28 +124,13 @@ fn bsl_files(root: &Path) {
     }
 }
 
-fn start_fake_daemon(home: &Path) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for socket in listener.incoming() {
-            let Ok(mut socket) = socket else { continue };
-            let _ = socket.read(&mut [0u8; 4096]);
-            let body = r#"{"status":"ready","path":"repo"}"#;
-            let _ = write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        }
-    });
-    let info = json!({"pid": std::process::id(), "version": "test", "http_host": "127.0.0.1", "http_port": port, "started_at": "2026-12-26T00:00:00Z"});
-    std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
-}
-
 impl Server {
     fn start(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pages-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        start_fake_daemon(&home);
+        fake_daemon::start(&home);
         python_files(&dir.join("py"));
         bsl_files(&dir.join("ut"));
         let mut config = String::new();
@@ -293,11 +279,11 @@ fn walk(
     let (mut rows, mut args, mut pages) = (Vec::new(), args.clone(), 0);
     loop {
         let answer = server.call(tool, &args);
-        assert!(answer.get("error").is_none(), "{tool} {args:?}: {answer}");
-        assert!(
-            answer.get("unknown_params").is_none(),
-            "{tool} {args:?}: {answer}"
-        );
+        // `status` — служебный отказ (демон не ответил, идёт индексация): страниц в нём
+        // нет, и обход закончился бы раньше времени.
+        for refusal in ["error", "status", "unknown_params"] {
+            assert!(answer.get(refusal).is_none(), "{tool} {args:?}: {answer}");
+        }
         rows.extend(rows_of(&answer, key));
         pages += 1;
         assert!(pages < 400, "{tool}: страницы не кончаются");

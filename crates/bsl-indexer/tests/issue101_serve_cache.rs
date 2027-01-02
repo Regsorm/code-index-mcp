@@ -6,9 +6,10 @@
 //! `ready` на запрос статуса пути) передаётся им одним, окружение тестового
 //! процесса не меняется.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+mod fake_daemon;
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,7 +45,7 @@ impl Workspace {
             .unwrap();
         }
         let ws = Self { dir };
-        start_fake_daemon(&ws.home());
+        fake_daemon::start(&ws.home());
         ws
     }
 
@@ -92,34 +93,6 @@ impl Drop for Workspace {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-/// Поддельный демон: на любой запрос отвечает статусом пути `ready`. `serve`
-/// находит его по `$CODE_INDEX_HOME/daemon.json`.
-fn start_fake_daemon(home: &Path) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for socket in listener.incoming() {
-            let Ok(mut socket) = socket else { continue };
-            let mut request = [0u8; 4096];
-            let _ = socket.read(&mut request);
-            let body = r#"{"status":"ready","path":"repo"}"#;
-            let _ = write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    let info = json!({
-        "pid": std::process::id(),
-        "version": "test",
-        "http_host": "127.0.0.1",
-        "http_port": port,
-        "started_at": "2026-12-18T00:00:00Z"
-    });
-    std::fs::write(home.join("daemon.json"), info.to_string()).unwrap();
 }
 
 /// Сессия `serve --path` по stdio — как у клиента MCP.

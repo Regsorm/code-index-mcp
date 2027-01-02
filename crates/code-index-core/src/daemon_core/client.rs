@@ -214,8 +214,13 @@ mod tests {
             for status in ["", "200 OK", "503 Service Unavailable"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(DEFAULT_TIMEOUT)).unwrap();
-                let mut request = [0; 1024];
-                assert!(socket.read(&mut request).unwrap() > 0);
+                // Запрос читается целиком: закрытие с непрочитанными данными — обрыв.
+                let (mut request, mut part) = (Vec::new(), [0; 1024]);
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let read = socket.read(&mut part).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&part[..read]);
+                }
                 if !status.is_empty() {
                     let body = r#"{"status":"ready","path":"repo"}"#;
                     write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
