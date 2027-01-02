@@ -7,6 +7,8 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.30.2] - 2027-01-02
+
 ### Fixed
 
 - `query_call_sites` refuses a path that does not exist. Previously it returned an empty list, the same as for a module without calls.
@@ -33,6 +35,10 @@ Versioning — [SemVer](https://semver.org/).
 - The `ambiguous_name.definitions` list is ordered by file path and does not depend on the indexing order or the case of the name.
 - `missing_on_disk` is set for every file of the answer, not for the first hundred.
 - `get_event_subscriptions` with `source` is faster: the source name is normalized once, not for every type of every subscription.
+
+### Updating the index
+
+Not needed after 1.30.1: the data version is still 30.
 
 ## [1.30.1] - 2027-01-01
 

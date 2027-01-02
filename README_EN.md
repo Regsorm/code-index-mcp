@@ -123,9 +123,11 @@ Template engines (Jinja/Django/EJS): `{{ … }}` and `{% … %}` are tolerated a
 
 ## Quick Start
 
-### Upgrading to 1.30.1
+### Upgrading to 1.30.2
 
-The data version is 30. When upgrading from 1.30.0, a full pass is needed for 1C dumps with data composition schemas (links to tables named only in query comments go away), with ordinary forms (command bar buttons appear) and with folder names in decomposed Unicode form, and for C, C++, C#, Go, JavaScript and TypeScript projects. Other indexes are also marked stale until a pass, but their data has not changed.
+The data version is 30, the same as in 1.30.1: no reindexing is needed when upgrading from it.
+
+When upgrading from 1.30.0, a full pass is needed for 1C dumps with data composition schemas (links to tables named only in query comments go away), with ordinary forms (command bar buttons appear) and with folder names in decomposed Unicode form, and for C, C++, C#, Go, JavaScript and TypeScript projects. Other indexes are also marked stale until a pass, but their data has not changed.
 
 When upgrading from 1.29.1, a full pass is also needed because data version 29 changed the data of 1C dumps: new links and call addresses appear and false addresses go away. Projects in other languages need it to get the new types, methods and calls, and the rest only if they contain files larger than 5 MB.
 
