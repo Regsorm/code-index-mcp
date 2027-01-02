@@ -85,9 +85,14 @@ fn known_family(kind: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn exact_matches(entry: &str, filter: &str) -> bool {
-    let entry = normalized(entry);
-    let filter = normalized(filter);
+    same_source(&normalized(entry), &normalized(filter))
+}
+
+/// То же для уже приведённых имён: ответ сверяет один источник с каждым типом каждой
+/// подписки, и повторное приведение занимало почти всё время вызова.
+fn same_source(entry: &str, filter: &str) -> bool {
     let Some((kind, name)) = entry.split_once('.') else {
         return false;
     };
@@ -311,7 +316,7 @@ impl SourceResolver {
             return None;
         }
         if entry_name.is_some() && !is_set {
-            return exact_matches(value, &self.filter).then(|| SourceMatch {
+            return same_source(&entry, &self.filter).then(|| SourceMatch {
                 via: "exact",
                 source: value.to_string(),
                 defined_type: None,
